@@ -102,7 +102,7 @@ def plot_k4_quality(rows, outdir):
 def collect_scaling(name, k2_rows, k4_rows, k8_rows):
     sources = {2: k2_rows, 4: k4_rows, 8: k8_rows}
     out = {}
-    for prefix, *_ in TOOLS:
+    for _, prefix, *_ in TOOLS:
         pts = []
         for k, rows in sources.items():
             row = next((r for r in rows if r["matrix"] == name), None)
@@ -146,13 +146,13 @@ def plot_kway_scaling(k2_rows, k4_rows, k8_rows, outdir):
 
 
 def plot_k4_summary(rows, outdir):
-    ratios = {t: [] for t, *_ in TOOLS}
-    wins = {t: 0 for t, *_ in TOOLS}
+    ratios = {t: [] for _, t, *_ in TOOLS}
+    wins = {t: 0 for _, t, *_ in TOOLS}
     for r in rows:
         best = best_baseline(r)
         if not best:
             continue
-        vals = {t: get(r, t) for t, *_ in TOOLS}
+        vals = {t: get(r, t) for _, t, *_ in TOOLS}
         vals = {t: v for t, v in vals.items() if v is not None}
         if not vals:
             continue
