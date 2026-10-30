@@ -1,0 +1,27 @@
+# Local builds and environments
+test/build/
+test/build-metis/
+test/python312/
+test/venv_baselines/
+**/__pycache__/
+**/*.pyc
+
+# Generated measurements
+test/results_*/
+test/results_*.csv
+
+# Third-party checkouts, sample graphs, and SuiteSparse matrices.
+# Rebuild or fetch these on the cluster. kahypar_config/ stays tracked.
+test/third_party/GKlib/
+test/third_party/matrices/
+test/third_party/metis/
+test/third_party/metis-src/
+test/third_party/parkway/
+test/third_party/zoltan/
+
+# Separate tree and writeups. Not required to rebuild the partitioner.
+reorder/
+notes/
+papers/
+*.pdf
+*.typ
