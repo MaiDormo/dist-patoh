@@ -9,8 +9,9 @@ if [ ! -d metis ]; then
   git clone https://github.com/KarypisLab/METIS.git metis
 fi
 cd metis
-make config prefix="$PWD/build" 2>/dev/null || make config
+git submodule update --init --recursive
+make config prefix="$PWD/build-local" 2>/dev/null || make config
 make -j"$(nproc)"
 make install || true
 echo "---"
-echo "Rebuild with: cmake -B build -DUSE_METIS=ON -DCMAKE_PREFIX_PATH=$ROOT/metis/build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"
+echo "Rebuild with: cmake -B build -DUSE_METIS=ON -DCMAKE_PREFIX_PATH=$ROOT/metis/build-local -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"

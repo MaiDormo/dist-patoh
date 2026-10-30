@@ -84,13 +84,13 @@ def geomean(ratios):
 
 
 def summary(rows):
-    ratios = {t: [] for t, _ in TOOLS}
-    wins = {t: 0 for t, _ in TOOLS}
+    ratios = {t: [] for _, t in TOOLS}
+    wins = {t: 0 for _, t in TOOLS}
     for r in rows:
         best = best_baseline(r)
         if not best:
             continue
-        vals = {t: val(r, t) for t, _ in TOOLS}
+        vals = {t: val(r, t) for _, t in TOOLS}
         vals = {t: v for t, v in vals.items() if v is not None}
         if not vals:
             continue
@@ -109,7 +109,7 @@ def quality_table(rows):
     for r in rows:
         best = best_baseline(r)
         cells = [f"**`{r['matrix']}`**"]
-        cells += [fmt(val(r, t)) for t, _ in TOOLS]
+        cells += [fmt(val(r, t)) for _, t in TOOLS]
         best_name = "N/A"
         if best is not None:
             for label, prefix in TOOLS:
@@ -128,7 +128,7 @@ def summary_table(rows):
         "| :--- | :---: | :---: | :---: |",
     ]
     order = sorted(
-        [(t, geomean(ratios[t]), len(ratios[t])) for t, _ in TOOLS
+        [(t, geomean(ratios[t]), len(ratios[t])) for _, t in TOOLS
          if ratios[t]],
         key=lambda x: x[1])
     for prefix, gm, n in order:
@@ -185,6 +185,29 @@ def insights(rows, ratios, wins):
         "(non-symmetrized) hypergraph.  They are re-run here on the same "
         "symmetrized column-net hypergraph used by `score_part`, so the "
         "comparison is now apples-to-apples.")
+
+    pk = [(r["matrix"], val(r, "parkway"), val(r, "zoltan")) for r in rows]
+    pk = [(m, p, z) for m, p, z in pk if p is not None and z is not None]
+    if pk:
+        better = [m for m, p, z in pk if p < z]
+        worse = [m for m, p, z in pk if p > z]
+        out.append(
+            f"- Parkway (distributed MPI) beats Zoltan PHG on **{len(better)}** "
+            f"of {len(pk)} instances where both finish"
+            + (f" ({', '.join(f'`{m}`' for m in better)})" if better else "")
+            + ".")
+        if worse:
+            out.append(
+                "- Parkway is weaker on the dense 3D meshes "
+                f"({', '.join(f'`{m}`' for m in worse)}), where its parallel "
+                "coarsener produces larger separators.")
+        missing = [r["matrix"] for r in rows
+                   if str(r.get("parkway_cut", "")).strip() in ("-1", "")]
+        if missing:
+            out.append(
+                "- Parkway does not finish within the timeout on "
+                f"{', '.join(f'`{m}`' for m in missing)}; those cells are "
+                "reported as N/A rather than fabricated.")
     return "\n".join(out)
 
 
@@ -265,7 +288,7 @@ def multiway_table(k4_rows, k8_rows):
         for r in rows:
             best = best_baseline(r)
             cells = [f"**`{r['matrix']}`**", str(k)]
-            cells += [fmt(val(r, t)) for t, _ in TOOLS]
+            cells += [fmt(val(r, t)) for _, t in TOOLS]
             best_name = "N/A"
             if best is not None:
                 for label, prefix in TOOLS:

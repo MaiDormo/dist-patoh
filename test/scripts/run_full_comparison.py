@@ -4,6 +4,7 @@
   - KaHyPar (sequential state-of-the-art hypergraph partitioner)
   - Mt-KaHyPar (ACM TALG 2024 multi-threaded hypergraph partitioner)
   - METIS (gpmetis volume objective)
+  - Zoltan PHG (distributed MPI hypergraph partitioner)
   - Parkway (distributed MPI hypergraph partitioner)
 
 Evaluates on diverse benchmark instances with uniform connectivity scoring
@@ -15,6 +16,7 @@ emulated and only meaningful on the real HPC centre.
 Output written to test/results_full_comparison/results_baselines_vs_dist_patoh.csv.
 """
 
+import argparse
 import os
 import re
 import subprocess
@@ -23,38 +25,21 @@ import time
 
 SCRIPTDIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTDIR)
+import baseline_config as config  # noqa: E402
 from run_kahypar_baseline import (  # noqa: E402
-    MATRIX_PATHS, run_kahypar, run_mtkahypar, score_partition, write_part,
+    run_kahypar, run_mtkahypar, score_partition, write_part,
 )
 
-TESTDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTDIR = config.TESTDIR
 OUTDIR = os.path.join(TESTDIR, "results_full_comparison")
-BENCH = os.path.join(TESTDIR, "build", "bench_dist_patoh")
-SCORE = os.path.join(TESTDIR, "build", "score_part")
-PATOH = os.path.join(TESTDIR, "..", "reorder", "include", "external", "Reordering-for-blocks", "MtxPerm", "SPARSEBASE", "build", "patoh_perm")
-GPM = os.path.join(TESTDIR, "third_party", "metis", "build-local", "programs", "gpmetis")
-PYTHON_BIN = os.path.join(TESTDIR, "python312", "bin", "python3")
-SITE_PACKAGES = os.path.join(TESTDIR, "venv_baselines", "lib", "python3.12", "site-packages")
+BENCH = config.BENCH_DIST_PATOH
+SCORE = config.SCORE
+PATOH = config.PATOH_PERM
+GPM = config.GPMETIS
+PYTHON_BIN = os.environ.get("BASELINE_PYTHON", sys.executable)
 
-MATRICES = [
-    # (display_name, path)
-    ("bcsstk13", MATRIX_PATHS["bcsstk13"]),
-    ("bcsstk15", MATRIX_PATHS["bcsstk15"]),
-    ("bcsstk16", MATRIX_PATHS["bcsstk16"]),
-    ("bcsstk17", MATRIX_PATHS["bcsstk17"]),
-    ("bcsstk25", MATRIX_PATHS["bcsstk25"]),
-    ("bcspwr10", MATRIX_PATHS["bcspwr10"]),
-    ("sherman5", MATRIX_PATHS["sherman5"]),
-    ("psmigr_1", MATRIX_PATHS["psmigr_1"]),
-    ("cant", MATRIX_PATHS["cant"]),
-    ("consph", MATRIX_PATHS["consph"]),
-    ("torso1", MATRIX_PATHS["torso1"]),
-    ("bcsstk30", MATRIX_PATHS["bcsstk30"]),
-    ("shipsec1", MATRIX_PATHS["shipsec1"]),
-    ("web-Google", MATRIX_PATHS["web-Google"]),
-    ("webbase-1M", MATRIX_PATHS["webbase-1M"]),
-    ("com-youtube", MATRIX_PATHS["com-youtube"]),
-]
+MATRICES = [(name, config.matrix_path(name)) for name in config.MATRIX_NAMES]
+MATRICES = [(name, path) for name, path in MATRICES if path]
 
 def run_cmd(cmd, timeout=300, env=None):
     t0 = time.time()
@@ -79,6 +64,8 @@ def score_file(mtx_path, k, is_part=True, file_path=None):
     return -1, 0.0
 
 def run_patoh(mtx_path, k=2):
+    if not os.path.exists(PATOH):
+        return -1, 0.0, 0.0
     tmp_perm = f"/tmp/bench_patoh_{os.getpid()}.perm"
     cmd = [PATOH, mtx_path, tmp_perm, "--nparts", str(k), "--objective", "connectivity"]
     rc, out, err, ms = run_cmd(cmd, timeout=300)
@@ -89,10 +76,12 @@ def run_patoh(mtx_path, k=2):
     return cut, imb, ms
 
 def run_metis(mtx_path, k=2):
+    if not os.path.exists(GPM):
+        return -1, 0.0, 0.0
     tmp_graph = f"/tmp/bench_metis_{os.getpid()}.graph"
     # Convert
     env = os.environ.copy()
-    env["PYTHONPATH"] = SITE_PACKAGES
+    env["PYTHONPATH"] = SCRIPTDIR + os.pathsep + env.get("PYTHONPATH", "")
     conv_cmd = [PYTHON_BIN, os.path.join(TESTDIR, "scripts", "mtx_to_metis.py"), mtx_path, tmp_graph]
     rc, _, _, _ = run_cmd(conv_cmd, timeout=120, env=env)
     if rc != 0:
@@ -109,23 +98,23 @@ def run_metis(mtx_path, k=2):
         os.remove(tmp_graph)
     return cut, imb, ms
 
-def run_external(tool, mtx_path, k=2):
+def run_external(tool, mtx_path, k=2, timeout=None):
     """Run an external partitioner and score the labels with score_part."""
+    from run_kahypar_baseline import _run_tool_subprocess
     part = f"/tmp/opencode/parts/{os.path.basename(mtx_path)}.{tool}.k{k}.part"
     os.makedirs(os.path.dirname(part), exist_ok=True)
-    if tool == "parkway":
-        from run_parkway_baseline import run_parkway
-        res = run_parkway(mtx_path, k, part, np=4)
+    if tool == "zoltan":
+        from run_zoltan_baseline import run_zoltan
+        res = run_zoltan(mtx_path, k, part,
+                         timeout=timeout or 3600)
         return res["cut"], res["imb"], res["ms"]
-    runner = run_kahypar if tool == "kahypar" else run_mtkahypar
-    labels, ms, self_conn = runner(mtx_path, k)
-    write_part(labels, part)
-    scored = score_partition(mtx_path, k, part)
-    if scored is None:
-        return -1, 0.0, ms
-    return scored["conn"], scored["imb"], ms
+    res = _run_tool_subprocess(mtx_path, k, tool, part,
+                               timeout or 3600)
+    return res["cut"], res["imb"], res["ms"]
 
 def run_our_dist(mtx_path, profile="v3", k=2):
+    if not os.path.exists(BENCH):
+        return -1, 0.0, 0.0, {}
     cmd = [BENCH, "--profile", profile, "--k", str(k), "--mat", "", "--mtx", mtx_path]
     rc, out, err, ms = run_cmd(cmd, timeout=300)
     if rc != 0:
@@ -164,93 +153,123 @@ def run_our_dist(mtx_path, profile="v3", k=2):
 
     return cut, imb, ms, res
 
-def main():
-    os.makedirs(OUTDIR, exist_ok=True)
-    out_csv = os.path.join(OUTDIR, "results_baselines_vs_dist_patoh.csv")
+def parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--k", type=int, default=2)
+    ap.add_argument("--only", default=None,
+                    help="comma-separated matrix names to run")
+    ap.add_argument("--timeout", type=int, default=1800,
+                    help="per-tool timeout in seconds")
+    ap.add_argument("--out", default=None, help="output CSV")
+    ap.add_argument("--tools", default="patoh,kahypar,mtkahypar,metis,zoltan,parkway,v1,v2,v3",
+                    help="comma-separated tools to run")
+    ap.add_argument("--no-ours", action="store_true",
+                    help="skip the Dist-GPU-PaToH profiles")
+    return ap.parse_args()
 
-    print(f"=========================================================================")
-    print(f"Benchmarking Dist-GPU-PaToH against PaToH, KaHyPar, Mt-KaHyPar, METIS, Parkway")
+
+def main():
+    args = parse_args()
+    k = args.k
+    os.makedirs(OUTDIR, exist_ok=True)
+    default_name = ("results_baselines_vs_dist_patoh.csv" if k == 2
+                    else f"results_kway_k{k}.csv")
+    out_csv = args.out or os.path.join(OUTDIR, default_name)
+
+    tools = {t.strip() for t in args.tools.split(",") if t.strip()}
+    if args.no_ours:
+        tools -= {"v1", "v2", "v3"}
+    only = {m.strip() for m in args.only.split(",")} if args.only else None
+
+    print("=========================================================================")
+    print(f"Dist-GPU-PaToH vs external baselines (k={k})")
+    print(f"Tools: {', '.join(sorted(tools))}")
     print(f"Output: {out_csv}")
-    print(f"=========================================================================\n")
+    print("=========================================================================\n")
 
     fields = [
         "matrix", "patoh_cut", "patoh_ms",
         "kahypar_cut", "kahypar_imb", "kahypar_ms",
         "mtkahypar_cut", "mtkahypar_imb", "mtkahypar_ms",
         "metis_cut", "metis_ms",
+        "zoltan_cut", "zoltan_imb", "zoltan_ms",
         "parkway_cut", "parkway_imb", "parkway_ms",
         "v1_cut", "v1_ms",
         "v2_cut", "v2_ms",
         "v3_cut", "v3_ms",
-        "v3_nvlink_B", "v3_fabric_B", "v3_intra_node_pct", "v3_slack_saved_pct", "v3_hub_comp"
+        "v3_nvlink_B", "v3_fabric_B", "v3_intra_node_pct",
+        "v3_slack_saved_pct", "v3_hub_comp",
     ]
 
     rows = []
 
+    def flush():
+        with open(out_csv, "w") as f:
+            f.write(",".join(fields) + "\n")
+            for r in rows:
+                f.write(",".join(str(r.get(field, "")) for field in fields) + "\n")
+
     for name, path in MATRICES:
+        if only is not None and name not in only:
+            continue
         if not os.path.exists(path):
             print(f"Skipping {name}: file not found at {path}")
             continue
 
         print(f"Evaluating {name}...")
+        row = {"matrix": name,
+               "v3_nvlink_B": 0, "v3_fabric_B": 0,
+               "v3_intra_node_pct": "100.0",
+               "v3_slack_saved_pct": "0.0", "v3_hub_comp": "1.0"}
 
-        # 1. PaToH
-        p_cut, p_imb, p_ms = run_patoh(path)
-        print(f"  PaToH:       cut={p_cut:<6}")
+        if "patoh" in tools:
+            p_cut, p_imb, p_ms = run_patoh(path, k)
+            row.update({"patoh_cut": p_cut, "patoh_ms": f"{p_ms:.0f}"})
+            print(f"  PaToH:       cut={p_cut:<6}")
 
-        # 2. KaHyPar
-        kh_cut, kh_imb, kh_ms = run_external("kahypar", path)
-        print(f"  KaHyPar:     cut={kh_cut:<6}")
+        for tool, label in (("kahypar", "KaHyPar"),
+                            ("mtkahypar", "Mt-KaHyPar"),
+                            ("zoltan", "Zoltan PHG"),
+                            ("parkway", "Parkway")):
+            if tool not in tools:
+                continue
+            try:
+                cut, imb, ms = run_external(tool, path, k=k,
+                                            timeout=args.timeout)
+            except Exception as exc:  # noqa: BLE001 - keep the batch alive
+                print(f"  {label}: FAILED ({type(exc).__name__}: {exc})")
+                cut, imb, ms = -1, 0.0, -1
+            row[f"{tool}_cut"] = cut
+            row[f"{tool}_imb"] = f"{imb:.4f}"
+            row[f"{tool}_ms"] = f"{ms:.0f}"
+            print(f"  {label + ':':<12} cut={cut:<6}")
 
-        # 3. Mt-KaHyPar
-        mk_cut, mk_imb, mk_ms = run_external("mtkahypar", path)
-        print(f"  Mt-KaHyPar:  cut={mk_cut:<6}")
+        if "metis" in tools:
+            m_cut, m_imb, m_ms = run_metis(path, k)
+            row.update({"metis_cut": m_cut, "metis_ms": f"{m_ms:.0f}"})
+            print(f"  METIS:       cut={m_cut:<6}")
 
-        # 4. METIS
-        m_cut, m_imb, m_ms = run_metis(path)
-        print(f"  METIS:       cut={m_cut:<6}")
+        for profile in ("v1", "v2", "v3"):
+            if profile not in tools:
+                continue
+            cut, imb, ms, info = run_our_dist(path, profile=profile, k=k)
+            row[f"{profile}_cut"] = cut
+            row[f"{profile}_ms"] = f"{ms:.0f}"
+            if profile == "v3":
+                row["v3_nvlink_B"] = info.get("nvlink_B", 0)
+                row["v3_fabric_B"] = info.get("fabric_B", 0)
+                row["v3_intra_node_pct"] = f"{info.get('pct_intra_node', 100.0):.1f}"
+                row["v3_slack_saved_pct"] = f"{info.get('slack_saved', 0.0):.1f}"
+                row["v3_hub_comp"] = f"{info.get('hub_compression', 1.0):.1f}"
+            print(f"  Our {profile}:     cut={cut:<6}")
 
-        # 5. Parkway (distributed MPI)
-        pk_cut, pk_imb, pk_ms = run_external("parkway", path)
-        print(f"  Parkway:     cut={pk_cut:<6}")
-
-        # 5. v1
-        v1_cut, v1_imb, v1_ms, _ = run_our_dist(path, profile="v1")
-        print(f"  Our v1:      cut={v1_cut:<6}")
-
-        # 6. v2
-        v2_cut, v2_imb, v2_ms, _ = run_our_dist(path, profile="v2")
-        print(f"  Our v2:      cut={v2_cut:<6}")
-
-        # 7. v3
-        v3_cut, v3_imb, v3_ms, v3_info = run_our_dist(path, profile="v3")
-        print(f"  Our v3:      cut={v3_cut:<6} | intra-node={v3_info.get('pct_intra_node', 0):.1f}% | slack_saved={v3_info.get('slack_saved', 0):.1f}%\n")
-
-        row = {
-            "matrix": name,
-            "patoh_cut": p_cut, "patoh_ms": f"{p_ms:.0f}",
-            "kahypar_cut": kh_cut, "kahypar_imb": f"{kh_imb:.4f}", "kahypar_ms": f"{kh_ms:.0f}",
-            "mtkahypar_cut": mk_cut, "mtkahypar_imb": f"{mk_imb:.4f}", "mtkahypar_ms": f"{mk_ms:.0f}",
-            "metis_cut": m_cut, "metis_ms": f"{m_ms:.0f}",
-            "parkway_cut": pk_cut, "parkway_imb": f"{pk_imb:.4f}", "parkway_ms": f"{pk_ms:.0f}",
-            "v1_cut": v1_cut, "v1_ms": f"{v1_ms:.0f}",
-            "v2_cut": v2_cut, "v2_ms": f"{v2_ms:.0f}",
-            "v3_cut": v3_cut, "v3_ms": f"{v3_ms:.0f}",
-            "v3_nvlink_B": v3_info.get("nvlink_B", 0),
-            "v3_fabric_B": v3_info.get("fabric_B", 0),
-            "v3_intra_node_pct": f"{v3_info.get('pct_intra_node', 100.0):.1f}",
-            "v3_slack_saved_pct": f"{v3_info.get('slack_saved', 0.0):.1f}",
-            "v3_hub_comp": f"{v3_info.get('hub_compression', 1.0):.1f}",
-        }
         rows.append(row)
+        flush()
+        print()
 
-    # Save CSV
-    with open(out_csv, "w") as f:
-        f.write(",".join(fields) + "\n")
-        for r in rows:
-            f.write(",".join(str(r.get(k, "")) for k in fields) + "\n")
-
+    flush()
     print(f"Done. Wrote results to {out_csv}")
+
 
 if __name__ == "__main__":
     main()

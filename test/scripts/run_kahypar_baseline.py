@@ -23,49 +23,30 @@ import subprocess
 import sys
 import time
 
-TESTDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCORE = os.path.join(TESTDIR, "build", "score_part")
-PYTHON_BIN = os.path.join(TESTDIR, "python312", "bin", "python3")
-SITE_PACKAGES = os.path.join(TESTDIR, "venv_baselines", "lib",
-                             "python3.12", "site-packages")
-KAHYPAR_CONFIG = os.path.join(TESTDIR, "third_party", "kahypar_config",
-                              "km1_kKaHyPar_sea20.ini")
-if SITE_PACKAGES not in sys.path:
-    sys.path.insert(0, SITE_PACKAGES)
+SCRIPTDIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTDIR)
+import baseline_config as config  # noqa: E402
 
-# matrix name -> path (matches results_baselines_vs_dist_patoh.csv)
-MATRIX_PATHS = {
-    "bcsstk13": os.path.join(TESTDIR, "..", "reorder", "datasets",
-                             "bcsstk13", "bcsstk13.mtx"),
-    "bcsstk15": os.path.join(TESTDIR, "third_party", "matrices",
-                             "bcsstk15.mtx"),
-    "bcsstk16": os.path.join(TESTDIR, "third_party", "matrices",
-                             "bcsstk16.mtx"),
-    "bcsstk17": os.path.join(TESTDIR, "third_party", "matrices",
-                             "bcsstk17.mtx"),
-    "bcsstk25": os.path.join(TESTDIR, "third_party", "matrices",
-                             "bcsstk25.mtx"),
-    "bcspwr10": os.path.join(TESTDIR, "..", "reorder", "datasets",
-                             "bcspwr10", "bcspwr10.mtx"),
-    "sherman5": os.path.join(TESTDIR, "third_party", "matrices",
-                             "sherman5.mtx"),
-    "psmigr_1": os.path.join(TESTDIR, "third_party", "matrices",
-                             "psmigr_1.mtx"),
-    "cant": os.path.join(TESTDIR, "..", "reorder", "datasets",
-                         "cant", "cant.mtx"),
-    "consph": os.path.join(TESTDIR, "third_party", "matrices", "consph.mtx"),
-    "torso1": os.path.join(TESTDIR, "third_party", "matrices", "torso1.mtx"),
-    "bcsstk30": os.path.join(TESTDIR, "..", "reorder", "datasets",
-                             "bcsstk30", "bcsstk30.mtx"),
-    "shipsec1": os.path.join(TESTDIR, "..", "reorder", "datasets",
-                             "shipsec1", "shipsec1.mtx"),
-    "web-Google": os.path.join(TESTDIR, "third_party", "matrices",
-                               "web-Google.mtx"),
-    "webbase-1M": os.path.join(TESTDIR, "..", "reorder", "datasets",
-                               "webbase-1M", "webbase-1M.mtx"),
-    "com-youtube": os.path.join(TESTDIR, "third_party", "matrices",
-                                "com-youtube.mtx"),
-}
+# Thesis checkouts keep the baseline packages in a local venv; on a cluster
+# the active environment already provides them.
+_VENV_SITE = os.path.join(config.TESTDIR, "venv_baselines", "lib",
+                          f"python{sys.version_info.major}.{sys.version_info.minor}",
+                          "site-packages")
+if os.path.isdir(_VENV_SITE) and _VENV_SITE not in sys.path:
+    sys.path.insert(0, _VENV_SITE)
+
+TESTDIR = config.TESTDIR
+SCORE = config.SCORE
+PYTHON_BIN = os.environ.get("BASELINE_PYTHON", sys.executable)
+KAHYPAR_CONFIG = config.KAHYPAR_CONFIG
+
+# Backwards-compatible mapping used by the older scripts; only matrices that
+# are actually present on this machine are listed.
+MATRIX_PATHS = config.matrix_paths()
+
+
+def matrix_path(name):
+    return config.matrix_path(name)
 
 
 def load_symmetric_hypergraph(mtx_path):
@@ -203,14 +184,16 @@ def _run_tool_subprocess(mtx_path, k, tool, part_path, timeout):
     cmd = [PYTHON_BIN, os.path.abspath(__file__),
            "--mtx", mtx_path, "--k", str(k),
            "--tools", tool, "--part", part_path]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        tail = (proc.stdout or "")[-500:] + (proc.stderr or "")[-500:]
-        raise RuntimeError(f"exit {proc.returncode}: {tail}")
+    rc, stdout, stderr, timed_out = config.run_command(cmd, timeout)
+    if timed_out:
+        raise TimeoutError(f"{tool} timed out after {timeout}s")
+    if rc != 0:
+        tail = (stdout or "")[-500:] + (stderr or "")[-500:]
+        raise RuntimeError(f"exit {rc}: {tail}")
     m = re.search(rf"{re.escape(tool)}: cut=(-?\d+) self=(-?\d+) "
-                  rf"imb=([\d.]+) ms=(\d+)", proc.stdout)
+                  rf"imb=([\d.]+) ms=(\d+)", stdout or "")
     if not m:
-        raise RuntimeError(f"could not parse output: {proc.stdout[-500:]}")
+        raise RuntimeError(f"could not parse output: {(stdout or '')[-500:]}")
     return {
         "cut": int(m.group(1)),
         "self_conn": int(m.group(2)),
@@ -240,7 +223,7 @@ def update_csv(csv_path, out_path, k, tools, timeout=900, only=None):
         name = row["matrix"]
         if only is not None and name not in only:
             continue
-        mtx = MATRIX_PATHS.get(name)
+        mtx = matrix_path(name)
         if not mtx or not os.path.exists(mtx):
             print(f"skip {name}: matrix not found", flush=True)
             continue
@@ -249,7 +232,7 @@ def update_csv(csv_path, out_path, k, tools, timeout=900, only=None):
             print(f"{name} k={k} {tool}: running ...", flush=True)
             try:
                 res = _run_tool_subprocess(mtx, k, tool, part, timeout)
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, TimeoutError):
                 print(f"  TIMEOUT after {timeout}s", flush=True)
                 row[f"{tool}_cut"] = -1
                 row[f"{tool}_imb"] = "0"

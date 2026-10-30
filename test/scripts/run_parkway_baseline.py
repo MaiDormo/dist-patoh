@@ -28,16 +28,17 @@ import sys
 import tempfile
 import time
 
-TESTDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PARKWAY_DIR = os.path.join(TESTDIR, "third_party", "parkway")
-PARKWAY_BIN = os.path.join(PARKWAY_DIR, "bin")
-PARKWAY_DRIVER = os.path.join(PARKWAY_BIN, "parkway_driver")
-PARKWAY_CONVERTER = os.path.join(PARKWAY_BIN, "parkway_hypergraph_converter")
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SCRIPTDIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTDIR)
+import baseline_config as config  # noqa: E402
 from run_kahypar_baseline import (  # noqa: E402
-    MATRIX_PATHS, load_symmetric_hypergraph, score_partition, write_part,
+    load_symmetric_hypergraph, matrix_path, score_partition, write_part,
 )
+
+TESTDIR = config.TESTDIR
+PARKWAY_DRIVER = config.PARKWAY_DRIVER
+PARKWAY_CONVERTER = config.PARKWAY_CONVERTER
+DEFAULT_NP = int(os.environ.get("PARKWAY_NP", "4"))
 
 
 def write_hmetis(mtx_path, path):
@@ -51,7 +52,7 @@ def write_hmetis(mtx_path, path):
     return nverts
 
 
-def run_parkway(mtx_path, k, part_path, np=4, eps=0.05, timeout=1800,
+def run_parkway(mtx_path, k, part_path, np=DEFAULT_NP, eps=0.05, timeout=1800,
                 keep_workdir=None):
     """Partition `mtx_path` with Parkway and return (labels, ms, cut).
 
@@ -78,27 +79,35 @@ def run_parkway(mtx_path, k, part_path, np=4, eps=0.05, timeout=1800,
 
     cmd = ["mpirun", "-np", str(np), PARKWAY_DRIVER,
            "-nParts", str(k), "-c", str(eps), binfile]
-    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True,
-                          timeout=timeout)
-
-    if proc.returncode != 0:
-        tail = (proc.stdout or "")[-2000:] + (proc.stderr or "")[-2000:]
-        raise RuntimeError(f"parkway_driver failed ({proc.returncode}): {tail}")
+    rc, out, err, timed_out = config.run_command(cmd, timeout, cwd=workdir)
+    if timed_out:
+        if keep_workdir is None:
+            shutil.rmtree(workdir, ignore_errors=True)
+        raise TimeoutError(f"parkway_driver timed out after {timeout}s")
+    proc_stdout = out or ""
+    if rc != 0:
+        tail = proc_stdout[-2000:] + (err or "")[-2000:]
+        raise RuntimeError(f"parkway_driver failed ({rc}): {tail}")
 
     ms = (time.time() - t0) * 1000.0
 
     if not os.path.exists(partfile):
         raise RuntimeError(f"Parkway did not write {partfile}")
 
-    import numpy as np
-    labels = np.fromfile(partfile, dtype=np.int32).tolist()
+    import array
+    with open(partfile, "rb") as f:
+        raw = array.array("i")
+        raw.fromfile(f, os.path.getsize(partfile) // raw.itemsize)
+    labels = raw.tolist()
+    if raw.itemsize != 4:
+        raise RuntimeError("this platform does not use 32-bit C ints")
     if len(labels) != nverts:
         raise RuntimeError(
             f"Parkway returned {len(labels)} labels for {nverts} vertices")
     if min(labels) < 0 or max(labels) >= k:
         raise RuntimeError(f"Parkway labels outside [0, {k})")
 
-    m = re.search(r"best cut = (\d+)", proc.stdout or "")
+    m = re.search(r"best cut = (\d+)", proc_stdout)
     self_cut = int(m.group(1)) if m else -1
 
     write_part(labels, part_path)
@@ -114,7 +123,7 @@ def run_parkway(mtx_path, k, part_path, np=4, eps=0.05, timeout=1800,
     }
 
 
-def update_csv(csv_path, out_path, k, np=4, timeout=1800, limit=None,
+def update_csv(csv_path, out_path, k, np=DEFAULT_NP, timeout=1800, limit=None,
                only=None):
     with open(csv_path, newline="") as f:
         reader = csv.DictReader(f)
@@ -135,7 +144,7 @@ def update_csv(csv_path, out_path, k, np=4, timeout=1800, limit=None,
         name = row["matrix"]
         if only is not None and name not in only:
             continue
-        mtx = MATRIX_PATHS.get(name)
+        mtx = matrix_path(name)
         if not mtx or not os.path.exists(mtx):
             print(f"skip {name}: matrix not found", flush=True)
             continue
@@ -173,7 +182,8 @@ def main():
     ap.add_argument("--csv", default=None, help="existing results CSV")
     ap.add_argument("--out", default=None, help="output CSV")
     ap.add_argument("--k", type=int, default=2)
-    ap.add_argument("--np", type=int, default=4, help="number of MPI ranks")
+    ap.add_argument("--np", type=int, default=DEFAULT_NP,
+                    help="number of MPI ranks")
     ap.add_argument("--timeout", type=int, default=1800,
                     help="per-matrix timeout in seconds")
     ap.add_argument("--limit", type=int, default=None,

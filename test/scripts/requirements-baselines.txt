@@ -1,0 +1,5 @@
+numpy
+matplotlib
+kahypar>=1.3
+mtkahypar>=1.7
+ssgetpy

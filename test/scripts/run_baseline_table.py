@@ -13,26 +13,24 @@ import re
 import subprocess
 import sys
 
+SCRIPTDIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTDIR)
+import baseline_config as config  # noqa: E402
+
 TESTDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GPM = os.path.join(TESTDIR, "third_party", "metis", "build-local",
                    "programs", "gpmetis")
 BENCH = os.path.join(TESTDIR, "build", "bench_dist_patoh")
 SCORE = os.path.join(TESTDIR, "build", "score_part")
 CONV = os.path.join(TESTDIR, "scripts", "mtx_to_metis.py")
-VENVPY = "/home/elia/university/thesis/reorder/.venv/bin/python"
+VENVPY = os.environ.get("BASELINE_PYTHON", sys.executable)
 
-DEFAULT_MATS = [
-    "../reorder/datasets/bcspwr10/bcspwr10.mtx",
-    "../reorder/datasets/bcsstk08/bcsstk08.mtx",
-    "../reorder/datasets/bcsstk09/bcsstk09.mtx",
-    "../reorder/datasets/bcsstk10/bcsstk10.mtx",
-    "../reorder/datasets/bcsstk11/bcsstk11.mtx",
-    "../reorder/datasets/bcsstk12/bcsstk12.mtx",
-    "../reorder/datasets/bcsstk13/bcsstk13.mtx",
-    "../reorder/datasets/bcsstk30/bcsstk30.mtx",
-    "../reorder/datasets/cant/cant.mtx",
-    "third_party/matrices/consph.mtx",
-]
+DEFAULT_MATS = []
+for _name in ("bcspwr10", "bcsstk08", "bcsstk09", "bcsstk10", "bcsstk11",
+              "bcsstk12", "bcsstk13", "bcsstk30", "cant", "consph"):
+    _path = config.matrix_path(_name)
+    if _path:
+        DEFAULT_MATS.append(_path)
 
 
 def run(cmd, timeout=1200, cwd="/tmp/opencode"):

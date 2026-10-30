@@ -84,3 +84,34 @@ target_link_libraries(bench_dist_patoh OpenMP::OpenMP_CXX)
 
 add_executable(score_part apps/score_part.cpp ${COMMON_SOURCES})
 target_link_libraries(score_part OpenMP::OpenMP_CXX)
+
+# ---------------------------------------------------------------------------
+# Optional distributed baselines
+# ---------------------------------------------------------------------------
+option(USE_ZOLTAN "Build zoltan_part (requires Zoltan + MPI)" OFF)
+if(USE_ZOLTAN)
+  find_package(MPI REQUIRED COMPONENTS CXX)
+  set(ZOLTAN_ROOT "" CACHE PATH "Zoltan installation prefix")
+  find_path(ZOLTAN_INCLUDE_DIR zoltan.h
+    HINTS ${ZOLTAN_ROOT}/include ${ZOLTAN_ROOT}/src/include
+    PATHS /usr/include /usr/local/include)
+  find_path(ZOLTAN_CONFIG_INCLUDE_DIR Zoltan_config.h
+    HINTS ${ZOLTAN_ROOT}/include ${ZOLTAN_ROOT}/build/src/include
+          ${ZOLTAN_ROOT}/src/include
+    PATHS /usr/include /usr/local/include)
+  find_library(ZOLTAN_LIBRARY NAMES zoltan
+    HINTS ${ZOLTAN_ROOT}/lib ${ZOLTAN_ROOT}/lib64 ${ZOLTAN_ROOT}/build/src
+    PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
+  if(ZOLTAN_INCLUDE_DIR AND ZOLTAN_CONFIG_INCLUDE_DIR AND ZOLTAN_LIBRARY)
+    add_executable(zoltan_part apps/zoltan_part.cpp ${COMMON_SOURCES})
+    target_include_directories(zoltan_part PRIVATE
+      ${ZOLTAN_INCLUDE_DIR} ${ZOLTAN_CONFIG_INCLUDE_DIR} ${MPI_CXX_INCLUDE_DIRS})
+    target_link_libraries(zoltan_part OpenMP::OpenMP_CXX
+      ${ZOLTAN_LIBRARY} MPI::MPI_CXX m)
+    message(STATUS "zoltan_part enabled (${ZOLTAN_LIBRARY})")
+  else()
+    message(WARNING
+      "USE_ZOLTAN=ON but Zoltan was not found. Set ZOLTAN_ROOT or "
+      "ZOLTAN_INCLUDE_DIR/ZOLTAN_LIBRARY.")
+  endif()
+endif()
