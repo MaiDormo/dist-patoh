@@ -1,10 +1,17 @@
 # Local builds and environments
+.vscode/
 test/build/
 test/build-metis/
+test/build-scale/
+test/build-scale-cuda/
+test/logs/
 test/python312/
 test/venv_baselines/
 **/__pycache__/
 **/*.pyc
+/a.out
+CMakeCache.txt
+CMakeFiles/
 
 # Generated measurements
 test/results_*/

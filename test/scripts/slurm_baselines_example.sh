@@ -1,45 +1,65 @@
 #!/usr/bin/env bash
-# Example SLURM batch script for the distributed baseline suite.
+# SLURM job for the baseline suite on this cluster (account vella.edu).
 #
-# Adjust the module names, partition, node/task counts and paths to your
-# cluster.  One MPI rank per task is the simplest mapping for Zoltan and
-# Parkway; Mt-KaHyPar uses the threads available on each node.
+# The generic names in BASELINES_HPC.md (openmpi, gcc, boost, python,
+# partition=compute, 2x16 tasks) are not valid here:
+#   GCC/12.3.0 + OpenMPI/4.1.5-GCC-12.3.0 + Boost/1.82.0-GCC-12.3.0
+#   Python/3.12.3-GCCcore-13.3.0 conflicts with GCCcore/12.3.0, so the
+#   comparison uses the venv interpreter by absolute path.
+#   edu-* partitions, no GPU: at most 8 CPUs. edu-long allows a 1-day wall time.
 #
 # Submit from the repository root:
 #   sbatch test/scripts/slurm_baselines_example.sh
 
 #SBATCH --job-name=dist-patoh-baselines
-#SBATCH --nodes=2
-#SBATCH --ntasks-per-node=16
+#SBATCH --account=vella.edu
+#SBATCH --partition=edu-long
+#SBATCH --nodes=1
+#SBATCH --ntasks=8
 #SBATCH --cpus-per-task=1
-#SBATCH --time=08:00:00
-#SBATCH --partition=compute
-#SBATCH --output=baselines-%j.log
-#SBATCH --error=baselines-%j.log
+#SBATCH --gres=gpu:0
+#SBATCH --time=20:00:00
+#SBATCH --output=/home/elia.gatti/dist-patoh/test/logs/baselines-%j.out
+#SBATCH --error=/home/elia.gatti/dist-patoh/test/logs/baselines-%j.err
 
 set -euo pipefail
 
-module load openmpi gcc boost python
+module purge
+module load GCC/12.3.0 OpenMPI/4.1.5-GCC-12.3.0 Boost/1.82.0-GCC-12.3.0
 
-ROOT="${SLURM_SUBMIT_DIR:-$PWD}"
+ROOT="${SLURM_SUBMIT_DIR:-/home/elia.gatti/dist-patoh}"
 TESTDIR="$ROOT/test"
 
-export ZOLTAN_NP="${SLURM_NTASKS:-32}"
-export PARKWAY_NP="${SLURM_NTASKS:-32}"
+export BOOST_ROOT="${EBROOTBOOST:-$BOOST_ROOT}"
+export CC=mpicc
+export CXX=mpicxx
+export OMP_NUM_THREADS="${SLURM_CPUS_ON_NODE:-8}"
+# Python 3.12 cannot be module-loaded next to GCCcore/12.3.0.
+export LD_LIBRARY_PATH="/opt/shares/easybuild/software/Python/3.12.3-GCCcore-13.3.0/lib:${LD_LIBRARY_PATH:-}"
+export ZOLTAN_NP=4
+export PARKWAY_NP=4
+export ZOLTAN_ROOT="$TESTDIR/third_party/zoltan/build/install"
+export PARKWAY_DIR="$TESTDIR/third_party/parkway"
+export GPMETIS="$TESTDIR/third_party/metis/build-local/bin/gpmetis"
 export BASELINE_PYTHON="$TESTDIR/venv_baselines/bin/python"
-export MATRIX_DIRS="$TESTDIR/third_party/matrices:$ROOT/reorder/datasets"
+export MATRIX_DIRS="$TESTDIR/third_party/matrices:/home/elia.gatti/reorder/datasets"
 
-# Build once (idempotent) if the binaries are not there yet.
 if [[ ! -x "$TESTDIR/build/score_part" || ! -x "$TESTDIR/build/zoltan_part" ]]; then
   "$TESTDIR/setup_baselines.sh"
 fi
 
 OUT="$TESTDIR/results_full_comparison/results_hpc_k${K:-2}.csv"
-mkdir -p "$(dirname "$OUT")"
+mkdir -p "$(dirname "$OUT")" "$TESTDIR/logs"
+
+ONLY_ARGS=()
+if [[ -n "${ONLY:-}" ]]; then
+  ONLY_ARGS+=(--only "$ONLY")
+fi
 
 "$BASELINE_PYTHON" "$TESTDIR/scripts/run_full_comparison.py" \
   --k "${K:-2}" \
   --timeout "${TIMEOUT:-7200}" \
-  --out "$OUT"
+  --out "$OUT" \
+  "${ONLY_ARGS[@]}"
 
 echo "results: $OUT"

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vector>
 #include "sketch.hpp"
 
@@ -52,6 +53,13 @@ struct MlParams {
   int graph_class = -1;
   // If set, probe still records features but does not overwrite params.
   bool lock_preset = false;
+  // 1 = refine every uncoarsening level. 3 = refine every third level plus
+  // the finest (multi-level window). Values <= 1 keep the historical path.
+  int refine_stride = 1;
+  // 0 = historical FM. >0 = critical-pin refinement with nets owned by this
+  // many devices. Counters for a net stay on its owner; a round sums partial
+  // gains and ships only the committed moves back.
+  int owned_gpus = 0;
   SketchParams sketch;
 };
 
@@ -129,6 +137,10 @@ struct MlStats {
   int merges_fallback = 0;
   int merges_stall = 0;
   double last_shrink = 0.0;
+  int owned_gpus_used = 0;
+  int owned_mismatches = 0;
+  int64_t owned_resident_bytes = 0;
+  int64_t owned_cross_bytes = 0;
   std::vector<int> sizes, depths;
   int nonempty_rounds() const {
     int n = 0;

@@ -6,6 +6,7 @@
 #include "init_partition.hpp"
 #include "kway_fm.hpp"
 #include "lsh_cluster.hpp"
+#include "refine_owned.hpp"
 #include "init_partition.hpp"
 
 #include <algorithm>
@@ -342,12 +343,35 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
     for (int v = 0; v < hier[l].nverts; ++v)
       hier[l].part[v] = hier[l + 1].part[c.fine2coarse[v]];
     recompute_sigma(hier[l]);
+    // Windowing: project every level, refine every refine_stride levels.
+    // The finest level (l == 0) always refines so the returned cut is local.
+    if (mp.refine_stride > 1 && l != 0 && (l % mp.refine_stride) != 0) {
+      if (timing)
+        fprintf(stderr, "[bfm] lv=%d n=%d skipped (stride %d)\n", l,
+                hier[l].nverts, mp.refine_stride);
+      continue;
+    }
     double tb0 = timing ? now() : 0;
-    BfmStats st = distributed_bfm(hier[l], eps, mp.phi, mp.maxrounds,
-                                  mp.nemu_gpus, comm, mp.gain_floor,
-                                  jet_mode, mp.jet_keepbest,
-                                  mp.jet_patience, mp.afterburner_keep,
-                                  mp.frontier_cap, &dist_hier[l]);
+    BfmStats st;
+    if (mp.owned_gpus > 0) {
+      OwnedStats os =
+          owned_refine_bisection(hier[l], eps, mp.maxrounds, mp.owned_gpus);
+      st.rounds = os.rounds;
+      st.moved = os.moved;
+      st.sizes.push_back(os.proposed);
+      st.depths.push_back(os.moved);
+      if (stats) {
+        stats->owned_gpus_used = os.gpus;
+        stats->owned_mismatches += os.mismatches;
+        if (os.resident_bytes > stats->owned_resident_bytes)
+          stats->owned_resident_bytes = os.resident_bytes;
+        stats->owned_cross_bytes += os.cross_bytes;
+      }
+    } else {
+      st = distributed_bfm(hier[l], eps, mp.phi, mp.maxrounds, mp.nemu_gpus, comm,
+                           mp.gain_floor, jet_mode, mp.jet_keepbest, mp.jet_patience,
+                           mp.afterburner_keep, mp.frontier_cap, &dist_hier[l]);
+    }
     if (stats) {
       stats->levels++;
       stats->bfm_rounds += st.rounds;
@@ -534,7 +558,17 @@ std::vector<int> direct_kway_dist(const Hypergraph& h, int k, double eps,
     };
     best_lab = rb(hm, k);
     KWayState ks0 = kway_from_topology(hm, best_lab, k);
-    kway_refine(ks0, eps, mp.phi, 5, mp.nemu_gpus, nullptr, mp.gain_floor, &dist_hier.back());
+    if (mp.owned_gpus > 0) {
+      OwnedStats os = owned_refine(ks0, eps, 5, mp.owned_gpus);
+      if (stats) {
+        stats->owned_gpus_used = os.gpus;
+        stats->owned_mismatches += os.mismatches;
+        stats->owned_cross_bytes += os.cross_bytes;
+      }
+    } else {
+      kway_refine(ks0, eps, mp.phi, 5, mp.nemu_gpus, nullptr, mp.gain_floor,
+                  &dist_hier.back());
+    }
     best_lab = ks0.part;
   }
   if (stats) {
@@ -553,9 +587,32 @@ std::vector<int> direct_kway_dist(const Hypergraph& h, int k, double eps,
     std::vector<int> fine(hier[l].nverts);
     for (int v = 0; v < hier[l].nverts; ++v) fine[v] = cur[c.fine2coarse[v]];
     KWayState ks = kway_from_topology(hier[l], fine, k);
+    if (mp.refine_stride > 1 && l != 0 && (l % mp.refine_stride) != 0) {
+      if (timing)
+        fprintf(stderr, "[kway] lv=%d n=%d skipped (stride %d)\n", l,
+                hier[l].nverts, mp.refine_stride);
+      cur = ks.part;
+      continue;
+    }
     double tb0 = timing ? now() : 0;
-    KWayStats kst = kway_refine(ks, eps, mp.phi, mp.maxrounds, mp.nemu_gpus,
-                                comm, mp.gain_floor, &dist_hier[l]);
+    KWayStats kst;
+    if (mp.owned_gpus > 0) {
+      OwnedStats os = owned_refine(ks, eps, mp.maxrounds, mp.owned_gpus);
+      kst.rounds = os.rounds;
+      kst.moved = os.moved;
+      kst.sizes.push_back(os.proposed);
+      kst.depths.push_back(os.moved);
+      if (stats) {
+        stats->owned_gpus_used = os.gpus;
+        stats->owned_mismatches += os.mismatches;
+        if (os.resident_bytes > stats->owned_resident_bytes)
+          stats->owned_resident_bytes = os.resident_bytes;
+        stats->owned_cross_bytes += os.cross_bytes;
+      }
+    } else {
+      kst = kway_refine(ks, eps, mp.phi, mp.maxrounds, mp.nemu_gpus, comm,
+                        mp.gain_floor, &dist_hier[l]);
+    }
     if (stats) {
       stats->levels++;
       stats->bfm_rounds += kst.rounds;

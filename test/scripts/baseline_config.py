@@ -39,10 +39,12 @@ PATOH_PERM = _env(
     os.path.join(REPO_ROOT, "reorder", "include", "external",
                  "Reordering-for-blocks", "MtxPerm", "SPARSEBASE", "build",
                  "patoh_perm"))
-GPMETIS = _env(
-    "GPMETIS",
-    os.path.join(TESTDIR, "third_party", "metis", "build-local", "programs",
-                 "gpmetis"))
+_GPMETIS_BIN = os.path.join(TESTDIR, "third_party", "metis", "build-local",
+                              "bin", "gpmetis")
+_GPMETIS_PROG = os.path.join(TESTDIR, "third_party", "metis", "build-local",
+                             "programs", "gpmetis")
+GPMETIS = _env("GPMETIS", _GPMETIS_BIN if os.path.exists(_GPMETIS_BIN)
+               else _GPMETIS_PROG)
 PARKWAY_DIR = _env("PARKWAY_DIR", os.path.join(TESTDIR, "third_party",
                                                "parkway"))
 PARKWAY_BIN = os.path.join(PARKWAY_DIR, "bin")
@@ -54,11 +56,14 @@ KAHYPAR_CONFIG = _env(
                  "km1_kKaHyPar_sea20.ini"))
 
 # Directories are searched in order for <name>.mtx and <name>/<name>.mtx.
+# reorder lives next to this repo on the cluster, not inside it.
+_PARENT_REORDER = os.path.join(os.path.dirname(REPO_ROOT), "reorder", "datasets")
 MATRIX_DIRS = _env(
     "MATRIX_DIRS",
     os.pathsep.join([
         os.path.join(TESTDIR, "third_party", "matrices"),
         os.path.join(REPO_ROOT, "reorder", "datasets"),
+        _PARENT_REORDER,
     ])).split(os.pathsep)
 
 MATRIX_NAMES = [

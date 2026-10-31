@@ -21,8 +21,12 @@ comparison.
 ## 1. Quick start
 
 ```bash
-# Load the modules that provide MPI, a C++ compiler, and Boost (Parkway).
-module load openmpi gcc boost python
+# This cluster has no modules named openmpi/gcc/boost/python.
+# Python/3.12.3-GCCcore-13.3.0 conflicts with GCCcore/12.3.0, so build the
+# venv with that Python module in a separate shell, then compile with:
+module load GCC/12.3.0 OpenMPI/4.1.5-GCC-12.3.0 Boost/1.82.0-GCC-12.3.0
+export BOOST_ROOT="$EBROOTBOOST"
+export CC=mpicc CXX=mpicxx
 
 # Build score_part, zoltan_part, bench_dist_patoh, Zoltan, Parkway, METIS,
 # and the Python venv.
@@ -32,7 +36,8 @@ module load openmpi gcc boost python
 export ZOLTAN_ROOT=$PWD/test/third_party/zoltan/build/install
 export PARKWAY_DIR=$PWD/test/third_party/parkway
 export BASELINE_PYTHON=$PWD/test/venv_baselines/bin/python
-export MATRIX_DIRS=$PWD/test/third_party/matrices:$PWD/reorder/datasets
+# reorder is checked out beside this repo, not inside it.
+export MATRIX_DIRS=$PWD/test/third_party/matrices:$HOME/reorder/datasets
 
 # Run everything at k=2.
 $BASELINE_PYTHON test/scripts/run_full_comparison.py --k 2
@@ -74,14 +79,19 @@ job:
 ```bash
 #!/usr/bin/env bash
 #SBATCH --job-name=dist-patoh-baselines
-#SBATCH --nodes=2
-#SBATCH --ntasks-per-node=16
-#SBATCH --time=08:00:00
-#SBATCH --partition=compute
+#SBATCH --account=vella.edu
+#SBATCH --partition=edu-long
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:0
+#SBATCH --time=12:00:00
 
-module load openmpi gcc boost python
-export ZOLTAN_NP=32
-export PARKWAY_NP=32
+# Without a GPU the submit plugin allows at most 8 CPUs.
+# The working script is test/scripts/slurm_baselines_example.sh.
+module load GCC/12.3.0 OpenMPI/4.1.5-GCC-12.3.0 Boost/1.82.0-GCC-12.3.0
+export ZOLTAN_NP=4
+export PARKWAY_NP=4
 export BASELINE_PYTHON=$PWD/test/venv_baselines/bin/python
 
 $BASELINE_PYTHON test/scripts/run_full_comparison.py \

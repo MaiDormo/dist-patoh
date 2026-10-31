@@ -55,6 +55,15 @@ need cmake
 need mpicc
 need mpicxx
 need mpirun
+# EasyBuild binutils 2.40 `as` raises SIGILL on these Xeon Silver 4214 nodes.
+# The system assembler is fine; gcc still finds it first on PATH.
+if ! printf '.text\n' | as -o /tmp/as_probe.o >/dev/null 2>&1; then
+  as_wrap="$(mktemp -d)"
+  ln -sf /usr/bin/as "$as_wrap/as"
+  export PATH="$as_wrap:$PATH"
+  echo "   module assembler failed; using $(command -v as)"
+fi
+rm -f /tmp/as_probe.o
 cmake --version | head -1
 mpirun --version | head -1
 
@@ -70,10 +79,14 @@ if [[ "$WITH_ZOLTAN" == 1 && -z "$ZOLTAN_ROOT" ]]; then
     if [[ ! -d "$THIRD/zoltan/.git" ]]; then
       git clone --depth 1 https://github.com/sandialabs/Zoltan.git "$THIRD/zoltan"
     fi
-    echo "== configuring Zoltan (autotools)"
+    echo "== configuring Zoltan (autotools, out of source)"
     (
       cd "$THIRD/zoltan"
-      ./configure --prefix="$PWD/build/install" \
+      # Current Zoltan rejects ./configure in the source tree.
+      rm -rf build
+      mkdir -p build
+      cd build
+      ../configure --prefix="$PWD/install" \
         CC=mpicc CXX=mpicxx --enable-mpi
       make -j"${JOBS:-8}"
       make install
@@ -139,7 +152,8 @@ fi
 # METIS (gpmetis baseline)
 # ---------------------------------------------------------------------------
 if [[ "$WITH_METIS" == 1 ]]; then
-  if [[ ! -x "$THIRD/metis/build-local/programs/gpmetis" ]]; then
+  if [[ ! -x "$THIRD/metis/build-local/programs/gpmetis" && \
+        ! -x "$THIRD/metis/build-local/bin/gpmetis" ]]; then
     echo "== building METIS"
     bash "$TESTDIR/scripts/fetch_metis.sh"
   else
@@ -188,7 +202,13 @@ echo "Add the following to your environment (or a module file):"
 [[ -n "$ZOLTAN_ROOT" ]] && echo "  export ZOLTAN_ROOT=$ZOLTAN_ROOT"
 [[ "$WITH_PARKWAY" == 1 ]] && echo "  export PARKWAY_DIR=$THIRD/parkway"
 [[ "$WITH_PYTHON" == 1 ]] && echo "  export BASELINE_PYTHON=$TESTDIR/venv_baselines/bin/python"
-[[ "$WITH_METIS" == 1 ]] && echo "  export GPMETIS=$THIRD/metis/build-local/programs/gpmetis"
+if [[ "$WITH_METIS" == 1 ]]; then
+  if [[ -x "$THIRD/metis/build-local/bin/gpmetis" ]]; then
+    echo "  export GPMETIS=$THIRD/metis/build-local/bin/gpmetis"
+  else
+    echo "  export GPMETIS=$THIRD/metis/build-local/programs/gpmetis"
+  fi
+fi
 echo "  export MATRIX_DIRS=$THIRD/matrices:$ROOT/reorder/datasets"
 echo
 echo "Then run:"

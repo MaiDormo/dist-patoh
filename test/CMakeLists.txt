@@ -4,8 +4,15 @@ project(spmv_reorder_lab CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Performance flags
-add_compile_options(-O3 -march=native -funroll-loops -fopenmp)
+# Performance flags. Restricted to C++ so a CUDA gain kernel is not passed
+# -fopenmp / -include / -march=native (nvcc rejects that combination).
+add_compile_options(
+  $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  $<$<COMPILE_LANGUAGE:CXX>:-march=native>
+  $<$<COMPILE_LANGUAGE:CXX>:-funroll-loops>
+  $<$<COMPILE_LANGUAGE:CXX>:-fopenmp>
+  $<$<COMPILE_LANGUAGE:CXX>:-include>
+  $<$<COMPILE_LANGUAGE:CXX>:stddef.h>)
 add_link_options(-fopenmp)
 
 find_package(OpenMP REQUIRED)
@@ -50,6 +57,7 @@ set(COMMON_SOURCES
   src/dist_patoh/multilevel.cpp
   src/dist_patoh/kway_fm.cpp
   src/dist_patoh/score.cpp
+  src/dist_patoh/refine_owned.cpp
 )
 
 add_executable(bench_cluster apps/bench_cluster.cpp ${COMMON_SOURCES})
@@ -114,4 +122,31 @@ if(USE_ZOLTAN)
       "USE_ZOLTAN=ON but Zoltan was not found. Set ZOLTAN_ROOT or "
       "ZOLTAN_INCLUDE_DIR/ZOLTAN_LIBRARY.")
   endif()
+endif()
+
+# Cut-band refinement study (CPU oracle + optional CUDA gain kernel).
+option(USE_CUDA "Build the GPU connectivity-gain kernel" OFF)
+if(USE_CUDA)
+  enable_language(CUDA)
+endif()
+add_executable(eval_refine_scale
+  apps/eval_refine_scale.cpp
+  src/dist_patoh/refine_scale.cpp
+  ${COMMON_SOURCES})
+target_link_libraries(eval_refine_scale OpenMP::OpenMP_CXX)
+if(USE_CUDA)
+  set_property(TARGET eval_refine_scale PROPERTY CUDA_ARCHITECTURES 80 89)
+  target_sources(eval_refine_scale PRIVATE src/dist_patoh/refine_gpu.cu)
+  target_compile_definitions(eval_refine_scale PRIVATE USE_CUDA)
+else()
+  target_sources(eval_refine_scale PRIVATE src/dist_patoh/refine_gpu_stub.cpp)
+endif()
+
+# Critical-pin refinement with per-GPU net ownership, compared with v3.
+add_executable(eval_owned apps/eval_owned.cpp ${COMMON_SOURCES})
+target_link_libraries(eval_owned OpenMP::OpenMP_CXX)
+if(USE_CUDA)
+  set_property(TARGET eval_owned PROPERTY CUDA_ARCHITECTURES 80 89)
+  target_sources(eval_owned PRIVATE src/dist_patoh/refine_owned.cu)
+  target_compile_definitions(eval_owned PRIVATE OWNED_CUDA)
 endif()
