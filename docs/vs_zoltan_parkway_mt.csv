@@ -1,0 +1,31 @@
+kind,method,n_zoltan,ratio_zoltan,n_parkway,ratio_parkway,n_mt_quality,ratio_mt_quality,n_mt_default,ratio_mt_default
+simulated distributed,"community bins + rank-local FM, 8 ranks",14,0.795,13,0.929,28,1.202,28,1.118
+simulated distributed,"community bins + rank-local FM, 32 ranks",14,0.829,13,0.969,28,1.237,28,1.151
+simulated distributed,"1D slices + rank-local FM, 8 ranks",14,0.844,13,0.957,28,1.287,28,1.197
+simulated distributed,"1D slices + rank-local FM, 32 ranks",14,0.881,13,0.998,28,1.351,28,1.257
+simulated distributed,"8 fixed domains, natural order, 4 levels",14,0.931,13,1.028,28,1.485,28,1.381
+simulated distributed,"8 fixed domains, random order, 4 levels",14,0.92,13,1.069,28,1.966,28,1.829
+simulated distributed,"8 fixed domains, SlashBurn order, 4 levels",14,0.865,13,0.993,28,1.341,28,1.247
+simulated distributed,"8 fixed domains, prepartition, 4 levels",14,0.9,13,0.983,28,1.463,28,1.361
+simulated distributed,"8 fixed domains, natural order, 0 levels",14,0.809,13,0.918,28,1.303,28,1.212
+"serial, one global FM",community coarsening,14,0.772,13,0.899,28,1.182,28,1.099
+"serial, one global FM","diffusion, 8 vectors",14,0.799,13,0.913,28,1.158,28,1.077
+"serial, one global FM","diffusion, 4 vectors",14,0.784,13,0.904,28,1.168,28,1.086
+"serial, one global FM",flow after FM,14,0.804,13,0.913,28,1.194,28,1.111
+"serial, one global FM",SlashBurn coarsening,14,0.802,13,0.918,28,1.2,28,1.117
+"serial, one global FM",contract components under 64,14,0.794,13,0.921,28,1.211,28,1.126
+"serial, one global FM",contract components under 256,14,0.807,13,0.918,28,1.215,28,1.13
+"serial, one global FM",contract components under 1000,14,0.803,13,0.918,28,1.206,28,1.122
+"serial, one global FM",synchronous proposals,14,0.796,13,0.903,28,1.214,28,1.129
+"serial, one global FM",peel isolates,14,0.802,13,0.916,28,1.289,28,1.199
+"serial, one global FM","serial FM, exact rating",14,0.812,13,0.923,28,1.218,28,1.133
+"serial, one global FM",Bloom hashing instead of the rating,14,0.925,13,1.052,28,1.408,28,1.31
+"serial, one global FM",Jet on levels under 200000 vertices,14,0.813,13,0.922,28,1.221,28,1.135
+"serial, one global FM",Jet on levels under 10000 vertices,14,0.846,13,0.96,28,1.249,28,1.161
+"serial, one global FM",older classic coarsener + FM,14,0.934,13,0.929,14,1.203,14,1.108
+"serial, one global FM","older classic coarsener, no FM",14,0.987,13,0.984,14,1.271,14,1.17
+"serial, one global FM","reference coarsening, no FM",14,0.943,13,0.987,14,1.215,14,1.118
+"serial, one global FM",reference coarsening + Jet,14,0.934,13,0.981,14,1.203,14,1.107
+older single-run profile,profile v1,14,0.955,13,0.995,14,1.231,14,1.133
+older single-run profile,profile v2,14,0.915,13,0.965,14,1.179,14,1.086
+older single-run profile,profile v3,14,0.991,13,0.994,14,1.277,14,1.176
