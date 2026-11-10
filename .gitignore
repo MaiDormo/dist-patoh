@@ -1,6 +1,8 @@
 # Local builds and environments
 .vscode/
 test/build/
+test/build-asan/
+test/build-thesis-check/
 test/build-metis/
 test/build-scale/
 test/build-scale-cuda/
@@ -16,6 +18,8 @@ CMakeFiles/
 # Generated measurements
 test/results_*/
 test/results_*.csv
+test/results_pipeline/
+test/results_oracle/
 
 # Third-party checkouts, sample graphs, and SuiteSparse matrices.
 # Rebuild or fetch these on the cluster. kahypar_config/ stays tracked.
@@ -25,6 +29,8 @@ test/third_party/metis/
 test/third_party/metis-src/
 test/third_party/parkway/
 test/third_party/zoltan/
+test/third_party/nccl/
+test/third_party/nccl-src/
 
 # Separate tree and writeups. Not required to rebuild the partitioner.
 reorder/
