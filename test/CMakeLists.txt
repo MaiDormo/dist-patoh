@@ -163,3 +163,51 @@ target_link_libraries(dist_census OpenMP::OpenMP_CXX)
 
 add_executable(eval_pipeline apps/eval_pipeline.cpp ${COMMON_SOURCES})
 target_link_libraries(eval_pipeline OpenMP::OpenMP_CXX)
+
+if(USE_CUDA)
+  set_property(TARGET eval_pipeline PROPERTY CUDA_ARCHITECTURES 80 89)
+  target_sources(eval_pipeline PRIVATE
+    src/dist_patoh/refine_owned.cu
+    src/dist_patoh/refine_resident.cu)
+  target_compile_definitions(eval_pipeline PRIVATE OWNED_CUDA RESIDENT_CUDA)
+endif()
+
+# Resident-counter refinement. Classic multilevel is unchanged; this target is standalone.
+add_executable(eval_resident
+  apps/eval_resident.cpp
+  src/dist_patoh/refine_resident.cpp
+  src/mm_loader.cpp
+  src/generators.cpp
+  src/csr.cpp
+  src/dist_patoh/hypergraph.cpp
+  src/dist_patoh/kway_fm.cpp
+  src/dist_patoh/comm.cpp
+  src/dist_patoh/init_partition.cpp)
+target_link_libraries(eval_resident OpenMP::OpenMP_CXX)
+if(USE_CUDA)
+  set_property(TARGET eval_resident PROPERTY CUDA_ARCHITECTURES 80 89)
+  target_sources(eval_resident PRIVATE src/dist_patoh/refine_resident.cu)
+  target_compile_definitions(eval_resident PRIVATE RESIDENT_CUDA)
+  set(NCCL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nccl)
+  if(EXISTS ${NCCL_ROOT}/lib/libnccl.so AND EXISTS ${NCCL_ROOT}/include/nccl.h)
+    target_include_directories(eval_resident PRIVATE ${NCCL_ROOT}/include)
+    target_link_libraries(eval_resident ${NCCL_ROOT}/lib/libnccl.so)
+    target_compile_definitions(eval_resident PRIVATE RESIDENT_NCCL)
+    set_property(TARGET eval_resident PROPERTY BUILD_RPATH ${NCCL_ROOT}/lib)
+  else()
+    message(STATUS "NCCL not found at ${NCCL_ROOT}; eval_resident keeps host frontier copies")
+  endif()
+  add_executable(hw_probe apps/hw_probe.cu)
+  set_property(TARGET hw_probe PROPERTY CUDA_ARCHITECTURES 80 89)
+  if(EXISTS ${NCCL_ROOT}/lib/libnccl.so AND EXISTS ${NCCL_ROOT}/include/nccl.h)
+    target_include_directories(hw_probe PRIVATE ${NCCL_ROOT}/include)
+    target_link_libraries(hw_probe ${NCCL_ROOT}/lib/libnccl.so)
+    target_compile_definitions(hw_probe PRIVATE HW_NCCL)
+    set_property(TARGET hw_probe PROPERTY BUILD_RPATH ${NCCL_ROOT}/lib)
+  endif()
+  find_package(MPI QUIET COMPONENTS CXX)
+  if(MPI_FOUND)
+    target_link_libraries(hw_probe MPI::MPI_CXX)
+    target_compile_definitions(hw_probe PRIVATE HW_MPI)
+  endif()
+endif()
