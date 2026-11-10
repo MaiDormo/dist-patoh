@@ -57,11 +57,11 @@ set(COMMON_SOURCES
   src/dist_patoh/refine_jet_ref.cpp
   src/dist_patoh/refine_flow.cpp
   src/dist_patoh/multilevel.cpp
-  src/dist_patoh/experiments.cpp
-  src/dist_patoh/refine_resident.cpp
   src/dist_patoh/kway_fm.cpp
+  src/dist_patoh/experiments.cpp
   src/dist_patoh/score.cpp
   src/dist_patoh/refine_owned.cpp
+  src/dist_patoh/refine_resident.cpp
 )
 
 add_executable(bench_cluster apps/bench_cluster.cpp ${COMMON_SOURCES})
@@ -164,6 +164,23 @@ target_link_libraries(dist_census OpenMP::OpenMP_CXX)
 add_executable(eval_pipeline apps/eval_pipeline.cpp ${COMMON_SOURCES})
 target_link_libraries(eval_pipeline OpenMP::OpenMP_CXX)
 
+# Real MPI split of the heavy-connectivity rating. Separate from eval_pipeline,
+# which never calls MPI_Init.
+find_package(MPI REQUIRED COMPONENTS CXX)
+add_executable(eval_dist_mpi apps/eval_dist_mpi.cpp ${COMMON_SOURCES}
+  src/dist_patoh/mpi_dist.cpp
+  src/dist_patoh/mpi_coarsen.cpp
+  src/dist_patoh/mpi_refine.cpp
+  src/dist_patoh/mpi_fold.cpp)
+target_link_libraries(eval_dist_mpi OpenMP::OpenMP_CXX MPI::MPI_CXX)
+find_package(CUDAToolkit QUIET)
+if(CUDAToolkit_FOUND)
+  target_link_libraries(eval_dist_mpi CUDA::cudart)
+  target_compile_definitions(eval_dist_mpi PRIVATE DIST_MPI_CUDA)
+  message(STATUS "eval_dist_mpi binds one rank to one GPU")
+else()
+  message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
+endif()
 if(USE_CUDA)
   set_property(TARGET eval_pipeline PROPERTY CUDA_ARCHITECTURES 80 89)
   target_sources(eval_pipeline PRIVATE

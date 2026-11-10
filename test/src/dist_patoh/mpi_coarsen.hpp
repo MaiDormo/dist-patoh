@@ -1,0 +1,22 @@
+#pragma once
+#include "mpi_dist.hpp"
+
+struct CoarsenInfo {
+  std::vector<int> coarse_of;
+  int ncoarse = 0;
+  int64_t migrate = 0;
+  double seam_frac = 0;
+  bool shrunk = false;
+  int max_cluster_w = 0;
+  int heavy_root = -1;
+  int rated_merges = 0;
+  int fallback_merges = 0;
+};
+
+// One heavy-edge level. The same accept order runs on rank 0 for every P,
+// so a 1-rank run and a P-rank run take the same merges on small nets.
+DistGraph coarsen_once(const DistGraph& g, const RunOpts& opt, CoarsenInfo& info);
+
+// Serial twin of the small-net rule, used by the parity check.
+std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallback,
+                                     bool isolates);
