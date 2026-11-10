@@ -124,24 +124,43 @@ def run_kahypar(mtx_path, k, eps=0.05, seed=42, timeout=3600):
 
 
 _MTK_INIT = None
+# Partition-only time of the last Mt-KaHyPar run (excludes the Python loader).
+_MTK_LAST_PART_MS = None
+MT_PRESETS = ("default", "quality", "highest_quality")
+
+
+def mt_preset():
+    """Mt-KaHyPar preset from MT_PRESET (default|quality|highest_quality)."""
+    preset = os.environ.get("MT_PRESET", "default").strip().lower() or "default"
+    if preset not in MT_PRESETS:
+        raise ValueError(f"MT_PRESET={preset!r}; expected one of {MT_PRESETS}")
+    return preset
 
 
 def run_mtkahypar(mtx_path, k, eps=0.05, seed=42, threads=4, timeout=3600):
     """Run Mt-KaHyPar on the same symmetrized column-net hypergraph."""
-    global _MTK_INIT
+    global _MTK_INIT, _MTK_LAST_PART_MS
     import mtkahypar
 
+    preset = {
+        "default": mtkahypar.PresetType.DEFAULT,
+        "quality": mtkahypar.PresetType.QUALITY,
+        "highest_quality": mtkahypar.PresetType.HIGHEST_QUALITY,
+    }[mt_preset()]
     t0 = time.time()
     nverts, nets = load_symmetric_hypergraph(mtx_path)
     if _MTK_INIT is None:
         _MTK_INIT = mtkahypar.initialize(threads)
     init = _MTK_INIT
     mtkahypar.set_seed(seed)
-    ctx = init.context_from_preset(mtkahypar.PresetType.DEFAULT)
+    ctx = init.context_from_preset(preset)
     ctx.set_partitioning_parameters(k, eps, mtkahypar.Objective.KM1)
     hg = init.create_hypergraph(ctx, nverts, len(nets), nets)
+    t1 = time.time()
     phg = hg.partition(ctx)
-    ms = (time.time() - t0) * 1000.0
+    t2 = time.time()
+    _MTK_LAST_PART_MS = (t2 - t1) * 1000.0
+    ms = (t2 - t0) * 1000.0
     labels = [phg.block_id(v) for v in range(nverts)]
     return labels, ms, phg.km1()
 
@@ -152,11 +171,13 @@ def write_part(labels, path):
         f.write("\n")
 
 
-def run_one(mtx_path, k, tool, part_path):
+def run_one(mtx_path, k, tool, part_path, seed=42):
+    part_ms = None
     if tool == "kahypar":
-        labels, ms, self_conn = run_kahypar(mtx_path, k)
+        labels, ms, self_conn = run_kahypar(mtx_path, k, seed=seed)
     elif tool == "mtkahypar":
-        labels, ms, self_conn = run_mtkahypar(mtx_path, k)
+        labels, ms, self_conn = run_mtkahypar(mtx_path, k, seed=seed)
+        part_ms = _MTK_LAST_PART_MS
     elif tool == "parkway":
         # Imported lazily to avoid a circular module dependency.
         from run_parkway_baseline import run_parkway
@@ -176,6 +197,7 @@ def run_one(mtx_path, k, tool, part_path):
         "imb": scored["imb"] if scored else 0.0,
         "ms": ms,
         "self_conn": self_conn,
+        "part_ms": part_ms,
     }
 
 
@@ -276,6 +298,8 @@ def main():
     ap.add_argument("--only", default=None,
                     help="comma-separated matrix names to run")
     ap.add_argument("--part", default=None, help="output part file")
+    ap.add_argument("--seed", type=int, default=42,
+                    help="partitioner seed (single-matrix mode)")
     args = ap.parse_args()
 
     tools = [t.strip() for t in args.tools.split(",") if t.strip()]
@@ -284,9 +308,12 @@ def main():
         if not args.part:
             ap.error("--mtx requires --part")
         for tool in tools:
-            res = run_one(args.mtx, args.k, tool, args.part)
+            res = run_one(args.mtx, args.k, tool, args.part, seed=args.seed)
+            extra = ""
+            if res.get("part_ms") is not None:
+                extra = f" part_ms={res['part_ms']:.0f}"
             print(f"{tool}: cut={res['cut']} self={res['self_conn']} "
-                  f"imb={res['imb']:.4f} ms={res['ms']:.0f}")
+                  f"imb={res['imb']:.4f} ms={res['ms']:.0f}{extra}")
         return
 
     if not args.csv:
