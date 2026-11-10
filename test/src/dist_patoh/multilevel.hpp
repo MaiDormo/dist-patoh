@@ -29,7 +29,10 @@ struct MlParams {
   double stall_frac = 0.95;
   bool jet_keepbest = true;
   int jet_patience = 4;
-  // 0 = LSH primary, 1 = netmatch primary, 2 = twostage locality-first (v3).
+  // 0 = LSH primary, 1 = netmatch primary, 2 = twostage locality-first (v3),
+  // 3 = sequential heavy-connectivity clustering (quality reference).
+  // 4 = PHG heavy-connectivity (exact nets up to 4096 pins, then size-capped
+  // LP). The bisection stops at 160*2 vertices. Off unless --mode phg.
   int coarsen_mode = 1;
   bool duplicate_prepass = true;
   bool force_shrink = true;
@@ -60,7 +63,77 @@ struct MlParams {
   // many devices. Counters for a net stay on its owner; a round sums partial
   // gains and ships only the committed moves back.
   int owned_gpus = 0;
+  // Added to the historical GHG base seed (0x1234). Zero keeps that base,
+  // so classic seed 0 stays reproducible. The caller also offsets sketch.seed.
+  uint64_t partition_seed = 0;
+  // 0 = classic Distributed-BFM. >0 = resident-counter refinement on this
+  // many devices. Classic stays the default. Each device keeps a copy of the
+  // net counters for the level and returns only a top-K frontier.
+  int resident_gpus = 0;
+  int resident_topk = 4096;
+  // 0 = GHG on the coarsest graph. 1 = one extra multilevel bisection when
+  // that graph is still large. The nested call clears this flag, so it cannot
+  // recurse. Classic v3 leaves it at 0.
+  int init_nested = 0;
+  // 1 = sequential two-way FM with rollback at every uncoarsening level
+  // instead of Distributed-BFM. Quality yardstick, not a distributed path.
+  int refine_fm = 0;
+  int refine_fm_passes = 10;
+  // 0 = off. >0 = small-group net moves on this many ranks, on every level
+  // above the relative core. Serial FM still runs at and below that core
+  // when refine_fm is set. The default path leaves this at 0.
+  int refine_groups = 0;
+  // 1 = one Lawler/Dinic/FlowCutter pass after FM on each refined level.
+  // Default 0 leaves the FM path unchanged.
+  int refine_flow = 0;
+  // 1 = sequential Jet refiner (published bisection: negative-gain candidates,
+  // positive-gain afterburner, unconstrained apply, then a rebalancer).
+  // Classic Distributed-BFM is the path when this and refine_fm are both 0.
+  int refine_jetref = 0;
+  // 1 = localized FM (many short searches, round-robin, shared partition,
+  // one global rollback). Classic Distributed-BFM stays the path when
+  // refine_fm, refine_jetref and refine_lfm are all 0.
+  int refine_lfm = 0;
+  // All of the following default to off. The historical paths ignore them.
+  // 1 = drop vertices with no net of size >= 2 before each contraction, and
+  // bin-pack them back on the way up. Cut of every other vertex is unchanged.
+  int peel_isolates = 0;
+  // 0 = direct k-way (historical recursive_bisect_dist). 1 = real recursive
+  // bisection. 2 = recursive bisection plus one final k-way refinement pass.
+  int kway_style = 0;
+  // 0 = off. 1 = FM when n <= fm_limit, Jet otherwise. 2 = the reverse.
+  int fm_sched = 0;
+  int fm_limit = 0;
+  // 0 = off. Otherwise merges on the first local_levels stay inside a domain.
+  int domains = 0;
+  // 0 natural, 1 random, 2 slashburn, 3 prepart (min-net order), 4 community
+  // (Louvain; on whatever domains is, and the rating skips other domains).
+  int domain_order = 0;
+  int local_levels = 0;
+  // >1 with refine_fm: emulate this many ranks, each running FM on its own
+  // vertices, merged and rolled back exactly (rank_local_fm_refine). Ranks
+  // are community bins with domain_order 4, contiguous slices otherwise.
+  int fm_ranks = 0;
+  // After a Jet level, log the cut FM would have reached. Does not keep it.
+  int refine_diag = 0;
+  // 1 = append one LevelRow per coarsening level and per refined level.
+  int log_levels = 0;
   SketchParams sketch;
+};
+
+// One row of --level-csv. kind 0 is a coarsening level, kind 1 a refine level.
+struct LevelRow {
+  int kind = 0;
+  int level = 0;
+  int n = 0;
+  int nnets = 0;
+  long long pins = 0;
+  double shrink = 0;
+  double rating_ms = 0;
+  double contract_ms = 0;
+  int boundary = 0;
+  double refine_ms = 0;
+  int moves = 0;
 };
 
 inline void mlparams_profile_v1(MlParams& mp) {
@@ -141,7 +214,38 @@ struct MlStats {
   int owned_mismatches = 0;
   int64_t owned_resident_bytes = 0;
   int64_t owned_cross_bytes = 0;
+  // Resident path. round_bytes is frontier + move list + changed counters,
+  // summed over levels, excluding the one-time counter copy.
+  int resident_gpus_used = 0;
+  int resident_mismatches = 0;
+  int64_t resident_round_bytes = 0;
+  int64_t resident_copy_bytes = 0;
+  // Wall time of the four pipeline stages, in milliseconds. Filled by the
+  // multilevel drivers; not parsed from DIST_PATOH_TIME.
+  double ms_coarsen = 0;
+  double ms_contract = 0;
+  double ms_init = 0;
+  double ms_refine = 0;
+  // Per-sub-step coarsening time, summed over levels (Phase 3 profile).
+  // sketch = duplicate pre-pass or primary LSH sketches.
+  // dup_contract = contraction inside the level (twin collapse), not the
+  // hierarchy contraction counted in ms_contract.
+  double ms_sketch = 0;
+  double ms_lsh = 0;
+  double ms_netmatch = 0;
+  double ms_force_shrink = 0;
+  double ms_dup_contract = 0;
+  // fm_ranks > 1, summed over levels.
+  int64_t rank_fm_proposed = 0;
+  int64_t rank_fm_kept = 0;
+  int64_t group_proposed = 0;
+  int64_t group_kept = 0;
+  int64_t group_gain_conflict = 0;
+  int64_t group_lock_drop = 0;
+  int64_t rank_fm_boundary = 0;
+  int64_t rank_fm_frozen = 0;
   std::vector<int> sizes, depths;
+  std::vector<LevelRow> level_rows;
   int nonempty_rounds() const {
     int n = 0;
     for (int s : sizes)

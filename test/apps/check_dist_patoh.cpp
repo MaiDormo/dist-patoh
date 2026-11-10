@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <string>
@@ -12,6 +13,7 @@
 #include "csr.hpp"
 #include "generators.hpp"
 #include "../src/dist_patoh/bfm.hpp"
+#include "../src/dist_patoh/experiments.hpp"
 #include "../src/dist_patoh/comm.hpp"
 #include "../src/dist_patoh/dist.hpp"
 #include "../src/dist_patoh/hypergraph.hpp"
@@ -19,6 +21,8 @@
 #include "../src/dist_patoh/kway_fm.hpp"
 #include "../src/dist_patoh/lsh_cluster.hpp"
 #include "../src/dist_patoh/multilevel.hpp"
+#include "../src/dist_patoh/refine_flow.hpp"
+#include "../src/dist_patoh/refine_owned.hpp"
 #include "../src/dist_patoh/sketch.hpp"
 
 // Coverage note: synthetic generators and hand-built fixtures exercise the
@@ -1252,6 +1256,886 @@ int main(int argc, char** argv) {
            (int)weight_conserved, (int)owners_propagated, (int)masks_valid);
     CHECK("T38 multilevel Dist propagation maintains ownership, masks, and weight conservation",
           weight_conserved && owners_propagated && masks_valid);
+  }
+
+  // T39: a vertex with no net of size >= 2 does not change connectivity,
+  // and a graph with no such vertex is unchanged by peeling.
+  {
+    std::vector<int> rows = {0, 1, 2, 3}, cols = {0, 0, 0, 0};
+    CSR a = make_csr_from_triplets(6, 1, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    h.part = {0, 0, 1, 1, 0, 1};
+    recompute_sigma(h);
+    int cut_keep = cut_size(h);
+    h.part[4] = 1;
+    h.part[5] = 0;
+    recompute_sigma(h);
+    bool neutral = cut_size(h) == cut_keep;
+    MlParams mp;
+    mp.coarsen_mode = 3;
+    mp.coarsen_to = 4;
+    mp.coarsen_frac = 0;
+    mp.refine_fm = 1;
+    mp.nseeds = 4;
+    mp.peel_isolates = 0;
+    CSR mesh = gen_block_diag(24, 3, 4, 0.0, 1);
+    Hypergraph hm = build_hypergraph(mesh);
+    BisectResult b0 = multilevel_bisect_dist(hm, 0.05, mp, nullptr);
+    mp.peel_isolates = 1;
+    BisectResult b1 = multilevel_bisect_dist(hm, 0.05, mp, nullptr);
+    bool same = b0.cut == b1.cut && b0.part == b1.part;
+    CHECK("T39 isolate moves are cut-neutral and peel is a no-op without isolates",
+          neutral && same);
+  }
+
+  // T40: synchronous segmented-scan clustering never exceeds c_max.
+  {
+    std::vector<int> rows, cols;
+    for (int v = 0; v < 10; ++v) {
+      rows.push_back(v);
+      cols.push_back(0);
+    }
+    CSR a = make_csr_from_triplets(10, 1, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    for (int v = 0; v < h.nverts; ++v) h.v_w[v] = 3;
+    setenv("DIST_PATOH_REF_SYNC", "1", 1);
+    setenv("DIST_PATOH_REF_TWOHOP", "0", 1);
+    Clustering c = ref_cluster_level(h, /*stop_at=*/1, /*c_max=*/7, /*seed=*/1,
+                                     /*max_net=*/1000);
+    unsetenv("DIST_PATOH_REF_SYNC");
+    unsetenv("DIST_PATOH_REF_TWOHOP");
+    std::vector<int> w(c.ncoarse, 0);
+    bool cap = c.ncoarse > 0;
+    for (int v = 0; v < h.nverts; ++v) {
+      int cv = c.fine2coarse[v];
+      if (cv < 0 || cv >= c.ncoarse) cap = false;
+      else w[cv] += h.v_w[v];
+    }
+    for (int x : w)
+      if (x > 7) cap = false;
+    CHECK("T40 sync clustering respects c_max", cap);
+  }
+
+  // T41: saturated 0/1/2+ gain matches the exact connectivity gain.
+  {
+    CSR a = gen_block_diag(40, 4, 5, 0.02, 3);
+    Hypergraph h = build_hypergraph(a);
+    std::vector<int> labels(h.nverts);
+    for (int v = 0; v < h.nverts; ++v) labels[v] = (v * 3) % 4;
+    KWayState ks = kway_from_topology(h, labels, 4);
+    bool match = true;
+    for (int v = 0; v < h.nverts && match; ++v)
+      for (int to = 0; to < 4; ++to)
+        if (kway_gain(ks, v, to) != kway_gain_from_ghost(ks, v, to)) match = false;
+    trans_enable(true);
+    trans_reset();
+    trans_observe(1, 0, 4);
+    trans_observe(5, 4, 80);
+    TransStats ts = trans_snapshot();
+    trans_enable(false);
+    bool counted = ts.transitions == 2 && ts.pin_updates == 4;
+    CHECK("T41 saturated ghost gain is exact and 2+ moves emit no transition",
+          match && counted);
+  }
+
+  // T42: contracting a small component keeps the cut of a partition that is
+  // constant on that component.
+  {
+    std::vector<int> rows = {0, 1, 2, 3, 0, 1, 2, 3};
+    std::vector<int> cols = {0, 0, 1, 1, 2, 2, 2, 2};
+    CSR a = make_csr_from_triplets(4, 3, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    h.e_w = {1, 1, 5};
+    h.part = {0, 0, 1, 1};
+    recompute_sigma(h);
+    int before = cut_size(h);
+    std::vector<int> rep(h.nverts), cw = h.v_w;
+    std::iota(rep.begin(), rep.end(), 0);
+    std::vector<char> matched(h.nverts, 0);
+    int nclusters = h.nverts;
+    merge_components_into(h, rep, cw, matched, nclusters, /*c_max=*/2, /*tau=*/2,
+                          /*stop_at=*/1);
+    Clustering c;
+    std::vector<int> remap(h.nverts, -1);
+    c.fine2coarse.assign(h.nverts, 0);
+    int nn = 0;
+    for (int v = 0; v < h.nverts; ++v) {
+      int r = rep[v];
+      if (remap[r] < 0) remap[r] = nn++;
+      c.fine2coarse[v] = remap[r];
+    }
+    c.ncoarse = nn;
+    Hypergraph g = contract_hypergraph(h, c, nullptr, nullptr);
+    std::vector<int> coarse_part(c.ncoarse, 0);
+    for (int v = 0; v < h.nverts; ++v) coarse_part[c.fine2coarse[v]] = h.part[v];
+    g.part = coarse_part;
+    recompute_sigma(g);
+    bool same_cut = cut_size(g) == before && before == 5 && nclusters < h.nverts;
+    CHECK("T42 component contraction preserves a component-respecting cut", same_cut);
+  }
+
+  // T43: a cluster that only touches a component must not drag its other members.
+  {
+    std::vector<int> rows = {0, 1};
+    std::vector<int> cols = {0, 0};
+    CSR a = make_csr_from_triplets(3, 1, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    std::vector<int> rep = {0, 2, 2};
+    std::vector<int> cw = {1, 0, 2};
+    std::vector<char> matched(3, 0);
+    int nclusters = 2;
+    merge_components_into(h, rep, cw, matched, nclusters, /*c_max=*/2, /*tau=*/2,
+                          /*stop_at=*/1);
+    CHECK("T43 component merge leaves members outside the component",
+          rep[0] == 0 && rep[1] == 0 && rep[2] == 2 && cw[2] == 1);
+  }
+
+  // T44: rebalance must skip a heavy candidate that blows the cap and apply
+  // a later one that fits. total 6, eps 0, cap 3. Moving the weight-3 vertex
+  // onto the weight-2 part makes 5. Moving the weight-1 vertex makes 3 and 3.
+  {
+    KWayState h;
+    h.nverts = 3;
+    h.nnets = 2;
+    h.k = 2;
+    h.v_w = {3, 1, 2};
+    h.e_w = {9, 1};
+    h.e_ptr = {0, 2, 4};
+    h.e_pins = {0, 2, 1, 2};
+    h.v_ptr = {0, 1, 2, 4};
+    h.v_nets = {0, 1, 0, 1};
+    h.part = {0, 0, 1};
+    kway_recompute_sigma(h);
+    kway_refine(h, 0.0, 0.25, 4, 1, nullptr);
+    int w0 = 0, w1 = 0;
+    for (int v = 0; v < h.nverts; ++v)
+      (h.part[v] == 0 ? w0 : w1) += h.v_w[v];
+    CHECK("T44 k-way rebalance skips a move that breaks the cap",
+          w0 <= 3 && w1 <= 3 && h.part[0] == 0 && h.part[1] == 1);
+  }
+
+  // T45: two 6-cliques joined by one net are two communities, and the
+  // community-filtered rating never merges across them.
+  {
+    std::vector<int> rows, cols;
+    int net = 0;
+    for (int base : {0, 6})
+      for (int x = 0; x < 6; ++x)
+        for (int y = x + 1; y < 6; ++y) {
+          rows.push_back(base + x);
+          cols.push_back(net);
+          rows.push_back(base + y);
+          cols.push_back(net);
+          ++net;
+        }
+    rows.push_back(5);
+    cols.push_back(net);
+    rows.push_back(6);
+    cols.push_back(net);
+    ++net;
+    CSR a = make_csr_from_triplets(12, net, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    std::vector<int> comm = louvain_communities(h, /*seed=*/7);
+    bool two = comm[0] != comm[6];
+    for (int v = 1; v < 6; ++v) two = two && comm[v] == comm[0];
+    for (int v = 7; v < 12; ++v) two = two && comm[v] == comm[6];
+    // With every net over max_net, ids still stay dense in [0, n).
+    std::vector<int> hub = louvain_communities(h, 7, /*max_net=*/1);
+    for (int c : hub) two = two && c >= 0 && c < h.nverts;
+    bool apart = true;
+    for (uint64_t seed = 1; seed <= 8; ++seed) {
+      experiment_bind_domain(comm.data(), h.nverts, 0, 1 << 30);
+      experiment_set_domain_filter(true);
+      Clustering c = ref_cluster_level(h, /*stop_at=*/1, /*c_max=*/100, seed,
+                                       /*max_net=*/1000);
+      experiment_set_domain_filter(false);
+      experiment_unbind_domain();
+      std::vector<int> side(c.ncoarse, -1);
+      for (int v = 0; v < h.nverts; ++v) {
+        int cv = c.fine2coarse[v];
+        if (side[cv] < 0) side[cv] = comm[v];
+        else if (side[cv] != comm[v]) apart = false;
+      }
+    }
+    // Whole pipeline with the restriction on every level stays valid.
+    MlParams mp;
+    mp.coarsen_mode = 3;
+    mp.coarsen_to = 8;
+    mp.coarsen_frac = 0;
+    mp.refine_fm = 1;
+    mp.nseeds = 4;
+    mp.domain_order = 4;
+    mp.local_levels = 1 << 30;
+    CSR blocks = gen_block_diag(400, 4, 6, 0.01, 5);
+    Hypergraph hb = build_hypergraph(blocks);
+    BisectResult b = multilevel_bisect_dist(hb, 0.05, mp, nullptr);
+    CHECK("T45 Louvain splits two cliques and community clustering keeps them apart",
+          two && apart && b.balanced && (int)b.part.size() == hb.nverts);
+  }
+
+  // T46: rank-local FM. The merged sequence's impulse deltas match a brute
+  // recompute, the proposal leaves the partition untouched, P=1 is serial FM,
+  // and P=4 never worsens the cut or breaks balance.
+  {
+    bool deltas = true, untouched = true, same = true, mono = true;
+    int checked = 0;
+    for (unsigned gs = 1; gs <= 4; ++gs) {
+      CSR a = gen_block_diag(300, 6, 5, 0.03, gs);
+      Hypergraph h = build_hypergraph(a);
+      std::mt19937 rng(gs);
+      for (int v = 0; v < h.nverts; ++v) h.part[v] = (int)(rng() & 1u);
+      recompute_sigma(h);
+      std::vector<int> owner(h.nverts);
+      for (int v = 0; v < h.nverts; ++v) owner[v] = (int)(rng() % 4u);
+      std::vector<int> part0 = h.part, sigma0 = h.sigma;
+      Frontier F = rank_local_proposals(h, 0.05, 4, owner);
+      if (h.part != part0 || h.sigma != sigma0) untouched = false;
+      std::vector<int> D = compute_impulse(h, F);
+      std::vector<int> brute = brute_prefix_deltas(h, F);
+      int acc = 0;
+      for (size_t j = 1; j < D.size(); ++j) {
+        acc += D[j];
+        if (acc != brute[j]) deltas = false;
+        ++checked;
+      }
+      Hypergraph s = h, r1 = h, r4 = h;
+      serial_fm_refine(s, 0.05, 10);
+      rank_local_fm_refine(r1, 0.05, 1, std::vector<int>(h.nverts, 0), 10);
+      if (s.part != r1.part || cut_size(s) != cut_size(r1)) same = false;
+      int before = cut_size(h);
+      RankFmStats st;
+      rank_local_fm_refine(r4, 0.05, 4, owner, 40, &st);
+      Hypergraph chk = r4;
+      recompute_sigma(chk);
+      int w0, w1;
+      r4.part_weights(w0, w1);
+      if (chk.sigma != r4.sigma || cut_size(r4) > before ||
+          !balanced_parts(w0, w1, r4.total_weight(), 0.05) || st.kept > st.proposed)
+        mono = false;
+    }
+    CHECK("T46 rank-local FM: exact merged deltas, P=1 equals serial FM, P=4 monotone",
+          deltas && untouched && same && mono && checked > 20);
+  }
+
+  // T47: diffusion places clique mates closer than vertices across the bridge,
+  // and DIST_PATOH_REF_DIFF changes nothing about cluster validity.
+  {
+    std::vector<int> rows, cols;
+    int net = 0;
+    for (int base : {0, 8})
+      for (int x = 0; x < 8; ++x)
+        for (int y = x + 1; y < 8; ++y) {
+          rows.push_back(base + x);
+          cols.push_back(net);
+          rows.push_back(base + y);
+          cols.push_back(net);
+          ++net;
+        }
+    rows.push_back(7);
+    cols.push_back(net);
+    rows.push_back(8);
+    cols.push_back(net);
+    ++net;
+    CSR a = make_csr_from_triplets(16, net, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    const int R = 8;
+    std::vector<float> x = diffusion_embedding(h, R, 3);
+    auto dist = [&](int u, int v) {
+      double s = 0;
+      for (int r = 0; r < R; ++r) {
+        double d = x[u * R + r] - x[v * R + r];
+        s += d * d;
+      }
+      return std::sqrt(s);
+    };
+    double in = 0, out = 0;
+    int nin = 0, nout = 0;
+    for (int u = 0; u < 16; ++u)
+      for (int v = u + 1; v < 16; ++v) {
+        if ((u < 8) == (v < 8)) {
+          in += dist(u, v);
+          ++nin;
+        } else {
+          out += dist(u, v);
+          ++nout;
+        }
+      }
+    setenv("DIST_PATOH_REF_DIFF", "4", 1);
+    Clustering c = ref_cluster_level(h, 2, 4, 1, 1000);
+    unsetenv("DIST_PATOH_REF_DIFF");
+    std::vector<int> w(c.ncoarse, 0);
+    bool cap = c.ncoarse > 0 && c.ncoarse < h.nverts;
+    for (int v = 0; v < h.nverts; ++v) w[c.fine2coarse[v]] += h.v_w[v];
+    for (int z : w)
+      if (z > 4) cap = false;
+    CHECK("T47 diffusion: clique mates closer than across the bridge, cap kept",
+          (int)x.size() == 16 * R && in / nin < 0.5 * (out / nout) && cap);
+  }
+
+  // T48: T47 is diffusion. A path (and the same path with a 3-pin bridge)
+  // has a known minimum balanced cut; flow matches it, and random starts
+  // never leave with a larger cut.
+  {
+    auto make_path = [](bool hyper) {
+      std::vector<int> rows, cols;
+      int net = 0;
+      auto edge = [&](int a, int b) {
+        rows.push_back(a);
+        cols.push_back(net);
+        rows.push_back(b);
+        cols.push_back(net);
+        ++net;
+      };
+      edge(0, 1);
+      edge(1, 2);
+      if (hyper) {
+        rows.push_back(2);
+        cols.push_back(net);
+        rows.push_back(3);
+        cols.push_back(net);
+        rows.push_back(4);
+        cols.push_back(net);
+        ++net;
+      } else {
+        edge(2, 3);
+        edge(3, 4);
+      }
+      edge(4, 5);
+      edge(5, 6);
+      edge(6, 7);
+      return make_csr_from_triplets(8, net, rows, cols);
+    };
+    auto brute = [](const CSR& a, double eps) {
+      Hypergraph h0 = build_hypergraph(a);
+      int best = 1000000;
+      for (int mask = 0; mask < 256; ++mask) {
+        Hypergraph t = h0;
+        for (int v = 0; v < 8; ++v) t.part[v] = (mask >> v) & 1;
+        recompute_sigma(t);
+        int wa, wb;
+        t.part_weights(wa, wb);
+        if (!balanced_parts(wa, wb, t.total_weight(), eps)) continue;
+        best = std::min(best, cut_size(t));
+      }
+      return best;
+    };
+    bool opt = true, mono = true, sigma_ok = true;
+    for (int hyper = 0; hyper < 2; ++hyper) {
+      CSR a = make_path(hyper != 0);
+      int bmin = brute(a, 0.5);
+      Hypergraph h = build_hypergraph(a);
+      h.part = {0, 0, 0, 1, 0, 1, 1, 1};
+      recompute_sigma(h);
+      int before = cut_size(h);
+      flow_refine(h, 0.5);
+      Hypergraph chk = h;
+      recompute_sigma(chk);
+      if (chk.sigma != h.sigma) sigma_ok = false;
+      int after = cut_size(h);
+      int w0, w1;
+      h.part_weights(w0, w1);
+      if (after != bmin || after > before ||
+          !balanced_parts(w0, w1, h.total_weight(), 0.5)) {
+        std::printf("  T48 %s before=%d after=%d brute=%d w=%d/%d\n",
+                    hyper ? "hyper" : "path", before, after, bmin, w0, w1);
+        opt = false;
+      }
+      Hypergraph optp = build_hypergraph(a);
+      for (int v = 0; v < 8; ++v) optp.part[v] = v < 4 ? 0 : 1;
+      recompute_sigma(optp);
+      int copt = cut_size(optp);
+      flow_refine(optp, 0.5);
+      if (cut_size(optp) > copt) opt = false;
+
+      std::mt19937 rng(hyper ? 2u : 1u);
+      for (int trial = 0; trial < 30; ++trial) {
+        Hypergraph t = build_hypergraph(a);
+        for (int v = 0; v < 8; ++v) t.part[v] = (int)(rng() & 1u);
+        recompute_sigma(t);
+        int c0 = cut_size(t);
+        int p0, p1;
+        t.part_weights(p0, p1);
+        bool was = balanced_parts(p0, p1, t.total_weight(), 0.5);
+        std::vector<int> part0 = t.part;
+        flow_refine(t, 0.5);
+        Hypergraph cpy = t;
+        recompute_sigma(cpy);
+        if (cpy.sigma != t.sigma) sigma_ok = false;
+        int c1 = cut_size(t);
+        int a0, a1;
+        t.part_weights(a0, a1);
+        bool now = balanced_parts(a0, a1, t.total_weight(), 0.5);
+        if (c1 > c0 || (was && !now) || (t.part != part0 && !now)) mono = false;
+      }
+    }
+    CHECK("T48 flow refiner matches the min balanced cut and never increases it",
+          opt && mono && sigma_ok);
+  }
+
+  // T49: PHG coarsener. The reference bisection stays deterministic. The
+  // wide net is rated under c_max. Vertices with no net are packed under the
+  // per-level isolate cap, which is smaller than c_max on this fixture.
+  {
+    auto params = [](int mode) {
+      MlParams mp;
+      mp.coarsen_mode = mode;
+      mp.coarsen_to = 320;
+      mp.coarsen_frac = 0;
+      mp.refine_fm = 1;
+      mp.refine_flow = 1;
+      mp.nseeds = 4;
+      mp.adaptive = 0;
+      return mp;
+    };
+    CSR mid = gen_block_diag(480, 6, 4, 0.0, 3);
+    Hypergraph hm = build_hypergraph(mid);
+    setenv("DIST_PATOH_REF_TWOHOP", "0", 1);
+    BisectResult b3 = multilevel_bisect_dist(hm, 0.05, params(3), nullptr);
+    BisectResult b3b = multilevel_bisect_dist(hm, 0.05, params(3), nullptr);
+    BisectResult b4 = multilevel_bisect_dist(hm, 0.05, params(4), nullptr);
+    unsetenv("DIST_PATOH_REF_TWOHOP");
+    int w0, w1;
+    Hypergraph chk = hm;
+    chk.part = b4.part;
+    recompute_sigma(chk);
+    chk.part_weights(w0, w1);
+    bool ref_same = b3.part == b3b.part && b3.cut == b3b.cut;
+    bool phg_ok = b4.balanced &&
+                  balanced_parts(w0, w1, hm.total_weight(), 0.05) &&
+                  (int)b4.part.size() == hm.nverts;
+
+    constexpr int kPins = 4097;
+    constexpr int kN = 16388;  // 0.25 * kN == kPins
+    std::vector<int> rows, cols;
+    rows.reserve(kPins);
+    cols.reserve(kPins);
+    for (int v = 0; v < kPins; ++v) {
+      rows.push_back(v);
+      cols.push_back(0);
+    }
+    CSR wide = make_csr_from_triplets(kN, 1, rows, cols);
+    Hypergraph hw = build_hypergraph(wide);
+    constexpr int kCap = 8;
+    Clustering wide_c = phg_cluster_level(hw, /*stop_at=*/1, kCap, /*seed=*/1);
+    std::vector<int> cw(wide_c.ncoarse, 0);
+    bool covered = wide_c.ncoarse > 0 && wide_c.ncoarse < hw.nverts;
+    for (int v = 0; v < hw.nverts; ++v) {
+      int cv = wide_c.fine2coarse[v];
+      if (cv < 0 || cv >= wide_c.ncoarse) covered = false;
+      else cw[cv] += hw.v_w[v];
+    }
+    // iso_cap = min(8, max(2, ceil(2.5 * W / |V|))) = 3 on unit weights.
+    constexpr int kIso = 3;
+    bool rated_cap = true, iso_cap_ok = true, rated_merged = false, iso_merged = false;
+    for (int v = 0; v < kPins; ++v) {
+      int z = cw[wide_c.fine2coarse[v]];
+      if (z > kCap) rated_cap = false;
+      if (z > 1) rated_merged = true;
+    }
+    for (int v = kPins; v < kN; ++v) {
+      int z = cw[wide_c.fine2coarse[v]];
+      if (z > kIso) iso_cap_ok = false;
+      if (z > 1) iso_merged = true;
+    }
+    CHECK("T49 PHG keeps the reference bisection deterministic, caps the wide net, and packs isolates",
+          ref_same && phg_ok && covered && rated_cap && iso_cap_ok && rated_merged &&
+              iso_merged);
+  }
+
+  // T50: a 21-pin star. Degree breaks the tie, and many leaves enter one root.
+  {
+    std::vector<int> rows, cols;
+    int net = 0;
+    for (int v = 0; v <= 20; ++v) {
+      rows.push_back(v);
+      cols.push_back(net);
+    }
+    ++net;
+    for (int v = 21; v <= 23; ++v) {
+      rows.push_back(0);
+      cols.push_back(net);
+      rows.push_back(v);
+      cols.push_back(net);
+      ++net;
+    }
+    CSR a = make_csr_from_triplets(24, net, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    setenv("DIST_PATOH_REF_TWOHOP", "0", 1);
+    setenv("DIST_PATOH_REF_CC", "", 1);
+    unsetenv("DIST_PATOH_REF_CC");
+    unsetenv("DIST_PATOH_REF_SLASH");
+    unsetenv("DIST_PATOH_REF_DIFF");
+    unsetenv("DIST_PATOH_REF_SYNC");
+    setenv("DIST_PATOH_REF_STAR", "1", 1);
+    Clustering star = ref_cluster_level(h, 1, 100, 1, 1000);
+    unsetenv("DIST_PATOH_REF_STAR");
+    Clustering base = ref_cluster_level(h, 1, 100, 1, 1000);
+    setenv("DIST_PATOH_REF_STAR", "1", 1);
+    Clustering cap = ref_cluster_level(h, 1, 5, 1, 1000);
+    unsetenv("DIST_PATOH_REF_STAR");
+    unsetenv("DIST_PATOH_REF_TWOHOP");
+    bool one = star.ncoarse == 1;
+    bool pairs = base.ncoarse > 1;
+    std::vector<int> cw(cap.ncoarse, 0);
+    bool ids = cap.ncoarse > 0;
+    for (int v = 0; v < h.nverts; ++v) {
+      int c = cap.fine2coarse[v];
+      if (c < 0 || c >= cap.ncoarse) ids = false;
+      else cw[c]++;
+    }
+    int hub_w = ids ? cw[cap.fine2coarse[0]] : 0;
+    CHECK("T50 star absorption pulls the whole star in, pairwise matching does not, cap holds",
+          one && pairs && ids && hub_w >= 2 && hub_w <= 5);
+  }
+
+  // T52: --star 2. Isolates halve under the cap, a vertex that only touches a
+  // net of size 65 is matched, and a 2-pin pair follows the star hub on pass 2.
+  {
+    auto clear_ref = []() {
+      setenv("DIST_PATOH_REF_TWOHOP", "0", 1);
+      unsetenv("DIST_PATOH_REF_CC");
+      unsetenv("DIST_PATOH_REF_SLASH");
+      unsetenv("DIST_PATOH_REF_DIFF");
+      unsetenv("DIST_PATOH_REF_SYNC");
+    };
+    auto n_ids = [](const Clustering& c, int lo, int hi) {
+      std::vector<int> ids;
+      for (int v = lo; v < hi; ++v) ids.push_back(c.fine2coarse[v]);
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      return (int)ids.size();
+    };
+    clear_ref();
+    std::vector<int> rows, cols;
+    rows.push_back(8);
+    cols.push_back(0);
+    rows.push_back(9);
+    cols.push_back(0);
+    CSR iso_csr = make_csr_from_triplets(10, 1, rows, cols);
+    Hypergraph iso = build_hypergraph(iso_csr);
+    setenv("DIST_PATOH_REF_STAR", "2", 1);
+    Clustering iso2 = ref_cluster_level(iso, 1, 2, 1, 1000);
+    setenv("DIST_PATOH_REF_STAR", "1", 1);
+    Clustering iso1 = ref_cluster_level(iso, 1, 2, 1, 1000);
+    bool iso_halve = n_ids(iso2, 0, 8) == 4 && n_ids(iso1, 0, 8) == 8;
+    std::vector<int> ic(iso2.ncoarse, 0);
+    bool iso_ids = iso2.ncoarse > 0;
+    for (int v = 0; v < 8; ++v) {
+      int c = iso2.fine2coarse[v];
+      if (c < 0 || c >= iso2.ncoarse) iso_ids = false;
+      else ic[c]++;
+    }
+    bool iso_pairs = iso_ids;
+    for (int v = 0; v < 8 && iso_pairs; ++v)
+      if (ic[iso2.fine2coarse[v]] != 2) iso_pairs = false;
+
+    rows.clear();
+    cols.clear();
+    for (int v = 0; v < 65; ++v) {
+      rows.push_back(v);
+      cols.push_back(0);
+    }
+    CSR hub_csr = make_csr_from_triplets(65, 1, rows, cols);
+    Hypergraph hub = build_hypergraph(hub_csr);
+    setenv("DIST_PATOH_REF_STAR", "2", 1);
+    Clustering hub2 = ref_cluster_level(hub, 1, 100, 1, 1000);
+    setenv("DIST_PATOH_REF_STAR", "1", 1);
+    Clustering hub1 = ref_cluster_level(hub, 1, 100, 1, 1000);
+    int hub_mates = 0;
+    if (hub2.ncoarse > 0 && hub2.fine2coarse[0] >= 0) {
+      for (int v = 0; v < hub.nverts; ++v)
+        if (hub2.fine2coarse[v] == hub2.fine2coarse[0]) ++hub_mates;
+    }
+    bool hub_matched = hub1.ncoarse == 65 && hub_mates > 1;
+
+    rows.clear();
+    cols.clear();
+    int net = 0;
+    for (int v = 0; v <= 20; ++v) {
+      rows.push_back(v);
+      cols.push_back(net);
+    }
+    ++net;
+    rows.push_back(1);
+    cols.push_back(net);
+    rows.push_back(2);
+    cols.push_back(net);
+    ++net;
+    for (int v = 21; v <= 23; ++v) {
+      rows.push_back(0);
+      cols.push_back(net);
+      rows.push_back(v);
+      cols.push_back(net);
+      ++net;
+    }
+    CSR star_csr = make_csr_from_triplets(24, net, rows, cols);
+    Hypergraph st = build_hypergraph(star_csr);
+    setenv("DIST_PATOH_REF_STAR", "2", 1);
+    Clustering st2 = ref_cluster_level(st, 1, 100, 1, 1000);
+    setenv("DIST_PATOH_REF_STAR", "1", 1);
+    Clustering st1 = ref_cluster_level(st, 1, 100, 1, 1000);
+    unsetenv("DIST_PATOH_REF_STAR");
+    unsetenv("DIST_PATOH_REF_TWOHOP");
+    bool pass2 = st2.ncoarse > 0 && st2.fine2coarse[1] == st2.fine2coarse[0] &&
+                 st2.fine2coarse[2] == st2.fine2coarse[0];
+    bool locked = st1.ncoarse > 0 && st1.fine2coarse[1] == st1.fine2coarse[2] &&
+                  st1.fine2coarse[1] != st1.fine2coarse[0];
+    CHECK("T52 star 2 halves isolates, matches a hub-only vertex, and joins the 2-pin pair",
+          iso_halve && iso_pairs && hub_matched && pass2 && locked);
+  }
+
+  // T51: two pins on each side of a cut net. A single pin has gain 0.
+  // Moving both uncuts the net when the slack can hold them.
+  {
+    std::vector<int> rows, cols;
+    for (int v = 0; v < 4; ++v) {
+      rows.push_back(v);
+      cols.push_back(0);
+    }
+    CSR a = make_csr_from_triplets(10, 1, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    h.part = {0, 0, 1, 1, 0, 0, 0, 1, 1, 1};
+    recompute_sigma(h);
+    int before = cut_size(h);
+    Hypergraph single = h;
+    owned_refine_bisection(single, 0.5, 4, 1);
+    Hypergraph grp = h;
+    OwnedStats gs = group_refine_bisection(grp, 0.5, 4, 1);
+    int w0, w1;
+    grp.part_weights(w0, w1);
+    Hypergraph tight = h;
+    OwnedStats ts = group_refine_bisection(tight, 0.05, 4, 1);
+    CHECK("T51 group move uncuts a 2-2 net when slack allows, and refuses it when it does not",
+          before == 1 && cut_size(single) == 1 && cut_size(grp) == 0 && gs.moved > 0 &&
+              gs.gain_conflict == 0 &&
+              balanced_parts(w0, w1, grp.total_weight(), 0.5) && cut_size(tight) == 1 &&
+              ts.moved == 0 && ts.gain_conflict == 0);
+  }
+
+  // T53: both sides of one cut net would cross if they moved together.
+  // The heavier side moves, the cut falls, and the gain recheck stays quiet.
+  {
+    std::vector<int> rows, cols;
+    for (int v = 0; v < 4; ++v) {
+      rows.push_back(v);
+      cols.push_back(0);
+    }
+    CSR a = make_csr_from_triplets(6, 1, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    h.part = {0, 0, 1, 1, 0, 0};
+    recompute_sigma(h);
+    int before = cut_size(h);
+    OwnedStats gs = group_refine_bisection(h, 0.5, 4, 1);
+    CHECK("T53 one-sided half-round uncuts a crossing pair with no gain conflict",
+          before == 1 && cut_size(h) == 0 && gs.moved > 0 && gs.gain_conflict == 0);
+  }
+
+  // T54: --star 3 packs isolates up to the cap, chunks leaves that miss a
+  // full hub, and matches a vertex whose only net is larger than 500 pins.
+  {
+    setenv("DIST_PATOH_REF_TWOHOP", "0", 1);
+    unsetenv("DIST_PATOH_REF_CC");
+    unsetenv("DIST_PATOH_REF_SLASH");
+    unsetenv("DIST_PATOH_REF_DIFF");
+    unsetenv("DIST_PATOH_REF_SYNC");
+    std::vector<int> rows = {0}, cols = {0};
+    CSR iso_csr = make_csr_from_triplets(8, 1, rows, cols);
+    Hypergraph iso = build_hypergraph(iso_csr);
+    setenv("DIST_PATOH_REF_STAR", "3", 1);
+    Clustering iso3 = ref_cluster_level(iso, 1, 4, 1, 1000);
+    std::vector<int> ic(iso3.ncoarse, 0);
+    bool iso_ids = iso3.ncoarse > 0;
+    for (int v = 0; v < 8; ++v) {
+      int c = iso3.fine2coarse[v];
+      if (c < 0 || c >= iso3.ncoarse) iso_ids = false;
+      else ic[c]++;
+    }
+    int iso_groups = 0;
+    bool iso_pack = iso_ids;
+    for (int z : ic)
+      if (z) {
+        ++iso_groups;
+        if (z != 4) iso_pack = false;
+      }
+
+    rows.clear();
+    cols.clear();
+    int net = 0;
+    for (int v = 0; v <= 20; ++v) {
+      rows.push_back(v);
+      cols.push_back(net);
+    }
+    ++net;
+    for (int v = 21; v <= 23; ++v) {
+      rows.push_back(0);
+      cols.push_back(net);
+      rows.push_back(v);
+      cols.push_back(net);
+      ++net;
+    }
+    CSR full_csr = make_csr_from_triplets(24, net, rows, cols);
+    Hypergraph full = build_hypergraph(full_csr);
+    full.v_w[0] = 3;
+    Clustering full3 = ref_cluster_level(full, 1, 6, 1, 1000);
+    std::vector<int> fc(full3.ncoarse, 0);
+    bool full_ids = full3.ncoarse > 0;
+    for (int v = 0; v < full.nverts; ++v) {
+      int c = full3.fine2coarse[v];
+      if (c < 0 || c >= full3.ncoarse) full_ids = false;
+      else fc[c]++;
+    }
+    bool leaves_chunked = full_ids;
+    for (int v = 1; v <= 20; ++v)
+      if (!full_ids || fc[full3.fine2coarse[v]] < 2) leaves_chunked = false;
+
+    rows.clear();
+    cols.clear();
+    for (int v = 0; v < 501; ++v) {
+      rows.push_back(v);
+      cols.push_back(0);
+    }
+    CSR wide_csr = make_csr_from_triplets(501, 1, rows, cols);
+    Hypergraph wide = build_hypergraph(wide_csr);
+    Clustering wide3 = ref_cluster_level(wide, 1, 100, 1, 1000);
+    setenv("DIST_PATOH_REF_STAR", "2", 1);
+    Clustering wide2 = ref_cluster_level(wide, 1, 100, 1, 1000);
+    unsetenv("DIST_PATOH_REF_STAR");
+    unsetenv("DIST_PATOH_REF_TWOHOP");
+    int mates = 0;
+    if (wide3.ncoarse > 0 && wide3.fine2coarse[0] >= 0) {
+      for (int v = 0; v < wide.nverts; ++v)
+        if (wide3.fine2coarse[v] == wide3.fine2coarse[0]) ++mates;
+    }
+    CHECK("T54 star 3 packs isolates, chunks a full hub's leaves, and matches a net past 500",
+          iso_pack && iso_groups == 2 && leaves_chunked && mates > 1 &&
+              wide2.ncoarse == 501);
+  }
+
+  // T55: 2-bit ghost gain matches a full recompute on 10k random moves.
+  {
+    CSR a = gen_random_uniform(240, 6, 7);
+    Hypergraph base = build_hypergraph(a);
+    std::mt19937 rng(7);
+    bool gain_ok = true;
+    for (int k : {2, 4, 8}) {
+      if (k == 2) {
+        Hypergraph h = base;
+        for (int v = 0; v < h.nverts; ++v) h.part[v] = (rng() & 1);
+        recompute_sigma(h);
+        for (int step = 0; step < 10000; ++step) {
+          int v = (int)(rng() % (unsigned)h.nverts);
+          if (exact_gain(h, v) != exact_gain_from_ghost(h, v)) gain_ok = false;
+          if ((rng() % 3) == 0) {
+            h.part[v] ^= 1;
+            recompute_sigma(h);
+          }
+        }
+      } else {
+        std::vector<int> labels(base.nverts);
+        for (int v = 0; v < base.nverts; ++v) labels[v] = (int)(rng() % (unsigned)k);
+        KWayState ks = kway_from_topology(base, labels, k);
+        kway_recompute_sigma(ks);
+        for (int step = 0; step < 10000; ++step) {
+          int v = (int)(rng() % (unsigned)ks.nverts);
+          int to = (int)(rng() % (unsigned)k);
+          if (kway_gain(ks, v, to) != kway_gain_from_ghost(ks, v, to)) gain_ok = false;
+          if ((rng() % 3) == 0 && to != ks.part[v]) {
+            ks.part[v] = to;
+            kway_recompute_sigma(ks);
+          }
+        }
+      }
+    }
+    CHECK("T55 2-bit ghost gain matches recomputation on 10000 moves at k=2,4,8", gain_ok);
+  }
+
+  // T56: projecting a coarse partition preserves the cut.
+  {
+    std::vector<int> rows, cols;
+    for (int v = 0; v < 6; ++v) {
+      rows.push_back(v);
+      cols.push_back(v / 2);
+      if (v + 1 < 6) {
+        rows.push_back(v);
+        cols.push_back(3 + v);
+        rows.push_back(v + 1);
+        cols.push_back(3 + v);
+      }
+    }
+    CSR a = make_csr_from_triplets(6, 8, rows, cols);
+    Hypergraph h = build_hypergraph(a);
+    Clustering c;
+    c.fine2coarse = {0, 0, 1, 1, 2, 2};
+    c.ncoarse = 3;
+    Hypergraph coarse = contract_hypergraph(h, c, nullptr, nullptr);
+    coarse.part = {0, 1, 0};
+    recompute_sigma(coarse);
+    h.part = {0, 0, 1, 1, 0, 0};
+    recompute_sigma(h);
+    CHECK("T56 projection preserves the cut",
+          coarse.nverts == 3 && cut_size(h) == cut_size(coarse) && cut_size(h) > 0);
+  }
+
+  // T57: the committed prefix ends inside the balance cap.
+  {
+    CSR a = gen_mesh2d(6, 6);
+    Hypergraph h = build_hypergraph(a);
+    for (int v = 0; v < h.nverts; ++v) h.part[v] = (v * 2 < h.nverts) ? 0 : 1;
+    recompute_sigma(h);
+    Frontier F;
+    for (int v = 0; v < h.nverts; ++v) {
+      int g = exact_gain(h, v);
+      if (g > 0) F.moves.push_back({v, h.part[v] ^ 1, g, h.v_w[v]});
+    }
+    std::sort(F.moves.begin(), F.moves.end(), [](const Move& x, const Move& y) {
+      if (x.gain != y.gain) return x.gain > y.gain;
+      if (x.w != y.w) return x.w < y.w;
+      return x.v < y.v;
+    });
+    ReconcileResult rec = reconcile_frontier(h, F, 0.05, nullptr);
+    for (int idx : rec.commit_idx) h.part[F.moves[idx].v] ^= 1;
+    int w0, w1;
+    h.part_weights(w0, w1);
+    bool prefix = true;
+    if (!rec.repaired) {
+      Hypergraph walk = build_hypergraph(a);
+      for (int v = 0; v < walk.nverts; ++v) walk.part[v] = (v * 2 < walk.nverts) ? 0 : 1;
+      for (int j = 0; j < rec.jstar && j < (int)F.moves.size(); ++j) {
+        walk.part[F.moves[j].v] ^= 1;
+        int a0, a1;
+        walk.part_weights(a0, a1);
+        if (!balanced_parts(a0, a1, walk.total_weight(), 0.05)) prefix = false;
+      }
+    }
+    CHECK("T57 every committed prefix stays within the balance cap",
+          balanced_parts(w0, w1, h.total_weight(), 0.05) && prefix);
+  }
+
+  // T58: one seed, one hundred runs, one partition hash.
+  {
+    CSR a = gen_mesh2d(4, 4);
+    auto mix = [](const std::vector<int>& p) {
+      uint64_t h = 1469598103934665603ull;
+      for (int x : p) {
+        h ^= (uint64_t)(uint32_t)x;
+        h *= 1099511628211ull;
+      }
+      return h;
+    };
+    uint64_t h0 = 0;
+    bool same = true;
+    for (int i = 0; i < 100; ++i) {
+      Hypergraph h = build_hypergraph(a);
+      BisectResult b = ghg_seed_bisect(h, 12345, 0.05);
+      uint64_t hv = mix(b.part);
+      if (i == 0) h0 = hv;
+      else if (hv != h0) same = false;
+      int w0, w1;
+      h.part = b.part;
+      h.part_weights(w0, w1);
+      if (!b.balanced || !balanced_parts(w0, w1, h.total_weight(), 0.05)) same = false;
+    }
+    CHECK("T58 same seed yields the same partition hash across 100 runs", same && h0 != 0);
   }
 
   if (nfail == 0) printf("ALL TESTS PASSED\n");

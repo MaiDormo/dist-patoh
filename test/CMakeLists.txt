@@ -54,7 +54,11 @@ set(COMMON_SOURCES
   src/dist_patoh/lsh_cluster.cpp
   src/dist_patoh/init_partition.cpp
   src/dist_patoh/bfm.cpp
+  src/dist_patoh/refine_jet_ref.cpp
+  src/dist_patoh/refine_flow.cpp
   src/dist_patoh/multilevel.cpp
+  src/dist_patoh/experiments.cpp
+  src/dist_patoh/refine_resident.cpp
   src/dist_patoh/kway_fm.cpp
   src/dist_patoh/score.cpp
   src/dist_patoh/refine_owned.cpp
@@ -150,3 +154,12 @@ if(USE_CUDA)
   target_sources(eval_owned PRIVATE src/dist_patoh/refine_owned.cu)
   target_compile_definitions(eval_owned PRIVATE OWNED_CUDA)
 endif()
+
+# Seeded per-stage benchmark. One CSV row per run; stage times come from MlStats.
+add_executable(dist_census apps/dist_census.cpp
+  src/mm_loader.cpp src/csr.cpp src/generators.cpp src/dist_patoh/hypergraph.cpp
+  src/dist_patoh/experiments.cpp)
+target_link_libraries(dist_census OpenMP::OpenMP_CXX)
+
+add_executable(eval_pipeline apps/eval_pipeline.cpp ${COMMON_SOURCES})
+target_link_libraries(eval_pipeline OpenMP::OpenMP_CXX)

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vector>
 
 struct Hypergraph;
@@ -76,3 +77,36 @@ Clustering net_match_handshake_level(const Hypergraph& h, int c_max,
                                      CommLog* comm, const Dist* dist = nullptr,
                                      double nvlink_boost = 0.20,
                                      int hub_cap = 64);
+
+// Sequential quality reference (KaHyPar / Mt-KaHyPar style clustering).
+// Unmatched vertices, in seeded random order, join the adjacent cluster with
+// the largest rating sum_{e, pins of e in C} w(e)/(|e|-1), if the cluster
+// stays within c_max. Nets larger than max_net are left out of the rating.
+// Stops once the level has stop_at clusters. No placement or communication
+// terms: this is the yardstick the distributed coarseners are measured against.
+Clustering ref_cluster_level(const Hypergraph& h, int stop_at, int c_max,
+                             uint64_t seed, int max_net);
+
+// Heavy-connectivity coarsening for --mode phg. The exact pass rates nets of
+// size 2..4096. Nets with 4096 < |e| <= 0.25*|V| get four rounds of
+// size-capped voting. Both passes merge only vertices that touch a net of
+// size at least 2, and at most ceil(0.6 * n_conn) of those vertices join a
+// cluster in this level. Vertices with no such net are then packed, in the
+// seeded order, into clusters of weight at most
+// min(c_max, max(2, ceil(2.5 * W / |V|))). Larger nets are ignored. No domain
+// filter and no environment-variable rating options.
+Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
+                             uint64_t seed);
+
+// R random vectors smoothed by `steps` applications of Dv^-1 B De^-1 B^T,
+// skipping nets with more than max_net pins, then centred per vector and
+// scaled to unit RMS over all entries. Row-major n x R. With DIST_PATOH_REF_DIFF=R,
+// ref_cluster_level divides each candidate's rating by 1 + ||x_u - x_v||.
+std::vector<float> diffusion_embedding(const Hypergraph& h, int R, uint64_t seed,
+                                       int max_net = 64, int steps = 3);
+
+// Read-only stall diagnosis. Classifies every vertex as isolated, only-large
+// nets, at-cap, or mergeable-but-unmatched, and prints one stderr line.
+// `big_net` is an exclusive upper bound: a net with more than big_net pins is
+// large. Called only when DIST_PATOH_CENSUS is set.
+void coarse_census(const Hypergraph& h, int cap, int big_net);

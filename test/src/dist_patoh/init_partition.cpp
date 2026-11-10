@@ -1,8 +1,11 @@
 #include "init_partition.hpp"
+#include "bfm.hpp"
+#include "experiments.hpp"
 #include "comm.hpp"
 #include "hypergraph.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <queue>
 #include <random>
@@ -83,7 +86,7 @@ struct TwoQueueFM {
   std::vector<int> scratch;
 
   TwoQueueFM(Hypergraph& h_, std::vector<char>& moved_,
-             const std::vector<uint64_t>& ties)
+             const std::vector<uint64_t>& ties, bool deferred = false)
       : h(h_), moved(moved_) {
     int n = h.nverts;
     g.assign(n, 0);
@@ -91,12 +94,25 @@ struct TwoQueueFM {
     h1.ver.assign(n, 0);
     h0.tieb = ties;
     h1.tieb = ties;
+    if (deferred) return;
     for (int v = 0; v < n; ++v) {
       g[v] = exact_gain_of(h, v);
       if (h.part[v] == 0)
         h0.pq.push({g[v], ties[v], v, 0});
       else
         h1.pq.push({g[v], ties[v], v, 0});
+    }
+  }
+
+  // Deferred mode: empty both queues and enter only `verts`, in that order.
+  // Gains of other vertices are not maintained.
+  void load(const std::vector<int>& verts) {
+    h0.pq = decltype(h0.pq)();
+    h1.pq = decltype(h1.pq)();
+    for (int v : verts) {
+      g[v] = exact_gain_of(h, v);
+      GainHeap& hh = h.part[v] == 0 ? h0 : h1;
+      hh.pq.push({g[v], hh.tieb[v], v, hh.ver[v]});
     }
   }
 
@@ -232,6 +248,7 @@ struct TwoQueueFM {
       // FM trajectory is bit-identical.
       int sp = h.sigma[(size_t)e * 2 + p];
       int sq = h.sigma[(size_t)e * 2 + (p ^ 1)];
+      trans_observe(sp, sq, h.net_size(e));
       if (sp >= 3 && sq >= 2) {
         h.sigma[(size_t)e * 2 + p]--;
         h.sigma[(size_t)e * 2 + (p ^ 1)]++;
@@ -312,6 +329,179 @@ void serial_fm_refine(Hypergraph& h, double eps, int maxpasses) {
     recompute_sigma(h);
     if (best_k < 0 || cut_size(h) >= cut0) break;
   }
+}
+
+namespace {
+
+void flip_with_sigma(Hypergraph& h, int v) {
+  int p = h.part[v];
+  h.part[v] ^= 1;
+  for (int t = h.v_ptr[v]; t < h.v_ptr[v + 1]; ++t) {
+    int e = h.v_nets[t];
+    h.sigma[(size_t)e * 2 + p]--;
+    h.sigma[(size_t)e * 2 + (p ^ 1)]++;
+  }
+}
+
+// Per-rank FM on one shared Hypergraph. A rank's pass moves only its own
+// vertices (every other vertex is marked moved, i.e. frozen), records its
+// best balanced prefix, then undoes the whole pass, so every rank starts from
+// the same partition.
+struct RankLocal {
+  Hypergraph& h;
+  double eps;
+  int P;
+  std::vector<std::vector<int>> mine;
+  std::vector<char> moved;
+  std::vector<uint64_t> ties;
+  TwoQueueFM fm;
+
+  static std::vector<uint64_t> id_ties(int n) {
+    std::vector<uint64_t> t(n);
+    for (int v = 0; v < n; ++v) t[v] = (uint64_t)v;
+    return t;
+  }
+
+  RankLocal(Hypergraph& h_, double eps_, int P_, const std::vector<int>& owner)
+      : h(h_), eps(eps_), P(std::max(1, P_)), mine(P), moved(h_.nverts, 1),
+        ties(id_ties(h_.nverts)), fm(h_, moved, ties, /*deferred=*/true) {
+    const int n = h.nverts;
+    for (int v = 0; v < n; ++v) mine[rank_of(owner, v)].push_back(v);
+  }
+
+  int rank_of(const std::vector<int>& owner, int v) const {
+    const int n = h.nverts;
+    if ((int)owner.size() == n && owner[v] >= 0 && owner[v] < P) return owner[v];
+    int r = (int)((int64_t)v * P / std::max(1, n));
+    return r >= P ? P - 1 : r;
+  }
+
+  // Merged proposal of one round, round-robin by local step index.
+  Frontier propose() {
+    const int total = h.total_weight();
+    int w0, w1;
+    h.part_weights(w0, w1);
+    const double cap = (1.0 + eps) * total / 2.0;
+    // Each rank sees 1/P of the slack on each side: the other ranks' share is
+    // added to its starting weights.
+    auto share = [&](int w) {
+      double s = cap - (double)w;
+      if (s <= 0.0 || P == 1) return w;
+      return w + (int)std::floor(s * (double)(P - 1) / (double)P);
+    };
+    std::vector<std::vector<int>> seq(P);
+    std::vector<int> order;
+    for (int r = 0; r < P; ++r) {
+      if (mine[r].empty()) continue;
+      for (int v : mine[r]) moved[v] = 0;
+      fm.load(mine[r]);
+      int vw0 = share(w0), vw1 = share(w1);
+      int c = 0, best_c = 0, best_k = -1;
+      order.clear();
+      for (size_t step = 0; step < mine[r].size(); ++step) {
+        int bv = fm.pop_feasible(vw0, vw1, total, eps);
+        if (bv < 0) break;
+        int gain = fm.g[bv];
+        moved[bv] = 1;
+        fm.apply_move(bv);
+        if (h.part[bv] == 0) {
+          vw0 += h.v_w[bv];
+          vw1 -= h.v_w[bv];
+        } else {
+          vw0 -= h.v_w[bv];
+          vw1 += h.v_w[bv];
+        }
+        order.push_back(bv);
+        c -= gain;
+        if (balanced_parts(vw0, vw1, total, eps) && c < best_c) {
+          best_c = c;
+          best_k = (int)order.size();
+        }
+      }
+      for (int i = (int)order.size() - 1; i >= 0; --i) flip_with_sigma(h, order[i]);
+      if (best_k > 0) seq[r].assign(order.begin(), order.begin() + best_k);
+      for (int v : mine[r]) moved[v] = 1;
+    }
+    Frontier F;
+    size_t longest = 0;
+    for (const auto& s : seq) longest = std::max(longest, s.size());
+    for (size_t i = 0; i < longest; ++i)
+      for (int r = 0; r < P; ++r)
+        if (i < seq[r].size()) {
+          int v = seq[r][i];
+          F.moves.push_back({v, h.part[v] ^ 1, 0, h.v_w[v]});
+        }
+    return F;
+  }
+};
+
+}  // namespace
+
+Frontier rank_local_proposals(Hypergraph& h, double eps, int P,
+                              const std::vector<int>& owner) {
+  RankLocal rl(h, eps, P, owner);
+  return rl.propose();
+}
+
+void rank_local_fm_refine(Hypergraph& h, double eps, int P,
+                          const std::vector<int>& owner, int maxrounds,
+                          RankFmStats* out) {
+  RankFmStats st;
+  RankLocal rl(h, eps, P, owner);
+  if (out) {
+    std::vector<int> rank(h.nverts);
+    for (int v = 0; v < h.nverts; ++v) rank[v] = rl.rank_of(owner, v);
+    std::vector<char> cross(h.nnets, 0);
+    for (int e = 0; e < h.nnets; ++e) {
+      if (h.net_size(e) < 2) continue;
+      int r0 = rank[h.e_pins[h.e_ptr[e]]];
+      for (int t = h.e_ptr[e] + 1; t < h.e_ptr[e + 1]; ++t)
+        if (rank[h.e_pins[t]] != r0) {
+          cross[e] = 1;
+          break;
+        }
+    }
+    for (int v = 0; v < h.nverts; ++v) {
+      if (!is_boundary(h, v)) continue;
+      ++st.boundary;
+      for (int t = h.v_ptr[v]; t < h.v_ptr[v + 1]; ++t)
+        if (cross[h.v_nets[t]]) {
+          ++st.frozen_boundary;
+          break;
+        }
+    }
+  }
+  const int total = h.total_weight();
+  for (int round = 0; round < maxrounds; ++round) {
+    Frontier F = rl.propose();
+    st.rounds = round + 1;
+    const int q = (int)F.moves.size();
+    if (q == 0) break;
+    std::vector<int> D = compute_impulse(h, F);
+    int w0, w1;
+    h.part_weights(w0, w1);
+    int delta = 0, best = 0, bestd = 0;
+    for (int j = 1; j <= q; ++j) {
+      const Move& m = F.moves[j - 1];
+      delta += D[j];
+      if (m.to == 0) {
+        w0 += m.w;
+        w1 -= m.w;
+      } else {
+        w0 -= m.w;
+        w1 += m.w;
+      }
+      if (delta > bestd && balanced_parts(w0, w1, total, eps)) {
+        bestd = delta;
+        best = j;
+      }
+    }
+    st.proposed += q;
+    st.kept += best;
+    for (int j = 0; j < best; ++j) flip_with_sigma(h, F.moves[j].v);
+    if (best == 0) break;
+  }
+  if (out) *out = st;
 }
 
 // True frontier-only GHG: heap contains ONLY neighbors of growing Part 0.
@@ -472,12 +662,13 @@ BisectResult ghg_seed_bisect(Hypergraph h, uint64_t seed, double eps) {
 }
 
 BisectResult init_partition_dist(const Hypergraph& hm, double eps, int nseeds,
-                                 CommLog* comm) {
+                                 CommLog* comm, uint64_t seed_offset) {
   if (nseeds < 1) nseeds = 1;
   std::vector<BisectResult> all(nseeds);
+  const uint64_t base = 0x1234ull + seed_offset;
 #pragma omp parallel for schedule(static)
   for (int s = 0; s < nseeds; ++s)
-    all[s] = ghg_seed_bisect(hm, 0x1234 + (uint64_t)s * 0x9e3779b9u, eps);
+    all[s] = ghg_seed_bisect(hm, base + (uint64_t)s * 0x9e3779b9u, eps);
   int best = 0;
   for (int s = 1; s < nseeds; ++s) {
     // best post-refinement balanced cut; prefer balanced over raw cut

@@ -25,6 +25,11 @@ struct OwnedStats {
   int proposed = 0;
   int gpus = 1;
   int mismatches = 0;  // GPU partial gain != exact gain
+  // Group refiner. proposed counts vertex-disjoint survivors. gain_conflict
+  // counts a survivor whose stored gain was no longer real. lock_drop counts
+  // positive tuples that lost the per-vertex lock and never reached commit.
+  int gain_conflict = 0;
+  int lock_drop = 0;
   int64_t resident_bytes = 0;
   int64_t cross_bytes = 0;
 };
@@ -33,3 +38,11 @@ OwnedStats owned_refine(KWayState& h, double eps, int maxrounds, int ngpu);
 
 // Bisection wrapper. Swaps the hypergraph arrays in, refines at k=2, swaps back.
 OwnedStats owned_refine_bisection(Hypergraph& h, double eps, int maxrounds, int ngpu);
+
+// Move a whole small side of a cut net together, one direction at a time.
+// Each round moves the heavier part into the lighter one, then the lighter
+// part into the heavier one. Nets larger than 64 pins are left alone. nranks
+// splits the balance slack evenly across net-owner slabs. proposed is the
+// number of vertex-disjoint survivors, moved is the number committed.
+OwnedStats group_refine(KWayState& h, double eps, int maxrounds, int nranks);
+OwnedStats group_refine_bisection(Hypergraph& h, double eps, int maxrounds, int nranks);

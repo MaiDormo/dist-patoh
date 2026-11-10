@@ -545,44 +545,53 @@ static bool kway_rebalance_once(KWayState& h, double eps, CommLog* comm,
     if (moved_out) *moved_out = (int)r.commit_idx.size();
     return true;
   }
-  std::vector<int> D = kway_compute_impulse(h, F);
-  std::vector<int> Delta(F.moves.size() + 1, 0);
-  std::vector<std::vector<int>> W(h.k, std::vector<int>(F.moves.size() + 1, 0));
-  for (int p = 0; p < h.k; ++p) W[p][0] = P[p];
-  for (size_t j = 1; j <= F.moves.size(); ++j) {
-    Delta[j] = Delta[j - 1] + D[j];
-    for (int p = 0; p < h.k; ++p) W[p][j] = W[p][j - 1];
-    int from = h.part[F.moves[j - 1].v];
-    W[from][j] -= F.moves[j - 1].w;
-    W[F.moves[j - 1].to][j] += F.moves[j - 1].w;
-  }
-  for (size_t j = 1; j <= F.moves.size(); ++j) {
-    bool ok = true;
+  // Every candidate in this frontier moves onto the same light part, so a
+  // vertex that does not fit can never be rescued by a longer prefix. Skip
+  // it and keep looking. The old prefix stopped at the first one and left
+  // the partition over the cap.
+  std::vector<int> cur = P;
+  std::vector<int> take;
+  for (size_t j = 0; j < F.moves.size(); ++j) {
+    const Move& m = F.moves[j];
+    int from = (m.v >= 0 && m.v < h.nverts) ? h.part[m.v] : -1;
+    int to = m.to;
+    if (from < 0 || from >= h.k || to < 0 || to >= h.k || from == to) continue;
+    if (cur[from] <= cap + 1e-9) continue;
+    long long dest = (long long)cur[to] + m.w;
+    long long src = (long long)cur[from] - m.w;
+    if (dest > cap + 1e-9 || src < 0) continue;
+    cur[to] = (int)dest;
+    cur[from] = (int)src;
+    take.push_back((int)j);
+    bool all = true;
     for (int p = 0; p < h.k; ++p)
-      if (W[p][j] > cap + 1e-9) {
-        ok = false;
-        break;
-      }
-    if (ok) {
-      KWayReconcileResult rr;
-      rr.commit_idx.resize(j);
-      for (size_t t = 0; t < j; ++t) rr.commit_idx[t] = (int)t;
-      rr.delta = Delta[j];
-      rr.jstar = (int)j;
-      rr.repaired = true;
-      kway_commit(h, F, rr, comm, dist);
-      if (moved_out) *moved_out = (int)j;
-      return true;
-    }
+      if (cur[p] > cap + 1e-9) all = false;
+    if (all) break;
   }
-  return false;
+  if (take.empty()) return false;
+  Frontier kept;
+  kept.moves.reserve(take.size());
+  for (int idx : take) kept.moves.push_back(F.moves[idx]);
+  std::vector<int> Dk = kway_compute_impulse(h, kept, comm);
+  int delta = 0;
+  for (size_t j = 1; j < Dk.size(); ++j) delta += Dk[j];
+  KWayReconcileResult rr;
+  rr.commit_idx = std::move(take);
+  rr.delta = delta;
+  rr.jstar = (int)rr.commit_idx.size();
+  rr.repaired = true;
+  kway_commit(h, F, rr, comm, dist);
+  if (moved_out) *moved_out = rr.jstar;
+  return true;
 }
 
 KWayStats kway_refine(KWayState& h, double eps, double phi, int maxrounds,
                       int nemu_gpus, CommLog* comm, double gain_floor,
                       const Dist* dist) {
   KWayStats st;
-  for (int i = 0; i < 4; ++i) {
+  // One pass used to stop after four vertices. A part that was heavy by
+  // more than that stayed over the cap, and the run was reported unbalanced.
+  for (int i = 0; i < h.nverts; ++i) {
     std::vector<int> P(h.k, 0);
     for (int v = 0; v < h.nverts; ++v)
       if (h.part[v] >= 0 && h.part[v] < h.k) P[h.part[v]] += h.v_w[v];
