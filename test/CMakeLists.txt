@@ -199,6 +199,8 @@ add_executable(eval_resident
   src/dist_patoh/hypergraph.cpp
   src/dist_patoh/kway_fm.cpp
   src/dist_patoh/comm.cpp
+  src/dist_patoh/bfm.cpp
+  src/dist_patoh/experiments.cpp
   src/dist_patoh/init_partition.cpp)
 target_link_libraries(eval_resident OpenMP::OpenMP_CXX)
 if(USE_CUDA)
