@@ -1,0 +1,47 @@
+graph,family,np,k,eps,ours_deployable,ours_portfolio,zoltan,parkway,parkway_status,note
+bcsstk13,structural,4,2,0.05,454,454,479,481,ok,
+bcsstk13,structural,4,2,0.01,496,496,528,574,ok,portfolio not run separately; deployable reused
+bcsstk13,structural,4,2,0.001,495,495,705,637,ok,portfolio not run separately; deployable reused
+bcsstk17,structural,4,2,0.05,414,414,558,456,ok,
+bcsstk17,structural,4,2,0.01,426,426,702,510,ok,portfolio not run separately; deployable reused
+bcsstk17,structural,4,2,0.001,456,456,816,738,ok,portfolio not run separately; deployable reused
+bcsstk25,structural,4,2,0.05,341,341,356,354,ok,
+bcsstk25,structural,4,2,0.01,347,347,359,355,ok,portfolio not run separately; deployable reused
+bcsstk25,structural,4,2,0.001,557,557,414,351,ok,portfolio not run separately; deployable reused
+sherman5,structural,4,2,0.05,0,0,0,0,ok,
+sherman5,structural,4,2,0.01,0,0,0,0,ok,portfolio not run separately; deployable reused
+sherman5,structural,4,2,0.001,0,0,0,0,ok,portfolio not run separately; deployable reused
+cant,economics,4,2,0.05,486,486,1212,533,ok,
+cant,economics,4,2,0.01,486,486,1161,549,ok,portfolio not run separately; deployable reused
+cant,economics,4,2,0.001,486,486,2622,609,ok,portfolio not run separately; deployable reused
+psmigr_1,dense-nets,4,2,0.05,2917,2905,3084,2945,ok,
+psmigr_1,dense-nets,4,2,0.01,2951,2951,3100,2977,ok,portfolio not run separately; deployable reused
+psmigr_1,dense-nets,4,2,0.001,2919,2919,3111,2839,ok,portfolio not run separately; deployable reused
+bcsstk30,structural,4,2,0.05,561,561,716,552,ok,
+bcsstk30,structural,4,2,0.01,752,752,790,899,ok,portfolio not run separately; deployable reused
+bcsstk30,structural,4,2,0.001,783,783,984,536,ok,portfolio not run separately; deployable reused
+consph,FEM,4,2,0.05,4704,4704,5137,7312,ok,
+consph,FEM,4,2,0.01,4704,4704,5064,6466,ok,portfolio not run separately; deployable reused
+consph,FEM,4,2,0.001,4772,4772,6595,6881,ok,portfolio not run separately; deployable reused
+shipsec1,dense-FEM,4,2,0.05,2604,2604,3306,4092,ok,
+shipsec1,dense-FEM,4,2,0.01,2964,2964,3966,3624,ok,portfolio not run separately; deployable reused
+shipsec1,dense-FEM,4,2,0.001,3054,3054,4596,3354,ok,portfolio not run separately; deployable reused
+torso1,FEM,4,2,0.05,1418,1284,1418,,DNF,Parkway DNF: 900-2400 s cap
+torso1,FEM,4,2,0.01,1458,1458,1418,,not-run,Parkway not retried at tight eps after 5% DNF
+torso1,FEM,4,2,0.001,1284,1284,1470,,not-run,Parkway not retried at tight eps after 5% DNF
+web-Google,web,4,2,0.05,6421,6378,7124,,DNF,Parkway DNF: 900-2400 s cap
+web-Google,web,4,2,0.01,7565,7565,7173,,not-run,Parkway not retried at tight eps after 5% DNF
+web-Google,web,4,2,0.001,7743,7743,7413,,not-run,Parkway not retried at tight eps after 5% DNF
+webbase-1M,web,4,2,0.05,339,339,1709,,DNF,Parkway DNF: 900-2400 s cap
+webbase-1M,web,4,2,0.01,659,659,1870,,not-run,Parkway not retried at tight eps after 5% DNF
+webbase-1M,web,4,2,0.001,1190,1190,1957,,not-run,Parkway not retried at tight eps after 5% DNF
+com-youtube,social,4,2,0.05,47178,47178,63745,,DNF,Parkway DNF: 900-2400 s cap
+com-youtube,social,4,2,0.01,53941,53941,79216,,not-run,Parkway not retried at tight eps after 5% DNF
+com-youtube,social,4,2,0.001,127469,127469,136145,,not-run,Parkway not retried at tight eps after 5% DNF
+web-Google,web,8,2,0.05,6219,6219,7291,,not-run,P=8 single-seed check
+torso1,FEM,8,2,0.05,1305,1305,1920,,not-run,P=8 single-seed check
+bcsstk30,structural,8,2,0.05,606,606,706,527,ok,P=8 single-seed check
+cant,economics,8,2,0.05,486,486,1260,606,ok,P=8 single-seed check
+web-Google,web,4,4,0.05,13690,13690,15505,,not-run,k=4 single-seed check
+bcsstk30,structural,4,4,0.05,1734,1734,1988,1718,ok,k=4 single-seed check
+cant,economics,4,4,0.05,1458,1458,2172,2949,ok,k=4 single-seed check

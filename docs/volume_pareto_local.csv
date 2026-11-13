@@ -1,0 +1,28 @@
+graph,method,variant,cut,volume,imb,note
+web-Google,ours,owner default,6421,97205,0.04999,seed 1
+web-Google,ours,tau256,6320,71541,0.03569,seed 1
+web-Google,ours,tau1024+vote,6304,63882,0.04999,seed 1
+web-Google,ours,tau1024+vote,6338,75127,0.04999,3-seed median cut / volume
+web-Google,ours,tau64+vote,6558,72053,0.04999,3-seed median cut; seed-1 volume
+web-Google,ours,tau256+vote,6393,69199,0.05000,seed 1
+web-Google,zoltan,eps 0.05,7124,54054,0.00000,
+web-Google,zoltan,eps 0.10,6568,56690,0.04160,
+torso1,ours,owner default,1418,5801,0.04998,3-seed median cut
+torso1,ours,tau64+vote,1197,5014,0.04993,3-seed median cut; seed-2 volume
+torso1,ours,tau256,1287,4617,0.04954,3-seed median cut; seed-1 volume
+torso1,zoltan,eps 0.05,1418,6018,0.00000,
+bcsstk30,ours,owner default,554,13431,0.04342,seed 1
+bcsstk30,ours,tau64+vote,561,13561,0.00456,seed 1
+bcsstk30,ours,buckets8 core640,561,,0.00166,P=8; volume not computed
+bcsstk30,zoltan,eps 0.05,716,15311,0.01340,
+bcsstk30,parkway,eps 0.05,552,12702,0.01790,
+bcsstk30,parkway,eps 0.001,536,13242,0.00030,
+cant,ours,owner default,486,10564,0.02724,
+cant,zoltan,eps 0.05,1212,22990,0.00520,
+cant,parkway,eps 0.05,533,11151,0.00480,
+webbase-1M,ours,owner default,339,9864,0.04959,seed 1
+webbase-1M,ours,tau64+vote,347,10163,0.04999,seed 1
+webbase-1M,zoltan,eps 0.05,1709,21792,0.00000,
+com-youtube,ours,spoke,47196,712255,0.05000,seed 1
+com-youtube,ours,spoke+vote,49786,692366,0.05000,seed 1
+com-youtube,zoltan,eps 0.05,63745,704120,0.00030,
