@@ -1,6 +1,8 @@
 # Local builds and environments
 .vscode/
 test/build/
+test/build-local/
+test/build-zoltan/
 test/build-asan/
 test/build-thesis-check/
 test/build-metis/
