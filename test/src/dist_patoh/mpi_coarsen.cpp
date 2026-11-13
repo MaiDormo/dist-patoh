@@ -32,6 +32,32 @@ struct Proposal {
   int weight = 1;
 };
 
+// Reusable sparse accumulator. A std::map per vertex is allocation-bound and
+// dominated the agglomerative pass on million-vertex graphs.
+struct TouchAcc {
+  std::vector<int64_t> acc;
+  std::vector<int> mark;
+  std::vector<int> touched;
+  int gen = 0;
+  explicit TouchAcc(int n) : acc((size_t)std::max(0, n), 0), mark((size_t)std::max(0, n), -1) {}
+  void begin() {
+    if (++gen == INT_MAX) {
+      std::fill(mark.begin(), mark.end(), -1);
+      gen = 1;
+    }
+    touched.clear();
+  }
+  void add(int u, int64_t w) {
+    if (u < 0 || u >= (int)acc.size()) return;
+    if (mark[(size_t)u] != gen) {
+      mark[(size_t)u] = gen;
+      acc[(size_t)u] = 0;
+      touched.push_back(u);
+    }
+    acc[(size_t)u] += w;
+  }
+};
+
 int find_root(std::vector<int>& p, int v) {
   int r = v;
   while (p[r] != r) r = p[r];
@@ -119,7 +145,7 @@ std::unordered_map<int, std::vector<int>> small_lists(const DistGraph& g) {
   std::unordered_map<int, std::vector<int>> pins;
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || g.net_size[e] < 2 || g.net_size[e] > g.hub_cap) continue;
+    if (e < 0 || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
     pins[e] = g.owned_pins[i];
   }
   return pins;
@@ -184,6 +210,7 @@ std::vector<Proposal> gather_proposals(DistGraph& g, const std::vector<Proposal>
   MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), cnt, MPI_INT, all.data(), counts.data(),
                  displ.data(), MPI_INT, MPI_COMM_WORLD);
   g.ints_sent += cnt;
+  g.comm_ints += total;
   std::vector<Proposal> props;
   for (int i = 0; i + 4 < total; i += 5) {
     Proposal pr;
@@ -230,17 +257,15 @@ void seeded_hub_pick(const DistGraph& g, uint64_t seed, std::vector<int>& best, 
       loc_v[e] = v;
     }
   };
-  auto scan = [&](const std::vector<int>& ids, const std::vector<std::vector<int>>& pins, bool only_hub) {
+  auto scan = [&](const std::vector<int>& ids, const std::vector<std::vector<int>>& pins) {
     for (int i = 0; i < (int)ids.size(); ++i) {
       int e = ids[i];
-      if (e < 0 || e >= g.nnets) continue;
-      if (only_hub && g.net_size[e] <= g.hub_cap) continue;
-      if (!only_hub && g.net_size[e] <= g.hub_cap) continue;
+      if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
       for (int v : pins[i]) consider(e, v);
     }
   };
-  scan(g.hub_ids, g.hub_pins, false);
-  scan(g.owned_ids, g.owned_pins, true);
+  scan(g.hub_ids, g.hub_pins);
+  scan(g.owned_ids, g.owned_pins);
   if (g.nnets <= 0) {
     best.clear();
     second.clear();
@@ -262,7 +287,7 @@ void seeded_hub_pick(const DistGraph& g, uint64_t seed, std::vector<int>& best, 
     for (int v : g.hub_pins[i]) consider2(g.hub_ids[i], v);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] <= g.hub_cap) continue;
+    if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
     for (int v : g.owned_pins[i]) consider2(e, v);
   }
   MPI_Allreduce(loc.data(), glob.data(), g.nnets, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
@@ -275,14 +300,57 @@ void seeded_hub_pick(const DistGraph& g, uint64_t seed, std::vector<int>& best, 
 
 }  // namespace
 
+// Global K anchors per hub, agreed by all ranks through K min-reductions.
+// This is the cheap version of "net owner picks anchors": every rank computes
+// its local minimum and MPI_MIN makes the global choice identical everywhere.
+void seeded_hub_anchors(const DistGraph& g, uint64_t seed, int K,
+                        std::vector<int>& anchors) {
+  anchors.clear();
+  if (g.nnets <= 0 || K <= 0) return;
+  anchors.assign((size_t)g.nnets * K, -1);
+  for (int k = 0; k < K; ++k) {
+    std::vector<uint64_t> loc((size_t)g.nnets, ~0ull), glob((size_t)g.nnets, ~0ull);
+    std::vector<int> loc_id((size_t)g.nnets, INT_MAX);
+    auto scan = [&](const std::vector<int>& ids,
+                    const std::vector<std::vector<int>>& pins) {
+      for (int i = 0; i < (int)ids.size(); ++i) {
+        int e = ids[i];
+        if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
+        for (int v : pins[i]) {
+          if (v < 0 || v >= g.n) continue;
+          bool used = false;
+          for (int j = 0; j < k; ++j)
+            if (anchors[(size_t)e * K + j] == v) { used = true; break; }
+          if (used) continue;
+          uint64_t key = mix_net(v, seed ^ (0x9e3779b97f4a7c15ull * (uint64_t)(k + 1)));
+          if (key < loc[e] || (key == loc[e] && v < loc_id[e])) {
+            loc[e] = key;
+            loc_id[e] = v;
+          }
+        }
+      }
+    };
+    scan(g.hub_ids, g.hub_pins);
+    scan(g.owned_ids, g.owned_pins);
+    MPI_Allreduce(loc.data(), glob.data(), g.nnets, MPI_UNSIGNED_LONG_LONG, MPI_MIN,
+                  MPI_COMM_WORLD);
+    std::vector<int> send((size_t)g.nnets, INT_MAX), out((size_t)g.nnets, INT_MAX);
+    for (int e = 0; e < g.nnets; ++e)
+      if (loc[e] == glob[e] && loc_id[e] != INT_MAX) send[e] = loc_id[e];
+    MPI_Allreduce(send.data(), out.data(), g.nnets, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    for (int e = 0; e < g.nnets; ++e)
+      if (out[e] != INT_MAX) anchors[(size_t)e * K + k] = out[e];
+  }
+}
+
 std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallback,
-                                     bool isolates) {
+                                     bool isolates, int tau_net) {
   int n = h.nverts;
   std::vector<std::map<int, int64_t>> score(n);
   std::vector<char> isolate(n, 1);
   for (int e = 0; e < h.nnets; ++e) {
     int esz = h.net_size(e);
-    if (esz < 2 || esz > 64) continue;
+    if (esz < 2 || esz > tau_net) continue;
     int64_t add = net_add(esz, e < (int)h.e_w.size() ? h.e_w[e] : 1);
     std::vector<int> pins;
     for (int t = h.e_ptr[e]; t < h.e_ptr[e + 1]; ++t) pins.push_back(h.e_pins[t]);
@@ -347,12 +415,25 @@ DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int
   int nr = g.nranks;
   std::vector<int> counts_root(nr, 0);
   int migrate = 0;
+  int local_intra = 0, local_inter = 0;
+  const int node_size = std::max(1, g.node_size);
   for (int v = 0; v < n; ++v) {
     int r = parent[v];
-    if (r == v) counts_root[block_owner(g, v)]++;
-    if (block_owner(g, v) != block_owner(g, r)) migrate++;
+    int rv = block_owner(g, v);
+    int rr = block_owner(g, r);
+    if (r == v) counts_root[rv]++;
+    if (rv != rr) migrate++;
+    if (r != v) {
+      if (rv / node_size == rr / node_size) local_intra++;
+      else local_inter++;
+    }
   }
   info.migrate = migrate;
+  int intra_all = 0, inter_all = 0;
+  MPI_Allreduce(&local_intra, &intra_all, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_inter, &inter_all, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  info.intra_node_merges = intra_all;
+  info.inter_node_merges = inter_all;
   note_clusters(parent, weight, info);
   std::vector<int> v0(nr + 1, 0);
   for (int r = 0; r < nr; ++r) v0[r + 1] = v0[r] + counts_root[r];
@@ -381,6 +462,7 @@ DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int
   }
   DistGraph out = remap_graph(g, info.coarse_of, info.ncoarse, v0, vw_new);
   out.ints_sent = g.ints_sent;
+  out.comm_ints = g.comm_ints;
   out.ghost_msgs = g.ghost_msgs;
   out.peak_bytes = std::max(g.peak_bytes, out.peak_bytes);
   return out;
@@ -401,10 +483,468 @@ int connected_count(const DistGraph& g) {
   return all;
 }
 
+// One owner-arbitrated pair round for agglomerative coarsening. Each source
+// cluster sends its best proposal to the target owner; the target owner keeps
+// one source; the source owner commits only if its own proposal points back.
+// Accepted pairs are gathered (O(matches)) and applied deterministically.
+int owner_pair_round(DistGraph& g, const RunOpts& opt,
+                     const std::vector<Proposal>& mine, std::vector<int>& parent,
+                     std::vector<int>& weight, int c_max, bool node_local,
+                     int64_t score_lo, int64_t score_hi,
+                     int& moved_w, int& joins) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  std::vector<int> my_target(n, -1);
+  std::vector<int64_t> my_score(n, 0);
+  std::vector<uint64_t> my_hash(n, ~0ull);
+  for (const Proposal& pr : mine) {
+    int s = pr.v;
+    if (s < 0 || s >= n || pr.target < 0 || pr.target >= n) continue;
+    if (parent[s] != s || s == pr.target) continue;
+    if (pr.score < score_lo || pr.score > score_hi) continue;
+    int ns = std::max(1, g.node_size);
+    bool same_node = (rank / ns) == (block_owner(g, pr.target) / ns);
+    if (node_local && !same_node) continue;
+    int64_t sc = pr.score;
+    if (opt.locality_boost > 0 && same_node)
+      sc = sc * (1000 + opt.locality_boost) / 1000;
+    uint64_t h = mix_net(pr.target, opt.seed);
+    bool better = my_target[s] < 0 || sc > my_score[s] ||
+                  (sc == my_score[s] && h < my_hash[s]) ||
+                  (sc == my_score[s] && h == my_hash[s] && pr.target < my_target[s]);
+    if (better) {
+      my_target[s] = pr.target;
+      my_score[s] = sc;
+      my_hash[s] = h;
+    }
+  }
+
+  std::vector<std::vector<int>> send(nr);
+  for (int s = 0; s < n; ++s) {
+    if (my_target[s] < 0) continue;
+    int d = block_owner(g, my_target[s]);
+    if (d < 0 || d >= nr) continue;
+    send[d].push_back(s);
+    send[d].push_back(my_target[s]);
+    send[d].push_back((int)(my_score[s] & 0xffffffff));
+    send[d].push_back((int)((uint64_t)my_score[s] >> 32));
+  }
+  std::vector<std::vector<int>> recv;
+  alltoallv_ints(g, send, recv);
+
+  struct In {
+    int src = -1;
+    int64_t score = 0;
+    uint64_t hash = ~0ull;
+  };
+  std::vector<std::vector<int>> acc(nr);
+  auto push_acc = [&](int s, int d) {
+    int dest = block_owner(g, s);
+    if (dest < 0 || dest >= nr) return;
+    acc[dest].push_back(s);
+    acc[dest].push_back(d);
+  };
+
+  if (opt.star_absorb) {
+    std::unordered_map<int, std::vector<In>> inc;
+    inc.reserve(recv.size() * 2 + 1);
+    for (int r = 0; r < nr; ++r) {
+      const auto& buf = recv[r];
+      for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+        int s = buf[i], d = buf[i + 1];
+        uint32_t lo = (uint32_t)buf[i + 2], hi = (uint32_t)buf[i + 3];
+        int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
+        if (s < 0 || s >= n || d < 0 || d >= n) continue;
+        if (parent[d] != d) continue;
+        inc[d].push_back(In{s, sc, mix_net(s, opt.seed)});
+      }
+    }
+    for (auto& kv : inc) {
+      int d = kv.first;
+      auto& v = kv.second;
+      if (v.empty()) continue;
+      std::sort(v.begin(), v.end(), [](const In& a, const In& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.hash != b.hash) return a.hash < b.hash;
+        return a.src < b.src;
+      });
+      // A target that still has an outgoing proposal must not both absorb
+      // sources and move upward: its own target did not account for the
+      // absorbed weight. Only a sink may absorb many sources.
+      if (my_target[d] >= 0) {
+        push_acc(v[0].src, d);
+        continue;
+      }
+      int64_t cap_weight = weight[d];
+      for (const In& in : v) {
+        if (parent[in.src] != in.src) continue;
+        if (cap_weight + weight[in.src] > c_max) continue;
+        push_acc(in.src, d);
+        cap_weight += weight[in.src];
+      }
+    }
+  } else {
+    std::unordered_map<int, In> best_in;
+    best_in.reserve(recv.size() * 2 + 1);
+    for (int r = 0; r < nr; ++r) {
+      const auto& buf = recv[r];
+      for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+        int s = buf[i], d = buf[i + 1];
+        uint32_t lo = (uint32_t)buf[i + 2], hi = (uint32_t)buf[i + 3];
+        int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
+        if (s < 0 || s >= n || d < 0 || d >= n) continue;
+        if (parent[d] != d) continue;
+        uint64_t h = mix_net(s, opt.seed);
+        auto it = best_in.find(d);
+        bool better = it == best_in.end() || sc > it->second.score ||
+                      (sc == it->second.score && h < it->second.hash) ||
+                      (sc == it->second.score && h == it->second.hash && s < it->second.src);
+        if (better) best_in[d] = In{s, sc, h};
+      }
+    }
+    for (const auto& kv : best_in) push_acc(kv.second.src, kv.first);
+  }
+  std::vector<std::vector<int>> acc_recv;
+  alltoallv_ints(g, acc, acc_recv);
+
+  std::vector<std::pair<int, int>> local_pairs;
+  for (int r = 0; r < nr; ++r) {
+    const auto& buf = acc_recv[r];
+    for (size_t i = 0; i + 1 < buf.size(); i += 2) {
+      int s = buf[i], d = buf[i + 1];
+      if (s < 0 || s >= n || d < 0 || d >= n) continue;
+      if (my_target[s] != d || parent[s] != s) continue;
+      local_pairs.push_back({s, d});
+    }
+  }
+
+  int local = (int)local_pairs.size() * 2;
+  std::vector<int> counts(nr), displ(nr);
+  MPI_Allgather(&local, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+  int total = 0;
+  for (int r = 0; r < nr; ++r) {
+    displ[r] = total;
+    total += counts[r];
+  }
+  std::vector<int> flat((size_t)local);
+  for (size_t i = 0; i < local_pairs.size(); ++i) {
+    flat[2 * i] = local_pairs[i].first;
+    flat[2 * i + 1] = local_pairs[i].second;
+  }
+  std::vector<int> all(std::max(1, total));
+  MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), local, MPI_INT, all.data(),
+                 counts.data(), displ.data(), MPI_INT, MPI_COMM_WORLD);
+  g.comm_ints += total;
+  std::vector<std::pair<int, int>> pairs;
+  for (int i = 0; i + 1 < total; i += 2) pairs.push_back({all[i], all[i + 1]});
+  std::sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a,
+                                            const std::pair<int, int>& b) {
+    uint64_t ka = mix_net(a.first, opt.seed), kb = mix_net(b.first, opt.seed);
+    if (ka != kb) return ka < kb;
+    if (a.first != b.first) return a.first < b.first;
+    return a.second < b.second;
+  });
+  moved_w = 0;
+  joins = 0;
+  for (const auto& e : pairs) {
+    int a = find_root(parent, e.first);
+    int b = find_root(parent, e.second);
+    if (a == b) continue;
+    if ((int64_t)weight[a] + weight[b] > c_max) continue;
+    uint64_t ka = mix_net(a, opt.seed), kb = mix_net(b, opt.seed);
+    int keep = (ka < kb || (ka == kb && a < b)) ? a : b;
+    int move = keep == a ? b : a;
+    int wm = weight[move];
+    parent[move] = keep;
+    weight[keep] += wm;
+    moved_w += wm;
+    joins++;
+  }
+  flatten_parent(parent);
+  return joins;
+}
+
+// Star absorption with owner-side arbitration. The target owner is the only
+// authority that can accept sources, so a popular target can absorb many
+// incoming vertices in one round. To keep the graph acyclic:
+//   * a target with no outgoing proposal is a Center;
+//   * a target whose best incoming score beats its own outgoing score is a
+//     Center (ties broken by hash);
+//   * every other target is a Mover and rejects incoming proposals.
+// A Center never moves in the same round, so no chains or cycles can form.
+int owner_star_round(DistGraph& g, const RunOpts& opt,
+                     const std::vector<Proposal>& mine, std::vector<int>& parent,
+                     std::vector<int>& weight, int c_max, bool node_local,
+                     int& moved_w, int& joins) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  std::vector<int> my_target(n, -1);
+  std::vector<int64_t> my_score(n, 0);
+  std::vector<uint64_t> my_hash(n, ~0ull);
+  for (const Proposal& pr : mine) {
+    int s = pr.v;
+    if (s < 0 || s >= n || pr.target < 0 || pr.target >= n) continue;
+    if (parent[s] != s || s == pr.target) continue;
+    int ns = std::max(1, g.node_size);
+    bool same_node = (rank / ns) == (block_owner(g, pr.target) / ns);
+    if (node_local && !same_node) continue;
+    int64_t sc = pr.score;
+    if (opt.locality_boost > 0 && same_node)
+      sc = sc * (1000 + opt.locality_boost) / 1000;
+    uint64_t h = mix_net(pr.target, opt.seed);
+    bool better = my_target[s] < 0 || sc > my_score[s] ||
+                  (sc == my_score[s] && h < my_hash[s]) ||
+                  (sc == my_score[s] && h == my_hash[s] && pr.target < my_target[s]);
+    if (better) {
+      my_target[s] = pr.target;
+      my_score[s] = sc;
+      my_hash[s] = h;
+    }
+  }
+
+  std::vector<std::vector<int>> send(nr);
+  for (int s = 0; s < n; ++s) {
+    if (my_target[s] < 0) continue;
+    int d = block_owner(g, my_target[s]);
+    if (d < 0 || d >= nr) continue;
+    send[d].push_back(s);
+    send[d].push_back(my_target[s]);
+    send[d].push_back((int)(my_score[s] & 0xffffffff));
+    send[d].push_back((int)((uint64_t)my_score[s] >> 32));
+  }
+  std::vector<std::vector<int>> recv;
+  alltoallv_ints(g, send, recv);
+
+  struct In {
+    int src = -1;
+    int64_t score = 0;
+    uint64_t hash = ~0ull;
+  };
+  std::unordered_map<int, std::vector<In>> inc;
+  inc.reserve(recv.size() * 2 + 1);
+  for (int r = 0; r < nr; ++r) {
+    const auto& buf = recv[r];
+    for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+      int s = buf[i], d = buf[i + 1];
+      uint32_t lo = (uint32_t)buf[i + 2], hi = (uint32_t)buf[i + 3];
+      int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
+      if (s < 0 || s >= n || d < 0 || d >= n) continue;
+      if (parent[d] != d) continue;
+      inc[d].push_back(In{s, sc, mix_net(s, opt.seed)});
+    }
+  }
+
+  std::vector<std::vector<int>> acc(nr);
+  for (auto& kv : inc) {
+    int d = kv.first;
+    auto& v = kv.second;
+    if (v.empty()) continue;
+    std::sort(v.begin(), v.end(), [](const In& a, const In& b) {
+      if (a.score != b.score) return a.score > b.score;
+      if (a.hash != b.hash) return a.hash < b.hash;
+      return a.src < b.src;
+    });
+    // Only a sink can absorb. A vertex that still has an outgoing proposal
+    // must not both absorb sources and move upward, otherwise its target would
+    // not have accounted for the absorbed weight.
+    if (my_target[d] >= 0) continue;
+    int64_t cap_weight = weight[d];
+    for (const In& in : v) {
+      if (parent[in.src] != in.src) continue;
+      if (cap_weight + weight[in.src] > c_max) continue;
+      int dest = block_owner(g, in.src);
+      if (dest < 0 || dest >= nr) continue;
+      acc[dest].push_back(in.src);
+      acc[dest].push_back(d);
+      acc[dest].push_back((int)(in.score & 0xffffffff));
+      acc[dest].push_back((int)((uint64_t)in.score >> 32));
+      cap_weight += weight[in.src];
+    }
+  }
+  std::vector<std::vector<int>> acc_recv;
+  alltoallv_ints(g, acc, acc_recv);
+
+  std::vector<std::pair<int, int>> local_pairs;
+  for (int r = 0; r < nr; ++r) {
+    const auto& buf = acc_recv[r];
+    for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+      int s = buf[i], d = buf[i + 1];
+      uint32_t lo = (uint32_t)buf[i + 2], hi = (uint32_t)buf[i + 3];
+      int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
+      (void)sc;
+      if (s < 0 || s >= n || d < 0 || d >= n) continue;
+      if (my_target[s] != d || parent[s] != s) continue;
+      local_pairs.push_back({s, d});
+    }
+  }
+
+  int local = (int)local_pairs.size() * 2;
+  std::vector<int> counts(nr), displ(nr);
+  MPI_Allgather(&local, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+  int total = 0;
+  for (int r = 0; r < nr; ++r) {
+    displ[r] = total;
+    total += counts[r];
+  }
+  std::vector<int> flat((size_t)local);
+  for (size_t i = 0; i < local_pairs.size(); ++i) {
+    flat[2 * i] = local_pairs[i].first;
+    flat[2 * i + 1] = local_pairs[i].second;
+  }
+  std::vector<int> all(std::max(1, total));
+  MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), local, MPI_INT, all.data(),
+                 counts.data(), displ.data(), MPI_INT, MPI_COMM_WORLD);
+  g.comm_ints += total;
+  // Scores are not gathered; capacity was already enforced by the target
+  // owner. Sort by center then id for a deterministic commit.
+  std::vector<std::pair<int, int>> pairs;
+  for (int i = 0; i + 1 < total; i += 2) pairs.push_back({all[i], all[i + 1]});
+  std::sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a,
+                                            const std::pair<int, int>& b) {
+    if (a.second != b.second) return a.second < b.second;
+    uint64_t ka = mix_net(a.first, opt.seed), kb = mix_net(b.first, opt.seed);
+    if (ka != kb) return ka < kb;
+    return a.first < b.first;
+  });
+  moved_w = 0;
+  joins = 0;
+  for (const auto& e : pairs) {
+    int a = find_root(parent, e.first);
+    int b = find_root(parent, e.second);
+    if (a == b) continue;
+    if ((int64_t)weight[b] + weight[a] > c_max) continue;
+    int wm = weight[a];
+    parent[a] = b;
+    weight[b] += wm;
+    moved_w += wm;
+    joins++;
+  }
+  flatten_parent(parent);
+  return joins;
+}
+
+// Score-bucketed owner round. A single owner round has no global score order:
+// a target owner sees only its own incoming proposals. Processing a few global
+// score buckets, high to low, recovers most of the central greedy order with
+// B point-to-point rounds instead of one rank-0 sort.
+int owner_bucket_round(DistGraph& g, const RunOpts& opt,
+                       const std::vector<Proposal>& mine, std::vector<int>& parent,
+                       std::vector<int>& weight, int c_max, bool node_local,
+                       int buckets, int& moved_w, int& joins) {
+  int64_t local_max = 0;
+  for (const Proposal& pr : mine)
+    if (pr.score > local_max) local_max = pr.score;
+  int64_t max_score = 0;
+  MPI_Allreduce(&local_max, &max_score, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+  if (buckets <= 1 || max_score <= 0) {
+    moved_w = 0;
+    joins = 0;
+    return owner_pair_round(g, opt, mine, parent, weight, c_max, node_local,
+                            LLONG_MIN, LLONG_MAX, moved_w, joins);
+  }
+  int64_t width = (max_score + buckets - 1) / buckets;
+  if (width < 1) width = 1;
+  moved_w = 0;
+  joins = 0;
+  for (int b = buckets - 1; b >= 0; --b) {
+    int64_t lo = (int64_t)b * width;
+    int64_t hi = (b == buckets - 1) ? INT64_MAX : (int64_t)(b + 1) * width - 1;
+    int mv = 0, jn = 0;
+    owner_pair_round(g, opt, mine, parent, weight, c_max, node_local, lo, hi, mv, jn);
+    moved_w += mv;
+    joins += jn;
+  }
+  return joins;
+}
+
+// Safety net for agglomerative coarsening on power-law graphs. Vertices that
+// touch only hub nets never emit a proposal, so a pure proposal loop can stall
+// far above V_core. Pair the remaining roots in global id order, respecting
+// c_max, and apply the pairs identically on every rank. This is cut-neutral
+// for true isolates and is the same arbitrary packing the heavy fallback uses
+// for hub-only vertices.
+int pack_remaining_roots(DistGraph& g, const RunOpts& opt, std::vector<int>& parent,
+                         std::vector<int>& weight, int c_max, int stop_at,
+                         const std::vector<char>& packable) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  std::vector<int> ids, ws;
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
+    if (find_root(parent, v) != v) continue;
+    if ((int)packable.size() == g.n && !packable[v]) continue;
+    ids.push_back(v);
+    ws.push_back(weight[v]);
+  }
+  int local_pack = (int)ids.size();
+  int total_pack = 0;
+  MPI_Allreduce(&local_pack, &total_pack, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  if (total_pack <= stop_at) return 0;
+  auto gather = [&](const std::vector<int>& local, std::vector<int>& all) {
+    int cnt = (int)local.size();
+    std::vector<int> counts(nr), displ(nr);
+    MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int total = 0;
+    for (int r = 0; r < nr; ++r) {
+      displ[r] = total;
+      total += counts[r];
+    }
+    all.assign(std::max(1, total), 0);
+    MPI_Allgatherv(local.empty() ? all.data() : local.data(), cnt, MPI_INT, all.data(),
+                   counts.data(), displ.data(), MPI_INT, MPI_COMM_WORLD);
+    g.comm_ints += total;
+    all.resize(total);
+  };
+  std::vector<int> all_ids, all_w;
+  gather(ids, all_ids);
+  gather(ws, all_w);
+  std::vector<std::pair<int, int>> roots;
+  roots.reserve(all_ids.size());
+  for (size_t i = 0; i < all_ids.size(); ++i)
+    roots.push_back({all_ids[i], i < all_w.size() ? all_w[i] : 1});
+  std::sort(roots.begin(), roots.end());
+  std::vector<int> accw(roots.size(), 0);
+  for (size_t i = 0; i < roots.size(); ++i) accw[i] = roots[i].second;
+  std::vector<std::pair<int, int>> pairs;
+  int cur = -1;
+  for (int i = 0; i < (int)roots.size(); ++i) {
+    if ((int)roots.size() - (int)pairs.size() <= stop_at) break;
+    if (cur < 0 || (int64_t)accw[cur] + accw[i] > c_max) cur = i;
+    else {
+      pairs.push_back({roots[i].first, roots[cur].first});
+      accw[cur] += accw[i];
+    }
+  }
+  std::sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a,
+                                            const std::pair<int, int>& b) {
+    uint64_t ka = mix_net(a.first, opt.seed), kb = mix_net(b.first, opt.seed);
+    if (ka != kb) return ka < kb;
+    if (a.first != b.first) return a.first < b.first;
+    return a.second < b.second;
+  });
+  int applied = 0;
+  for (const auto& e : pairs) {
+    int a = find_root(parent, e.first);
+    int b = find_root(parent, e.second);
+    if (a == b) continue;
+    if ((int64_t)weight[a] + weight[b] > c_max) continue;
+    uint64_t ka = mix_net(a, opt.seed), kb = mix_net(b, opt.seed);
+    int keep = (ka < kb || (ka == kb && a < b)) ? a : b;
+    int move = keep == a ? b : a;
+    parent[move] = keep;
+    weight[keep] += weight[move];
+    applied++;
+  }
+  flatten_parent(parent);
+  return applied;
+}
+
 DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int c_max,
                          const std::unordered_map<int, std::vector<int>>& pins,
                          const std::vector<char>& seam_net, bool label_prop,
-                         const std::vector<int>& seeded_best) {
+                         const std::vector<int>& seeded_best,
+                         const std::vector<int>& seeded_second) {
   const int n = g.n;
   const int rank = g.rank;
   std::vector<int> parent(n), weight(n);
@@ -415,121 +955,502 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   const int limit = std::max(1, (int)std::ceil(0.6 * (double)std::max(1, connected_count(g))));
   int moved = 0;
   int rated = 0;
+  int last_joins = 0;
+  std::vector<char> packable(n, 0);
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
+    bool any = false, small = false;
+    for (int e : g.inc[v - g.v0[rank]]) {
+      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+      any = true;
+      if (g.net_size[e] <= g.tau_net) small = true;
+    }
+    // True isolates are cut-neutral. Hub-only vertices are not: packing them
+    // is an explicit power-law tradeoff, enabled with --hub-fallback.
+    if (!any || (opt.hub_fallback && !small)) packable[v] = 1;
+  }
+  std::vector<int> hub_anchor(g.nnets, -1);
+  if (opt.hub_vote > 0) {
+    const int stride_base = std::max(1, opt.hub_sample);
+    for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
+      int e = g.hub_ids[i];
+      if (e < 0 || e >= g.nnets) continue;
+      const auto& pins = g.hub_pins[i];
+      if (pins.empty()) continue;
+      int stride = std::max(1, (int)pins.size() / stride_base);
+      int best = -1;
+      uint64_t best_h = ~0ull;
+      for (int j = 0; j < (int)pins.size(); j += stride) {
+        int v = pins[j];
+        if (v < 0 || v >= n) continue;
+        uint64_t h = mix_net(v, opt.seed);
+        bool better = best < 0 || g.vw[v] < g.vw[best] ||
+                      (g.vw[v] == g.vw[best] && h < best_h);
+        if (better) {
+          best = v;
+          best_h = h;
+        }
+      }
+      hub_anchor[e] = best;
+    }
+  }
+  std::vector<int> hub_anchors;
+  if (opt.hub_anchor_k > 0)
+    seeded_hub_anchors(g, opt.seed, opt.hub_anchor_k, hub_anchors);
+  TouchAcc acc(n);
   for (int pass = 0; pass < 6 && moved < limit; ++pass) {
     flatten_parent(parent);
     std::vector<Proposal> mine;
     for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
       int my = parent[v];
       if (label_prop && my == v && weight[v] != std::max(1, g.vw[v])) continue;
-      std::map<int, int64_t> acc;
+      acc.begin();
       for (int e : g.inc[v - g.v0[rank]]) {
-        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.hub_cap) continue;
+        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
         auto it = pins.find(e);
         if (it == pins.end()) continue;
         int64_t add = net_add(g.net_size[e], g.net_w[e]);
         for (int u : it->second) {
           if (u == v || u < 0 || u >= n) continue;
           int c = parent[u];
-          if (c != my) acc[c] += add;
+          if (c != my) acc.add(c, add);
         }
       }
       if (opt.scale_hubs) {
         for (int e : g.inc[v - g.v0[rank]]) {
-          if (e < 0 || e >= g.nnets || g.net_size[e] <= g.hub_cap) continue;
+          if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
           if (e >= (int)seeded_best.size()) continue;
           int u = seeded_best[e];
           if (u < 0 || u >= n || u == v) continue;
           int c = parent[u];
-          if (c != my) acc[c] += net_add(g.net_size[e], g.net_w[e]);
+          if (c != my) acc.add(c, net_add(g.net_size[e], g.net_w[e]));
+        }
+      }
+      if (opt.hub_vote > 0) {
+        int sample = std::max(2, opt.hub_sample);
+        for (int e : g.inc[v - g.v0[rank]]) {
+          if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
+          int u = (e < (int)hub_anchor.size()) ? hub_anchor[e] : -1;
+          if (u < 0 || u >= n || u == v) continue;
+          int c = parent[u];
+          if (c == my) continue;
+          int esz = std::min(g.net_size[e], sample);
+          acc.add(c, net_add(esz, g.net_w[e]));
+        }
+      }
+      if (opt.hub_anchor_k > 0 && !hub_anchors.empty()) {
+        int K = opt.hub_anchor_k;
+        int sample = std::max(2, opt.hub_sample);
+        for (int e : g.inc[v - g.v0[rank]]) {
+          if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
+          int esz = std::min(g.net_size[e], sample);
+          int64_t add = net_add(esz, g.net_w[e]) / std::max(1, K);
+          if (add <= 0) add = 1;
+          for (int j = 0; j < K; ++j) {
+            int idx = e * K + j;
+            if (idx < 0 || idx >= (int)hub_anchors.size()) break;
+            int u = hub_anchors[(size_t)idx];
+            if (u < 0 || u >= n || u == v) continue;
+            int c = parent[u];
+            if (c != my) acc.add(c, add);
+          }
         }
       }
       int target = -1;
       int64_t ts = 0;
       bool any = false;
-      for (auto& kv : acc) {
-        bool better = !any || kv.second > ts ||
-                      (kv.second == ts && mix_net(kv.first, opt.seed) < mix_net(target, opt.seed));
+      for (int c : acc.touched) {
+        int64_t sc = acc.acc[(size_t)c];
+        bool better = !any || sc > ts ||
+                      (sc == ts && mix_net(c, opt.seed) < mix_net(target, opt.seed));
         if (better) {
           any = true;
-          target = kv.first;
-          ts = kv.second;
+          target = c;
+          ts = sc;
         }
       }
       if (!any) continue;
       int src = label_prop ? v : my;
       mine.push_back({src, target, ts, std::max(1, g.vw[v])});
     }
-    std::vector<Proposal> props = gather_proposals(g, mine);
     int got_vertices = 0;
     int got_joins = 0;
-    if (rank == 0) {
-      if (!label_prop) {
-        std::vector<Proposal> best_of(n);
-        std::vector<char> have(n, 0);
-        for (const Proposal& pr : props) {
-          if (pr.v < 0 || pr.v >= n) continue;
-          int src = parent[pr.v] == pr.v ? pr.v : parent[pr.v];
-          if (!have[src] || pr.score > best_of[src].score) {
-            best_of[src] = pr;
-            best_of[src].v = src;
-            have[src] = 1;
+    if ((opt.schema == "owner" || opt.schema == "twostage" ||
+         opt.schema == "buckets" || opt.schema == "star") &&
+        !label_prop && (opt.central_below <= 0 || n > opt.central_below)) {
+      bool node_local = opt.schema == "twostage" && pass < opt.node_local_rounds;
+      if (opt.schema == "star")
+        owner_star_round(g, opt, mine, parent, weight, c_max, node_local,
+                         got_vertices, got_joins);
+      else if (opt.score_buckets > 1)
+        owner_bucket_round(g, opt, mine, parent, weight, c_max, node_local,
+                           opt.score_buckets, got_vertices, got_joins);
+      else
+        owner_pair_round(g, opt, mine, parent, weight, c_max, node_local, LLONG_MIN,
+                         LLONG_MAX, got_vertices, got_joins);
+    } else {
+      std::vector<Proposal> props = gather_proposals(g, mine);
+      if (rank == 0) {
+        if (!label_prop) {
+          std::vector<Proposal> best_of(n);
+          std::vector<char> have(n, 0);
+          for (const Proposal& pr : props) {
+            if (pr.v < 0 || pr.v >= n) continue;
+            int src = parent[pr.v] == pr.v ? pr.v : parent[pr.v];
+            if (!have[src] || pr.score > best_of[src].score) {
+              best_of[src] = pr;
+              best_of[src].v = src;
+              have[src] = 1;
+            }
           }
+          props.clear();
+          for (int s = 0; s < n; ++s)
+            if (have[s]) props.push_back(best_of[s]);
         }
-        props.clear();
-        for (int s = 0; s < n; ++s)
-          if (have[s]) props.push_back(best_of[s]);
-      }
-      std::sort(props.begin(), props.end(), [&](const Proposal& a, const Proposal& b) {
-        if (a.score != b.score) return a.score > b.score;
-        return mix_net(a.v, opt.seed) < mix_net(b.v, opt.seed);
-      });
-      std::vector<char> used(n, 0);
-      for (const Proposal& pr : props) {
-        if (moved + got_vertices >= limit) break;
-        if (pr.v < 0 || pr.target < 0 || pr.v >= n || pr.target >= n) continue;
-        if (label_prop) {
-          if (used[pr.v]) continue;
-          int a = parent[pr.v];
-          int b = pr.target;
-          if (a == b || b < 0 || b >= n) continue;
-          if (parent[b] != b) b = parent[b];
-          if (a == b) continue;
-          if (a == pr.v && weight[a] != std::max(1, g.vw[pr.v])) continue;
-          int leave = std::max(1, g.vw[pr.v]);
-          if (weight[a] < leave) continue;
-          if ((int64_t)weight[b] + leave > c_max) continue;
-          weight[a] -= leave;
-          weight[b] += leave;
-          parent[pr.v] = b;
-          used[pr.v] = 1;
-          got_vertices += 1;
-          got_joins++;
-        } else {
-          int a = pr.v;
-          int b = pr.target;
-          if (parent[a] != a || parent[b] != b || a == b) continue;
-          if (used[a] || used[b]) continue;
-          if ((int64_t)weight[a] + weight[b] > c_max) continue;
-          int take = weight[a];
-          parent[a] = b;
-          weight[b] += take;
-          used[a] = used[b] = 1;
-          got_vertices += take;
-          got_joins++;
+        std::sort(props.begin(), props.end(), [&](const Proposal& a, const Proposal& b) {
+          if (a.score != b.score) return a.score > b.score;
+          return mix_net(a.v, opt.seed) < mix_net(b.v, opt.seed);
+        });
+        std::vector<char> used(n, 0);
+        for (const Proposal& pr : props) {
+          if (moved + got_vertices >= limit) break;
+          if (pr.v < 0 || pr.target < 0 || pr.v >= n || pr.target >= n) continue;
+          if (label_prop) {
+            if (used[pr.v]) continue;
+            int a = parent[pr.v];
+            int b = pr.target;
+            if (a == b || b < 0 || b >= n) continue;
+            if (parent[b] != b) b = parent[b];
+            if (a == b) continue;
+            if (a == pr.v && weight[a] != std::max(1, g.vw[pr.v])) continue;
+            int leave = std::max(1, g.vw[pr.v]);
+            if (weight[a] < leave) continue;
+            if ((int64_t)weight[b] + leave > c_max) continue;
+            weight[a] -= leave;
+            weight[b] += leave;
+            parent[pr.v] = b;
+            used[pr.v] = 1;
+            got_vertices += 1;
+            got_joins++;
+          } else {
+            int a = pr.v;
+            int b = pr.target;
+            if (parent[a] != a || parent[b] != b || a == b) continue;
+            if (used[a] || used[b]) continue;
+            if ((int64_t)weight[a] + weight[b] > c_max) continue;
+            int take = weight[a];
+            parent[a] = b;
+            weight[b] += take;
+            used[a] = used[b] = 1;
+            got_vertices += take;
+            got_joins++;
+          }
         }
       }
     }
     int pack[2] = {got_vertices, got_joins};
     MPI_Bcast(parent.data(), n, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(weight.data(), n, MPI_INT, 0, MPI_COMM_WORLD);
+    g.comm_ints += 2LL * n;
     MPI_Bcast(pack, 2, MPI_INT, 0, MPI_COMM_WORLD);
     moved += pack[0];
     rated += pack[1];
+    last_joins = pack[1];
     if (pack[1] == 0) break;
   }
   info.rated_merges = rated;
   info.fallback_merges = 0;
+  int local_roots = 0;
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v)
+    if (find_root(parent, v) == v) local_roots++;
+  int roots = 0;
+  MPI_Allreduce(&local_roots, &roots, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  const bool stalled = last_joins == 0 || (int64_t)roots * 100 > (int64_t)n * 95;
+  const int pack_limit = std::max(1, opt.core) * 4;
+  if (opt.stall_fallback && n > opt.core && stalled && roots <= pack_limit) {
+    std::vector<char> all_roots((size_t)n, 1);
+    info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
+                                                std::max(1, opt.core), all_roots);
+  } else if (opt.fallback && n > opt.core) {
+    info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
+                                                std::max(1, opt.core), packable);
+  }
   return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+}
+
+// Mutual-best matching with owner-side arbitration. Each vertex sends one
+// proposal to the owner of its target; that owner keeps the best incoming
+// source, and the source owner commits only when its own proposal and the
+// target's choice agree. The accepted pairs are then gathered, which is
+// O(matches), not O(proposals), and no rank runs the global matcher.
+DistGraph owner_match_level(DistGraph g, const RunOpts& opt, CoarsenInfo& info,
+                            int c_max, const std::vector<Proposal>& mine,
+                            const std::vector<char>& isolate,
+                            const std::vector<char>& seam_net) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  std::vector<int> parent(n), weight(n);
+  for (int v = 0; v < n; ++v) {
+    parent[v] = v;
+    weight[v] = std::max(1, g.vw[v]);
+  }
+
+  // Round 1: best incoming source per target on the target owner.
+  std::vector<std::vector<int>> send(nr);
+  for (const Proposal& pr : mine) {
+    if (pr.v < 0 || pr.v >= n || pr.target < 0 || pr.target >= n || pr.v == pr.target) continue;
+    int d = block_owner(g, pr.target);
+    if (d < 0 || d >= nr) continue;
+    send[d].push_back(pr.v);
+    send[d].push_back(pr.target);
+    send[d].push_back((int)(pr.score & 0xffffffff));
+    send[d].push_back((int)((uint64_t)pr.score >> 32));
+    send[d].push_back(pr.weight);
+  }
+  std::vector<std::vector<int>> recv;
+  alltoallv_ints(g, send, recv);
+  std::vector<int> best_src(n, -1);
+  std::vector<int64_t> best_score(n, 0);
+  std::vector<uint64_t> best_hash(n, ~0ull);
+  for (int r = 0; r < nr; ++r) {
+    const auto& buf = recv[r];
+    for (size_t i = 0; i + 4 < buf.size(); i += 5) {
+      int src = buf[i], dst = buf[i + 1];
+      uint32_t lo = (uint32_t)buf[i + 2], hi = (uint32_t)buf[i + 3];
+      int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
+      if (src < 0 || src >= n || dst < 0 || dst >= n) continue;
+      uint64_t h = mix_net(src, opt.seed);
+      bool better = best_src[dst] < 0 || sc > best_score[dst] ||
+                    (sc == best_score[dst] && h < best_hash[dst]) ||
+                    (sc == best_score[dst] && h == best_hash[dst] && src < best_src[dst]);
+      if (better) {
+        best_src[dst] = src;
+        best_score[dst] = sc;
+        best_hash[dst] = h;
+      }
+    }
+  }
+
+  // Send one acceptance per chosen target back to the source owner.
+  std::vector<std::vector<int>> acc(nr);
+  for (int dst = 0; dst < n; ++dst) {
+    if (best_src[dst] < 0) continue;
+    if (block_owner(g, dst) != rank) continue;
+    int src = best_src[dst];
+    int d = block_owner(g, src);
+    if (d < 0 || d >= nr) continue;
+    acc[d].push_back(src);
+    acc[d].push_back(dst);
+    acc[d].push_back(1);
+  }
+  std::vector<std::vector<int>> acc_recv;
+  alltoallv_ints(g, acc, acc_recv);
+
+  std::vector<int> my_target(n, -1);
+  for (const Proposal& pr : mine)
+    if (pr.v >= 0 && pr.v < n) my_target[pr.v] = pr.target;
+  std::vector<std::pair<int, int>> pairs;
+  for (int r = 0; r < nr; ++r) {
+    const auto& buf = acc_recv[r];
+    for (size_t i = 0; i + 2 < buf.size(); i += 3) {
+      int src = buf[i], dst = buf[i + 1];
+      if (src < 0 || src >= n || dst < 0 || dst >= n) continue;
+      if (my_target[src] != dst) continue;  // not a mutual best pair
+      pairs.push_back({src, dst});
+    }
+  }
+
+  // Apply a pair list identically on every rank. The gathered list is small
+  // (at most n/2 pairs) and keeps the contraction deterministic.
+  auto apply_pairs = [&](const std::vector<std::pair<int, int>>& in) {
+    std::vector<std::pair<int, int>> ps = in;
+    std::sort(ps.begin(), ps.end(), [&](const std::pair<int, int>& a,
+                                        const std::pair<int, int>& b) {
+      uint64_t ka = mix_net(a.first, opt.seed), kb = mix_net(b.first, opt.seed);
+      if (ka != kb) return ka < kb;
+      if (a.first != b.first) return a.first < b.first;
+      return a.second < b.second;
+    });
+    for (const auto& e : ps) {
+      int a = find_root(parent, e.first);
+      int b = find_root(parent, e.second);
+      if (a == b) continue;
+      if ((int64_t)weight[a] + weight[b] > c_max) continue;
+      uint64_t ka = mix_net(a, opt.seed), kb = mix_net(b, opt.seed);
+      int keep = (ka < kb || (ka == kb && a < b)) ? a : b;
+      int move = keep == a ? b : a;
+      parent[move] = keep;
+      weight[keep] += weight[move];
+      info.rated_merges++;
+    }
+    flatten_parent(parent);
+  };
+  auto gather_apply = [&](const std::vector<std::pair<int, int>>& local_pairs) {
+    int local = (int)local_pairs.size() * 2;
+    std::vector<int> counts(nr), displ(nr);
+    MPI_Allgather(&local, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int total = 0;
+    for (int r = 0; r < nr; ++r) {
+      displ[r] = total;
+      total += counts[r];
+    }
+    std::vector<int> flat((size_t)local);
+    for (size_t i = 0; i < local_pairs.size(); ++i) {
+      flat[2 * i] = local_pairs[i].first;
+      flat[2 * i + 1] = local_pairs[i].second;
+    }
+    std::vector<int> all(std::max(1, total));
+    MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), local, MPI_INT, all.data(),
+                   counts.data(), displ.data(), MPI_INT, MPI_COMM_WORLD);
+    g.comm_ints += total;
+    std::vector<std::pair<int, int>> allp;
+    for (int i = 0; i + 1 < total; i += 2) allp.push_back({all[i], all[i + 1]});
+    apply_pairs(allp);
+    return (int)allp.size();
+  };
+  gather_apply(pairs);
+
+  // Deterministic global fallback. Local fallback made the cut depend on the
+  // rank count, so gather the unmatched root ids and pair them in global id
+  // order exactly as the serial fallback does. The payload is one int per
+  // unmatched root, not one proposal per vertex.
+  auto allgather_ints = [&](const std::vector<int>& local, std::vector<int>& all) {
+    int cnt = (int)local.size();
+    std::vector<int> counts(nr), displ(nr);
+    MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int total = 0;
+    for (int r = 0; r < nr; ++r) {
+      displ[r] = total;
+      total += counts[r];
+    }
+    all.assign(std::max(1, total), 0);
+    MPI_Allgatherv(local.empty() ? all.data() : local.data(), cnt, MPI_INT, all.data(),
+                   counts.data(), displ.data(), MPI_INT, MPI_COMM_WORLD);
+    g.comm_ints += total;
+    all.resize(total);
+  };
+  auto pair_roots = [&](std::vector<std::pair<int, int>> roots) {
+    std::sort(roots.begin(), roots.end());
+    std::vector<int> accw(roots.size(), 0);
+    for (size_t i = 0; i < roots.size(); ++i) accw[i] = roots[i].second;
+    std::vector<std::pair<int, int>> out;
+    int cur = -1;
+    for (int i = 0; i < (int)roots.size(); ++i) {
+      if (cur < 0 || (int64_t)accw[cur] + accw[i] > c_max) cur = i;
+      else {
+        out.push_back({roots[i].first, roots[cur].first});
+        accw[cur] += accw[i];
+      }
+    }
+    return out;
+  };
+  std::vector<int> loc_ids, loc_w, iso_ids, iso_w;
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
+    if (find_root(parent, v) != v) continue;
+    if (isolate[v]) {
+      if (opt.isolates) { iso_ids.push_back(v); iso_w.push_back(weight[v]); }
+    } else if (opt.fallback) {
+      loc_ids.push_back(v);
+      loc_w.push_back(weight[v]);
+    }
+  }
+  std::vector<int> all_ids, all_w, iso_all_ids, iso_all_w;
+  allgather_ints(loc_ids, all_ids);
+  allgather_ints(loc_w, all_w);
+  allgather_ints(iso_ids, iso_all_ids);
+  allgather_ints(iso_w, iso_all_w);
+  std::vector<std::pair<int, int>> roots, iso_roots;
+  for (size_t i = 0; i < all_ids.size(); ++i)
+    roots.push_back({all_ids[i], i < all_w.size() ? all_w[i] : 1});
+  for (size_t i = 0; i < iso_all_ids.size(); ++i)
+    iso_roots.push_back({iso_all_ids[i], i < iso_all_w.size() ? iso_all_w[i] : 1});
+  std::vector<std::pair<int, int>> fb = pair_roots(roots);
+  std::vector<std::pair<int, int>> iso_fb = pair_roots(iso_roots);
+  fb.insert(fb.end(), iso_fb.begin(), iso_fb.end());
+  int mutual_merges = info.rated_merges;
+  if (!fb.empty()) apply_pairs(fb);
+  info.fallback_merges = info.rated_merges - mutual_merges;
+  info.rated_merges = mutual_merges;
+
+  int local_unmatched = 0, local_hub_only = 0;
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
+    if (!isolate[v] && find_root(parent, v) == v) local_unmatched++;
+    bool small = false, any = false;
+    for (int e : g.inc[v - g.v0[rank]]) {
+      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+      any = true;
+      if (g.net_size[e] <= g.tau_net) small = true;
+    }
+    if (!small && any) local_hub_only++;
+  }
+  MPI_Allreduce(&local_unmatched, &info.unmatched_connected, 1, MPI_INT, MPI_SUM,
+                MPI_COMM_WORLD);
+  MPI_Allreduce(&local_hub_only, &info.hub_only, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+}
+
+// Contract degree-1 leaves that hang off the same hub net. This is the safe
+// part of SlashBurn: a leaf touches exactly one net, so grouping leaves of the
+// same hub cannot make that hub touch an extra part. Leaves of different hubs
+// are never mixed. The pass is one level and is applied once per V-cycle.
+DistGraph spoke_contract_level(DistGraph g, const RunOpts& opt, CoarsenInfo& info) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  std::vector<int> parent(n), weight(n);
+  for (int v = 0; v < n; ++v) {
+    parent[v] = v;
+    weight[v] = std::max(1, g.vw[v]);
+  }
+  // Local grouping: one anchor per hub net on this rank.
+  std::unordered_map<int, int> anchor;
+  anchor.reserve(1024);
+  std::vector<int> tmp_w = weight;
+  std::vector<std::pair<int, int>> local_pairs;
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
+    int li = v - g.v0[rank];
+    if (g.inc[li].size() != 1) continue;
+    int e = g.inc[li][0];
+    if (e < 0 || e >= g.nnets || g.net_size[e] <= g.tau_net) continue;
+    auto it = anchor.find(e);
+    if (it == anchor.end()) {
+      anchor[e] = v;
+      continue;
+    }
+    int a = it->second;
+    if (a < 0 || a >= n || a == v) continue;
+    if ((int64_t)tmp_w[a] + weight[v] > c_max_of(total_weight(g))) continue;
+    local_pairs.push_back({v, a});
+    tmp_w[a] += weight[v];
+  }
+  // Make the local decisions global. Only the pair list travels, not the pins.
+  int local = (int)local_pairs.size() * 2;
+  std::vector<int> counts(nr), displ(nr);
+  MPI_Allgather(&local, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+  int total = 0;
+  for (int r = 0; r < nr; ++r) {
+    displ[r] = total;
+    total += counts[r];
+  }
+  std::vector<int> flat((size_t)local);
+  for (size_t i = 0; i < local_pairs.size(); ++i) {
+    flat[2 * i] = local_pairs[i].first;
+    flat[2 * i + 1] = local_pairs[i].second;
+  }
+  std::vector<int> all(std::max(1, total));
+  MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), local, MPI_INT, all.data(),
+                 counts.data(), displ.data(), MPI_INT, MPI_COMM_WORLD);
+  g.comm_ints += total;
+  for (int i = 0; i + 1 < total; i += 2) {
+    int v = all[i], a = all[i + 1];
+    if (v < 0 || v >= n || a < 0 || a >= n || v == a) continue;
+    if (parent[v] != v || parent[a] != a) continue;
+    if ((int64_t)weight[a] + weight[v] > c_max_of(total_weight(g))) continue;
+    parent[v] = a;
+    weight[a] += weight[v];
+  }
+  flatten_parent(parent);
+  return contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info);
 }
 
 DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
@@ -539,6 +1460,30 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   if (g.n <= 1) {
     info.ncoarse = g.n;
     return g;
+  }
+  if (opt.spoke_contract && g.n > opt.core) {
+    CoarsenInfo si;
+    DistGraph cg = spoke_contract_level(g, opt, si);
+    if (si.shrunk && cg.n > 0 && cg.n < g.n) {
+      RunOpts next = opt;
+      next.spoke_contract = false;
+      CoarsenInfo ci;
+      DistGraph out = coarsen_once(cg, next, ci);
+      info = ci;
+      info.coarse_of.assign(g.n, 0);
+      for (int v = 0; v < g.n; ++v) {
+        int c = (v < (int)si.coarse_of.size()) ? si.coarse_of[v] : -1;
+        info.coarse_of[v] =
+            (c >= 0 && c < (int)ci.coarse_of.size()) ? ci.coarse_of[c] : 0;
+      }
+      info.migrate += si.migrate;
+      info.rated_merges += si.rated_merges;
+      info.fallback_merges += si.fallback_merges;
+      info.intra_node_merges += si.intra_node_merges;
+      info.inter_node_merges += si.inter_node_merges;
+      info.shrunk = info.ncoarse < g.n;
+      return out;
+    }
   }
   const int rank = g.rank;
   const int nr = g.nranks;
@@ -591,7 +1536,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   std::vector<std::vector<int>> ship(nr);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (g.net_size[e] < 2 || g.net_size[e] > g.hub_cap) continue;
+    if (g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
     std::vector<char> seen(nr, 0);
     for (int v : g.owned_pins[i]) {
       if (v < 0 || v >= g.n) continue;
@@ -634,7 +1579,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   }
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (g.net_size[e] <= g.hub_cap) continue;
+    if (g.net_size[e] <= g.tau_net) continue;
     any_hub = true;
     for (int v : g.owned_pins[i]) {
       if (v < loc_min[e]) {
@@ -659,16 +1604,20 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   }
 
   std::vector<int> seeded_best, seeded_second;
-  if (opt.scale_hubs || do_match || do_agg || do_lp)
+  if (opt.scale_hubs || opt.hub_anchor_k > 0 || do_match || do_agg || do_lp)
     seeded_hub_pick(g, opt.seed, seeded_best, seeded_second);
   if (do_agg || do_lp)
-    return cluster_rounds(std::move(g), opt, info, c_max, pins, seam_net, do_lp, seeded_best);
+    return cluster_rounds(std::move(g), opt, info, c_max, pins, seam_net, do_lp,
+                          seeded_best, seeded_second);
 
   std::vector<char> isolate(g.n, 0), seam_v(g.n, 0);
   std::vector<Proposal> mine;
+  int local_hub_only = 0;
   int64_t seam_pins_local = 0;
+  TouchAcc acc(g.n);
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
+    acc.begin();
     int best_net = -1;
     int64_t best_add = -1;
     bool any_small = false;
@@ -679,7 +1628,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
       if (e < (int)seam_net.size() && seam_net[e]) on_seam = true;
       int64_t add = net_add(g.net_size[e], g.net_w[e]);
-      if (g.net_size[e] <= g.hub_cap) {
+      if (g.net_size[e] <= g.tau_net) {
         any_small = true;
         if (add > best_add || (add == best_add && (best_net < 0 || e < best_net))) {
           best_add = add;
@@ -691,19 +1640,19 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       }
     }
     if (!any_small && best_hub < 0) isolate[v] = 1;
+    if (!any_small && best_hub >= 0) local_hub_only++;
     if (on_seam) seam_v[v] = 1;
     if (opt.seam == "seam" && !on_seam) continue;
-    std::map<int, int64_t> acc;
     if (any_small) {
       for (int e : g.inc[li]) {
-        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.hub_cap) continue;
+        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
         if (ldh && e != best_net) continue;
         auto it = pins.find(e);
         if (it == pins.end()) continue;
         int64_t add = net_add(g.net_size[e], g.net_w[e]);
         for (int u : it->second) {
           if (u == v || u < 0 || u >= g.n) continue;
-          acc[u] += add;
+          acc.add(u, add);
         }
       }
     }
@@ -711,31 +1660,31 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       int u = seeded_best[best_hub];
       int u2 = best_hub < (int)seeded_second.size() ? seeded_second[best_hub] : INT_MAX;
       if (u == v) u = u2;
-      if (u != INT_MAX && u >= 0 && u < g.n && u != v) acc[u] += best_hub_add;
+      if (u != INT_MAX && u >= 0 && u < g.n && u != v) acc.add(u, best_hub_add);
     }
     int target = -1, tw = 0;
     int64_t ts = 0;
     bool any = false;
     int my_col = block_owner(g, v) & 1;
-    for (auto& kv : acc) {
-      int u = kv.first;
+    for (int u : acc.touched) {
+      int64_t sc = acc.acc[(size_t)u];
       if (lsh && hash[u] != hash[v]) continue;
       if (opt.seam == "column" && (block_owner(g, u) & 1) != my_col) continue;
       int wu = g.vw[u];
       if ((int64_t)g.vw[v] + wu > c_max) continue;
       bool better;
       if (!seeded_tie) {
-        better = !any || kv.second > ts ||
-                 (kv.second == ts && (wu < tw || (wu == tw && u < target)));
+        better = !any || sc > ts ||
+                 (sc == ts && (wu < tw || (wu == tw && u < target)));
       } else {
         uint64_t ku = mix_net(u, opt.seed);
         uint64_t kt = any ? mix_net(target, opt.seed) : ~0ull;
-        better = !any || kv.second > ts || (kv.second == ts && ku < kt);
+        better = !any || sc > ts || (sc == ts && ku < kt);
       }
       if (better) {
         any = true;
         target = u;
-        ts = kv.second;
+        ts = sc;
         tw = wu;
       }
     }
@@ -759,6 +1708,9 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
     if (any) mine.push_back({v, target, ts, g.vw[v]});
     (void)seam_pins_local;
   }
+
+  if (opt.schema == "owner")
+    return owner_match_level(std::move(g), opt, info, c_max, mine, isolate, seam_net);
 
   std::vector<Proposal> props = gather_proposals(g, mine);
 
@@ -793,6 +1745,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
     if (rank == 0) greedy_pairs(g.n, g.vw, parent, weight, props, c_max, opt.seed, rated);
     MPI_Bcast(parent.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(weight.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
+    g.comm_ints += 2LL * g.n;
     MPI_Bcast(&rated, 1, MPI_INT, 0, MPI_COMM_WORLD);
     int singletons = 0;
     for (int v = 0; v < g.n; ++v)
@@ -806,7 +1759,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
         std::vector<int> nbr;
         for (int e : g.inc[v - g.v0[rank]]) {
-          if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.hub_cap) continue;
+          if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
           auto it = pins.find(e);
           if (it == pins.end()) continue;
           for (int u : it->second)
@@ -825,6 +1778,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       if (rank == 0) greedy_pairs(g.n, g.vw, parent, weight, hop_all, c_max, opt.seed, extra);
       MPI_Bcast(parent.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
       MPI_Bcast(weight.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
+      g.comm_ints += 2LL * g.n;
       MPI_Bcast(&extra, 1, MPI_INT, 0, MPI_COMM_WORLD);
       rated += extra;
     }
@@ -844,10 +1798,20 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   if (!do_match) {
     MPI_Bcast(parent.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(weight.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
+    g.comm_ints += 2LL * g.n;
     int counts_m[2] = {info.rated_merges, info.fallback_merges};
     MPI_Bcast(counts_m, 2, MPI_INT, 0, MPI_COMM_WORLD);
     info.rated_merges = counts_m[0];
     info.fallback_merges = counts_m[1];
   }
+  int hub_only_all = 0;
+  MPI_Allreduce(&local_hub_only, &hub_only_all, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  info.hub_only = hub_only_all;
+  int local_unmatched = 0;
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v)
+    if (!isolate[v] && parent[v] == v) local_unmatched++;
+  int unmatched_all = 0;
+  MPI_Allreduce(&local_unmatched, &unmatched_all, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  info.unmatched_connected = unmatched_all;
   return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
 }

@@ -11,6 +11,10 @@ struct CoarsenInfo {
   int heavy_root = -1;
   int rated_merges = 0;
   int fallback_merges = 0;
+  int hub_only = 0;          // vertices with no net <= tau_net but a larger net
+  int unmatched_connected = 0;  // connected vertices still roots after accept
+  int intra_node_merges = 0;
+  int inter_node_merges = 0;
 };
 
 // One heavy-edge level. The same accept order runs on rank 0 for every P,
@@ -19,4 +23,4 @@ DistGraph coarsen_once(const DistGraph& g, const RunOpts& opt, CoarsenInfo& info
 
 // Serial twin of the small-net rule, used by the parity check.
 std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallback,
-                                     bool isolates);
+                                     bool isolates, int tau_net = 4096);

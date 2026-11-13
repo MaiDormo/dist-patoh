@@ -155,7 +155,9 @@ DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanou
   g.nnets = h.nnets;
   g.rank = rank;
   g.nranks = nranks;
+  g.tau_net = hub_cap;
   g.hub_cap = hub_cap;
+  g.node_size = 4;
   g.fanout = fanout;
   g.v0 = block_starts(g.n, nranks);
   g.vw.assign(g.n, 1);
@@ -230,7 +232,9 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   DistGraph g;
   g.rank = rank;
   g.nranks = nranks;
+  g.tau_net = hub_cap;
   g.hub_cap = hub_cap;
+  g.node_size = 4;
   g.fanout = fanout;
   if (scale < 1) scale = 1;
   if (scale > 28) scale = 28;
@@ -424,7 +428,9 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.nnets = g.nnets;
   o.rank = g.rank;
   o.nranks = g.nranks;
+  o.tau_net = g.tau_net;
   o.hub_cap = g.hub_cap;
+  o.node_size = g.node_size;
   o.fanout = g.fanout;
   o.v0 = v0_new;
   o.vw = vw_new;
@@ -433,6 +439,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.net_owner = g.net_owner;
   o.sharded.assign(g.nnets, 0);
   o.ints_sent = g.ints_sent;
+  o.comm_ints = g.comm_ints;
   o.ghost_msgs = g.ghost_msgs;
   o.peak_bytes = g.peak_bytes;
 
@@ -633,27 +640,69 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
   }
   auto sat = [&](int c) { return (uint8_t)std::min(cap, std::max(0, c)); };
 
+  // Local incidence index net -> (local vertex, pin slot). The old code
+  // scanned every local pin for every hub and for every received update,
+  // which is O(|E| * |pins|) and made FEM/social graphs unusable. Build the
+  // CSR once per refresh and touch only the pins of the net being updated.
+  std::vector<int> net_ptr((size_t)g.nnets + 1, 0);
+  for (int li = 0; li < loc; ++li) {
+    for (int e : g.inc[li]) {
+      if (e < 0 || e >= g.nnets) continue;
+      net_ptr[(size_t)e + 1]++;
+    }
+  }
+  for (int e = 0; e < g.nnets; ++e) net_ptr[(size_t)e + 1] += net_ptr[(size_t)e];
+  int64_t total_slots = net_ptr.empty() ? 0 : net_ptr.back();
+  std::vector<int> slot_li((size_t)total_slots), slot_j((size_t)total_slots);
+  std::vector<int> cursor(net_ptr.begin(), net_ptr.end() - 1);
+  for (int li = 0; li < loc; ++li) {
+    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
+      int e = g.inc[li][j];
+      if (e < 0 || e >= g.nnets) continue;
+      int p = cursor[(size_t)e]++;
+      slot_li[(size_t)p] = li;
+      slot_j[(size_t)p] = j;
+    }
+  }
+  auto apply_net = [&](int e, uint8_t n0, uint8_t n1) {
+    if (e < 0 || e >= g.nnets) return;
+    for (int p = net_ptr[(size_t)e]; p < net_ptr[(size_t)e + 1]; ++p) {
+      int li = slot_li[(size_t)p];
+      int j = slot_j[(size_t)p];
+      if (li < 0 || li >= (int)g.g0.size()) continue;
+      if (j < 0 || j >= (int)g.g0[li].size()) continue;
+      g.g0[li][j] = n0;
+      g.g1[li][j] = n1;
+    }
+  };
+
+  // Hub reduction over the replicated net axis. The hub ids themselves are
+  // local fragments and differ per rank, so a compact count would truncate
+  // the collective. The expensive part was the per-net pin scan, not this
+  // O(|E|) reduction.
+  const int nh = (int)g.hub_ids.size();
   std::vector<int> local0(g.nnets, 0), local1(g.nnets, 0);
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
+  std::vector<int> sum0(g.nnets, 0), sum1(g.nnets, 0);
+  for (int i = 0; i < nh; ++i) {
     int e = g.hub_ids[i];
+    if (e < 0 || e >= g.nnets) continue;
     for (int v : g.hub_pins[i]) {
       if (v < 0 || v >= (int)g.part.size()) continue;
       if (g.part[v] == 0) local0[e]++;
       else local1[e]++;
     }
   }
-  std::vector<int> sum0(g.nnets, 0), sum1(g.nnets, 0);
   if (g.nnets > 0) {
     MPI_Allreduce(local0.data(), sum0.data(), g.nnets, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(local1.data(), sum1.data(), g.nnets, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
   }
-  for (int e : g.hub_ids) {
+  for (int i = 0; i < nh; ++i) {
+    int e = g.hub_ids[i];
+    if (e < 0 || e >= g.nnets) continue;
     g.sig0[e] = sum0[e];
     g.sig1[e] = sum1[e];
   }
 
-  std::unordered_map<int, int> oix;
-  index_owned(g.owned_ids, oix);
   std::vector<std::vector<int>> ship(g.nranks);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
@@ -664,22 +713,12 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
       else s1++;
     }
     uint8_t n0 = sat(s0), n1 = sat(s1);
-    uint8_t o0 = 255, o1 = 255;
-    // Previous sat is whatever a local pin stored. Use sig as the previous exact
-    // count when it was already filled; 255 means "never sent".
-    bool have = g.sig0[e] >= 0 && !(g.sig0[e] == 0 && g.sig1[e] == 0 && s0 + s1 > 0 &&
-                                    g.g0.empty());
-    (void)have;
-    bool first = true;
-    // Detect a previous broadcast by scanning nothing global. Store previous sat
-    // in the high path: sig holds the last exact counts. Compare saturation of
-    // the stored sig (previous) with the new counts. On the first call sig is 0,
-    // which would suppress a real 0/0 net and also miss the initial send when the
-    // new count is nonzero. Treat sig==0,0 and new nonzero as a crossing, and
-    // always send the first time by using a side flag vector.
-    o0 = sat(g.sig0[e]);
-    o1 = sat(g.sig1[e]);
-    bool cross = (o0 != n0) || (o1 != n1) || (g.sig0[e] == 0 && g.sig1[e] == 0 && (s0 + s1) > 0);
+    uint8_t o0 = sat(g.sig0[e]);
+    uint8_t o1 = sat(g.sig1[e]);
+    // sig starts at zero, so a first call on a nonempty net must count as a
+    // crossing even when the saturated value is still zero.
+    bool cross = (o0 != n0) || (o1 != n1) ||
+                 (g.sig0[e] == 0 && g.sig1[e] == 0 && (s0 + s1) > 0);
     bool exact_changed = g.sig0[e] != s0 || g.sig1[e] != s1;
     g.sig0[e] = s0;
     g.sig1[e] = s1;
@@ -687,60 +726,50 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
     std::vector<char> seen(g.nranks, 0);
     for (int v : g.owned_pins[i]) {
       int d = block_owner(g, v);
-      if (seen[d]) continue;
+      if (d < 0 || d >= g.nranks || seen[d]) continue;
       seen[d] = 1;
       ship[d].push_back(e);
       ship[d].push_back(n0);
       ship[d].push_back(n1);
       g.ghost_msgs++;
     }
-    (void)first;
-    (void)oix;
   }
-  // Sharded crossings: every rank already has the summed counts. Count a message
-  // only when the saturated state changes, once per rank that holds a pin.
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
+
+  // Sharded crossings: every rank already has the summed counts. Compare the
+  // new state against the first local ghost slot for the net; all local slots
+  // of one net are updated together, so one probe is enough.
+  for (int i = 0; i < nh; ++i) {
     int e = g.hub_ids[i];
-    // Previous sat lives in g0 of a local pin if any. Use a shadow by reading
-    // sig before overwrite — sig was just replaced by the allreduce result, so
-    // compare against the ghost cache.
-    uint8_t n0 = sat(g.sig0[e]), n1 = sat(g.sig1[e]);
+    if (e < 0 || e >= g.nnets) continue;
+    uint8_t n0 = sat(sum0[e]), n1 = sat(sum1[e]);
     uint8_t o0 = 255, o1 = 255;
-    if (!g.inc.empty()) {
-      for (int li = 0; li < loc; ++li) {
-        for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-          if (g.inc[li][j] == e && j < (int)g.g0[li].size() && g.g0[li][j] != 255) {
-            o0 = g.g0[li][j];
-            o1 = g.g1[li][j];
-            li = loc;
-            break;
-          }
-        }
+    bool have = false;
+    if (net_ptr[(size_t)e] < net_ptr[(size_t)e + 1]) {
+      int li = slot_li[(size_t)net_ptr[(size_t)e]];
+      int j = slot_j[(size_t)net_ptr[(size_t)e]];
+      if (li >= 0 && li < (int)g.g0.size() && j >= 0 && j < (int)g.g0[li].size() &&
+          g.g0[li][j] != 255) {
+        o0 = g.g0[li][j];
+        o1 = g.g1[li][j];
+        have = true;
       }
     }
-    bool cross = o0 == 255 || o0 != n0 || o1 != n1;
+    bool cross = !have || o0 != n0 || o1 != n1;
     if (slack_filter && !cross) continue;
     if (!g.hub_pins[i].empty()) g.ghost_msgs++;
   }
 
   std::vector<std::vector<int>> recv;
   alltoallv_ints(g, ship, recv);
-  auto apply_one = [&](int e, uint8_t n0, uint8_t n1) {
-    for (int li = 0; li < loc; ++li) {
-      for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-        if (g.inc[li][j] != e) continue;
-        if (j >= (int)g.g0[li].size()) continue;
-        g.g0[li][j] = n0;
-        g.g1[li][j] = n1;
-      }
-    }
-  };
   for (int r = 0; r < g.nranks; ++r) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 2 < buf.size(); i += 3)
-      apply_one(buf[i], (uint8_t)buf[i + 1], (uint8_t)buf[i + 2]);
+      apply_net(buf[i], (uint8_t)buf[i + 1], (uint8_t)buf[i + 2]);
   }
-  for (int e : g.hub_ids) apply_one(e, sat(g.sig0[e]), sat(g.sig1[e]));
+  for (int i = 0; i < nh; ++i) {
+    int e = g.hub_ids[i];
+    apply_net(e, sat(sum0[e]), sat(sum1[e]));
+  }
   // Also fill from owned lists on this rank (the ship includes self, already applied).
 }
 

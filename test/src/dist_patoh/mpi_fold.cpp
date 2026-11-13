@@ -56,7 +56,8 @@ void track_storage(const DistGraph& g, RunResult& R) {
   MPI_Allreduce(&g.peak_bytes, &peak, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
   if (peak > R.peak_bytes) R.peak_bytes = peak;
   R.ghost_msgs = g.ghost_msgs;
-  R.ints_sent = g.ints_sent;
+  R.ints_sent = std::max(R.ints_sent, g.ints_sent);
+  R.comm_ints = std::max(R.comm_ints, g.comm_ints);
 }
 
 void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& R) {
@@ -84,12 +85,17 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
     row.heavy_root = info.heavy_root;
     row.rated_merges = info.rated_merges;
     row.fallback_merges = info.fallback_merges;
+    row.hub_only = info.hub_only;
+    row.unmatched_connected = info.unmatched_connected;
+    row.intra_node_merges = info.intra_node_merges;
+    row.inter_node_merges = info.inter_node_merges;
     row.pins = global_pins(stack.back().g);
     row.ms = ms;
     R.levels.push_back(row);
     R.migrate += info.migrate;
     R.seam_frac = info.seam_frac;
-    R.ints_sent = nxt.ints_sent;
+    R.ints_sent = std::max(R.ints_sent, nxt.ints_sent);
+    R.comm_ints = std::max(R.comm_ints, nxt.comm_ints);
     if (!info.shrunk || info.ncoarse <= 0) break;
     stack.back().up = std::move(info.coarse_of);
     stack.push_back(Frame{std::move(nxt), {}});
@@ -130,6 +136,7 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
     int cn = 0;
     int64_t pins = 0, bytes = 0;
     band_of(fine, cn, pins, bytes);
+    int proj_cut = distributed_connectivity(fine, 2);
     auto tr = std::chrono::steady_clock::now();
     bool polish = opt.refine == "fm" ||
                   (opt.refine == "hybrid" && opt.localize_mb >= 0 &&
@@ -149,11 +156,13 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
     row.cut_nets = cn;
     row.band_pins = pins;
     row.band_bytes = bytes;
+    row.proj_cut = proj_cut;
     row.cut = distributed_connectivity(fine, 2);
     row.ms = mr;
     R.levels.push_back(row);
     R.ghost_msgs = fine.ghost_msgs;
-    R.ints_sent = fine.ints_sent;
+    R.ints_sent = std::max(R.ints_sent, fine.ints_sent);
+    R.comm_ints = std::max(R.comm_ints, fine.comm_ints);
     (void)coarse;
   }
   part = stack.front().g.part;
@@ -286,6 +295,32 @@ int mpi_self_check() {
   MPI_Allreduce(&parity, &parity_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   parity = parity_all;
 
+  // Owner-arbitrated agglomerative coarsening: valid mapping, weight
+  // conservation, and cap on every cluster. This is a protocol check, not a
+  // quality comparison.
+  int owner = 1;
+  {
+    RunOpts own = opt;
+    own.schema = "owner";
+    own.coarsen = "agg";
+    own.fallback = true;
+    own.isolates = true;
+    CoarsenInfo oi;
+    DistGraph og = coarsen_once(g, own, oi);
+    if ((int)oi.coarse_of.size() != g.n || oi.ncoarse <= 0) owner = 0;
+    for (int v = 0; v < g.n && owner; ++v) {
+      int c = oi.coarse_of[v];
+      if (c < 0 || c >= oi.ncoarse) owner = 0;
+    }
+    if (total_weight(og) != total_weight(g)) owner = 0;
+    int64_t tw = total_weight(g);
+    for (int w : og.vw)
+      if (w <= 0 || (int64_t)w > tw) owner = 0;
+  }
+  int owner_all = 0;
+  MPI_Allreduce(&owner, &owner_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  owner = owner_all;
+
   // Projection: a coarse 0/1 labeling pushed through the contraction.
   if (info.shrunk && coarse.n > 0 && (int)info.coarse_of.size() == g.n) {
     coarse.part.assign(coarse.n, 0);
@@ -373,12 +408,12 @@ int mpi_self_check() {
   MPI_Allreduce(&determ, &determ_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   determ = determ_all;
 
-  int ok = parity && impulse && gain && project && balance && determ;
+  int ok = parity && impulse && gain && project && balance && determ && owner;
   if (rank == 0) {
     std::printf(
         "SELFCHECK ranks=%d parity=%d impulse=%d gain=%d project=%d balance=%d "
-        "determinism=%d ok=%d\n",
-        nr, parity, impulse, gain, project, balance, determ, ok);
+        "determinism=%d owner=%d ok=%d\n",
+        nr, parity, impulse, gain, project, balance, determ, owner, ok);
     std::fflush(stdout);
   }
   return ok ? 0 : 1;

@@ -1,6 +1,8 @@
 #pragma once
-// 1D vertex blocks for the MPI thesis path. Pins of a net with more than
-// hub_cap pins stay on the vertex owners; the coordinator never stores them.
+// 1D vertex blocks for the MPI thesis path. Nets above `hub_cap` pins are
+// sharded; nets above `tau_net` pins are scored through the capped hub path.
+// The two caps are distinct: FEM graphs routinely have every net in 65..4096
+// pins and must still be scored exactly.
 #include <mpi.h>
 
 #include <cstdint>
@@ -18,10 +20,14 @@ struct RunOpts {
   int nseeds = 64;
   int rounds = 20;
   int frontier = 64;
-  int hub_cap = 64;
+  int tau_net = 64;    // largest net scored exactly during coarsening
+  int hub_cap = 64;    // largest net stored whole on one rank; above this, shard
+  int node_size = 4;   // ranks per simulated NVLink node
   int bins = 2;
   double localize_mb = 1.5;
   bool fallback = true;
+  bool hub_fallback = false;  // pack hub-only vertices with isolates (power-law safety net)
+  bool stall_fallback = false; // pack all remaining roots only when a level stalls
   bool isolates = true;
   bool flow = true;
   bool slack_filter = true;
@@ -31,6 +37,16 @@ struct RunOpts {
   double merge_frac = 0;           // 0 = no limit on rated joins
   std::string cmax_mode = "fixed"; // fixed | level
   std::string coarsen = "heavy";   // heavy | lsh | ldh | match | agg | lp
+  std::string schema = "central";  // central | owner | net | twostage
+  int score_buckets = 1;           // owner/twostage: global score-order buckets
+  bool star_absorb = false;        // owner: sinks absorb many sources up to c_max
+  bool spoke_contract = false;     // pre-contract degree-1 hub leaves
+  int locality_boost = 0;          // per-mille score boost for same-node targets
+  int central_below = 0;           // switch to rank-0 matching below this |V|
+  int hub_vote = 0;                // 1 = local capped voting on hub nets
+  int hub_anchor_k = 0;            // >0 = global K anchors per hub, agreed by Allreduce
+  int hub_sample = 256;            // pins sampled per hub for voting
+  int node_local_rounds = 2;       // twostage: pair inside a node first
   std::string refine = "impulse";  // impulse | fm | hybrid
   std::string seam = "full";       // full | column | seam
 };
@@ -44,12 +60,17 @@ struct DistLevelRow {
   int64_t band_pins = 0;
   int64_t band_bytes = 0;
   int cut = -1;
+  int proj_cut = -1;
   double ms = 0;
   int n_out = 0;
   int max_cluster_w = 0;
   int heavy_root = -1;
   int rated_merges = 0;
   int fallback_merges = 0;
+  int hub_only = 0;
+  int unmatched_connected = 0;
+  int intra_node_merges = 0;
+  int inter_node_merges = 0;
 };
 
 struct RunResult {
@@ -65,6 +86,7 @@ struct RunResult {
   int64_t band_bytes = 0;
   int64_t ghost_msgs = 0;
   int64_t ints_sent = 0;
+  int64_t comm_ints = 0;
   int64_t migrate = 0;
   double seam_frac = 0;
   int hub_whole = 0;
@@ -80,7 +102,9 @@ struct DistGraph {
   int nnets = 0;
   int rank = 0;
   int nranks = 0;
+  int tau_net = 64;
   int hub_cap = 64;
+  int node_size = 4;
   bool fanout = true;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
@@ -97,6 +121,7 @@ struct DistGraph {
   std::vector<int> sig0, sig1;
   std::vector<int> part;
   int64_t ints_sent = 0;
+  int64_t comm_ints = 0;
   int64_t ghost_msgs = 0;
   int64_t peak_bytes = 0;
 };
