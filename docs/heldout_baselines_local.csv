@@ -1,0 +1,7 @@
+graph,method,cut,imb,ms,status
+bcsstk15,zoltan,380,0.00910,11,ok
+bcsstk15,parkway,420,0.00000,1226,ok
+bcsstk16,zoltan,222,0.00000,18,ok
+bcsstk16,parkway,222,0.01520,1285,ok
+bcsstk18,zoltan,427,0.00000,20,ok
+bcsstk18,parkway,459,0.04520,1252,ok

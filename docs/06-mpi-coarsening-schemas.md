@@ -445,7 +445,7 @@ is about 3%, not the 10% seen against its 5% run.
 |---|---:|---:|---:|
 | `web-Google` | **6219** (`twostage`) | 7291 | DNF |
 | `torso1` | **1305** (`owner`) | 1920 | DNF |
-| `bcsstk30` | 561 (`core=640`; 606 at 320) | 706 | **527** |
+| `bcsstk30` | 561 (`core=640`; 585 median at 320) | 706 | **527** |
 | `cant` | **486** | 1260 | 606 |
 
 `k=4`, `P=4`, 5% balance:
@@ -459,7 +459,7 @@ is about 3%, not the 10% seen against its 5% run.
 The k=4 pattern is the same as k=2. At P=8 the web and FEM wins grow because
 Zoltan degrades (`torso1` 1418 -> 1920, `web-Google` 7124 -> 7291), while
 `bcsstk30` remains a Parkway win: Parkway improves 552 -> 527 while our
-owner arm degrades 561 -> 606.
+owner arm degrades 561 -> 585 median (606 on seed 1).
 
 ### Runtime and the Parkway cliff
 
@@ -622,15 +622,141 @@ knob, not a global default.
 
 ### `bcsstk30` P=8
 
-The earlier P=8 regression (561 -> 606) is a core-size artifact. At
-`--core 640`, `owner` gives 561 at P=8; `buckets8` also gives 561 at
-0.17% imbalance. `flow` refinement (665) and locality boost (586) are worse,
+The earlier P=8 regression (561 -> 606 on seed 1) is a core-size artifact.
+At `--core 640`, `owner` gives 561 on all three seeds; `buckets8` also gives
+561 at 0.17% imbalance. At core 320 the three seeds are 606/585/561 (median
+585). `flow` refinement (665) and locality boost (586) are worse,
 and `node-size` 1/2/4/8 all gave 561, so the logical topology had no effect
 on this graph.
 Parkway still improves with ranks on this graph: 552 at P=4, 527 at P=8,
 and 536 at tight balance. The remaining gap is 6.5% at P=8 and 4.5% at
 matched tight balance, not 1.6%. Full grid:
 `docs/bcsstk30_p8_grid.csv`.
+
+## Extended local validation
+
+All runs below use the same build, `OMP_NUM_THREADS=1`, `k=2` unless
+stated, `eps=0.05`, `agg` coarsening, `owner` unless noted, and
+`--refine fm` so the coarsener is fixed. P=8 is eight ranks oversubscribed
+on eight cores; the timings are proxies for rank scaling, not fabric
+measurements.
+
+Raw data: `docs/extended_local_results.csv` and
+`docs/heldout_baselines_local.csv`.
+
+### P=8, k=2, three seeds
+
+| graph | arm | cuts | median | median ms |
+|---|---|---:|---:|---:|
+| `web-Google` | owner | 6320 / 6366 / 6499 | 6366 | 83,135 |
+| `web-Google` | twostage | 6219 / 6470 / 6186 | **6219** | 84,927 |
+| `torso1` | owner | 1305 / 1418 / 1284 | **1305** | 38,874 |
+| `torso1` | twostage | 1384 / 1400 / 1418 | 1400 | 39,467 |
+| `bcsstk30` | owner, core 640 | 561 / 561 / 561 | **561** | 2,474 |
+| `bcsstk30` | owner, core 320 | 606 / 585 / 561 | 585 | 2,427 |
+| `bcsstk30` | buckets8, core 640 | 561 / 561 / 561 | **561** | 3,338 |
+| `cant` | owner | 486 / 486 / 486 | **486** | 6,557 |
+
+The earlier single-seed P=8 results are confirmed. `twostage` really is
+2.3% better than `owner` on `web-Google` at P=8, and `owner` really is 7.3%
+better on `torso1`. The `bcsstk30` core-size fix is stronger than the
+single run suggested: core 640 is **561 on all three seeds**, while core
+320 is 606/585/561 (median 585). `buckets8` matches the cut with much
+tighter balance (0.2% against 1.0%).
+
+At P=8, `webbase-1M` is 370 against 339 at P=4 (9% worse), and
+`com-youtube` with spoke is 47,530 against 47,178 at P=4 (0.7% worse but
+206 s). The two largest graphs are the first places where rank scaling
+does not improve the cut.
+
+### k=4 and k=8
+
+| graph | k | cuts | median | median ms |
+|---|---|---:|---:|---:|
+| `web-Google` | 4 | 13690 / 13867 / 13367 | 13690 | 77,848 |
+| `web-Google` | 8 | 20898 / 21175 | 21036 | 111,050 |
+| `web-Google` | 8, core 640 | 21612 / 21763 | 21688 | 110,750 |
+| `cant` | 4 | 1458 / 1458 / 1458 | 1458 | 9,510 |
+| `cant` | 8 | 3402 / 3402 | 3402 | 14,866 |
+| `bcsstk30` | 4 | 1734 / 1654 / 1592 | 1654 | 4,370 |
+| `bcsstk30` | 8 | 3682 / 3396 | 3539 | 8,520 |
+| `bcsstk30` | 8, core 640 | 3382 / 3420 / 3407 | 3407 | 12,887 |
+| `torso1` | 4 | 2416 / 2314 / 2437 | 2416 | 60,503 |
+| `torso1` | 8 | 3696 / 5250 | 4473 | 80,269 |
+| `torso1` | 8, core 640 | 3566 / 3501 / 3796 | **3566** | 97,226 |
+
+k=4 is stable. k=8 is the weak scaling axis: `torso1` has a 17% coefficient
+of variation at core 320 (3696 vs 5250), and `bcsstk30` varies by 4%.
+`core=640` fixes both (`torso1` median 3566, `bcsstk30` 3407), but costs
+3.1% on `web-Google` (21688 against 21036). It is a graph-class fix for
+recursive bisection, not a global default. `cant` k=8 is exactly 3402 at
+both P=4 and P=8.
+
+### Held-out structural graphs
+
+New matrices not used in the primary table, 3 seeds:
+
+| graph | ours | Zoltan | Parkway |
+|---|---:|---:|---:|
+| `bcsstk15` | **360** | 380 | 420 |
+| `bcsstk16` | **222** | 222 | 222 |
+| `bcsstk18` | **411** | 427 | 459 |
+
+The portfolio generalizes: two wins and one tie. The margin is smaller
+than on `cant`/`consph`, but there is no held-out reversal.
+
+### Synthetic scaling
+
+| case | P | cut | ms | peak MB | comm |
+|---|---:|---:|---:|---:|---:|
+| random 100k | 4 | 73,735 | 16,853 | 3.9 | 1.94M |
+| random 100k | 8 | 73,910 | 18,075 | 3.1 | 1.94M |
+| random 400k | 4 | 295,306 | 86,783 | 15.5 | 7.67M |
+| random 400k | 8 | 295,230 | 102,759 | 12.3 | 7.72M |
+| random 1M | 4 | 737,940 | 266,901 | 38.8 | 19.37M |
+| random 1M | 8 | 738,234 | 419,819 | 30.8 | 19.43M |
+| rmat 2^18, avg 32 | 4 | 7,486 | 116,349 | 41.9 | 43.2M |
+| rmat 2^18, avg 32 | 8 | 7,419 | 148,366 | 34.1 | 41.1M |
+| rmat 2^20, avg 32 | 4 | 13,109 | 957,093 | 171.6 | 172.6M |
+
+Random graphs scale cleanly in cut and memory but not in time: P=8 is
+1.1-1.6x slower than P=4 because the eight ranks share eight cores. RMAT
+at `avg=8` is disconnected, so its cut is zero; only the `avg=32` rows are
+meaningful for cut. The 2^20 dense case is 8.2x slower than 2^18 for 4x the
+vertices, with coarsening alone taking 372 s and 172 MB at P=4.
+
+### The star/hub failure
+
+A synthetic hub graph with 20,000 vertices, one 20,000-pin net, and 2,000
+2-pin nets exposes a structural limit. Every arm stalls:
+
+| variant | cut | coarse n | ms |
+|---|---:|---:|---:|
+| default | 1 | 19,601 | 33,824 |
+| `tau256`/`hub256` | 1 | 19,601 | 34,719 |
+| `hub-vote` | 1 | 18,767 | 31,079 |
+| `tau256` + vote | 1 | 18,767 | 31,006 |
+| `star-absorb` | 1 | 19,601 | 34,292 |
+| `spoke-contract` | 1 | 19,601 | 34,725 |
+| `hub-fallback` / `stall-fallback` / `heavy` | 1 | 19,601 | 34,000 |
+
+The leaves share only the giant hub net, which is above `tau_net`, plus
+their individual 2-pin net to the hub. There is no scorable leaf-leaf pair,
+so pair matching cannot shrink the graph. The 200,000-pin version does not
+finish within 1,200 s; the stalled graph is handed to the below-fold
+solver. Raising the caps does not help. This is the clearest remaining
+structural weakness: star-only connectivity needs an explicit
+star-contraction rule that operates on hub nets beyond `tau_net`, not more
+cap tuning.
+
+### Labels, weights, sanitizers
+
+- `--part-out` at k=4 and k=8 on `cant` writes 62,451 labels; independent
+  `score_part` returns 1458 and 3402, exactly matching the driver.
+- Random vertex weights: `cant` at 0.1% balance gives 486 at 0.00002
+  imbalance; `cant` k=8 at 10% gives 3402 at 5.4% imbalance.
+- ASAN+UBSAN build: `check_dist_patoh` 60/60 and `check_correctness` 23/23
+  pass with no sanitizer report.
 
 ## Rejected prototypes
 
@@ -682,6 +808,19 @@ python3 test/scripts/run_mpi_coarsen_sweep.py \
 python3 test/scripts/run_mpi_coarsen_sweep.py \
   --summary --out test/results_pipeline/mpi_coarsen_sweep.csv
 ```
+
+Run the extended local campaign (P=8, k=4/8, synthetic, held-out, edge
+cases) stage by stage:
+
+```bash
+python3 test/scripts/run_extended_mpi_tests.py --stage a
+python3 test/scripts/run_extended_mpi_tests.py --stage b
+python3 test/scripts/summarize_extended_mpi_tests.py
+```
+
+Override `EVAL_DIST_MPI`, `MATRIX_DIR`, `REORDER_DIR`, or `EXTENDED_OUT`
+when the binaries or matrices live elsewhere. The committed results are
+`docs/extended_local_results.csv` and `docs/heldout_baselines_local.csv`.
 
 ## Techniques in plain language
 
@@ -761,8 +900,9 @@ comparison uses FM as a fixed refiner.
 5. Run `twostage` with real two-node placement on edu01/edu02; the logical
    node boundary is only a proxy here.
 6. Close the `bcsstk30` gap. `core=640` removed the 561 -> 606 P=8
-   regression, but Parkway is still 4.5-6.5% ahead. Test a volume-aware
-   refinement and the tight-balance path on this graph next.
+   regression on seed 1 (three-seed core-320 median 585), but Parkway is
+   still 4.5-6.5% ahead. Test a volume-aware refinement and the
+   tight-balance path on this graph next.
 7. Reduce prototype overhead: 1.5-7x slower end-to-end and 10-50x slower in
    the inner partitioner than Zoltan. Profile the ghost refresh and the
    `parent`/`weight` broadcasts before scaling to larger graphs.
