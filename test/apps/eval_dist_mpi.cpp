@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "csr.hpp"
 #include "mm_loader.hpp"
@@ -36,31 +37,40 @@ std::string stem(const std::string& path) {
 void print_result(const std::string& name, const RunOpts& opt, int ranks, const RunResult& R) {
   std::printf(
       "RESULT name=%s k=%d eps=%.4f seed=%llu ranks=%d cut=%d imb=%.5f balanced=%d "
-      "n=%d coarse_n=%d v_fold=%d coarsen=%s cmax=%s merge_frac=%.3f scale_hubs=%d refine=%s seam=%s "
-      "bins=%d fanout=%d slack=%d fallback=%d isolates=%d flow=%d rounds=%d "
+      "n=%d coarse_n=%d v_fold=%d coarsen=%s schema=%s score_buckets=%d star_absorb=%d spoke_contract=%d central_below=%d cmax=%s merge_frac=%.3f scale_hubs=%d refine=%s seam=%s "
+      "tau_net=%d hub_cap=%d node_size=%d node_local_rounds=%d locality_boost=%d "
+      "bins=%d fanout=%d slack=%d fallback=%d hub_fallback=%d stall_fallback=%d hub_vote=%d hub_anchor_k=%d hub_sample=%d isolates=%d flow=%d rounds=%d "
       "ms_total=%lld ms_coarsen=%lld ms_fold=%lld ms_local=%lld ms_refine=%lld "
       "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld "
-      "ghost_msgs=%lld ints_sent=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
+      "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
       "fit=%d hash=%llu ok=%d\n",
       name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, R.imb,
-      R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.cmax_mode.c_str(),
+      R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
+      opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below, opt.cmax_mode.c_str(),
       opt.merge_frac, opt.scale_hubs ? 1 : 0, opt.refine.c_str(),
-      opt.seam.c_str(), opt.bins, opt.fanout ? 1 : 0, opt.slack_filter ? 1 : 0,
-      opt.fallback ? 1 : 0, opt.isolates ? 1 : 0, opt.flow ? 1 : 0, opt.rounds,
+      opt.seam.c_str(), opt.tau_net, opt.hub_cap, opt.node_size,
+      opt.node_local_rounds, opt.locality_boost, opt.bins,
+      opt.fanout ? 1 : 0, opt.slack_filter ? 1 : 0,
+      opt.fallback ? 1 : 0, opt.hub_fallback ? 1 : 0,
+      opt.stall_fallback ? 1 : 0, opt.hub_vote, opt.hub_anchor_k, opt.hub_sample,
+      opt.isolates ? 1 : 0, opt.flow ? 1 : 0, opt.rounds,
       (long long)R.ms_total, (long long)R.ms_coarsen, (long long)R.ms_fold,
       (long long)R.ms_local, (long long)R.ms_refine, (long long)R.max_pins,
       (long long)R.max_net_stored, (long long)R.peak_bytes, (long long)R.band_bytes,
-      (long long)R.ghost_msgs, (long long)R.ints_sent, (long long)R.migrate, R.seam_frac,
+      (long long)R.ghost_msgs, (long long)R.ints_sent, (long long)R.comm_ints,
+      (long long)R.migrate, R.seam_frac,
       R.hub_whole, R.fit, (unsigned long long)R.hash, R.ok);
   for (const auto& row : R.levels) {
     std::printf(
         "LEVEL name=%s seed=%llu phase=%s level=%d n=%d n_out=%d max_cluster_w=%d "
-        "heavy_root=%d rated=%d fallback_merges=%d pins=%lld cut_nets=%d "
-        "band_pins=%lld band_bytes=%lld cut=%d ms=%.1f\n",
+        "heavy_root=%d rated=%d fallback_merges=%d hub_only=%d unmatched=%d "
+        "intra_node=%d inter_node=%d pins=%lld cut_nets=%d "
+        "band_pins=%lld band_bytes=%lld cut=%d proj_cut=%d ms=%.1f\n",
         name.c_str(), (unsigned long long)opt.seed, row.phase, row.level, row.n, row.n_out,
         row.max_cluster_w, row.heavy_root, row.rated_merges, row.fallback_merges,
+        row.hub_only, row.unmatched_connected, row.intra_node_merges, row.inter_node_merges,
         (long long)row.pins, row.cut_nets, (long long)row.band_pins, (long long)row.band_bytes,
-        row.cut, row.ms);
+        row.cut, row.proj_cut, row.ms);
   }
   std::fflush(stdout);
 }
@@ -74,7 +84,7 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
   RunOpts opt;
-  std::string mtx, synthetic = "mtx", name;
+  std::string mtx, synthetic = "mtx", name, part_out;
   int seeds = 1, scale = 16, avg = 8, hub_pins = 0, degree = 0;
   bool self = false;
   for (int i = 1; i < argc; ++i) {
@@ -101,15 +111,35 @@ int main(int argc, char** argv) {
     else if (a == "--nseeds") opt.nseeds = std::atoi(need("--nseeds").c_str());
     else if (a == "--rounds") opt.rounds = std::atoi(need("--rounds").c_str());
     else if (a == "--frontier") opt.frontier = std::atoi(need("--frontier").c_str());
+    else if (a == "--tau-net") opt.tau_net = std::atoi(need("--tau-net").c_str());
+    else if (a == "--hub-cap") opt.hub_cap = std::atoi(need("--hub-cap").c_str());
+    else if (a == "--node-size") opt.node_size = std::atoi(need("--node-size").c_str());
+    else if (a == "--node-local-rounds")
+      opt.node_local_rounds = std::atoi(need("--node-local-rounds").c_str());
+    else if (a == "--locality-boost")
+      opt.locality_boost = std::atoi(need("--locality-boost").c_str());
     else if (a == "--bins") opt.bins = std::atoi(need("--bins").c_str());
     else if (a == "--localize-mb") opt.localize_mb = std::atof(need("--localize-mb").c_str());
     else if (a == "--coarsen") opt.coarsen = need("--coarsen");
+    else if (a == "--schema") opt.schema = need("--schema");
+    else if (a == "--score-buckets")
+      opt.score_buckets = std::atoi(need("--score-buckets").c_str());
+    else if (a == "--star-absorb") opt.star_absorb = flag(need("--star-absorb"), 1);
+    else if (a == "--spoke-contract") opt.spoke_contract = flag(need("--spoke-contract"), 1);
+    else if (a == "--central-below")
+      opt.central_below = std::atoi(need("--central-below").c_str());
     else if (a == "--cmax-mode") opt.cmax_mode = need("--cmax-mode");
     else if (a == "--merge-frac") opt.merge_frac = std::atof(need("--merge-frac").c_str());
     else if (a == "--scale-hubs") opt.scale_hubs = flag(need("--scale-hubs"), 0);
     else if (a == "--refine") opt.refine = need("--refine");
     else if (a == "--seam") opt.seam = need("--seam");
     else if (a == "--fallback") opt.fallback = flag(need("--fallback"), 1);
+    else if (a == "--hub-fallback") opt.hub_fallback = flag(need("--hub-fallback"), 0);
+    else if (a == "--stall-fallback") opt.stall_fallback = flag(need("--stall-fallback"), 0);
+    else if (a == "--hub-vote") opt.hub_vote = flag(need("--hub-vote"), 0);
+    else if (a == "--hub-anchor-k")
+      opt.hub_anchor_k = std::atoi(need("--hub-anchor-k").c_str());
+    else if (a == "--hub-sample") opt.hub_sample = std::atoi(need("--hub-sample").c_str());
     else if (a == "--isolates") opt.isolates = flag(need("--isolates"), 1);
     else if (a == "--flow") opt.flow = flag(need("--flow"), 1);
     else if (a == "--slack-filter") opt.slack_filter = flag(need("--slack-filter"), 1);
@@ -117,9 +147,19 @@ int main(int argc, char** argv) {
     else if (a == "--weights") opt.random_weights = need("--weights") == "random";
     else if (a == "--self-check") self = true;
     else if (a == "--name") name = need("--name");
+    else if (a == "--part-out") part_out = need("--part-out");
     else if (rank == 0) std::fprintf(stderr, "unknown argument %s\n", a.c_str());
   }
   if (opt.k < 2) opt.k = 2;
+  if (opt.tau_net < 2) opt.tau_net = 2;
+  if (opt.hub_cap < opt.tau_net) opt.hub_cap = opt.tau_net;
+  if (opt.node_size < 1) opt.node_size = 1;
+  if (opt.node_local_rounds < 0) opt.node_local_rounds = 0;
+  if (opt.locality_boost < 0) opt.locality_boost = 0;
+  if (opt.score_buckets < 1) opt.score_buckets = 1;
+  if (opt.central_below < 0) opt.central_below = 0;
+  if (opt.hub_anchor_k < 0) opt.hub_anchor_k = 0;
+  if (opt.hub_sample < 2) opt.hub_sample = 2;
   if (opt.k > 2 && (opt.k & (opt.k - 1))) {
     if (rank == 0) std::fprintf(stderr, "k must be a power of two\n");
     MPI_Finalize();
@@ -175,6 +215,9 @@ int main(int argc, char** argv) {
       if (tag.empty()) tag = stem(mtx);
     }
     apply_weights(g, one.seed, one.random_weights);
+    g.tau_net = one.tau_net;
+    g.hub_cap = one.hub_cap;
+    g.node_size = one.node_size;
     RunResult R;
     if (!fit || g.n <= 0) {
       R.fit = 0;
@@ -184,6 +227,16 @@ int main(int argc, char** argv) {
       R = run_partition(std::move(g), one);
     }
     if (rank == 0) print_result(tag, one, nranks, R);
+    if (rank == 0 && !part_out.empty() && !R.part.empty()) {
+      std::string fn = part_out;
+      if (seeds > 1) fn += "." + std::to_string(one.seed);
+      if (FILE* f = std::fopen(fn.c_str(), "w")) {
+        for (int x : R.part) std::fprintf(f, "%d\n", x);
+        std::fclose(f);
+      } else {
+        std::fprintf(stderr, "cannot write %s\n", fn.c_str());
+      }
+    }
     if (R.fit && !R.ok) rc = 1;
   }
   MPI_Finalize();
