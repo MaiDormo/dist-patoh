@@ -641,8 +641,8 @@ stated, `eps=0.05`, `agg` coarsening, `owner` unless noted, and
 on eight cores; the timings are proxies for rank scaling, not fabric
 measurements.
 
-Raw data: `docs/extended_local_results.csv` and
-`docs/heldout_baselines_local.csv`.
+Raw data: `docs/extended_local_results.csv`,
+`docs/heldout_baselines_local.csv`, and `docs/hub_stall_local.csv`.
 
 ### P=8, k=2, three seeds
 
@@ -744,10 +744,13 @@ The leaves share only the giant hub net, which is above `tau_net`, plus
 their individual 2-pin net to the hub. There is no scorable leaf-leaf pair,
 so pair matching cannot shrink the graph. The 200,000-pin version does not
 finish within 1,200 s; the stalled graph is handed to the below-fold
-solver. Raising the caps does not help. This is the clearest remaining
-structural weakness: star-only connectivity needs an explicit
-star-contraction rule that operates on hub nets beyond `tau_net`, not more
-cap tuning.
+solver. Raising the caps does not help. `--stall-fallback` is skipped
+because it only packs when unmatched roots are at most `4 * core` (1,280 at
+core 320), while the 20k star leaves 19,601 roots; a 1k-vertex star does
+coarsen to 320, so the mechanism works when the guard is satisfied. This is
+the clearest remaining structural weakness: star-only connectivity needs
+either a guard-independent deep-stall pack or an explicit star contraction
+that operates on hub nets beyond `tau_net`, not more cap tuning.
 
 ### Labels, weights, sanitizers
 
