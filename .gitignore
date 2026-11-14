@@ -2,6 +2,9 @@
 .vscode/
 test/build/
 test/build-local/
+test/build-local-mpi/
+test/build-local-asan/
+test/build-cluster-cuda/
 test/build-zoltan/
 test/build-asan/
 test/build-thesis-check/
