@@ -36,29 +36,38 @@ std::string stem(const std::string& path) {
 
 void print_result(const std::string& name, const RunOpts& opt, int ranks, const RunResult& R) {
   std::printf(
-      "RESULT name=%s k=%d eps=%.4f seed=%llu ranks=%d cut=%d imb=%.5f balanced=%d "
+      "RESULT name=%s k=%d eps=%.4f seed=%llu ranks=%d cut=%d comm_vol=%lld imb=%.5f balanced=%d "
       "n=%d coarse_n=%d v_fold=%d coarsen=%s schema=%s score_buckets=%d star_absorb=%d spoke_contract=%d central_below=%d cmax=%s merge_frac=%.3f scale_hubs=%d refine=%s seam=%s "
       "tau_net=%d hub_cap=%d node_size=%d node_local_rounds=%d locality_boost=%d "
+      "eff_res=%d twohop_dist=%d hub_chunk=%d deep_mgp=%d topo_agg=%d flow_corridor=%d vcycles=%d overlay=%d kway_polish=%d sim_hbm_mb=%d "
       "bins=%d fanout=%d slack=%d fallback=%d hub_fallback=%d stall_fallback=%d hub_vote=%d hub_anchor_k=%d hub_sample=%d isolates=%d flow=%d rounds=%d "
       "ms_total=%lld ms_coarsen=%lld ms_fold=%lld ms_local=%lld ms_refine=%lld "
-      "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld "
-      "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
+      "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld peak_rss_bytes=%lld peak_device_bytes=%lld offload_bytes=%lld "
+      "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld intra_node_ints=%lld inter_node_ints=%lld intra_node_msgs=%lld inter_node_msgs=%lld alltoall_rounds=%lld "
+      "bins_thread=%lld bins_warp=%lld bins_cta=%lld max_cta_pins=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
       "fit=%d hash=%llu ok=%d\n",
-      name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, R.imb,
-      R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
-      opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below, opt.cmax_mode.c_str(),
-      opt.merge_frac, opt.scale_hubs ? 1 : 0, opt.refine.c_str(),
+      name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, (long long)R.comm_vol,
+      R.imb, R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
+      opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below,
+      opt.cmax_mode.c_str(), opt.merge_frac, opt.scale_hubs ? 1 : 0, opt.refine.c_str(),
       opt.seam.c_str(), opt.tau_net, opt.hub_cap, opt.node_size,
-      opt.node_local_rounds, opt.locality_boost, opt.bins,
-      opt.fanout ? 1 : 0, opt.slack_filter ? 1 : 0,
+      opt.node_local_rounds, opt.locality_boost,
+      opt.eff_res, opt.twohop_dist ? 1 : 0, opt.hub_chunk ? 1 : 0, opt.deep_mgp ? 1 : 0,
+      opt.topo_agg ? 1 : 0, opt.flow_corridor ? 1 : 0, opt.vcycles, opt.overlay,
+      opt.kway_vol_polish ? 1 : 0, opt.sim_hbm_mb,
+      opt.bins, opt.fanout ? 1 : 0, opt.slack_filter ? 1 : 0,
       opt.fallback ? 1 : 0, opt.hub_fallback ? 1 : 0,
       opt.stall_fallback ? 1 : 0, opt.hub_vote, opt.hub_anchor_k, opt.hub_sample,
       opt.isolates ? 1 : 0, opt.flow ? 1 : 0, opt.rounds,
       (long long)R.ms_total, (long long)R.ms_coarsen, (long long)R.ms_fold,
       (long long)R.ms_local, (long long)R.ms_refine, (long long)R.max_pins,
       (long long)R.max_net_stored, (long long)R.peak_bytes, (long long)R.band_bytes,
+      (long long)R.peak_rss_bytes, (long long)R.peak_device_bytes, (long long)R.offload_bytes,
       (long long)R.ghost_msgs, (long long)R.ints_sent, (long long)R.comm_ints,
-      (long long)R.migrate, R.seam_frac,
+      (long long)R.intra_node_ints, (long long)R.inter_node_ints,
+      (long long)R.intra_node_msgs, (long long)R.inter_node_msgs, (long long)R.alltoall_rounds,
+      (long long)R.bins_thread, (long long)R.bins_warp, (long long)R.bins_cta,
+      (long long)R.max_cta_pins, (long long)R.migrate, R.seam_frac,
       R.hub_whole, R.fit, (unsigned long long)R.hash, R.ok);
   for (const auto& row : R.levels) {
     std::printf(
@@ -144,6 +153,28 @@ int main(int argc, char** argv) {
     else if (a == "--flow") opt.flow = flag(need("--flow"), 1);
     else if (a == "--slack-filter") opt.slack_filter = flag(need("--slack-filter"), 1);
     else if (a == "--fanout") opt.fanout = flag(need("--fanout"), 1);
+    else if (a == "--eff-res") {
+      opt.eff_res = std::atoi(need("--eff-res").c_str());
+      if (opt.eff_res > 0) opt.eff_res_iters = opt.eff_res;
+    } else if (a == "--eff-res-alpha")
+      opt.eff_res_alpha = std::atof(need("--eff-res-alpha").c_str());
+    else if (a == "--eff-res-iters")
+      opt.eff_res_iters = std::atoi(need("--eff-res-iters").c_str());
+    else if (a == "--twohop-dist") opt.twohop_dist = flag(need("--twohop-dist"), 1);
+    else if (a == "--hub-chunk") opt.hub_chunk = flag(need("--hub-chunk"), 1);
+    else if (a == "--deep-mgp") opt.deep_mgp = flag(need("--deep-mgp"), 1);
+    else if (a == "--topo-agg") opt.topo_agg = flag(need("--topo-agg"), 1);
+    else if (a == "--flow-corridor") opt.flow_corridor = flag(need("--flow-corridor"), 1);
+    else if (a == "--flow-corr-max-v")
+      opt.flow_corr_max_v = std::atoi(need("--flow-corr-max-v").c_str());
+    else if (a == "--flow-corr-tau")
+      opt.flow_corr_tau = std::atoi(need("--flow-corr-tau").c_str());
+    else if (a == "--vcycles") opt.vcycles = std::atoi(need("--vcycles").c_str());
+    else if (a == "--overlay") opt.overlay = std::atoi(need("--overlay").c_str());
+    else if (a == "--kway-vol-polish")
+      opt.kway_vol_polish = flag(need("--kway-vol-polish"), 1);
+    else if (a == "--sim-hbm-mb")
+      opt.sim_hbm_mb = std::atoi(need("--sim-hbm-mb").c_str());
     else if (a == "--weights") opt.random_weights = need("--weights") == "random";
     else if (a == "--self-check") self = true;
     else if (a == "--name") name = need("--name");
@@ -218,6 +249,7 @@ int main(int argc, char** argv) {
     g.tau_net = one.tau_net;
     g.hub_cap = one.hub_cap;
     g.node_size = one.node_size;
+    init_topo_comms(g, one.node_size, one.topo_agg);
     RunResult R;
     if (!fit || g.n <= 0) {
       R.fit = 0;

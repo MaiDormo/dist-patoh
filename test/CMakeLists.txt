@@ -17,6 +17,14 @@ add_link_options(-fopenmp)
 
 find_package(OpenMP REQUIRED)
 
+option(ENABLE_ASAN "Enable Address + UndefinedBehavior Sanitizer" OFF)
+if(ENABLE_ASAN)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
+                      $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
+                      $<$<COMPILE_LANGUAGE:CXX>:-g>)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 option(USE_METIS "Enable METIS-based ordering (requires libmetis)" OFF)
 if(USE_METIS)
   find_path(METIS_INCLUDE_DIR metis.h HINTS ${CMAKE_PREFIX_PATH}/include /usr/include)
@@ -170,16 +178,21 @@ find_package(MPI REQUIRED COMPONENTS CXX)
 add_executable(eval_dist_mpi apps/eval_dist_mpi.cpp ${COMMON_SOURCES}
   src/dist_patoh/mpi_dist.cpp
   src/dist_patoh/mpi_coarsen.cpp
+  src/dist_patoh/mpi_spectral.cpp
+  src/dist_patoh/mpi_jet_par.cpp
+  src/dist_patoh/mpi_whfc_flow.cpp
   src/dist_patoh/mpi_refine.cpp
   src/dist_patoh/mpi_fold.cpp)
 target_link_libraries(eval_dist_mpi OpenMP::OpenMP_CXX MPI::MPI_CXX)
-find_package(CUDAToolkit QUIET)
-if(CUDAToolkit_FOUND)
-  target_link_libraries(eval_dist_mpi CUDA::cudart)
-  target_compile_definitions(eval_dist_mpi PRIVATE DIST_MPI_CUDA)
-  message(STATUS "eval_dist_mpi binds one rank to one GPU")
-else()
-  message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
+if(USE_CUDA)
+  find_package(CUDAToolkit QUIET)
+  if(CUDAToolkit_FOUND)
+    target_link_libraries(eval_dist_mpi CUDA::cudart)
+    target_compile_definitions(eval_dist_mpi PRIVATE DIST_MPI_CUDA)
+    message(STATUS "eval_dist_mpi binds one rank to one GPU")
+  else()
+    message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
+  endif()
 endif()
 if(USE_CUDA)
   set_property(TARGET eval_pipeline PROPERTY CUDA_ARCHITECTURES 80 89)
@@ -229,4 +242,20 @@ if(USE_CUDA)
     target_link_libraries(hw_probe MPI::MPI_CXX)
     target_compile_definitions(hw_probe PRIVATE HW_MPI)
   endif()
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_test(NAME serial_check_dist_patoh COMMAND check_dist_patoh)
+  foreach(NP 1 2 4 8)
+    add_test(NAME mpi_self_check_np${NP}
+      COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
+              $<TARGET_FILE:eval_dist_mpi> --self-check)
+    if(ENABLE_ASAN)
+      set_tests_properties(mpi_self_check_np${NP} PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=1;ASAN_OPTIONS=detect_leaks=0;OMPI_MCA_memory=^patcher")
+    else()
+      set_tests_properties(mpi_self_check_np${NP} PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
+    endif()
+  endforeach()
 endif()

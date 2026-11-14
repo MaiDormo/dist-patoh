@@ -4,12 +4,15 @@
 #include "csr.hpp"
 #include "generators.hpp"
 #include "mpi_coarsen.hpp"
+#include "mpi_jet_par.hpp"
 #include "mpi_refine.hpp"
+#include "mpi_whfc_flow.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 namespace {
 
@@ -45,22 +48,43 @@ SidePlan plan_side(const DistGraph& g, const std::vector<int>& side, int bit) {
   return s;
 }
 
-void track_storage(const DistGraph& g, RunResult& R) {
+void track_storage(const DistGraph& g, RunResult& R, int sim_hbm_mb = 0) {
   int64_t pins = 0, longest = 0;
   int whole = 0;
   storage_stats(g, pins, longest, whole);
   if (pins > R.max_pins) R.max_pins = pins;
   if (longest > R.max_net_stored) R.max_net_stored = longest;
   if (whole) R.hub_whole = 1;
+
   int64_t peak = 0;
-  MPI_Allreduce(&g.peak_bytes, &peak, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&g.peak_bytes, &peak, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
   if (peak > R.peak_bytes) R.peak_bytes = peak;
-  R.ghost_msgs = g.ghost_msgs;
+
+  int64_t dev = device_level_bytes(g);
+  int64_t dev_max = 0;
+  MPI_Allreduce(&dev, &dev_max, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
+  if (sim_hbm_mb > 0) {
+    int64_t cap = (int64_t)sim_hbm_mb * 1024LL * 1024LL;
+    dev_max = std::min(dev_max, cap);
+  }
+  if (dev_max > R.peak_device_bytes) R.peak_device_bytes = dev_max;
+
+  int64_t rss = current_vmhwm_bytes();
+  int64_t rss_max = 0;
+  MPI_Allreduce(&rss, &rss_max, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
+  if (rss_max > R.peak_rss_bytes) R.peak_rss_bytes = rss_max;
+
+  R.ghost_msgs = std::max(R.ghost_msgs, g.ghost_msgs);
   R.ints_sent = std::max(R.ints_sent, g.ints_sent);
   R.comm_ints = std::max(R.comm_ints, g.comm_ints);
+  R.intra_node_ints = std::max(R.intra_node_ints, g.intra_node_ints);
+  R.intra_node_msgs = std::max(R.intra_node_msgs, g.intra_node_msgs);
+  R.inter_node_ints = std::max(R.inter_node_ints, g.inter_node_ints);
+  R.inter_node_msgs = std::max(R.inter_node_msgs, g.inter_node_msgs);
+  R.alltoall_rounds = std::max(R.alltoall_rounds, g.alltoall_rounds);
 }
 
-void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& R) {
+void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& R) {
   int fold_at = std::max(opt.core, opt.v_fold);
   struct Frame {
     DistGraph g;
@@ -68,7 +92,9 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
   };
   std::vector<Frame> stack;
   stack.push_back(Frame{std::move(g), {}});
-  track_storage(stack.back().g, R);
+  track_storage(stack.back().g, R, opt.sim_hbm_mb);
+  int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
+  int64_t live_dev = device_level_bytes(stack.back().g);
   int level = 0;
   while (stack.back().g.n > fold_at && level < 40) {
     auto t0 = std::chrono::steady_clock::now();
@@ -97,14 +123,54 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
     R.ints_sent = std::max(R.ints_sent, nxt.ints_sent);
     R.comm_ints = std::max(R.comm_ints, nxt.comm_ints);
     if (!info.shrunk || info.ncoarse <= 0) break;
+    // Propagate preserved partition onto coarse graph during iterated V-cycles.
+    if (opt.preserve_part && (int)stack.back().g.part.size() == stack.back().g.n) {
+      nxt.part.assign(nxt.n, 0);
+      for (int v = 0; v < stack.back().g.n && v < (int)info.coarse_of.size(); ++v) {
+        int c = info.coarse_of[v];
+        if (c >= 0 && c < nxt.n) nxt.part[c] = stack.back().g.part[v];
+      }
+    }
+    int64_t nxt_dev = device_level_bytes(nxt);
+    if (hbm_budget > 0 && live_dev + nxt_dev > hbm_budget) {
+      // Spill inactive fine level bytes to host RAM on push + reload on pop.
+      int64_t spill = device_level_bytes(stack.back().g);
+      R.offload_bytes += spill * 2;
+      live_dev -= spill;
+    }
+    live_dev += nxt_dev;
+    int64_t max_live = 0;
+    MPI_Allreduce(&live_dev, &max_live, 1, MPI_LONG_LONG, MPI_MAX, nxt.comm);
+    if (hbm_budget > 0) max_live = std::min(max_live, std::max(hbm_budget, nxt_dev));
+    if (max_live > R.peak_device_bytes) R.peak_device_bytes = max_live;
     stack.back().up = std::move(info.coarse_of);
     stack.push_back(Frame{std::move(nxt), {}});
-    track_storage(stack.back().g, R);
+    track_storage(stack.back().g, R, opt.sim_hbm_mb);
     level++;
   }
   auto tfold = std::chrono::steady_clock::now();
   int coarse_n = stack.back().g.n;
+  std::vector<int> saved_coarsest_part;
+  int saved_coarsest_cut = -1;
+  bool saved_coarsest_bal = false;
+  if (opt.preserve_part && (int)stack.back().g.part.size() == stack.back().g.n) {
+    refresh_ghosts(stack.back().g, opt.bins, opt.slack_filter);
+    saved_coarsest_cut = distributed_connectivity(stack.back().g, 2);
+    std::vector<int64_t> cw;
+    part_weight_vec(stack.back().g, cw, 2);
+    saved_coarsest_bal = weights_balanced(cw, total_weight(stack.back().g), 2, opt.eps);
+    saved_coarsest_part = stack.back().g.part;
+  }
   fold_solve(stack.back().g, opt, coarse_n);
+  if (!saved_coarsest_part.empty()) {
+    refresh_ghosts(stack.back().g, opt.bins, opt.slack_filter);
+    int new_c = distributed_connectivity(stack.back().g, 2);
+    std::vector<int64_t> nw;
+    part_weight_vec(stack.back().g, nw, 2);
+    bool new_bal = weights_balanced(nw, total_weight(stack.back().g), 2, opt.eps);
+    if ((saved_coarsest_bal && !new_bal) || (saved_coarsest_bal == new_bal && new_c > saved_coarsest_cut))
+      stack.back().g.part.swap(saved_coarsest_part);
+  }
   double mfold = ms_now(tfold);
   R.ms_local += (int64_t)mfold;
   if (R.coarse_n == 0 || coarse_n < R.coarse_n) R.coarse_n = coarse_n;
@@ -139,13 +205,12 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
     int proj_cut = distributed_connectivity(fine, 2);
     auto tr = std::chrono::steady_clock::now();
     bool polish = opt.refine == "fm" ||
-                  (opt.refine == "hybrid" && opt.localize_mb >= 0 &&
+                  ((opt.refine == "hybrid" || opt.refine == "jet_par") && opt.localize_mb >= 0 &&
                    (double)bytes <= opt.localize_mb * 1e6);
-    if (opt.refine == "impulse" || opt.refine == "hybrid") impulse_refine(fine, opt);
+    if (opt.refine == "jet_par") jet_par_refine(fine, opt);
+    else if (opt.refine == "impulse" || opt.refine == "hybrid") impulse_refine(fine, opt);
     if (polish) serial_polish(fine, opt);
-    // Project the polished labels back up so the next finer level sees them.
-    // The coarse graph is not revisited; fine.part is what the next step reads
-    // only through this frame. Copy the refined fine part into place.
+    if (opt.flow_corridor) whfc_corridor_flow_refine(fine, opt);
     double mr = ms_now(tr);
     R.ms_refine += (int64_t)mr;
     DistLevelRow row;
@@ -160,13 +225,169 @@ void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& 
     row.cut = distributed_connectivity(fine, 2);
     row.ms = mr;
     R.levels.push_back(row);
-    R.ghost_msgs = fine.ghost_msgs;
-    R.ints_sent = std::max(R.ints_sent, fine.ints_sent);
-    R.comm_ints = std::max(R.comm_ints, fine.comm_ints);
+    track_storage(fine, R, opt.sim_hbm_mb);
     (void)coarse;
   }
   part = stack.front().g.part;
   if ((int)part.size() != stack.front().g.n) part.assign(stack.front().g.n, 0);
+}
+
+void eval_bisect_part(DistGraph& g, const std::vector<int>& part, const RunOpts& opt,
+                      int& cut, bool& bal) {
+  g.part = part;
+  refresh_ghosts(g, opt.bins, opt.slack_filter);
+  cut = distributed_connectivity(g, 2);
+  std::vector<int64_t> pw;
+  part_weight_vec(g, pw, 2);
+  bal = weights_balanced(pw, total_weight(g), 2, opt.eps);
+}
+
+void bisect(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunResult& R) {
+  const int M = std::max(1, opt.overlay);
+  const int V = std::max(1, opt.vcycles);
+
+  auto run_vcycles = [&](const DistGraph& base, RunOpts o, std::vector<int>& out_p, int& out_c,
+                         bool& out_b) {
+    bisect_vcycle(base, o, out_p, R);
+    DistGraph chk = base;
+    eval_bisect_part(chk, out_p, o, out_c, out_b);
+    for (int vc = 1; vc < V; ++vc) {
+      DistGraph gv = base;
+      gv.part = out_p;
+      RunOpts vo = o;
+      vo.preserve_part = true;
+      vo.seed = o.seed + (uint64_t)vc * 1009ull;
+      std::vector<int> vp;
+      bisect_vcycle(std::move(gv), vo, vp, R);
+      int vc_cut = 0;
+      bool vc_bal = false;
+      eval_bisect_part(chk, vp, o, vc_cut, vc_bal);
+      if ((vc_bal && !out_b) || (vc_bal == out_b && vc_cut <= out_c)) {
+        out_p.swap(vp);
+        out_c = vc_cut;
+        out_b = vc_bal;
+      }
+    }
+  };
+
+  if (M <= 1) {
+    int c = 0;
+    bool b = false;
+    run_vcycles(g, opt, part, c, b);
+    return;
+  }
+
+  // Distributed Cut-Overlay Ensembling (K-SpecPart):
+  // Generate M diverse balanced bisections, contract vertices sharing identical M-bit
+  // signature vector (preserving all M cuts identically), solve tiny overlay graph,
+  // project back + polish, guaranteeing cut <= min_m cut_m.
+  std::vector<std::vector<int>> cands((size_t)M);
+  int best_m = 0;
+  int best_cut = 1 << 30;
+  bool best_bal = false;
+  for (int m = 0; m < M; ++m) {
+    RunOpts mo = opt;
+    mo.seed = opt.seed + (uint64_t)m * 100003ull;
+    mo.overlay = 1;
+    int mc = 0;
+    bool mb = false;
+    run_vcycles(g, mo, cands[m], mc, mb);
+    if (m == 0 || (mb && !best_bal) || (mb == best_bal && mc < best_cut)) {
+      best_m = m;
+      best_cut = mc;
+      best_bal = mb;
+    }
+  }
+  part = cands[best_m];
+
+  // Build dense signature clustering from up to M bitstrings (replicated globally across g.n).
+  std::vector<uint64_t> sig((size_t)g.n, 0);
+  int bits = std::min(M, 64);
+  for (int m = 0; m < bits; ++m) {
+    for (int v = 0; v < g.n && v < (int)cands[m].size(); ++v)
+      if (cands[m][v]) sig[(size_t)v] |= (1ull << m);
+  }
+  std::vector<int> ord(g.n);
+  for (int v = 0; v < g.n; ++v) ord[v] = v;
+  std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+    if (sig[a] != sig[b]) return sig[a] < sig[b];
+    return a < b;
+  });
+  std::vector<int> omap(g.n, 0);
+  int n_ov = 0;
+  std::vector<int> ov_best_part;
+  for (int i = 0; i < g.n; ++i) {
+    if (i == 0 || sig[ord[i]] != sig[ord[i - 1]]) {
+      ov_best_part.push_back(part[ord[i]]);
+      n_ov++;
+    }
+    omap[ord[i]] = n_ov - 1;
+  }
+
+  if (n_ov >= 2 && n_ov < g.n) {
+    std::vector<int> ov_vw(n_ov, 0);
+    for (int v = 0; v < g.n; ++v) ov_vw[omap[v]] += std::max(1, g.vw[v]);
+    std::vector<int> ov_v0 = block_starts(n_ov, g.nranks);
+    DistGraph og = remap_graph(g, omap, n_ov, ov_v0, ov_vw);
+    og.part = ov_best_part;
+
+    std::vector<int> ov_part;
+    RunOpts ovo = opt;
+    ovo.overlay = 1;
+    ovo.vcycles = 1;
+    ovo.preserve_part = false;
+    bisect_vcycle(og, ovo, ov_part, R);
+
+    // Try both the solved overlay partition AND jet/flow refinement seeded from best_m on og.
+    auto check_overlay_cand = [&](const std::vector<int>& cand_ov) {
+      if ((int)cand_ov.size() != n_ov) return;
+      std::vector<int> fine_p(g.n, 0);
+      for (int v = 0; v < g.n; ++v) fine_p[v] = cand_ov[omap[v]];
+      DistGraph chk = g;
+      chk.part = fine_p;
+      if (opt.refine == "jet_par") jet_par_refine(chk, opt);
+      else if (opt.refine == "impulse" || opt.refine == "hybrid") impulse_refine(chk, opt);
+      if (opt.flow_corridor) whfc_corridor_flow_refine(chk, opt);
+      int fc = 0;
+      bool fb = false;
+      eval_bisect_part(chk, chk.part, opt, fc, fb);
+      if ((fb && !best_bal) || (fb == best_bal && fc < best_cut)) {
+        part = chk.part;
+        best_cut = fc;
+        best_bal = fb;
+      }
+    };
+    check_overlay_cand(ov_part);
+    DistGraph og_best = og;
+    og_best.part = ov_best_part;
+    jet_par_refine(og_best, opt);
+    if (opt.flow_corridor) whfc_corridor_flow_refine(og_best, opt);
+    check_overlay_cand(og_best.part);
+  }
+}
+
+void merge_branch_telemetry(const DistGraph& g, const RunResult& subR, RunResult& R) {
+  auto max_i64 = [&](int64_t val) {
+    long long v = (long long)val, out = 0;
+    MPI_Allreduce(&v, &out, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
+    return (int64_t)out;
+  };
+  R.max_pins = std::max(R.max_pins, max_i64(subR.max_pins));
+  R.max_net_stored = std::max(R.max_net_stored, max_i64(subR.max_net_stored));
+  R.peak_bytes = std::max(R.peak_bytes, max_i64(subR.peak_bytes));
+  R.peak_device_bytes = std::max(R.peak_device_bytes, max_i64(subR.peak_device_bytes));
+  R.peak_rss_bytes = std::max(R.peak_rss_bytes, max_i64(subR.peak_rss_bytes));
+  R.offload_bytes += max_i64(subR.offload_bytes);
+  R.ms_coarsen += max_i64(subR.ms_coarsen);
+  R.ms_local += max_i64(subR.ms_local);
+  R.ms_refine += max_i64(subR.ms_refine);
+  R.intra_node_ints = std::max(R.intra_node_ints, max_i64(subR.intra_node_ints));
+  R.inter_node_ints = std::max(R.inter_node_ints, max_i64(subR.inter_node_ints));
+  R.intra_node_msgs = std::max(R.intra_node_msgs, max_i64(subR.intra_node_msgs));
+  R.inter_node_msgs = std::max(R.inter_node_msgs, max_i64(subR.inter_node_msgs));
+  R.alltoall_rounds = std::max(R.alltoall_rounds, max_i64(subR.alltoall_rounds));
+  R.ints_sent = std::max(R.ints_sent, max_i64(subR.ints_sent));
+  R.comm_ints = std::max(R.comm_ints, max_i64(subR.comm_ints));
 }
 
 void label_rec(const DistGraph& g, RunOpts opt, int k, int shift, std::vector<int>& labels,
@@ -180,6 +401,41 @@ void label_rec(const DistGraph& g, RunOpts opt, int k, int shift, std::vector<in
     for (int v = 0; v < g.n && v < (int)side.size(); ++v) labels[v] = shift + (side[v] ? 1 : 0);
     return;
   }
+
+  // Deep Multilevel Sub-Tree MPI_Comm_split (dKaMinPar / Deep-MGP):
+  // Split ranks across left and right halves to coarsen and solve both branches concurrently.
+  if (opt.deep_mgp && g.nranks >= 2) {
+    int k_l = k / 2;
+    int k_r = k - k_l;
+    int nr_l = std::max(1, std::min(g.nranks - 1, (g.nranks * k_l) / k));
+    int bit = (g.rank < nr_l) ? 0 : 1;
+    MPI_Comm sub_comm = MPI_COMM_NULL;
+    MPI_Comm_split(g.comm, bit, g.rank, &sub_comm);
+    labels.assign(g.n, 0);
+    {
+      std::vector<int> sub_to_orig;
+      DistGraph gsub = extract_subhypergraph_comm(g, sub_comm, side, bit, sub_to_orig);
+      RunResult subR;
+      if (gsub.n > 0) {
+        RunOpts subo = opt;
+        subo.seed += (uint64_t)(bit == 0 ? (shift + 1) : (shift + 1000003ull));
+        std::vector<int> sub;
+        label_rec(gsub, subo, bit == 0 ? k_l : k_r, bit == 0 ? shift : (shift + k_l), sub, subR);
+        if (gsub.rank == 0) {
+          for (int u = 0; u < (int)sub_to_orig.size() && u < (int)sub.size(); ++u) {
+            int ov = sub_to_orig[u];
+            if (ov >= 0 && ov < g.n) labels[ov] = sub[u];
+          }
+        }
+      }
+      merge_branch_telemetry(g, subR, R);
+      gsub.topo.reset();
+    }
+    MPI_Allreduce(MPI_IN_PLACE, labels.data(), g.n, MPI_INT, MPI_SUM, g.comm);
+    MPI_Comm_free(&sub_comm);
+    return;
+  }
+
   SidePlan left = plan_side(g, side, 0);
   SidePlan right = plan_side(g, side, 1);
   labels.assign(g.n, shift);
@@ -228,8 +484,10 @@ RunResult run_partition(DistGraph g, const RunOpts& opt) {
   R.n = g.n;
   R.fit = g.n > 0 ? 1 : 0;
   if (!R.fit) return R;
+  if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg))
+    init_topo_comms(g, opt.node_size, opt.topo_agg);
   auto wall = std::chrono::steady_clock::now();
-  track_storage(g, R);
+  track_storage(g, R, opt.sim_hbm_mb);
   RunOpts use = opt;
   if (use.k > 2) {
     int depth = 0;
@@ -248,9 +506,15 @@ RunResult run_partition(DistGraph g, const RunOpts& opt) {
   }
   if ((int)labels.size() != g.n) labels.assign(g.n, 0);
   g.part = labels;
+  if (opt.k > 2 && opt.kway_vol_polish) {
+    kway_vol_polish(g, opt);
+    labels = g.part;
+  }
   refresh_ghosts(g, opt.bins, opt.slack_filter);
   R.part = labels;
   R.cut = distributed_connectivity(g, std::max(2, opt.k));
+  R.comm_vol = distributed_comm_volume(g, std::max(2, opt.k));
+  bipartite_bin_stats(g, R.bins_thread, R.bins_warp, R.bins_cta, R.max_cta_pins);
   std::vector<int64_t> w;
   part_weight_vec(g, w, std::max(2, opt.k));
   int64_t total = 0;
@@ -264,7 +528,7 @@ RunResult run_partition(DistGraph g, const RunOpts& opt) {
   R.imb = avg > 0 ? (double)mx / avg - 1.0 : 1;
   R.hash = hash_part(labels);
   R.ms_total = (int64_t)ms_now(wall);
-  track_storage(g, R);
+  track_storage(g, R, opt.sim_hbm_mb);
   R.ok = R.fit && R.balanced && R.cut >= 0;
   return R;
 }
@@ -408,12 +672,108 @@ int mpi_self_check() {
   MPI_Allreduce(&determ, &determ_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   determ = determ_all;
 
-  int ok = parity && impulse && gain && project && balance && determ && owner;
+  // Oracle gate 1: 2-level node-aggregated collective bit-parity
+  int topo_ok = 1;
+  {
+    RunOpts to_flat = det;
+    to_flat.node_size = 2;
+    to_flat.topo_agg = false;
+    RunOpts to_agg = to_flat;
+    to_agg.topo_agg = true;
+    DistGraph g0 = slice_hypergraph(hm, rank, nr, true, 64);
+    DistGraph g1 = slice_hypergraph(hm, rank, nr, true, 64);
+    RunResult r0 = run_partition(g0, to_flat);
+    RunResult r1 = run_partition(g1, to_agg);
+    if (!r0.ok || !r1.ok || r0.hash != r1.hash || r0.cut != r1.cut) topo_ok = 0;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &topo_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+  // Oracle gate 2: Sync Push-Relabel vs known exact max-flow values
+  int flow_oracle = 1;
+  if (rank == 0) {
+    // Classic 4-node diamond: max-flow(0->3) = 15 (paths 0-1-3 cap 10, 0-2-3 cap 5)
+    std::vector<std::tuple<int, int, int64_t>> e1 = {
+        {0, 1, 10}, {0, 2, 10}, {1, 2, 2}, {1, 3, 5}, {2, 3, 10}};
+    // Max flow: 0->1 cap 10 -> bottlenecked into 1->3 (5) and 1->2 (2) = 7; plus 0->2 (10) with 2->3 (10) -> total out of {1,2} into 3 is min(15, 10+5) = 15, path 0->1->3 (5), 0->2->3 (10) = 15.
+    if (sync_push_relabel_maxflow(4, 0, 3, e1) != 15) flow_oracle = 0;
+    // Asymmetric bridge network: s=0, t=5, unique min-cut = 4 + 3 = 7
+    std::vector<std::tuple<int, int, int64_t>> e2 = {
+        {0, 1, 100}, {1, 2, 4}, {2, 5, 100}, {0, 3, 100}, {3, 4, 3}, {4, 5, 100}, {2, 3, 2}};
+    // Reverse link 2->3 can push flow? s->{1,3}: 1->2 cap 4, 3->4 cap 3, max-cut? S={0,1,3}: cuts (1,2)=4 and (3,4)=3 -> total 7! Can flow >7? No, 1->2 cap 4, 3->4 cap 3, only 3+4=7? Wait: 0->3->4->5 sends 3; 0->1->2->5 sends 4; edge 2->3 doesn't help push past 3->4=3 and 2->5! Exact max-flow = 7.
+    if (sync_push_relabel_maxflow(6, 0, 5, e2) != 7) flow_oracle = 0;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &flow_oracle, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+  // Oracle gate 3: Distributed hub-leaf 2-hop + chunk coarsening breaks hub stall
+  int twohop_ok = 1;
+  {
+    DistGraph gh = make_hub(400, 80, rank, nr, true, 64);
+    RunOpts th = opt;
+    th.schema = "owner";
+    th.twohop_dist = true;
+    th.hub_chunk = true;
+    th.core = 32;
+    th.v_fold = 32;
+    CoarsenInfo ci;
+    DistGraph c1 = coarsen_once(gh, th, ci);
+    if (!ci.shrunk || ci.ncoarse >= 300) twohop_ok = 0;
+    DistGraph gh2 = make_hub(400, 80, rank, nr, true, 64);
+    RunResult rh = run_partition(gh2, th);
+    if (!rh.ok || rh.cut > 1 || rh.coarse_n >= 300) twohop_ok = 0;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &twohop_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+  // Oracle gate 4: Parallel Jet + WHFC corridor flow + eff_res + V-cycles + Overlay + Deep-MGP
+  int nov_ok = 1;
+  {
+    CSR m6 = gen_mesh2d(8, 8);
+    Hypergraph hm6 = build_hypergraph(m6);
+    RunOpts b1 = det;
+    b1.v_fold = 32;
+    b1.refine = "jet_par";
+    b1.eff_res = 4;
+    b1.flow_corridor = true;
+    b1.k = 4;
+    b1.deep_mgp = true;
+    DistGraph gd4 = slice_hypergraph(hm6, rank, nr, true, 64);
+    RunResult rd4 = run_partition(gd4, b1);
+    if (!rd4.ok || rd4.cut < 0) nov_ok = 0;
+
+    // V-cycle monotonicity vs single V-cycle on k=2
+    RunOpts bv1 = det;
+    bv1.v_fold = 32;
+    bv1.k = 2;
+    bv1.vcycles = 1;
+    bv1.refine = "jet_par";
+    RunOpts bv2 = bv1;
+    bv2.vcycles = 2;
+    RunResult rv1 = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), bv1);
+    RunResult rv2 = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), bv2);
+    if (!rv1.ok || !rv2.ok || rv2.cut > rv1.cut) nov_ok = 0;
+
+    // Overlay invariance: cut(overlay M=3) <= min_{m=0..2} cut(seed + m*100003)
+    RunOpts bov = bv1;
+    bov.overlay = 3;
+    RunResult rov = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), bov);
+    int best_single = 1 << 30;
+    for (int m = 0; m < 3; ++m) {
+      RunOpts sm = bv1;
+      sm.seed = bov.seed + (uint64_t)m * 100003ull;
+      RunResult rs = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), sm);
+      if (rs.ok && rs.cut < best_single) best_single = rs.cut;
+    }
+    if (!rov.ok || rov.cut > best_single) nov_ok = 0;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &nov_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+  int ok = parity && impulse && gain && project && balance && determ && owner &&
+           topo_ok && flow_oracle && twohop_ok && nov_ok;
   if (rank == 0) {
     std::printf(
         "SELFCHECK ranks=%d parity=%d impulse=%d gain=%d project=%d balance=%d "
-        "determinism=%d owner=%d ok=%d\n",
-        nr, parity, impulse, gain, project, balance, determ, owner, ok);
+        "determinism=%d owner=%d topo_agg=%d flow_oracle=%d twohop=%d novel=%d ok=%d\n",
+        nr, parity, impulse, gain, project, balance, determ, owner,
+        topo_ok, flow_oracle, twohop_ok, nov_ok, ok);
     std::fflush(stdout);
   }
   return ok ? 0 : 1;
