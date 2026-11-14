@@ -33,6 +33,8 @@ void simulate_net(int A, int B, int w, const std::vector<std::pair<int, int>>& e
   }
 }
 
+}  // namespace
+
 Hypergraph gather_graph(DistGraph& g) {
   std::vector<std::vector<int>> ship(g.nranks);
   auto pack = [&](int e, const std::vector<int>& pins) {
@@ -97,8 +99,6 @@ Hypergraph gather_graph(DistGraph& g) {
   return h;
 }
 
-}  // namespace
-
 std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
   int q = (int)order.size();
   std::vector<int> D(q + 1, 0);
@@ -149,7 +149,7 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
     simulate_net(g.sig0[e], g.sig1[e], g.net_w[e], ev, D);
   }
   std::vector<int> allD(q + 1, 0);
-  MPI_Allreduce(D.data(), allD.data(), q + 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(D.data(), allD.data(), q + 1, MPI_INT, MPI_SUM, g.comm);
   for (int j = 1; j <= q; ++j) allD[j] += allD[j - 1];
   return allD;
 }
@@ -196,7 +196,7 @@ int impulse_refine(DistGraph& g, const RunOpts& opt) {
     }
     int cnt = (int)flat.size();
     std::vector<int> counts(g.nranks), displ(g.nranks);
-    MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
     int total = 0;
     for (int r = 0; r < g.nranks; ++r) {
       displ[r] = total;
@@ -204,7 +204,7 @@ int impulse_refine(DistGraph& g, const RunOpts& opt) {
     }
     std::vector<int> all(total);
     MPI_Allgatherv(flat.data(), cnt, MPI_INT, all.data(), counts.data(), displ.data(), MPI_INT,
-                   MPI_COMM_WORLD);
+                   g.comm);
     g.ints_sent += cnt;
     std::vector<Imp> moves;
     for (int i = 0; i + 3 < total; i += 4)
@@ -265,11 +265,11 @@ int serial_polish(DistGraph& g, const RunOpts& opt) {
     for (int v = 0; v < g.n; ++v)
       if (part[v] != g.part[v]) changed = 1;
   }
-  if (g.n > 0) MPI_Bcast(part.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
+  if (g.n > 0) MPI_Bcast(part.data(), g.n, MPI_INT, 0, g.comm);
   g.part.swap(part);
   refresh_ghosts(g, opt.bins, opt.slack_filter);
   int all = 0;
-  MPI_Allreduce(&changed, &all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&changed, &all, 1, MPI_INT, MPI_MAX, g.comm);
   return all;
 }
 
@@ -311,8 +311,8 @@ void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     }
     part = hier[0].part;
   }
-  if (g.n > 0) MPI_Bcast(part.data(), g.n, MPI_INT, 0, MPI_COMM_WORLD);
-  MPI_Bcast(&coarse_n, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  if (g.n > 0) MPI_Bcast(part.data(), g.n, MPI_INT, 0, g.comm);
+  MPI_Bcast(&coarse_n, 1, MPI_INT, 0, g.comm);
   g.part = std::move(part);
   refresh_ghosts(g, opt.bins, opt.slack_filter);
 }

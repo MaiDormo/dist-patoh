@@ -6,18 +6,19 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <unordered_map>
 #include <utility>
 
-namespace {
-
-int64_t mix64(uint64_t x) {
-  x += 0x9e3779b97f4a7c15ull;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-  return (int64_t)(x ^ (x >> 31));
+TopoComms::~TopoComms() {
+  int fin = 0;
+  MPI_Finalized(&fin);
+  if (fin) return;
+  if (bridge_comm != MPI_COMM_NULL) MPI_Comm_free(&bridge_comm);
+  if (node_comm != MPI_COMM_NULL) MPI_Comm_free(&node_comm);
 }
 
 std::vector<int> block_starts(int n, int nranks) {
@@ -33,6 +34,15 @@ std::vector<int> block_starts(int n, int nranks) {
     v0[r] = lo;
   }
   return v0;
+}
+
+namespace {
+
+int64_t mix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return (int64_t)(x ^ (x >> 31));
 }
 
 void index_owned(const std::vector<int>& ids, std::unordered_map<int, int>& ix) {
@@ -61,20 +71,250 @@ int64_t pin_bytes(const DistGraph& g) {
   return b;
 }
 
+int64_t device_level_bytes(const DistGraph& g) {
+  int64_t b = 0;
+  for (auto& p : g.owned_pins) b += (int64_t)p.size() * 4;
+  for (auto& p : g.hub_pins) b += (int64_t)p.size() * 4;
+  for (auto& p : g.inc) b += (int64_t)p.size() * 4;
+  int loc = (!g.v0.empty() && g.rank + 1 < (int)g.v0.size()) ? (g.v0[g.rank + 1] - g.v0[g.rank]) : 0;
+  b += (int64_t)std::max(0, loc) * 16;  // local vw, part, inc_ptr, deg
+  for (auto& v : g.g0) b += (int64_t)v.size() * 2;
+  b += (int64_t)g.owned_ids.size() * 16 + (int64_t)g.hub_ids.size() * 16;
+  return b;
+}
+
+int64_t current_vmhwm_bytes() {
+  FILE* f = std::fopen("/proc/self/status", "r");
+  if (!f) return 0;
+  char line[256];
+  int64_t kb = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (std::strncmp(line, "VmHWM:", 6) == 0) {
+      long long v = 0;
+      if (std::sscanf(line + 6, "%lld", &v) == 1) kb = (int64_t)v;
+      break;
+    }
+  }
+  std::fclose(f);
+  return kb * 1024;
+}
+
 void note_peak(DistGraph& g) {
   int64_t b = pin_bytes(g);
   if (b > g.peak_bytes) g.peak_bytes = b;
 }
 
+void init_topo_comms(DistGraph& g, int node_size, bool topo_agg) {
+  g.node_size = std::max(1, node_size);
+  g.topo_agg = topo_agg;
+  if (g.nranks <= 1 || g.comm == MPI_COMM_NULL) return;
+  if (g.topo && g.topo->parent == g.comm && g.topo->node_size == g.node_size) return;
+  auto tc = std::make_shared<TopoComms>();
+  tc->parent = g.comm;
+  tc->node_size = g.node_size;
+  tc->node_id = g.rank / g.node_size;
+  tc->n_nodes = (g.nranks + g.node_size - 1) / g.node_size;
+  int lrank_key = g.rank % g.node_size;
+  MPI_Comm_split(g.comm, tc->node_id, lrank_key, &tc->node_comm);
+  MPI_Comm_rank(tc->node_comm, &tc->local_rank);
+  MPI_Comm_size(tc->node_comm, &tc->local_size);
+  MPI_Comm_split(g.comm, tc->local_rank == 0 ? 0 : MPI_UNDEFINED, tc->node_id, &tc->bridge_comm);
+  g.topo = std::move(tc);
+}
+
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv) {
   int nr = g.nranks;
+  MPI_Comm comm = g.comm == MPI_COMM_NULL ? MPI_COMM_WORLD : g.comm;
+  int ns = std::max(1, g.node_size);
+  int my_node = g.rank / ns;
+  g.alltoall_rounds++;
+
+  if (g.topo_agg && ns > 1 && nr > ns) {
+    init_topo_comms(g, ns, true);
+  }
+  if (g.topo_agg && ns > 1 && nr > ns && g.topo && g.topo->node_comm != MPI_COMM_NULL) {
+    const auto& tc = *g.topo;
+    recv.assign(nr, {});
+    for (int r = 0; r < nr; ++r) g.ints_sent += (int)send[r].size();
+
+    // 1. Direct intra-node exchange on node_comm.
+    int ls = tc.local_size;
+    int base = tc.node_id * ns;
+    std::vector<int> lsc(ls, 0), lrc(ls, 0);
+    for (int lr = 0; lr < ls; ++lr) {
+      int gr = base + lr;
+      if (gr < nr) {
+        lsc[lr] = (int)send[gr].size();
+        if (gr != g.rank && lsc[lr] > 0) {
+          g.intra_node_ints += lsc[lr];
+          g.intra_node_msgs++;
+        }
+      }
+    }
+    MPI_Alltoall(lsc.data(), 1, MPI_INT, lrc.data(), 1, MPI_INT, tc.node_comm);
+    std::vector<int> lsd(ls), lrd(ls);
+    int lst = 0, lrt = 0;
+    for (int lr = 0; lr < ls; ++lr) {
+      lsd[lr] = lst;
+      lrd[lr] = lrt;
+      lst += lsc[lr];
+      lrt += lrc[lr];
+    }
+    std::vector<int> lsb(lst), lrb(lrt);
+    for (int lr = 0; lr < ls; ++lr) {
+      int gr = base + lr;
+      if (gr < nr && lsc[lr] > 0) std::copy(send[gr].begin(), send[gr].end(), lsb.begin() + lsd[lr]);
+    }
+    MPI_Alltoallv(lsb.data(), lsc.data(), lsd.data(), MPI_INT, lrb.data(), lrc.data(), lrd.data(),
+                  MPI_INT, tc.node_comm);
+    for (int lr = 0; lr < ls; ++lr) {
+      int gr = base + lr;
+      if (gr < nr && lrc[lr] > 0)
+        recv[gr].assign(lrb.begin() + lrd[lr], lrb.begin() + lrd[lr] + lrc[lr]);
+    }
+
+    // 2. Pack remote messages and gather to local node leader (local_rank == 0).
+    std::vector<int> rem_pack;
+    for (int r = 0; r < nr; ++r) {
+      if (r / ns == tc.node_id || send[r].empty()) continue;
+      rem_pack.push_back(r / ns);
+      rem_pack.push_back(g.rank);
+      rem_pack.push_back(r);
+      rem_pack.push_back((int)send[r].size());
+      rem_pack.insert(rem_pack.end(), send[r].begin(), send[r].end());
+    }
+    int rsz = (int)rem_pack.size();
+    if (tc.local_rank != 0 && rsz > 0) {
+      g.intra_node_ints += rsz;
+      g.intra_node_msgs++;
+    }
+    std::vector<int> gcnts(tc.local_rank == 0 ? ls : 0);
+    MPI_Gather(&rsz, 1, MPI_INT, gcnts.data(), 1, MPI_INT, 0, tc.node_comm);
+    std::vector<int> gdisp(tc.local_rank == 0 ? ls : 0);
+    int gtot = 0;
+    if (tc.local_rank == 0) {
+      for (int lr = 0; lr < ls; ++lr) {
+        gdisp[lr] = gtot;
+        gtot += gcnts[lr];
+      }
+    }
+    std::vector<int> gall(gtot);
+    MPI_Gatherv(rem_pack.data(), rsz, MPI_INT, gall.data(), gcnts.data(), gdisp.data(), MPI_INT, 0,
+                tc.node_comm);
+
+    // 3. Leader-to-leader inter-node exchange on bridge_comm.
+    std::vector<std::vector<int>> scatter_buf(tc.local_rank == 0 ? ls : 0);
+    if (tc.local_rank == 0 && tc.bridge_comm != MPI_COMM_NULL) {
+      int nn = tc.n_nodes;
+      std::vector<std::vector<int>> nsend(nn);
+      for (size_t i = 0; i + 3 < gall.size();) {
+        int dn = gall[i];
+        int sr = gall[i + 1];
+        int dr = gall[i + 2];
+        int len = gall[i + 3];
+        i += 4;
+        if (i + (size_t)len > gall.size()) break;
+        if (dn >= 0 && dn < nn) {
+          nsend[dn].push_back(sr);
+          nsend[dn].push_back(dr);
+          nsend[dn].push_back(len);
+          nsend[dn].insert(nsend[dn].end(), gall.begin() + (ptrdiff_t)i,
+                           gall.begin() + (ptrdiff_t)i + len);
+        }
+        i += (size_t)len;
+      }
+      std::vector<int> nsc(nn), nrc(nn);
+      for (int dn = 0; dn < nn; ++dn) {
+        nsc[dn] = (int)nsend[dn].size();
+        if (dn != tc.node_id && nsc[dn] > 0) {
+          g.inter_node_ints += nsc[dn];
+          g.inter_node_msgs++;
+        }
+      }
+      MPI_Alltoall(nsc.data(), 1, MPI_INT, nrc.data(), 1, MPI_INT, tc.bridge_comm);
+      std::vector<int> nsd(nn), nrd(nn);
+      int nst = 0, nrt = 0;
+      for (int dn = 0; dn < nn; ++dn) {
+        nsd[dn] = nst;
+        nrd[dn] = nrt;
+        nst += nsc[dn];
+        nrt += nrc[dn];
+      }
+      std::vector<int> nsb(nst), nrb(nrt);
+      for (int dn = 0; dn < nn; ++dn)
+        if (nsc[dn] > 0) std::copy(nsend[dn].begin(), nsend[dn].end(), nsb.begin() + nsd[dn]);
+      MPI_Alltoallv(nsb.data(), nsc.data(), nsd.data(), MPI_INT, nrb.data(), nrc.data(), nrd.data(),
+                    MPI_INT, tc.bridge_comm);
+      for (size_t i = 0; i + 2 < nrb.size();) {
+        int sr = nrb[i];
+        int dr = nrb[i + 1];
+        int len = nrb[i + 2];
+        i += 3;
+        if (i + (size_t)len > nrb.size()) break;
+        int lr = dr % ns;
+        if (lr >= 0 && lr < ls) {
+          scatter_buf[lr].push_back(sr);
+          scatter_buf[lr].push_back(len);
+          scatter_buf[lr].insert(scatter_buf[lr].end(), nrb.begin() + (ptrdiff_t)i,
+                                 nrb.begin() + (ptrdiff_t)i + len);
+        }
+        i += (size_t)len;
+      }
+    }
+
+    // 4. Scatter unpacked payloads to local destination ranks on node_comm.
+    std::vector<int> scnt(tc.local_rank == 0 ? ls : 0), sdisp(tc.local_rank == 0 ? ls : 0);
+    int stot = 0;
+    if (tc.local_rank == 0) {
+      for (int lr = 0; lr < ls; ++lr) {
+        scnt[lr] = (int)scatter_buf[lr].size();
+        if (lr != 0 && scnt[lr] > 0) {
+          g.intra_node_ints += scnt[lr];
+          g.intra_node_msgs++;
+        }
+        sdisp[lr] = stot;
+        stot += scnt[lr];
+      }
+    }
+    std::vector<int> sall(stot);
+    if (tc.local_rank == 0) {
+      for (int lr = 0; lr < ls; ++lr)
+        if (scnt[lr] > 0) std::copy(scatter_buf[lr].begin(), scatter_buf[lr].end(), sall.begin() + sdisp[lr]);
+    }
+    int rcnt = 0;
+    MPI_Scatter(scnt.data(), 1, MPI_INT, &rcnt, 1, MPI_INT, 0, tc.node_comm);
+    std::vector<int> rlocal(rcnt);
+    MPI_Scatterv(sall.data(), scnt.data(), sdisp.data(), MPI_INT, rlocal.data(), rcnt, MPI_INT, 0,
+                 tc.node_comm);
+    for (size_t i = 0; i + 1 < rlocal.size();) {
+      int sr = rlocal[i];
+      int len = rlocal[i + 1];
+      i += 2;
+      if (i + (size_t)len > rlocal.size()) break;
+      if (sr >= 0 && sr < nr)
+        recv[sr].insert(recv[sr].end(), rlocal.begin() + (ptrdiff_t)i,
+                        rlocal.begin() + (ptrdiff_t)i + len);
+      i += (size_t)len;
+    }
+    return;
+  }
+
   std::vector<int> sc(nr), rc(nr);
   for (int r = 0; r < nr; ++r) {
     sc[r] = (int)send[r].size();
     g.ints_sent += sc[r];
+    if (r != g.rank && sc[r] > 0) {
+      if ((r / ns) == my_node) {
+        g.intra_node_ints += sc[r];
+        g.intra_node_msgs++;
+      } else {
+        g.inter_node_ints += sc[r];
+        g.inter_node_msgs++;
+      }
+    }
   }
-  MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, MPI_COMM_WORLD);
+  MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, comm);
   std::vector<int> sd(nr), rd(nr);
   int st = 0, rt = 0;
   for (int r = 0; r < nr; ++r) {
@@ -87,7 +327,7 @@ void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
   for (int r = 0; r < nr; ++r)
     std::copy(send[r].begin(), send[r].end(), sb.begin() + sd[r]);
   MPI_Alltoallv(sb.data(), sc.data(), sd.data(), MPI_INT, rb.data(), rc.data(), rd.data(),
-                MPI_INT, MPI_COMM_WORLD);
+                MPI_INT, comm);
   recv.assign(nr, {});
   for (int r = 0; r < nr; ++r)
     recv[r].assign(rb.begin() + rd[r], rb.begin() + rd[r] + rc[r]);
@@ -149,8 +389,9 @@ void finish_slice(DistGraph& g) {
 }  // namespace
 
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
-                           int hub_cap) {
+                           int hub_cap, MPI_Comm comm) {
   DistGraph g;
+  g.comm = comm;
   g.n = h.nverts;
   g.nnets = h.nnets;
   g.rank = rank;
@@ -228,8 +469,9 @@ void rmat_pair(std::mt19937_64& rng, int scale, int& u, int& v) {
 }  // namespace
 
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, bool fanout,
-                    int hub_cap, int* fit) {
+                    int hub_cap, int* fit, MPI_Comm comm) {
   DistGraph g;
+  g.comm = comm;
   g.rank = rank;
   g.nranks = nranks;
   g.tau_net = hub_cap;
@@ -293,13 +535,13 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   cols.clear();
   cols.shrink_to_fit();
   std::vector<int> sizes(n, 0);
-  MPI_Allreduce(local_count.data(), sizes.data(), n, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(local_count.data(), sizes.data(), n, MPI_INT, MPI_SUM, g.comm);
   std::vector<int64_t> pack(n), won(n);
   for (int e = 0; e < n; ++e) {
     uint32_t tie = (uint32_t)(nranks - 1 - rank);
     pack[e] = local_count[e] == 0 ? 0 : ((int64_t)local_count[e] << 32) | tie;
   }
-  MPI_Allreduce(pack.data(), won.data(), n, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(pack.data(), won.data(), n, MPI_LONG_LONG, MPI_MAX, g.comm);
   g.net_size.swap(sizes);
   std::vector<std::vector<int>> ship(nranks);
   for (int e = 0; e < n; ++e) {
@@ -349,7 +591,8 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   return g;
 }
 
-DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout, int hub_cap) {
+DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout, int hub_cap,
+                   MPI_Comm comm) {
   int n = std::max(hub_pins, degree > 0 ? degree + 1 : 0);
   if (n < 1) n = 1;
   int nnets = 1 + std::max(0, degree);
@@ -382,14 +625,14 @@ DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout, 
   for (int e = 0; e < nnets; ++e)
     for (int t = h.e_ptr[e]; t < h.e_ptr[e + 1]; ++t) h.v_nets[fill[h.e_pins[t]]++] = e;
   h.part.assign(n, 0);
-  return slice_hypergraph(h, rank, nranks, fanout, hub_cap);
+  return slice_hypergraph(h, rank, nranks, fanout, hub_cap, comm);
 }
 
 DistGraph make_random(int n, int avg, uint64_t seed, int rank, int nranks, bool fanout,
-                      int hub_cap) {
+                      int hub_cap, MPI_Comm comm) {
   CSR csr = gen_random_uniform(std::max(2, n), std::max(1, avg), (unsigned)seed);
   Hypergraph h = build_hypergraph(csr);
-  return slice_hypergraph(h, rank, nranks, fanout, hub_cap);
+  return slice_hypergraph(h, rank, nranks, fanout, hub_cap, comm);
 }
 
 void apply_weights(DistGraph& g, uint64_t seed, bool random_weights) {
@@ -426,6 +669,9 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   DistGraph o;
   o.n = n_new;
   o.nnets = g.nnets;
+  o.comm = g.comm;
+  o.topo = g.topo;
+  o.topo_agg = g.topo_agg;
   o.rank = g.rank;
   o.nranks = g.nranks;
   o.tau_net = g.tau_net;
@@ -441,6 +687,11 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.ints_sent = g.ints_sent;
   o.comm_ints = g.comm_ints;
   o.ghost_msgs = g.ghost_msgs;
+  o.intra_node_ints = g.intra_node_ints;
+  o.intra_node_msgs = g.intra_node_msgs;
+  o.inter_node_ints = g.inter_node_ints;
+  o.inter_node_msgs = g.inter_node_msgs;
+  o.alltoall_rounds = g.alltoall_rounds;
   o.peak_bytes = g.peak_bytes;
 
   std::unordered_map<int, int> hix;
@@ -544,14 +795,13 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
     if (e >= 0 && e < o.nnets) assembled[e] = 1;
   // Coordinators know assembled; publish sizes, then a flag.
   if (o.nnets > 0)
-    MPI_Allreduce(MPI_IN_PLACE, local_size.data(), o.nnets, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, local_size.data(), o.nnets, MPI_INT, MPI_SUM, o.comm);
   // local_size was only set by the coordinator (or the small-net owner). SUM is the size.
   o.net_size.swap(local_size);
 
   std::vector<int> sh_in(std::max(1, o.nnets), 0), sh_out(std::max(1, o.nnets), 0);
   for (int e = 0; e < o.nnets; ++e) sh_in[e] = o.sharded[e] ? 1 : 0;
-  MPI_Allreduce(sh_in.data(), sh_out.data(), std::max(1, o.nnets), MPI_INT, MPI_MAX,
-                MPI_COMM_WORLD);
+  MPI_Allreduce(sh_in.data(), sh_out.data(), std::max(1, o.nnets), MPI_INT, MPI_MAX, o.comm);
   for (int e = 0; e < o.nnets; ++e) o.sharded[e] = (char)sh_out[e];
 
   std::vector<char> drop_hub(o.hub_ids.size(), 0);
@@ -693,8 +943,8 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
     }
   }
   if (g.nnets > 0) {
-    MPI_Allreduce(local0.data(), sum0.data(), g.nnets, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(local1.data(), sum1.data(), g.nnets, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(local0.data(), sum0.data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
+    MPI_Allreduce(local1.data(), sum1.data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
   }
   for (int i = 0; i < nh; ++i) {
     int e = g.hub_ids[i];
@@ -836,8 +1086,8 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
   }
   int cut = 0;
   int64_t pins = 0;
-  MPI_Allreduce(&local_cut, &cut, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(&local_pins, &pins, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_cut, &cut, 1, MPI_INT, MPI_SUM, g.comm);
+  MPI_Allreduce(&local_pins, &pins, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
   // Band vertices: a vertex on a cut net. Owners of small cut nets marked `seen`
   // only for pins they store (all of them). Sum unique via a replicated mark
   // would double-count across nets; count unique vertices by OR-reducing a
@@ -858,15 +1108,17 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
     if (on) local_verts++;
   }
   int verts = 0;
-  MPI_Allreduce(&local_verts, &verts, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_verts, &verts, 1, MPI_INT, MPI_SUM, g.comm);
   cut_nets = cut;
   band_pins = pins;
   band_bytes = 4 * (pins + (int64_t)verts);
   (void)seen;
 }
 
-int distributed_connectivity(const DistGraph& g, int k) {
-  int local = 0;
+namespace {
+
+int64_t eval_cut_metric(const DistGraph& g, int k, bool soed) {
+  int64_t local = 0;
   auto cost = [&](int e, const std::vector<int>& pins, bool auth) {
     if (!auth || e < 0 || g.net_size[e] <= 1) return;
     std::vector<char> hit(std::max(2, k), 0);
@@ -884,7 +1136,7 @@ int distributed_connectivity(const DistGraph& g, int k) {
       }
     }
     int w = (e < (int)g.net_w.size()) ? g.net_w[e] : 1;
-    if (parts > 1) local += (parts - 1) * w;
+    if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * w;
   };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i)
     cost(g.owned_ids[i], g.owned_pins[i], true);
@@ -894,14 +1146,9 @@ int distributed_connectivity(const DistGraph& g, int k) {
       if (g.net_owner[e] != g.rank) continue;
       int parts = (g.sig0[e] > 0) + (g.sig1[e] > 0);
       int w = g.net_w[e];
-      if (parts > 1) local += (parts - 1) * w;
+      if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * w;
     }
   } else {
-    // k-way sharded: OR a bitmask per hub (k <= 16).
-    int nh = 0;
-    for (int e : g.hub_ids)
-      if (g.net_owner[e] == g.rank) nh++;
-    // Every rank contributes the mask of its local pins; coordinator sums via OR.
     std::vector<unsigned> local_mask(g.nnets, 0), all_mask(g.nnets, 0);
     for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
       int e = g.hub_ids[i];
@@ -914,8 +1161,7 @@ int distributed_connectivity(const DistGraph& g, int k) {
       local_mask[e] = m;
     }
     if (g.nnets > 0)
-      MPI_Allreduce(local_mask.data(), all_mask.data(), g.nnets, MPI_UNSIGNED, MPI_BOR,
-                    MPI_COMM_WORLD);
+      MPI_Allreduce(local_mask.data(), all_mask.data(), g.nnets, MPI_UNSIGNED, MPI_BOR, g.comm);
     for (int e : g.hub_ids) {
       if (g.net_owner[e] != g.rank) continue;
       unsigned m = all_mask[e];
@@ -924,13 +1170,48 @@ int distributed_connectivity(const DistGraph& g, int k) {
         parts += m & 1u;
         m >>= 1;
       }
-      if (parts > 1) local += (parts - 1) * g.net_w[e];
+      if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * g.net_w[e];
     }
-    (void)nh;
   }
-  int cut = 0;
-  MPI_Allreduce(&local, &cut, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-  return cut;
+  long long loc = (long long)local, cut = 0;
+  MPI_Allreduce(&loc, &cut, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+  return (int64_t)cut;
+}
+
+}  // namespace
+
+int distributed_connectivity(const DistGraph& g, int k) {
+  return (int)eval_cut_metric(g, k, false);
+}
+
+int64_t distributed_comm_volume(const DistGraph& g, int k) {
+  return eval_cut_metric(g, k, true);
+}
+
+void bipartite_bin_stats(const DistGraph& g, int64_t& bins_thread, int64_t& bins_warp,
+                         int64_t& bins_cta, int64_t& max_cta_pins) {
+  long long loc[3] = {0, 0, 0};
+  long long loc_max = 0;
+  auto count_list = [&](const std::vector<std::vector<int>>& lists) {
+    for (const auto& pins : lists) {
+      long long sz = (long long)pins.size();
+      if (sz <= 1) continue;
+      if (sz <= 8) loc[0]++;
+      else if (sz <= 32) loc[1]++;
+      else loc[2]++;
+      if (sz > loc_max) loc_max = sz;
+    }
+  };
+  count_list(g.owned_pins);
+  count_list(g.hub_pins);
+  long long glob[3] = {0, 0, 0};
+  long long glob_max = 0;
+  MPI_Allreduce(loc, glob, 3, MPI_LONG_LONG, MPI_SUM, g.comm);
+  MPI_Allreduce(&loc_max, &glob_max, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
+  bins_thread = (int64_t)glob[0];
+  bins_warp = (int64_t)glob[1];
+  bins_cta = (int64_t)glob[2];
+  max_cta_pins = (int64_t)glob_max;
 }
 
 void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k) {
@@ -942,7 +1223,7 @@ void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k) {
   }
   std::vector<long long> lw(w.size()), gw(w.size());
   for (size_t i = 0; i < w.size(); ++i) lw[i] = (long long)w[i];
-  MPI_Allreduce(lw.data(), gw.data(), (int)w.size(), MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(lw.data(), gw.data(), (int)w.size(), MPI_LONG_LONG, MPI_SUM, g.comm);
   for (size_t i = 0; i < w.size(); ++i) w[i] = (int64_t)gw[i];
 }
 
@@ -989,10 +1270,186 @@ void storage_stats(const DistGraph& g, int64_t& max_pins, int64_t& max_net_store
   }
   int64_t gp = 0, gl = 0;
   int gw = 0;
-  MPI_Allreduce(&pins, &gp, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-  MPI_Allreduce(&longest, &gl, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-  MPI_Allreduce(&whole, &gw, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&pins, &gp, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
+  MPI_Allreduce(&longest, &gl, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
+  MPI_Allreduce(&whole, &gw, 1, MPI_INT, MPI_MAX, g.comm);
   max_pins = gp;
   max_net_stored = gl;
   hub_whole = gw;
+}
+
+DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
+                                     const std::vector<int>& side, int bit,
+                                     std::vector<int>& out_sub_to_orig) {
+  int sub_rank = 0, sub_nranks = 1;
+  MPI_Comm_rank(sub_comm, &sub_rank);
+  MPI_Comm_size(sub_comm, &sub_nranks);
+
+  std::vector<int> rank_bit(g.nranks, 0);
+  MPI_Allgather(&bit, 1, MPI_INT, rank_bit.data(), 1, MPI_INT, g.comm);
+  std::vector<int> grp[2];
+  std::vector<int> rank_to_sub(g.nranks, 0);
+  for (int r = 0; r < g.nranks; ++r) {
+    int b = rank_bit[r] ? 1 : 0;
+    rank_to_sub[r] = (int)grp[b].size();
+    grp[b].push_back(r);
+  }
+
+  std::vector<int> sub_to_orig[2];
+  std::vector<int> orig_to_sub[2];
+  for (int b = 0; b < 2; ++b) orig_to_sub[b].assign(g.n, -1);
+  for (int v = 0; v < g.n; ++v) {
+    int b = (v < (int)side.size() && side[v] != 0) ? 1 : 0;
+    orig_to_sub[b][v] = (int)sub_to_orig[b].size();
+    sub_to_orig[b].push_back(v);
+  }
+  int my_b = bit ? 1 : 0;
+  out_sub_to_orig = sub_to_orig[my_b];
+
+  // Count surviving pins per branch across all disjoint stored fragments on g.comm.
+  std::vector<int> cnt[2];
+  cnt[0].assign(g.nnets, 0);
+  cnt[1].assign(g.nnets, 0);
+  auto count_pins = [&](int e, const std::vector<int>& pins) {
+    if (e < 0 || e >= g.nnets) return;
+    for (int v : pins) {
+      if (v < 0 || v >= g.n) continue;
+      int b = (v < (int)side.size() && side[v] != 0) ? 1 : 0;
+      cnt[b][e]++;
+    }
+  };
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) count_pins(g.owned_ids[i], g.owned_pins[i]);
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i) count_pins(g.hub_ids[i], g.hub_pins[i]);
+
+  if (g.nnets > 0) {
+    MPI_Allreduce(MPI_IN_PLACE, cnt[0].data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
+    MPI_Allreduce(MPI_IN_PLACE, cnt[1].data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
+  }
+
+  std::vector<int> net_map[2];
+  std::vector<int> rev_net[2];
+  for (int b = 0; b < 2; ++b) {
+    net_map[b].assign(g.nnets, -1);
+    for (int e = 0; e < g.nnets; ++e) {
+      if (cnt[b][e] >= 2) {
+        net_map[b][e] = (int)rev_net[b].size();
+        rev_net[b].push_back(e);
+      }
+    }
+  }
+
+  std::vector<int> v0_b[2];
+  for (int b = 0; b < 2; ++b) {
+    int nr = std::max(1, (int)grp[b].size());
+    v0_b[b] = block_starts((int)sub_to_orig[b].size(), nr);
+  }
+
+  auto sub_block_owner = [&](int b, int u) -> int {
+    int nr = (int)grp[b].size();
+    if (nr <= 1) return 0;
+    const auto& v0 = v0_b[b];
+    int it = (int)(std::upper_bound(v0.begin(), v0.end(), u) - v0.begin()) - 1;
+    return std::max(0, std::min(nr - 1, it));
+  };
+
+  auto net_coord_world = [&](int b, int orig_e, int sub_e) -> int {
+    if (grp[b].empty()) return 0;
+    int old_o = (orig_e >= 0 && orig_e < (int)g.net_owner.size()) ? g.net_owner[orig_e] : 0;
+    if (old_o >= 0 && old_o < g.nranks && (rank_bit[old_o] ? 1 : 0) == b) return old_o;
+    return grp[b][sub_e % (int)grp[b].size()];
+  };
+
+  std::vector<std::vector<int>> ship(g.nranks);
+  auto emit_pins = [&](int orig_e, const std::vector<int>& pins) {
+    if (orig_e < 0 || orig_e >= g.nnets) return;
+    for (int v : pins) {
+      if (v < 0 || v >= g.n) continue;
+      int b = (v < (int)side.size() && side[v] != 0) ? 1 : 0;
+      if (grp[b].empty()) continue;
+      int sub_e = net_map[b][orig_e];
+      if (sub_e < 0) continue;
+      int u = orig_to_sub[b][v];
+      bool shard = g.fanout && cnt[b][orig_e] > g.hub_cap;
+      int dest = shard ? grp[b][sub_block_owner(b, u)] : net_coord_world(b, orig_e, sub_e);
+      ship[dest].push_back(sub_e);
+      ship[dest].push_back(u);
+    }
+  };
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) emit_pins(g.owned_ids[i], g.owned_pins[i]);
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i) emit_pins(g.hub_ids[i], g.hub_pins[i]);
+
+  std::vector<std::vector<int>> recv;
+  DistGraph tmp = g;
+  alltoallv_ints(tmp, ship, recv);
+
+  DistGraph o;
+  o.comm = sub_comm;
+  o.rank = sub_rank;
+  o.nranks = sub_nranks;
+  o.n = (int)sub_to_orig[my_b].size();
+  o.nnets = (int)rev_net[my_b].size();
+  o.tau_net = g.tau_net;
+  o.hub_cap = g.hub_cap;
+  o.node_size = g.node_size;
+  o.fanout = g.fanout;
+  o.topo_agg = g.topo_agg;
+  o.ints_sent = tmp.ints_sent;
+  o.comm_ints = tmp.comm_ints;
+  o.ghost_msgs = tmp.ghost_msgs;
+  o.intra_node_ints = tmp.intra_node_ints;
+  o.intra_node_msgs = tmp.intra_node_msgs;
+  o.inter_node_ints = tmp.inter_node_ints;
+  o.inter_node_msgs = tmp.inter_node_msgs;
+  o.alltoall_rounds = tmp.alltoall_rounds;
+  o.peak_bytes = g.peak_bytes;
+  if (o.nranks > 1) init_topo_comms(o, o.node_size, o.topo_agg);
+
+  o.v0 = block_starts(o.n, o.nranks);
+  o.vw.resize(o.n);
+  for (int u = 0; u < o.n; ++u) o.vw[u] = g.vw[sub_to_orig[my_b][u]];
+
+  o.net_w.resize(o.nnets);
+  o.net_size.resize(o.nnets);
+  o.net_owner.resize(o.nnets);
+  o.sharded.resize(o.nnets);
+  for (int sub_e = 0; sub_e < o.nnets; ++sub_e) {
+    int orig_e = rev_net[my_b][sub_e];
+    o.net_w[sub_e] = g.net_w[orig_e];
+    o.net_size[sub_e] = cnt[my_b][orig_e];
+    int wc = net_coord_world(my_b, orig_e, sub_e);
+    o.net_owner[sub_e] = rank_to_sub[wc];
+    o.sharded[sub_e] = (o.fanout && o.net_size[sub_e] > o.hub_cap) ? 1 : 0;
+  }
+
+  std::unordered_map<int, int> oix, hix;
+  for (int r = 0; r < g.nranks; ++r) {
+    const auto& buf = recv[r];
+    for (size_t i = 0; i + 1 < buf.size(); i += 2) {
+      int sub_e = buf[i], u = buf[i + 1];
+      if (sub_e < 0 || sub_e >= o.nnets || u < 0 || u >= o.n) continue;
+      if (o.sharded[sub_e]) {
+        auto it = hix.find(sub_e);
+        if (it == hix.end()) {
+          hix[sub_e] = (int)o.hub_ids.size();
+          o.hub_ids.push_back(sub_e);
+          o.hub_pins.push_back({u});
+        } else {
+          o.hub_pins[it->second].push_back(u);
+        }
+      } else {
+        auto it = oix.find(sub_e);
+        if (it == oix.end()) {
+          oix[sub_e] = (int)o.owned_ids.size();
+          o.owned_ids.push_back(sub_e);
+          o.owned_pins.push_back({u});
+        } else {
+          o.owned_pins[it->second].push_back(u);
+        }
+      }
+    }
+  }
+  for (auto& p : o.owned_pins) unique_sorted(p);
+  for (auto& p : o.hub_pins) unique_sorted(p);
+  finish_slice(o);
+  return o;
 }

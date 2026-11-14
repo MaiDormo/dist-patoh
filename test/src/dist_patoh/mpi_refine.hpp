@@ -1,4 +1,5 @@
 #pragma once
+#include "hypergraph.hpp"
 #include "mpi_dist.hpp"
 
 #include <vector>
@@ -13,6 +14,9 @@ int impulse_refine(DistGraph& g, const RunOpts& opt);
 
 // Gather, serial FM, optional flow, scatter. Returns 1 if labels changed.
 int serial_polish(DistGraph& g, const RunOpts& opt);
+
+// Gather distributed hypergraph topology onto rank 0.
+Hypergraph gather_graph(DistGraph& g);
 
 // Gather the level, coarsen it to opt.core with the serial heavy-edge routine,
 // run nseeds GHG+FM trials and optional flow, project back, scatter labels.

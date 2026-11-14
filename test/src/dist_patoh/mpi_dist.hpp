@@ -6,10 +6,23 @@
 #include <mpi.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "hypergraph.hpp"
+
+struct TopoComms {
+  MPI_Comm parent = MPI_COMM_NULL;
+  MPI_Comm node_comm = MPI_COMM_NULL;
+  MPI_Comm bridge_comm = MPI_COMM_NULL;
+  int node_size = 4;
+  int n_nodes = 1;
+  int node_id = 0;
+  int local_rank = 0;
+  int local_size = 1;
+  ~TopoComms();
+};
 
 struct RunOpts {
   int k = 2;
@@ -47,8 +60,26 @@ struct RunOpts {
   int hub_anchor_k = 0;            // >0 = global K anchors per hub, agreed by Allreduce
   int hub_sample = 256;            // pins sampled per hub for voting
   int node_local_rounds = 2;       // twostage: pair inside a node first
-  std::string refine = "impulse";  // impulse | fm | hybrid
+  std::string refine = "impulse";  // impulse | fm | hybrid | jet_par
   std::string seam = "full";       // full | column | seam
+
+  // New architectural designs (opt-in flags; defaults preserve baseline)
+  int eff_res = 0;                 // >0: K Rademacher probes for Jacobi effective-resistance weighting
+  double eff_res_alpha = 4.0;      // resistance stretch penalty multiplier
+  int eff_res_iters = 6;           // Jacobi smoothing iterations (no global orthogonalization)
+  bool twohop_dist = false;        // distributed degree-1 hub-leaf pairing on net owner
+  bool hub_chunk = false;          // HyperG-style affinity-sorted balanced chunking for residual hubs
+  bool deep_mgp = false;           // Deep Multilevel interleaved bisection + MPI_Comm_split
+  int deep_split_mult = 160;       // split threshold = max(core, deep_split_mult * nranks)
+  bool topo_agg = false;           // 2-level intra-node aggregation in alltoallv_ints
+  bool flow_corridor = false;      // hub-capped bounded-corridor Sync Wave Push-Relabel + piercing
+  int flow_corr_max_v = 20000;     // max vertices in bounded corridor
+  int flow_corr_tau = 64;          // skip BFS expansion across nets larger than this
+  int vcycles = 1;                 // >1: iterated cut-preserving V-cycles
+  int overlay = 0;                 // >1: K-SpecPart connected-tuple consensus super-hypergraph
+  bool kway_vol_polish = false;    // post-RB mid/coarse direct k-way volume+connectivity polish
+  int64_t sim_hbm_mb = 0;          // >0: simulated per-GPU HBM cap (triggers host-RAM stack offloading)
+  bool preserve_part = false;      // internal: forbid cross-part merges during iterated V-cycles
 };
 
 struct DistLevelRow {
@@ -75,6 +106,7 @@ struct DistLevelRow {
 
 struct RunResult {
   int cut = -1;
+  int64_t comm_vol = -1;
   double imb = 1;
   int balanced = 0;
   int n = 0;
@@ -83,10 +115,22 @@ struct RunResult {
   int64_t max_pins = 0;
   int64_t max_net_stored = 0;
   int64_t peak_bytes = 0;
+  int64_t peak_rss_bytes = 0;
+  int64_t peak_device_bytes = 0;
+  int64_t offload_bytes = 0;
   int64_t band_bytes = 0;
   int64_t ghost_msgs = 0;
   int64_t ints_sent = 0;
   int64_t comm_ints = 0;
+  int64_t intra_node_ints = 0;
+  int64_t inter_node_ints = 0;
+  int64_t intra_node_msgs = 0;
+  int64_t inter_node_msgs = 0;
+  int64_t alltoall_rounds = 0;
+  int64_t bins_thread = 0;
+  int64_t bins_warp = 0;
+  int64_t bins_cta = 0;
+  int64_t max_cta_pins = 0;
   int64_t migrate = 0;
   double seam_frac = 0;
   int hub_whole = 0;
@@ -102,9 +146,12 @@ struct DistGraph {
   int nnets = 0;
   int rank = 0;
   int nranks = 0;
+  MPI_Comm comm = MPI_COMM_WORLD;
+  std::shared_ptr<TopoComms> topo;
   int tau_net = 64;
   int hub_cap = 64;
   int node_size = 4;
+  bool topo_agg = false;
   bool fanout = true;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
@@ -122,26 +169,35 @@ struct DistGraph {
   std::vector<int> part;
   int64_t ints_sent = 0;
   int64_t comm_ints = 0;
+  int64_t intra_node_ints = 0;
+  int64_t inter_node_ints = 0;
+  int64_t intra_node_msgs = 0;
+  int64_t inter_node_msgs = 0;
+  int64_t alltoall_rounds = 0;
   int64_t ghost_msgs = 0;
   int64_t peak_bytes = 0;
 };
 
+std::vector<int> block_starts(int n, int nranks);
 int block_owner(const DistGraph& g, int v);
 int64_t pin_bytes(const DistGraph& g);
+int64_t device_level_bytes(const DistGraph& g);
+int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
+void init_topo_comms(DistGraph& g, int node_size, bool topo_agg);
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
 
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
-                           int hub_cap);
+                           int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 // Column-net RMAT. fit=0 and an empty graph when the estimate exceeds 2 GB/rank.
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
-                    bool fanout, int hub_cap, int* fit);
+                    bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD);
 // One sharded hub, or one vertex of the given degree (size-2 nets), or both.
 DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout,
-                   int hub_cap);
+                   int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 DistGraph make_random(int n, int avg, uint64_t seed, int rank, int nranks,
-                      bool fanout, int hub_cap);
+                      bool fanout, int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 
 void apply_weights(DistGraph& g, uint64_t seed, bool random_weights);
 int64_t total_weight(const DistGraph& g);
@@ -152,11 +208,20 @@ int c_max_of(int64_t total_w);
 DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new,
                       const std::vector<int>& v0_new, const std::vector<int>& vw_new);
 
+// Extract induced sub-hypergraph for vertices with side[v] == bit onto sub_comm.
+// Renumbers vertices and non-empty surviving nets densely inside sub_comm.
+DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
+                                     const std::vector<int>& side, int bit,
+                                     std::vector<int>& out_sub_to_orig);
+
 void refresh_ghosts(DistGraph& g, int bins, bool slack_filter);
 int ghost_gain(const DistGraph& g, int v);
 int64_t global_pins(const DistGraph& g);
 void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& band_bytes);
 int distributed_connectivity(const DistGraph& g, int k);
+int64_t distributed_comm_volume(const DistGraph& g, int k);
+void bipartite_bin_stats(const DistGraph& g, int64_t& bins_thread, int64_t& bins_warp,
+                         int64_t& bins_cta, int64_t& max_cta_pins);
 void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k);
 bool weights_balanced(const std::vector<int64_t>& w, int64_t total, int k, double eps);
 uint64_t hash_part(const std::vector<int>& part);
