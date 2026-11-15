@@ -74,13 +74,25 @@ void track_storage(const DistGraph& g, RunResult& R, int sim_hbm_mb = 0) {
   MPI_Allreduce(&rss, &rss_max, 1, MPI_LONG_LONG, MPI_MAX, g.comm);
   if (rss_max > R.peak_rss_bytes) R.peak_rss_bytes = rss_max;
 
+  long long loc_sum[3] = {(long long)g.inter_node_ints, (long long)g.inter_node_msgs,
+                          (long long)g.inter_node_bytes};
+  long long glob_sum[3] = {0, 0, 0};
+  MPI_Allreduce(loc_sum, glob_sum, 3, MPI_LONG_LONG, MPI_SUM, g.comm);
+
+  long long loc_max[2] = {(long long)g.inter_node_ints, (long long)g.inter_node_msgs};
+  long long glob_max[2] = {0, 0};
+  MPI_Allreduce(loc_max, glob_max, 2, MPI_LONG_LONG, MPI_MAX, g.comm);
+
   R.ghost_msgs = std::max(R.ghost_msgs, g.ghost_msgs);
   R.ints_sent = std::max(R.ints_sent, g.ints_sent);
   R.comm_ints = std::max(R.comm_ints, g.comm_ints);
   R.intra_node_ints = std::max(R.intra_node_ints, g.intra_node_ints);
   R.intra_node_msgs = std::max(R.intra_node_msgs, g.intra_node_msgs);
-  R.inter_node_ints = std::max(R.inter_node_ints, g.inter_node_ints);
-  R.inter_node_msgs = std::max(R.inter_node_msgs, g.inter_node_msgs);
+  R.inter_node_ints = std::max(R.inter_node_ints, (int64_t)glob_max[0]);
+  R.inter_node_msgs = std::max(R.inter_node_msgs, (int64_t)glob_max[1]);
+  R.total_inter_node_ints = std::max(R.total_inter_node_ints, (int64_t)glob_sum[0]);
+  R.total_inter_node_msgs = std::max(R.total_inter_node_msgs, (int64_t)glob_sum[1]);
+  R.inter_node_bytes = std::max(R.inter_node_bytes, (int64_t)glob_sum[2]);
   R.alltoall_rounds = std::max(R.alltoall_rounds, g.alltoall_rounds);
 }
 
@@ -383,8 +395,11 @@ void merge_branch_telemetry(const DistGraph& g, const RunResult& subR, RunResult
   R.ms_refine += max_i64(subR.ms_refine);
   R.intra_node_ints = std::max(R.intra_node_ints, max_i64(subR.intra_node_ints));
   R.inter_node_ints = std::max(R.inter_node_ints, max_i64(subR.inter_node_ints));
+  R.total_inter_node_ints = std::max(R.total_inter_node_ints, max_i64(subR.total_inter_node_ints));
+  R.inter_node_bytes = std::max(R.inter_node_bytes, max_i64(subR.inter_node_bytes));
   R.intra_node_msgs = std::max(R.intra_node_msgs, max_i64(subR.intra_node_msgs));
   R.inter_node_msgs = std::max(R.inter_node_msgs, max_i64(subR.inter_node_msgs));
+  R.total_inter_node_msgs = std::max(R.total_inter_node_msgs, max_i64(subR.total_inter_node_msgs));
   R.alltoall_rounds = std::max(R.alltoall_rounds, max_i64(subR.alltoall_rounds));
   R.ints_sent = std::max(R.ints_sent, max_i64(subR.ints_sent));
   R.comm_ints = std::max(R.comm_ints, max_i64(subR.comm_ints));
@@ -484,8 +499,9 @@ RunResult run_partition(DistGraph g, const RunOpts& opt) {
   R.n = g.n;
   R.fit = g.n > 0 ? 1 : 0;
   if (!R.fit) return R;
-  if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg))
-    init_topo_comms(g, opt.node_size, opt.topo_agg);
+  if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg ||
+                       g.topo_dedup != opt.topo_dedup))
+    init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
   auto wall = std::chrono::steady_clock::now();
   track_storage(g, R, opt.sim_hbm_mb);
   RunOpts use = opt;
@@ -506,14 +522,20 @@ RunResult run_partition(DistGraph g, const RunOpts& opt) {
   }
   if ((int)labels.size() != g.n) labels.assign(g.n, 0);
   g.part = labels;
+  if (opt.k > 2 && opt.topo_map) {
+    topo_map_parts(g, opt.k, opt.node_size);
+    labels = g.part;
+  }
   if (opt.k > 2 && opt.kway_vol_polish) {
     kway_vol_polish(g, opt);
+    if (opt.topo_map) topo_map_parts(g, opt.k, opt.node_size);
     labels = g.part;
   }
   refresh_ghosts(g, opt.bins, opt.slack_filter);
   R.part = labels;
   R.cut = distributed_connectivity(g, std::max(2, opt.k));
   R.comm_vol = distributed_comm_volume(g, std::max(2, opt.k));
+  R.inter_node_soed = distributed_inter_node_volume(g, std::max(2, opt.k), opt.node_size);
   bipartite_bin_stats(g, R.bins_thread, R.bins_warp, R.bins_cta, R.max_cta_pins);
   std::vector<int64_t> w;
   part_weight_vec(g, w, std::max(2, opt.k));
@@ -766,14 +788,100 @@ int mpi_self_check() {
   }
   MPI_Allreduce(MPI_IN_PLACE, &nov_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 
+  // Oracle gate 5: Round 2 features (net_dedup, det_jet + eject_chain at eps=0.01,
+  // topo_dedup parity + reduced wire bytes, topo_map + topo_alpha at k=64, twin_contract + minhash)
+  int round2_ok = 1;
+  int r2a = 1, r2b_h = 1, r2b_b = 1, r2c = 1, r2d = 1;
+  {
+    CSR m6 = gen_mesh2d(8, 8);
+    Hypergraph hm6 = build_hypergraph(m6);
+
+    // 5a: Lossless net_dedup reduces duplicate parallel hyperedges
+    Hypergraph hdup = hm6;
+    int s0 = hdup.e_ptr[0], e0 = hdup.e_ptr[1];
+    for (int p = s0; p < e0; ++p) hdup.e_pins.push_back(hdup.e_pins[p]);
+    hdup.e_ptr.push_back((int)hdup.e_pins.size());
+    hdup.nnets = (int)hdup.e_ptr.size() - 1;
+    hdup.e_w.push_back(1);
+    DistGraph gdup = slice_hypergraph(hdup, rank, nr, true, 64);
+    int nn_before = gdup.nnets;
+    dedup_compact_nets(gdup);
+    if (gdup.nnets >= nn_before) r2a = 0;
+
+    RunOpts d_nd = det;
+    d_nd.v_fold = 16;
+    d_nd.net_dedup = true;
+    d_nd.refine = "jet_par";
+    d_nd.det_jet = true;
+    d_nd.eject_chain = true;
+    d_nd.eps = 0.01;
+    RunResult r_nd = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), d_nd);
+    if (!r_nd.ok || !r_nd.balanced || r_nd.cut < 0 || r_nd.cut > 16) r2a = 0;
+
+    // 5b: topo_dedup preserves hash/cut parity with flat baseline
+    RunOpts td0 = det;
+    td0.node_size = 2;
+    td0.topo_agg = false;
+    td0.topo_dedup = false;
+    RunOpts td1 = td0;
+    td1.topo_dedup = true;
+    RunResult rtd0 = run_partition(slice_hypergraph(hm, rank, nr, true, 64), td0);
+    RunResult rtd1 = run_partition(slice_hypergraph(hm, rank, nr, true, 64), td1);
+    if (!rtd0.ok || !rtd1.ok || rtd0.hash != rtd1.hash || rtd0.cut != rtd1.cut) r2b_h = 0;
+    if (nr >= 4 && rtd1.inter_node_bytes > rtd0.inter_node_bytes && rtd0.inter_node_bytes > 0)
+      r2b_b = 0;
+
+    // 5c: k=64 bitmask fix (parts >= 32) + 2-bit bitplane kway_vol_polish + topo_map + topo_alpha
+    CSR m64x32 = gen_mesh2d(64, 32);
+    Hypergraph hm64x32 = build_hypergraph(m64x32);
+    DistGraph g64_check = slice_hypergraph(hm64x32, rank, nr, true, 64);
+    g64_check.part.resize(g64_check.n);
+    for (int v = 0; v < g64_check.n; ++v) g64_check.part[v] = 32 + ((v / 32) % 32);
+    int cut64_hi = distributed_connectivity(g64_check, 64);
+    int64_t nvol64 = distributed_inter_node_volume(g64_check, 64, 4);
+    if (cut64_hi <= 0 || nvol64 <= 0) r2c = 0;
+    RunOpts tk = det;
+    tk.k = 64;
+    tk.eps = 0.10;
+    tk.v_fold = 32;
+    tk.core = 8;
+    tk.node_size = 4;
+    tk.kway_vol_polish = true;
+    tk.topo_map = true;
+    tk.topo_alpha = 4.0;
+    RunResult rtk = run_partition(slice_hypergraph(hm64x32, rank, nr, true, 64), tk);
+    if (!rtk.ok || rtk.cut <= 0 || rtk.comm_vol <= 0 || rtk.inter_node_soed < 0) {
+      r2c = 0;
+    }
+
+    // 5d: twin_contract + minhash_chunk on hub-rich graph
+    DistGraph gtw = make_hub(200, 40, rank, nr, true, 64);
+    RunOpts tw = opt;
+    tw.twohop_dist = true;
+    tw.hub_chunk = true;
+    tw.twin_contract = true;
+    tw.minhash_chunk = 4;
+    tw.net_dedup = true;
+    tw.core = 16;
+    tw.v_fold = 16;
+    CoarsenInfo twi;
+    DistGraph ctw = coarsen_once(gtw, tw, twi);
+    if (!twi.shrunk || twi.ncoarse >= 200) r2d = 0;
+    RunResult rtw = run_partition(make_hub(200, 40, rank, nr, true, 64), tw);
+    if (!rtw.ok || rtw.cut < 0) r2d = 0;
+
+    round2_ok = r2a && r2b_h && r2b_b && r2c && r2d;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &round2_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
   int ok = parity && impulse && gain && project && balance && determ && owner &&
-           topo_ok && flow_oracle && twohop_ok && nov_ok;
+           topo_ok && flow_oracle && twohop_ok && nov_ok && round2_ok;
   if (rank == 0) {
     std::printf(
         "SELFCHECK ranks=%d parity=%d impulse=%d gain=%d project=%d balance=%d "
-        "determinism=%d owner=%d topo_agg=%d flow_oracle=%d twohop=%d novel=%d ok=%d\n",
+        "determinism=%d owner=%d topo_agg=%d flow_oracle=%d twohop=%d novel=%d round2=%d ok=%d\n",
         nr, parity, impulse, gain, project, balance, determ, owner,
-        topo_ok, flow_oracle, twohop_ok, nov_ok, ok);
+        topo_ok, flow_oracle, twohop_ok, nov_ok, round2_ok, ok);
     std::fflush(stdout);
   }
   return ok ? 0 : 1;
