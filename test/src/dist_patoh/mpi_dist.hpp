@@ -80,6 +80,16 @@ struct RunOpts {
   bool kway_vol_polish = false;    // post-RB mid/coarse direct k-way volume+connectivity polish
   int64_t sim_hbm_mb = 0;          // >0: simulated per-GPU HBM cap (triggers host-RAM stack offloading)
   bool preserve_part = false;      // internal: forbid cross-part merges during iterated V-cycles
+
+  // Round 2 designs (opt-in flags; defaults preserve prior behavior)
+  bool net_dedup = false;          // lossless parallel-hyperedge merge + nnets compaction
+  bool det_jet = false;            // deterministic conflict-free prefix-exact all-net Jet refinement
+  bool eject_chain = false;        // balanced zero-sum boundary swap/ejection chains
+  bool topo_dedup = false;         // node-leader deduplicated 2-level collectives + delta/FOR wire compression
+  double topo_alpha = 1.0;         // asymmetric inter-node SOED weight (>= 1.0) in k-way polish
+  bool topo_map = false;           // quotient part-to-node slot optimizer reducing inter-node SOED
+  bool twin_contract = false;      // distributed structural twin vertex contraction
+  int minhash_chunk = 0;           // >0: K-hash weighted MinHash affinity inside --hub-chunk
 };
 
 struct DistLevelRow {
@@ -107,6 +117,7 @@ struct DistLevelRow {
 struct RunResult {
   int cut = -1;
   int64_t comm_vol = -1;
+  int64_t inter_node_soed = -1;
   double imb = 1;
   int balanced = 0;
   int n = 0;
@@ -124,8 +135,11 @@ struct RunResult {
   int64_t comm_ints = 0;
   int64_t intra_node_ints = 0;
   int64_t inter_node_ints = 0;
+  int64_t total_inter_node_ints = 0;
+  int64_t inter_node_bytes = 0;
   int64_t intra_node_msgs = 0;
   int64_t inter_node_msgs = 0;
+  int64_t total_inter_node_msgs = 0;
   int64_t alltoall_rounds = 0;
   int64_t bins_thread = 0;
   int64_t bins_warp = 0;
@@ -152,6 +166,7 @@ struct DistGraph {
   int hub_cap = 64;
   int node_size = 4;
   bool topo_agg = false;
+  bool topo_dedup = false;
   bool fanout = true;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
@@ -171,6 +186,7 @@ struct DistGraph {
   int64_t comm_ints = 0;
   int64_t intra_node_ints = 0;
   int64_t inter_node_ints = 0;
+  int64_t inter_node_bytes = 0;
   int64_t intra_node_msgs = 0;
   int64_t inter_node_msgs = 0;
   int64_t alltoall_rounds = 0;
@@ -184,9 +200,17 @@ int64_t pin_bytes(const DistGraph& g);
 int64_t device_level_bytes(const DistGraph& g);
 int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
-void init_topo_comms(DistGraph& g, int node_size, bool topo_agg);
+struct NetMsg {
+  int key = 0;
+  std::vector<int> dest_ranks;
+  std::vector<int> payload;
+};
+
+void init_topo_comms(DistGraph& g, int node_size, bool topo_agg, bool topo_dedup = false);
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
+void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
+                             std::vector<std::vector<int>>& recv);
 
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
                            int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
@@ -208,6 +232,9 @@ int c_max_of(int64_t total_w);
 DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new,
                       const std::vector<int>& v0_new, const std::vector<int>& vw_new);
 
+// Losslessly merge parallel hyperedges with identical coarse pin sets and compact nnets.
+void dedup_compact_nets(DistGraph& g);
+
 // Extract induced sub-hypergraph for vertices with side[v] == bit onto sub_comm.
 // Renumbers vertices and non-empty surviving nets densely inside sub_comm.
 DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
@@ -220,6 +247,7 @@ int64_t global_pins(const DistGraph& g);
 void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& band_bytes);
 int distributed_connectivity(const DistGraph& g, int k);
 int64_t distributed_comm_volume(const DistGraph& g, int k);
+int64_t distributed_inter_node_volume(const DistGraph& g, int k, int node_size);
 void bipartite_bin_stats(const DistGraph& g, int64_t& bins_thread, int64_t& bins_warp,
                          int64_t& bins_cta, int64_t& max_cta_pins);
 void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k);

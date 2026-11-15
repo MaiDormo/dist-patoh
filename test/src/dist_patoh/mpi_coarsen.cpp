@@ -2,6 +2,7 @@
 #include "mpi_spectral.hpp"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -1681,13 +1682,163 @@ DistGraph spoke_contract_level(DistGraph g, const RunOpts& opt, CoarsenInfo& inf
   return contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info);
 }
 
-DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
+// Contract distributed structural twin vertices sharing identical incident net lists.
+DistGraph twin_contract_level(DistGraph g, const RunOpts& opt, CoarsenInfo& info) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  const int c_max = c_max_of(total_weight(g));
+
+  std::vector<std::vector<int>> ship(nr);
+  for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
+    int li = v - g.v0[rank];
+    std::vector<int> nets;
+    nets.reserve(g.inc[li].size());
+    for (int e : g.inc[li])
+      if (e >= 0 && e < g.nnets && g.net_size[e] >= 2) nets.push_back(e);
+    if (nets.empty()) continue;
+    int part_tag = (opt.preserve_part && (int)g.part.size() == n) ? g.part[v] : 0;
+    uint64_t h1 = 0x9e3779b97f4a7c15ull ^ ((uint64_t)nets.size() << 32) ^ (uint64_t)part_tag;
+    uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ ((uint64_t)nets.size() * 0x94d049bb133111ebull) ^
+                  ((uint64_t)part_tag << 16);
+    for (int e : nets) {
+      uint64_t x1 = mix_net(e, 0x123456789abcdef0ull);
+      uint64_t x2 = mix_net(e, 0x0fedcba987654321ull);
+      h1 ^= x1 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
+      h2 ^= x2 + 0xbf58476d1ce4e5b9ull + (h2 << 7) + (h2 >> 3);
+    }
+    int dest = (int)(h1 % (uint64_t)nr);
+    int deg = (int)nets.size();
+    int embed = (deg <= 8) ? deg : 0;
+    ship[dest].push_back((int)(h1 & 0xffffffffu));
+    ship[dest].push_back((int)(h1 >> 32));
+    ship[dest].push_back((int)(h2 & 0xffffffffu));
+    ship[dest].push_back((int)(h2 >> 32));
+    ship[dest].push_back(deg);
+    ship[dest].push_back(part_tag);
+    ship[dest].push_back(v);
+    ship[dest].push_back(std::max(1, g.vw[v]));
+    ship[dest].push_back(embed);
+    for (int j = 0; j < embed; ++j) ship[dest].push_back(nets[j]);
+  }
+  std::vector<std::vector<int>> recv;
+  alltoallv_ints(g, ship, recv);
+
+  struct TwinRec {
+    uint64_t h1, h2;
+    int deg, part, v, vw;
+    std::vector<int> exact;
+  };
+  std::vector<TwinRec> recs;
+  for (int r = 0; r < nr; ++r) {
+    const auto& buf = recv[r];
+    for (size_t i = 0; i + 8 < buf.size();) {
+      TwinRec rec;
+      rec.h1 = ((uint64_t)(uint32_t)buf[i + 1] << 32) | (uint32_t)buf[i];
+      rec.h2 = ((uint64_t)(uint32_t)buf[i + 3] << 32) | (uint32_t)buf[i + 2];
+      rec.deg = buf[i + 4];
+      rec.part = buf[i + 5];
+      rec.v = buf[i + 6];
+      rec.vw = buf[i + 7];
+      int embed = buf[i + 8];
+      i += 9;
+      if (embed < 0 || i + (size_t)embed > buf.size()) break;
+      rec.exact.assign(buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + embed);
+      i += (size_t)embed;
+      recs.push_back(std::move(rec));
+    }
+  }
+  std::sort(recs.begin(), recs.end(), [](const TwinRec& a, const TwinRec& b) {
+    if (a.deg != b.deg) return a.deg < b.deg;
+    if (a.part != b.part) return a.part < b.part;
+    if (a.h1 != b.h1) return a.h1 < b.h1;
+    if (a.h2 != b.h2) return a.h2 < b.h2;
+    if (a.exact != b.exact) return a.exact < b.exact;
+    return a.v < b.v;
+  });
+
+  std::vector<int> local_pairs;
+  for (size_t i = 0; i < recs.size();) {
+    size_t j = i + 1;
+    while (j < recs.size() && recs[j].deg == recs[i].deg && recs[j].part == recs[i].part &&
+           recs[j].h1 == recs[i].h1 && recs[j].h2 == recs[i].h2 && recs[j].exact == recs[i].exact) {
+      j++;
+    }
+    int anchor = recs[i].v;
+    int64_t aw = recs[i].vw;
+    for (size_t t = i + 1; t < j; ++t) {
+      if (aw + recs[t].vw <= c_max) {
+        local_pairs.push_back(recs[t].v);
+        local_pairs.push_back(anchor);
+        aw += recs[t].vw;
+      } else {
+        anchor = recs[t].v;
+        aw = recs[t].vw;
+      }
+    }
+    i = j;
+  }
+
+  int local = (int)local_pairs.size();
+  std::vector<int> counts(nr), displ(nr);
+  MPI_Allgather(&local, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
+  int total = 0;
+  for (int r = 0; r < nr; ++r) {
+    displ[r] = total;
+    total += counts[r];
+  }
+  std::vector<int> all(std::max(1, total));
+  MPI_Allgatherv(local_pairs.empty() ? all.data() : local_pairs.data(), local, MPI_INT, all.data(),
+                 counts.data(), displ.data(), MPI_INT, g.comm);
+  g.comm_ints += total;
+
+  std::vector<int> parent(n), weight(n);
+  for (int v = 0; v < n; ++v) {
+    parent[v] = v;
+    weight[v] = std::max(1, g.vw[v]);
+  }
+  for (int i = 0; i + 1 < total; i += 2) {
+    int v = all[i], a = all[i + 1];
+    if (v < 0 || v >= n || a < 0 || a >= n || v == a) continue;
+    if (parent[v] != v || parent[a] != a || !same_part(g, opt, v, a)) continue;
+    if ((int64_t)weight[a] + weight[v] > c_max) continue;
+    parent[v] = a;
+    weight[a] += weight[v];
+  }
+  flatten_parent(parent);
+  return contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info);
+}
+
+DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
   DistGraph g = src;
   info = CoarsenInfo();
   info.coarse_of.assign(g.n, 0);
   if (g.n <= 1) {
     info.ncoarse = g.n;
     return g;
+  }
+  if (opt.twin_contract && g.n > opt.core) {
+    CoarsenInfo ti;
+    DistGraph cg = twin_contract_level(g, opt, ti);
+    if (ti.shrunk && cg.n > 0 && cg.n < g.n) {
+      RunOpts next = opt;
+      next.twin_contract = false;
+      CoarsenInfo ci;
+      DistGraph out = coarsen_once_impl(cg, next, ci);
+      info = ci;
+      info.coarse_of.assign(g.n, 0);
+      for (int v = 0; v < g.n; ++v) {
+        int c = (v < (int)ti.coarse_of.size()) ? ti.coarse_of[v] : -1;
+        info.coarse_of[v] = (c >= 0 && c < (int)ci.coarse_of.size()) ? ci.coarse_of[c] : 0;
+      }
+      info.migrate += ti.migrate;
+      info.rated_merges += ti.rated_merges;
+      info.fallback_merges += ti.fallback_merges;
+      info.intra_node_merges += ti.intra_node_merges;
+      info.inter_node_merges += ti.inter_node_merges;
+      info.shrunk = info.ncoarse < g.n;
+      return out;
+    }
   }
   if (opt.spoke_contract && g.n > opt.core) {
     CoarsenInfo si;
@@ -1696,7 +1847,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       RunOpts next = opt;
       next.spoke_contract = false;
       CoarsenInfo ci;
-      DistGraph out = coarsen_once(cg, next, ci);
+      DistGraph out = coarsen_once_impl(cg, next, ci);
       info = ci;
       info.coarse_of.assign(g.n, 0);
       for (int v = 0; v < g.n; ++v) {
@@ -1762,6 +1913,7 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
 
   // Ship each small pin list to the ranks that own one of its pins.
   std::vector<std::vector<int>> ship(nr);
+  std::vector<NetMsg> mcasts;
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
     if (g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
@@ -1772,15 +1924,28 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
       if (d == rank || seen[d]) continue;
       seen[d] = 1;
     }
-    for (int d = 0; d < nr; ++d) {
-      if (!seen[d]) continue;
-      ship[d].push_back(e);
-      ship[d].push_back((int)g.owned_pins[i].size());
-      ship[d].insert(ship[d].end(), g.owned_pins[i].begin(), g.owned_pins[i].end());
+    if (g.topo_dedup) {
+      NetMsg msg;
+      msg.key = e;
+      msg.payload.reserve(2 + g.owned_pins[i].size());
+      msg.payload.push_back(e);
+      msg.payload.push_back((int)g.owned_pins[i].size());
+      msg.payload.insert(msg.payload.end(), g.owned_pins[i].begin(), g.owned_pins[i].end());
+      for (int d = 0; d < nr; ++d)
+        if (seen[d]) msg.dest_ranks.push_back(d);
+      if (!msg.dest_ranks.empty()) mcasts.push_back(std::move(msg));
+    } else {
+      for (int d = 0; d < nr; ++d) {
+        if (!seen[d]) continue;
+        ship[d].push_back(e);
+        ship[d].push_back((int)g.owned_pins[i].size());
+        ship[d].insert(ship[d].end(), g.owned_pins[i].begin(), g.owned_pins[i].end());
+      }
     }
   }
   std::vector<std::vector<int>> recv;
-  alltoallv_ints(g, ship, recv);
+  if (g.topo_dedup) alltoallv_net_multicast(g, mcasts, recv);
+  else alltoallv_ints(g, ship, recv);
   auto pins = small_lists(g);
   for (int r = 0; r < nr; ++r) {
     const auto& buf = recv[r];
@@ -1863,9 +2028,37 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
             has_small = true;
         if (!has_small) loc_p.push_back(v);
       }
+      const int mh_k = std::min(8, std::max(0, opt.minhash_chunk));
+      std::unordered_map<int, std::array<double, 8>> mh_sig;
+      if (mh_k > 0) {
+        mh_sig.reserve(loc_p.size() * 2 + 1);
+        for (int v : loc_p) {
+          std::array<double, 8> sig;
+          sig.fill(1e30);
+          int li = v - g.v0[rank];
+          for (int en : g.inc[li]) {
+            if (en < 0 || en >= g.nnets || g.net_size[en] <= g.tau_net) continue;
+            double w_eff = (double)std::max(1, g.net_w[en]) / (double)std::max(1, g.net_size[en] - 1);
+            for (int k = 0; k < mh_k; ++k) {
+              uint64_t rbits = mix_net(en, opt.seed ^ ((uint64_t)(k + 1) * 0x9e3779b97f4a7c15ull));
+              double u = ((double)((rbits >> 11) + 1ULL)) * (1.0 / 9007199254740994.0);
+              double val = -std::log(u) / w_eff;
+              if (val < sig[k]) sig[k] = val;
+            }
+          }
+          mh_sig[v] = sig;
+        }
+      }
       std::sort(loc_p.begin(), loc_p.end(), [&](int a, int b) {
         if (opt.preserve_part && (int)g.part.size() == g.n && g.part[a] != g.part[b])
           return g.part[a] < g.part[b];
+        if (mh_k > 0) {
+          const auto& sa = mh_sig[a];
+          const auto& sb = mh_sig[b];
+          for (int k = 0; k < mh_k; ++k) {
+            if (sa[k] != sb[k]) return sa[k] < sb[k];
+          }
+        }
         uint64_t ka = mix_net(a, opt.seed ^ (uint64_t)e);
         uint64_t kb = mix_net(b, opt.seed ^ (uint64_t)e);
         if (ka != kb) return ka < kb;
@@ -2101,4 +2294,10 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   MPI_Allreduce(&local_unmatched, &unmatched_all, 1, MPI_INT, MPI_SUM, g.comm);
   info.unmatched_connected = unmatched_all;
   return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+}
+
+DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
+  DistGraph out = coarsen_once_impl(src, opt, info);
+  if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
+  return out;
 }
