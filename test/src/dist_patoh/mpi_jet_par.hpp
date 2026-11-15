@@ -10,5 +10,8 @@ int parallel_64bucket_rebalance(DistGraph& g, const RunOpts& opt);
 // 3) Positive-gain conflict-free afterburner + best balanced rollback
 int jet_par_refine(DistGraph& g, const RunOpts& opt);
 
-// Post-RB Direct k-Way Mid/Coarse Volume + Connectivity Polish.
+// Post-RB Direct k-Way Mid/Coarse Volume + Connectivity Polish (supports 2-bit bitplanes & --topo-alpha).
 int kway_vol_polish(DistGraph& g, const RunOpts& opt);
+
+// Quotient part-to-node slot optimizer (--topo-map): minimizes inter-node SOED without altering cut/balance.
+void topo_map_parts(DistGraph& g, int k, int node_size);
