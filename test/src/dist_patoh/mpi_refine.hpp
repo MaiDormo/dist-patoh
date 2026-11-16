@@ -15,6 +15,11 @@ int impulse_refine(DistGraph& g, const RunOpts& opt);
 // Gather, serial FM, optional flow, scatter. Returns 1 if labels changed.
 int serial_polish(DistGraph& g, const RunOpts& opt);
 
+// Sparse boundary-band serial FM polish using frozen exterior anchors.
+// Returns -1 if boundary exceeds max_band_v (caller can fall back to distributed refine),
+// 0 if unchanged / empty band, or 1 if labels improved.
+int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v);
+
 // Gather distributed hypergraph topology onto rank 0.
 Hypergraph gather_graph(DistGraph& g);
 

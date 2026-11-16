@@ -96,6 +96,7 @@ struct TwoQueueFM {
     h1.tieb = ties;
     if (deferred) return;
     for (int v = 0; v < n; ++v) {
+      if (moved[v]) continue;
       g[v] = exact_gain_of(h, v);
       if (h.part[v] == 0)
         h0.pq.push({g[v], ties[v], v, 0});
@@ -259,7 +260,7 @@ struct TwoQueueFM {
       int k = 0;
       for (int s = h.e_ptr[e]; s < h.e_ptr[e + 1]; ++s) {
         int u = h.e_pins[s];
-        if (u == v) continue;
+        if (u == v || moved[u]) continue;
         scratch[k] = contrib(h, e, u);  // old sigma
         g[u] -= scratch[k];
         k++;
@@ -269,10 +270,10 @@ struct TwoQueueFM {
       k = 0;
       for (int s = h.e_ptr[e]; s < h.e_ptr[e + 1]; ++s) {
         int u = h.e_pins[s];
-        if (u == v) continue;
+        if (u == v || moved[u]) continue;
         int nc = contrib(h, e, u);  // new sigma
         g[u] += nc;
-        if (nc != scratch[k] && !moved[u]) {
+        if (nc != scratch[k]) {
           if (h.part[u] == 0) {
             h0.ver[u]++;
             h0.pq.push({g[u], h0.tieb[u], u, h0.ver[u]});
@@ -287,22 +288,27 @@ struct TwoQueueFM {
   }
 };
 
-// One serial FM pass with rollback to best balanced prefix.
-void serial_fm_refine(Hypergraph& h, double eps, int maxpasses) {
+namespace {
+
+void run_fm_passes(Hypergraph& h, double eps, int maxpasses,
+                   const std::vector<char>& base_moved,
+                   const std::vector<int>* band_verts, int patience) {
   int total = h.total_weight();
   std::vector<uint64_t> ties(h.nverts);
   for (int v = 0; v < h.nverts; ++v) ties[v] = (uint64_t)v;
+  const int max_steps = band_verts ? (int)band_verts->size() : h.nverts;
   for (int pass = 0; pass < maxpasses; ++pass) {
-    std::vector<char> moved(h.nverts, 0);
-    TwoQueueFM fm(h, moved, ties);
+    std::vector<char> moved = base_moved;
+    TwoQueueFM fm(h, moved, ties, band_verts != nullptr);
+    if (band_verts) fm.load(*band_verts);
     int cut0 = cut_size(h);
     int best_cut = cut0, best_k = -1;
     int w0, w1;
     h.part_weights(w0, w1);
     std::vector<int> order;
-    order.reserve(h.nverts);
+    order.reserve(patience > 0 ? std::min(max_steps, patience + 4096) : max_steps);
     int c = cut0;
-    for (int step = 0; step < h.nverts; ++step) {
+    for (int step = 0; step < max_steps; ++step) {
       int bv = fm.pop_feasible(w0, w1, total, eps);
       if (bv < 0) break;
       int mv_gain = fm.g[bv];
@@ -317,9 +323,12 @@ void serial_fm_refine(Hypergraph& h, double eps, int maxpasses) {
       }
       order.push_back(bv);
       c -= mv_gain;  // incremental cut: gain == cut decrease of this move
-      if (balanced_parts(w0, w1, total, eps) && c < best_cut) {
+      bool bal = balanced_parts(w0, w1, total, eps);
+      if (bal && c < best_cut) {
         best_cut = c;
         best_k = (int)order.size();
+      } else if (patience > 0 && bal && step - std::max(0, best_k) >= patience) {
+        break;
       }
     }
     // rollback suffix after best prefix
@@ -329,6 +338,19 @@ void serial_fm_refine(Hypergraph& h, double eps, int maxpasses) {
     recompute_sigma(h);
     if (best_k < 0 || cut_size(h) >= cut0) break;
   }
+}
+
+}  // namespace
+
+// One serial FM pass with rollback to best balanced prefix.
+void serial_fm_refine(Hypergraph& h, double eps, int maxpasses,
+                      const std::vector<char>* locked, int patience) {
+  std::vector<char> base_moved(h.nverts, 0);
+  if (locked && (int)locked->size() == h.nverts) {
+    for (int v = 0; v < h.nverts; ++v)
+      if ((*locked)[v]) base_moved[v] = 1;
+  }
+  run_fm_passes(h, eps, maxpasses, base_moved, nullptr, patience);
 }
 
 namespace {

@@ -1,11 +1,15 @@
 #include "mpi_coarsen.hpp"
+#include "mpi_cuda_kernels.hpp"
 #include "mpi_spectral.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <unordered_map>
 #include <utility>
@@ -164,13 +168,47 @@ Accepted accept_all(const DistGraph& g, const RunOpts& opt, int n, const std::ve
   return a;
 }
 
-std::unordered_map<int, std::vector<int>> small_lists(const DistGraph& g) {
-  std::unordered_map<int, std::vector<int>> pins;
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
-    int e = g.owned_ids[i];
-    if (e < 0 || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
-    pins[e] = g.owned_pins[i];
+struct SmallPins {
+  std::vector<int> owned_idx;
+  std::vector<int> recv_off;
+  std::vector<int> recv_len;
+  std::vector<int> recv_arena;
+
+  void init(const DistGraph& g) {
+    owned_idx.assign(g.nnets, -1);
+    recv_off.assign(g.nnets, -1);
+    recv_len.assign(g.nnets, 0);
+    recv_arena.clear();
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+      int e = g.owned_ids[i];
+      if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
+      owned_idx[e] = i;
+    }
   }
+  bool has(int e) const {
+    return e >= 0 && e < (int)owned_idx.size() && (owned_idx[e] >= 0 || recv_off[e] >= 0);
+  }
+  void add_recv(int e, const int* p, int len) {
+    if (e < 0 || e >= (int)owned_idx.size() || owned_idx[e] >= 0 || recv_off[e] >= 0) return;
+    recv_off[e] = (int)recv_arena.size();
+    recv_len[e] = len;
+    recv_arena.insert(recv_arena.end(), p, p + len);
+  }
+  void span(const DistGraph& g, int e, const int*& b, const int*& ed) const {
+    if (owned_idx[e] >= 0) {
+      const auto& v = g.owned_pins[owned_idx[e]];
+      b = v.data();
+      ed = b + v.size();
+    } else {
+      b = recv_arena.data() + recv_off[e];
+      ed = b + recv_len[e];
+    }
+  }
+};
+
+SmallPins small_lists(const DistGraph& g) {
+  SmallPins pins;
+  pins.init(g);
   return pins;
 }
 
@@ -1156,7 +1194,7 @@ int apply_twohop_dist(DistGraph& g, const RunOpts& opt, int c_max,
 }
 
 DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int c_max,
-                         const std::unordered_map<int, std::vector<int>>& pins,
+                         const SmallPins& pins,
                          const std::vector<char>& seam_net, bool label_prop,
                          const std::vector<int>& seeded_best,
                          const std::vector<int>& seeded_second) {
@@ -1212,19 +1250,99 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   if (opt.hub_anchor_k > 0)
     seeded_hub_anchors(g, opt.seed, opt.hub_anchor_k, hub_anchors);
   TouchAcc acc(n);
+  const int loc = std::max(0, g.v0[rank + 1] - g.v0[rank]);
+  GpuClusterGraph gpu_cg;
+  bool gpu_cg_ok = false;
+  if (opt.use_cuda != 0 && dist_cuda_available() && !label_prop &&
+      !opt.scale_hubs && opt.hub_vote <= 0 && opt.hub_anchor_k <= 0 &&
+      loc >= 2048 && g.nnets > 0) {
+    size_t work_pins = 0;
+    size_t local_inc_cnt = 0;
+    for (int li = 0; li < loc; ++li) {
+      for (int e : g.inc[li]) {
+        if (e >= 0 && e < g.nnets && g.net_size[e] >= 2 &&
+            g.net_size[e] <= g.tau_net && pins.has(e)) {
+          work_pins += (size_t)g.net_size[e];
+          local_inc_cnt++;
+        }
+      }
+    }
+    if (work_pins >= 4ULL * (size_t)n && local_inc_cnt >= 2ULL * (size_t)loc) {
+      std::vector<int> global_to_loc(g.nnets, -1);
+      std::vector<int> touched_nets;
+      for (int li = 0; li < loc; ++li) {
+        for (int e : g.inc[li]) {
+          if (e >= 0 && e < g.nnets && g.net_size[e] >= 2 &&
+              g.net_size[e] <= g.tau_net && pins.has(e) &&
+              global_to_loc[e] < 0) {
+            global_to_loc[e] = (int)touched_nets.size();
+            touched_nets.push_back(e);
+          }
+        }
+      }
+      int loc_nnets = (int)touched_nets.size();
+      std::vector<int> e_ptr(loc_nnets + 1, 0), e_pins;
+      std::vector<int64_t> net_add_arr(loc_nnets, 0);
+      e_pins.reserve(work_pins > 0 ? std::min<size_t>(work_pins, local_inc_cnt * 4) : 0);
+      for (int le = 0; le < loc_nnets; ++le) {
+        int e = touched_nets[le];
+        e_ptr[le] = (int)e_pins.size();
+        const int* pb = nullptr;
+        const int* pe = nullptr;
+        pins.span(g, e, pb, pe);
+        e_pins.insert(e_pins.end(), pb, pe);
+        net_add_arr[le] = net_add(g.net_size[e], g.net_w[e]);
+      }
+      e_ptr[loc_nnets] = (int)e_pins.size();
+      std::vector<int> v_ptr(loc + 1, 0), v_nets;
+      v_nets.reserve(local_inc_cnt);
+      for (int li = 0; li < loc; ++li) {
+        v_ptr[li] = (int)v_nets.size();
+        for (int e : g.inc[li]) {
+          int le = (e >= 0 && e < g.nnets) ? global_to_loc[e] : -1;
+          if (le >= 0) v_nets.push_back(le);
+        }
+      }
+      v_ptr[loc] = (int)v_nets.size();
+      gpu_cg_ok = gpu_cg.upload(n, loc, loc_nnets, opt.seed, v_ptr.data(),
+                                v_nets.data(), e_ptr.data(), e_pins.data(),
+                                net_add_arr.data());
+    }
+  }
   for (int pass = 0; pass < 6 && moved < limit; ++pass) {
+    const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
+    auto tp0 = std::chrono::steady_clock::now();
     flatten_parent(parent);
     std::vector<Proposal> mine;
+    std::vector<int> gpu_target;
+    std::vector<int64_t> gpu_score;
+    std::vector<uint8_t> gpu_ovf;
+    bool pass_gpu = gpu_cg_ok &&
+                    gpu_cg.propose(n, loc, g.v0[rank], c_max, parent.data(),
+                                   weight.data(), gpu_target, gpu_score, gpu_ovf);
     for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
       int my = parent[v];
+      if (!label_prop && weight[my] >= c_max) continue;
       if (label_prop && my == v && weight[v] != std::max(1, g.vw[v])) continue;
+      if (pass_gpu) {
+        int li = v - g.v0[rank];
+        if (!gpu_ovf[li]) {
+          if (gpu_target[li] >= 0) {
+            mine.push_back({my, gpu_target[li], gpu_score[li], std::max(1, g.vw[v])});
+          }
+          continue;
+        }
+      }
       acc.begin();
       for (int e : g.inc[v - g.v0[rank]]) {
         if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
-        auto it = pins.find(e);
-        if (it == pins.end()) continue;
+        if (!pins.has(e)) continue;
         int64_t add = net_add(g.net_size[e], g.net_w[e]);
-        for (int u : it->second) {
+        const int* pb = nullptr;
+        const int* pe = nullptr;
+        pins.span(g, e, pb, pe);
+        for (const int* it_p = pb; it_p != pe; ++it_p) {
+          int u = *it_p;
           if (u == v || u < 0 || u >= n) continue;
           int c = parent[u];
           if (c != my) acc.add(c, add);
@@ -1287,11 +1405,14 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
       int src = label_prop ? v : my;
       mine.push_back({src, target, ts, std::max(1, g.vw[v])});
     }
+    auto tp1 = std::chrono::steady_clock::now();
     int got_vertices = 0;
     int got_joins = 0;
+    bool used_owner = false;
     if ((opt.schema == "owner" || opt.schema == "twostage" ||
          opt.schema == "buckets" || opt.schema == "star") &&
         !label_prop && (opt.central_below <= 0 || n > opt.central_below)) {
+      used_owner = true;
       bool node_local = opt.schema == "twostage" && pass < opt.node_local_rounds;
       if (opt.schema == "star")
         owner_star_round(g, opt, mine, parent, weight, c_max, node_local,
@@ -1364,15 +1485,32 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
       }
     }
     int pack[2] = {got_vertices, got_joins};
-    MPI_Bcast(parent.data(), n, MPI_INT, 0, g.comm);
-    MPI_Bcast(weight.data(), n, MPI_INT, 0, g.comm);
-    g.comm_ints += 2LL * n;
-    MPI_Bcast(pack, 2, MPI_INT, 0, g.comm);
+    if (!used_owner) {
+      MPI_Bcast(pack, 2, MPI_INT, 0, g.comm);
+      if (pack[1] > 0) {
+        MPI_Bcast(parent.data(), n, MPI_INT, 0, g.comm);
+        MPI_Bcast(weight.data(), n, MPI_INT, 0, g.comm);
+        g.comm_ints += 2LL * n;
+      }
+    }
     moved += pack[0];
     rated += pack[1];
     last_joins = pack[1];
+    if (cprof) {
+      auto tp2 = std::chrono::steady_clock::now();
+      double pms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+      double ams = std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+      std::fprintf(stderr, "  [CR_PASS] n=%d pass=%d prop=%.1fms arb=%.1fms mv=%d jn=%d\n",
+                   n, pass, pms, ams, pack[0], pack[1]);
+    }
     if (pack[1] == 0) break;
+    if (pass >= 2 && opt.fold_flow_max_pins >= 0 && !opt.preserve_part &&
+        n > 65536 && (int64_t)pack[1] * 100 < n) {
+      break;
+    }
   }
+  const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
+  auto tf0 = std::chrono::steady_clock::now();
   info.rated_merges = rated;
   info.fallback_merges = 0;
   int local_roots = 0;
@@ -1390,7 +1528,16 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
     info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
                                                 std::max(1, opt.core), packable);
   }
-  return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+  auto tf1 = std::chrono::steady_clock::now();
+  DistGraph c_out = contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+  if (cprof) {
+    auto tf2 = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "  [CR_TAIL] n=%d fb=%.1fms contract=%.1fms\n",
+                 n,
+                 std::chrono::duration<double, std::milli>(tf1 - tf0).count(),
+                 std::chrono::duration<double, std::milli>(tf2 - tf1).count());
+  }
+  return c_out;
 }
 
 // Mutual-best matching with owner-side arbitration. Each vertex sends one
@@ -1953,10 +2100,17 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
       int e = buf[i++];
       int len = buf[i++];
       if (i + (size_t)len > buf.size()) break;
-      if (!pins.count(e)) pins[e].assign(buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + len);
+      if (!pins.has(e)) pins.add_recv(e, buf.data() + i, len);
       i += len;
     }
   }
+
+  std::vector<int> seeded_best, seeded_second;
+  if (opt.scale_hubs || (!do_agg && !do_lp && (opt.hub_anchor_k > 0 || opt.hub_chunk || do_match)))
+    seeded_hub_pick(g, opt.seed, seeded_best, seeded_second);
+  if (do_agg || do_lp)
+    return cluster_rounds(std::move(g), opt, info, c_max, pins, seam_net, do_lp,
+                          seeded_best, seeded_second);
 
   std::vector<int> loc_min(g.nnets, INT_MAX), loc_sec(g.nnets, INT_MAX);
   bool any_hub = false;
@@ -2001,13 +2155,6 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
     eff_mult = compute_eff_res_multipliers(g, std::max(1, opt.eff_res_iters), opt.eff_res_alpha,
                                            opt.seed);
   }
-
-  std::vector<int> seeded_best, seeded_second;
-  if (opt.scale_hubs || opt.hub_anchor_k > 0 || opt.hub_chunk || do_match || do_agg || do_lp)
-    seeded_hub_pick(g, opt.seed, seeded_best, seeded_second);
-  if (do_agg || do_lp)
-    return cluster_rounds(std::move(g), opt, info, c_max, pins, seam_net, do_lp,
-                          seeded_best, seeded_second);
 
   // When --hub-chunk is active, build affinity-sorted balanced chunk partners for hub nets
   // so vertices in huge nets pair inside balanced local chunks instead of colliding on 1 anchor.
@@ -2114,10 +2261,13 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
       for (int e : g.inc[li]) {
         if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
         if (ldh && e != best_net) continue;
-        auto it = pins.find(e);
-        if (it == pins.end()) continue;
+        if (!pins.has(e)) continue;
         int64_t add = eff_net_add(e, g.net_size[e], g.net_w[e], eff_mult);
-        for (int u : it->second) {
+        const int* pb = nullptr;
+        const int* pe = nullptr;
+        pins.span(g, e, pb, pe);
+        for (const int* it_p = pb; it_p != pe; ++it_p) {
+          int u = *it_p;
           if (u == v || u < 0 || u >= g.n) continue;
           if (!same_part(g, opt, v, u)) continue;
           acc.add(u, add);
@@ -2239,10 +2389,14 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
         std::vector<int> nbr;
         for (int e : g.inc[v - g.v0[rank]]) {
           if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
-          auto it = pins.find(e);
-          if (it == pins.end()) continue;
-          for (int u : it->second)
+          if (!pins.has(e)) continue;
+          const int* pb = nullptr;
+          const int* pe = nullptr;
+          pins.span(g, e, pb, pe);
+          for (const int* it_p = pb; it_p != pe; ++it_p) {
+            int u = *it_p;
             if (u != v && u >= 0 && u < g.n && single[u]) nbr.push_back(u);
+          }
         }
         std::sort(nbr.begin(), nbr.end());
         nbr.erase(std::unique(nbr.begin(), nbr.end()), nbr.end());
@@ -2297,7 +2451,17 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
 }
 
 DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
+  const bool cprof = (src.rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
+  auto t0 = std::chrono::steady_clock::now();
   DistGraph out = coarsen_once_impl(src, opt, info);
+  auto t1 = std::chrono::steady_clock::now();
   if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
+  if (cprof) {
+    auto t2 = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[COARSEN_PROF] n=%d->%d impl=%.1fms dedup=%.1fms\n",
+                 src.n, out.n,
+                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                 std::chrono::duration<double, std::milli>(t2 - t1).count());
+  }
   return out;
 }

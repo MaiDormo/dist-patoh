@@ -12,6 +12,7 @@
 #include "csr.hpp"
 #include "mm_loader.hpp"
 #include "../src/dist_patoh/hypergraph.hpp"
+#include "../src/dist_patoh/mpi_cuda_kernels.hpp"
 #include "../src/dist_patoh/mpi_fold.hpp"
 
 #ifdef DIST_MPI_CUDA
@@ -46,7 +47,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld peak_rss_bytes=%lld peak_device_bytes=%lld offload_bytes=%lld "
       "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld intra_node_ints=%lld inter_node_ints=%lld total_inter_node_ints=%lld inter_node_bytes=%lld intra_node_msgs=%lld inter_node_msgs=%lld total_inter_node_msgs=%lld alltoall_rounds=%lld "
       "bins_thread=%lld bins_warp=%lld bins_cta=%lld max_cta_pins=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
-      "fit=%d hash=%llu ok=%d\n",
+      "cuda=%d fit=%d hash=%llu ok=%d\n",
       name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, (long long)R.comm_vol,
       (long long)R.inter_node_soed, R.imb, R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
       opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below,
@@ -74,7 +75,8 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       (long long)R.total_inter_node_msgs, (long long)R.alltoall_rounds,
       (long long)R.bins_thread, (long long)R.bins_warp, (long long)R.bins_cta,
       (long long)R.max_cta_pins, (long long)R.migrate, R.seam_frac,
-      R.hub_whole, R.fit, (unsigned long long)R.hash, R.ok);
+      R.hub_whole, (opt.use_cuda != 0 && dist_cuda_available()) ? 1 : 0, R.fit,
+      (unsigned long long)R.hash, R.ok);
   for (const auto& row : R.levels) {
     std::printf(
         "LEVEL name=%s seed=%llu phase=%s level=%d n=%d n_out=%d max_cluster_w=%d "
@@ -192,6 +194,25 @@ int main(int argc, char** argv) {
       opt.twin_contract = flag(need("--twin-contract"), 1);
     else if (a == "--minhash-chunk")
       opt.minhash_chunk = std::atoi(need("--minhash-chunk").c_str());
+    else if (a == "--flow-corr-max-n")
+      opt.flow_corr_max_n = std::atoi(need("--flow-corr-max-n").c_str());
+    else if (a == "--polish-max-n")
+      opt.polish_max_n = std::atoi(need("--polish-max-n").c_str());
+    else if (a == "--jet-patience")
+      opt.jet_patience = std::atoi(need("--jet-patience").c_str());
+    else if (a == "--jet-fine-rounds")
+      opt.jet_fine_rounds = std::atoi(need("--jet-fine-rounds").c_str());
+    else if (a == "--parallel-fold-seeds")
+      opt.parallel_fold_seeds = flag(need("--parallel-fold-seeds"), 1);
+    else if (a == "--fold-flow-max-pins")
+      opt.fold_flow_max_pins = std::atoll(need("--fold-flow-max-pins").c_str());
+    else if (a == "--min-shrink-pct")
+      opt.min_shrink_pct = std::atof(need("--min-shrink-pct").c_str());
+    else if (a == "--band-polish-max-v")
+      opt.band_polish_max_v = std::atoi(need("--band-polish-max-v").c_str());
+    else if (a == "--skip-jet-on-polish")
+      opt.skip_jet_on_polish = flag(need("--skip-jet-on-polish"), 1);
+    else if (a == "--cuda") opt.use_cuda = std::atoi(need("--cuda").c_str()) ? 1 : 0;
     else if (a == "--weights") opt.random_weights = need("--weights") == "random";
     else if (a == "--self-check") self = true;
     else if (a == "--name") name = need("--name");

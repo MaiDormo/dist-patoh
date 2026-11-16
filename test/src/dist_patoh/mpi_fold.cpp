@@ -108,7 +108,9 @@ void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunR
   int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
   int64_t live_dev = device_level_bytes(stack.back().g);
   int level = 0;
+  int stall_levels = 0;
   while (stack.back().g.n > fold_at && level < 40) {
+    int prev_n = stack.back().g.n;
     auto t0 = std::chrono::steady_clock::now();
     CoarsenInfo info;
     DistGraph nxt = coarsen_once(stack.back().g, opt, info);
@@ -159,6 +161,12 @@ void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunR
     stack.push_back(Frame{std::move(nxt), {}});
     track_storage(stack.back().g, R, opt.sim_hbm_mb);
     level++;
+    if (opt.min_shrink_pct > 0.0 && level >= 4 &&
+        (double)stack.back().g.n > (double)prev_n * (1.0 - opt.min_shrink_pct)) {
+      if (++stall_levels >= 2) break;
+    } else {
+      stall_levels = 0;
+    }
   }
   auto tfold = std::chrono::steady_clock::now();
   int coarse_n = stack.back().g.n;
@@ -202,6 +210,7 @@ void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunR
   fold.ms = mfold;
   R.levels.push_back(fold);
 
+  int last_polish_n = -1;
   for (int l = (int)stack.size() - 2; l >= 0; --l) {
     DistGraph& fine = stack[l].g;
     const DistGraph& coarse = stack[l + 1].g;
@@ -218,11 +227,30 @@ void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunR
     auto tr = std::chrono::steady_clock::now();
     bool polish = opt.refine == "fm" ||
                   ((opt.refine == "hybrid" || opt.refine == "jet_par") && opt.localize_mb >= 0 &&
-                   (double)bytes <= opt.localize_mb * 1e6);
-    if (opt.refine == "jet_par") jet_par_refine(fine, opt);
-    else if (opt.refine == "impulse" || opt.refine == "hybrid") impulse_refine(fine, opt);
-    if (polish) serial_polish(fine, opt);
-    if (opt.flow_corridor) whfc_corridor_flow_refine(fine, opt);
+                   (double)bytes <= opt.localize_mb * 1e6 &&
+                   (opt.polish_max_n < 0 || fine.n <= opt.polish_max_n));
+    bool use_band_polish = (opt.refine == "hybrid" || opt.refine == "jet_par") &&
+                           opt.band_polish_max_v > 0;
+    if (use_band_polish) {
+      bool run_band = (last_polish_n < 0 || l == 0 ||
+                       l == (int)stack.size() - 2 ||
+                       fine.n >= (int)((double)last_polish_n * 1.35));
+      int bres = run_band ? band_fm_polish(fine, opt, opt.band_polish_max_v) : 0;
+      if (run_band) last_polish_n = fine.n;
+      if (bres < 0 || !opt.skip_jet_on_polish) {
+        if (opt.refine == "jet_par") jet_par_refine(fine, opt);
+        else impulse_refine(fine, opt);
+      }
+    } else {
+      if (opt.refine == "jet_par") {
+        if (!opt.skip_jet_on_polish || !polish) jet_par_refine(fine, opt);
+      } else if (opt.refine == "impulse" || opt.refine == "hybrid") {
+        if (!opt.skip_jet_on_polish || !polish) impulse_refine(fine, opt);
+      }
+      if (polish) serial_polish(fine, opt);
+    }
+    if (opt.flow_corridor && (opt.flow_corr_max_n <= 0 || fine.n <= opt.flow_corr_max_n))
+      whfc_corridor_flow_refine(fine, opt);
     double mr = ms_now(tr);
     R.ms_refine += (int64_t)mr;
     DistLevelRow row;

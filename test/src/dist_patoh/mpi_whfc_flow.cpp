@@ -174,7 +174,8 @@ int whfc_corridor_flow_refine(DistGraph& g, const RunOpts& opt) {
   const int tau = std::max(4, opt.flow_corr_tau);
 
   // Step 1: Identify boundary vertices incident to small cut nets (<= tau) in parallel.
-  std::vector<int> loc_corr(g.n, 0);
+  // Exchange only sparse local corridor vertex IDs instead of an O(g.n) dense Allreduce.
+  std::vector<int> my_corr;
   for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
     int li = v - g.v0[g.rank];
     bool bd = false;
@@ -186,15 +187,28 @@ int whfc_corridor_flow_refine(DistGraph& g, const RunOpts& opt) {
         break;
       }
     }
-    if (bd) loc_corr[v] = 1;
+    if (bd) {
+      my_corr.push_back(v);
+      if ((int)my_corr.size() >= max_corr_v) break;
+    }
   }
-  MPI_Allreduce(MPI_IN_PLACE, loc_corr.data(), g.n, MPI_INT, MPI_MAX, g.comm);
-
-  // Cap corridor deterministically to max_corr_v (sorted around cut seam).
-  std::vector<int> corr_v;
-  corr_v.reserve((size_t)std::min(g.n, max_corr_v));
-  for (int v = 0; v < g.n && (int)corr_v.size() < max_corr_v; ++v)
-    if (loc_corr[v]) corr_v.push_back(v);
+  int mc_cnt = (int)my_corr.size();
+  std::vector<int> ccounts(g.nranks), cdispl(g.nranks);
+  MPI_Allgather(&mc_cnt, 1, MPI_INT, ccounts.data(), 1, MPI_INT, g.comm);
+  int ctot = 0;
+  for (int r = 0; r < g.nranks; ++r) {
+    cdispl[r] = ctot;
+    ctot += ccounts[r];
+  }
+  std::vector<int> corr_v(std::max(1, ctot));
+  MPI_Allgatherv(my_corr.empty() ? corr_v.data() : my_corr.data(), mc_cnt, MPI_INT,
+                 corr_v.data(), ccounts.data(), cdispl.data(), MPI_INT, g.comm);
+  corr_v.resize(ctot);
+  if (ctot > 1 && g.nranks > 1) {
+    std::sort(corr_v.begin(), corr_v.end());
+    corr_v.erase(std::unique(corr_v.begin(), corr_v.end()), corr_v.end());
+  }
+  if ((int)corr_v.size() > max_corr_v) corr_v.resize(max_corr_v);
   if (corr_v.size() < 4) return 0;
 
   std::vector<int> v_to_c(g.n, -1);

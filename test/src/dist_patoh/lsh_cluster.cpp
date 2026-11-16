@@ -1919,8 +1919,9 @@ Clustering ref_cluster_level(const Hypergraph& h, int stop_at, int c_max,
 }
 
 Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
-                             uint64_t seed) {
-  constexpr int kExactMax = 4096;
+                             uint64_t seed, int max_exact_net, int lp_rounds,
+                             int big_net_sample) {
+  const int kExactMax = std::max(2, max_exact_net);
   const int n = h.nverts;
   Clustering c;
   c.fine2coarse.assign(n, -1);
@@ -1964,7 +1965,9 @@ Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
       int esz = h.e_ptr[e + 1] - h.e_ptr[e];
       if (esz < min_esz || esz > max_esz) continue;
       double w = (double)h.e_w[e] / (double)(esz - 1);
-      for (int s = h.e_ptr[e]; s < h.e_ptr[e + 1]; ++s) {
+      int step = (big_net_sample > 0 && esz > 2048) ? std::max(1, esz / big_net_sample) : 1;
+      int off = step > 1 ? (e % step) : 0;
+      for (int s = h.e_ptr[e] + off; s < h.e_ptr[e + 1]; s += step) {
         int u = h.e_pins[s];
         // Exact pass rates each neighbour vertex. LP rates its cluster.
         int r = min_esz > kExactMax ? rep[u] : u;
@@ -2014,7 +2017,7 @@ Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
     take(v, best);
     ++conn_merged;
   }
-  for (int round = 0; round < 4 && nclusters > stop_at && conn_merged < m_max &&
+  for (int round = 0; round < lp_rounds && nclusters > stop_at && conn_merged < m_max &&
                       lp_hi > kExactMax;
        ++round) {
     bool any = false;
@@ -2047,6 +2050,24 @@ Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
         cw[cur] += h.v_w[v];
         matched[v] = matched[cur] = 1;
         --nclusters;
+      }
+    }
+    // If the entire level stalled (no connected or iso_cap merges), pair
+    // remaining isolates pairwise up to c_max so coarsening does not stall.
+    if (nclusters == n && nclusters > stop_at) {
+      int cur2 = -1;
+      for (int v : order) {
+        if (nclusters <= stop_at) break;
+        if (matched[v] || has_ge2[v]) continue;
+        if (cur2 < 0 || cw[cur2] + h.v_w[v] > c_max) {
+          cur2 = v;
+        } else {
+          rep[v] = cur2;
+          cw[cur2] += h.v_w[v];
+          matched[v] = matched[cur2] = 1;
+          --nclusters;
+          cur2 = -1;
+        }
       }
     }
   }

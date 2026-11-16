@@ -96,7 +96,8 @@ Clustering ref_cluster_level(const Hypergraph& h, int stop_at, int c_max,
 // min(c_max, max(2, ceil(2.5 * W / |V|))). Larger nets are ignored. No domain
 // filter and no environment-variable rating options.
 Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
-                             uint64_t seed);
+                             uint64_t seed, int max_exact_net = 4096,
+                             int lp_rounds = 4, int big_net_sample = 0);
 
 // R random vectors smoothed by `steps` applications of Dv^-1 B De^-1 B^T,
 // skipping nets with more than max_net pins, then centred per vector and

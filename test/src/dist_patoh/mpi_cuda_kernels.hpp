@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+struct GpuClusterContext;
+struct GpuJetContext;
+
+// Returns true when built with CUDA support and at least one CUDA device is
+// visible to the calling rank.
+bool dist_cuda_available();
+
+// Persistent per-level GPU CSR cache for cluster_rounds candidate scoring.
+struct GpuClusterGraph {
+  GpuClusterContext* impl = nullptr;
+
+  GpuClusterGraph() = default;
+  ~GpuClusterGraph();
+  GpuClusterGraph(const GpuClusterGraph&) = delete;
+  GpuClusterGraph& operator=(const GpuClusterGraph&) = delete;
+
+  // Uploads local vertex -> valid small net CSR, net -> pin CSR, and
+  // precomputed net_add weights once per coarsening level.
+  bool upload(int n_total, int loc, int nnets, uint64_t seed,
+              const int* v_ptr, const int* v_nets,
+              const int* e_ptr, const int* e_pins,
+              const int64_t* net_add);
+
+  // Computes exact best (target[li], score[li]) for 0 <= li < loc when
+  // weight[parent[v0 + li]] < c_max. Rare ultra-hub vertices that exceed GPU
+  // shared hash table capacity are flagged with out_overflow[li] = 1 so the
+  // caller evaluates them identically on CPU.
+  bool propose(int n_total, int loc, int v0, int c_max,
+               const int* parent, const int* weight,
+               std::vector<int>& out_target,
+               std::vector<int64_t>& out_score,
+               std::vector<uint8_t>& out_overflow);
+};
+
+// Persistent per-level GPU CSR cache for exact saturated ghost_gain scoring
+// inside jet_par_refine.
+struct GpuJetGraph {
+  GpuJetContext* impl = nullptr;
+
+  GpuJetGraph() = default;
+  ~GpuJetGraph();
+  GpuJetGraph(const GpuJetGraph&) = delete;
+  GpuJetGraph& operator=(const GpuJetGraph&) = delete;
+
+  bool upload(int loc, int nnets, const int* v_ptr, const int* v_nets,
+              const int* net_w);
+
+  bool eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
+                  const uint8_t* flat_g1, const uint8_t* part_loc,
+                  std::vector<int>& out_gains,
+                  std::vector<uint8_t>& out_boundary);
+};

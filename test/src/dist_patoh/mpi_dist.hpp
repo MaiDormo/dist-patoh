@@ -90,6 +90,18 @@ struct RunOpts {
   bool topo_map = false;           // quotient part-to-node slot optimizer reducing inter-node SOED
   bool twin_contract = false;      // distributed structural twin vertex contraction
   int minhash_chunk = 0;           // >0: K-hash weighted MinHash affinity inside --hub-chunk
+
+  // Round 3 speed / scalability controls (opt-in defaults preserve R1/R2 exact behavior)
+  int flow_corr_max_n = 0;          // >0: run whfc_corridor_flow_refine only when fine.n <= flow_corr_max_n
+  int polish_max_n = -1;            // >=0: gate serial_polish to fine.n <= polish_max_n (when localize_mb allows)
+  int jet_patience = 0;             // >0: early-stop jet_par_refine after K non-improving greedy/stall rounds
+  int jet_fine_rounds = 0;          // >0: cap jet_par_refine rounds on large fine levels (g.n > core * 32)
+  bool parallel_fold_seeds = false; // distribute fold_solve nseeds across all g.nranks
+  int64_t fold_flow_max_pins = -1;  // >=0: skip serial flow_refine above this pin count in fold_solve/polish
+  double min_shrink_pct = 0.0;      // >0: stop coarsen tail after 2 consecutive levels shrink < min_shrink_pct (level >= 4)
+  int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
+  bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
+  int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
 };
 
 struct DistLevelRow {

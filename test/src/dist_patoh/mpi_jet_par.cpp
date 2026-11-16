@@ -1,5 +1,6 @@
 #include "mpi_jet_par.hpp"
 #include "kway_fm.hpp"
+#include "mpi_cuda_kernels.hpp"
 #include "mpi_refine.hpp"
 
 #include <algorithm>
@@ -30,9 +31,35 @@ int bucket_for_loss(int loss) {
   return b;
 }
 
+void fill_gpu_jet_inputs(const DistGraph& g, int loc,
+                         std::vector<uint8_t>& flat_g0,
+                         std::vector<uint8_t>& flat_g1,
+                         std::vector<uint8_t>& part_loc) {
+  int total_inc = 0;
+  for (int li = 0; li < loc; ++li) total_inc += (int)g.inc[li].size();
+  flat_g0.assign((size_t)total_inc, 255);
+  flat_g1.assign((size_t)total_inc, 255);
+  part_loc.resize((size_t)loc);
+  size_t pos = 0;
+  int v0 = g.v0[g.rank];
+  for (int li = 0; li < loc; ++li) {
+    part_loc[li] = ((v0 + li) < (int)g.part.size() && g.part[v0 + li]) ? 1 : 0;
+    size_t sz = g.inc[li].size();
+    size_t gsz = std::min(sz, std::min(g.g0[li].size(), g.g1[li].size()));
+    if (gsz > 0) {
+      std::copy(g.g0[li].begin(), g.g0[li].begin() + (ptrdiff_t)gsz,
+                flat_g0.begin() + (ptrdiff_t)pos);
+      std::copy(g.g1[li].begin(), g.g1[li].begin() + (ptrdiff_t)gsz,
+                flat_g1.begin() + (ptrdiff_t)pos);
+    }
+    pos += sz;
+  }
+}
+
 // Compute priority-suppressed or deterministic prefix-exact parallel move mask
 // on boundary vertices.
-int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t round_seed) {
+int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
+                 uint64_t round_seed, GpuJetGraph* gpu_jet = nullptr) {
   refresh_ghosts(g, opt.bins, opt.slack_filter);
   const int rank = g.rank;
   const int nr = g.nranks;
@@ -46,8 +73,25 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
   };
 
   std::vector<Cand> mine;
+  const int loc = std::max(0, g.v0[rank + 1] - g.v0[rank]);
+  std::vector<int> gpu_gains;
+  std::vector<uint8_t> gpu_bnd;
+  bool pass_gpu = false;
+  if (gpu_jet && opt.use_cuda != 0) {
+    std::vector<uint8_t> fg0, fg1, ploc;
+    fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
+    pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
+                                   ploc.data(), gpu_gains, gpu_bnd);
+  }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
+    if (pass_gpu) {
+      if (!gpu_bnd[li]) continue;
+      int gain = gpu_gains[li];
+      if (gain < gain_floor) continue;
+      mine.push_back({v, gain, jet_hash(v, round_seed)});
+      continue;
+    }
     bool boundary = false;
     for (int j = 0; j < (int)g.inc[li].size(); ++j) {
       if (j >= (int)g.g0[li].size()) break;
@@ -86,40 +130,95 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
   g.ints_sent += cnt;
   g.comm_ints += total;
 
-  std::vector<int> cand_gain(n, std::numeric_limits<int>::min());
-  std::vector<uint64_t> cand_prio(n, 0);
-  std::vector<int> cand_list;
-  cand_list.reserve((size_t)(total / 4));
+  struct CandEntry {
+    int v = -1;
+    int gain = 0;
+    uint64_t prio = 0;
+  };
+
+  struct CandLookup {
+    int n = 0;
+    bool dense = true;
+    int mask = 0;
+    std::vector<int> dense_idx;
+    std::vector<int> ht_key;
+    std::vector<int> ht_val;
+
+    void build(int n_verts, const std::vector<CandEntry>& entries) {
+      n = n_verts;
+      dense = (n <= 4096 || (int)entries.size() * 8 >= n);
+      if (dense) {
+        dense_idx.assign(n, -1);
+        for (int i = 0; i < (int)entries.size(); ++i) {
+          int u = entries[i].v;
+          if (u >= 0 && u < n) dense_idx[u] = i;
+        }
+        ht_key.clear();
+        ht_val.clear();
+      } else {
+        int cap = 16;
+        int need = std::max(4, (int)entries.size() * 4);
+        while (cap < need) cap <<= 1;
+        mask = cap - 1;
+        ht_key.assign(cap, -1);
+        ht_val.assign(cap, -1);
+        for (int i = 0; i < (int)entries.size(); ++i) {
+          int u = entries[i].v;
+          uint32_t h = ((uint32_t)u * 2654435761u) & (uint32_t)mask;
+          while (ht_key[h] != -1 && ht_key[h] != u) h = (h + 1u) & (uint32_t)mask;
+          ht_key[h] = u;
+          ht_val[h] = i;
+        }
+        dense_idx.clear();
+      }
+    }
+
+    int find(int u) const {
+      if (u < 0 || u >= n) return -1;
+      if (dense) return dense_idx[u];
+      uint32_t h = ((uint32_t)u * 2654435761u) & (uint32_t)mask;
+      while (ht_key[h] != -1) {
+        if (ht_key[h] == u) return ht_val[h];
+        h = (h + 1u) & (uint32_t)mask;
+      }
+      return -1;
+    }
+  };
+
+  std::vector<CandEntry> cands;
+  cands.reserve((size_t)(total / 4));
   for (int i = 0; i + 3 < total; i += 4) {
     int v = all[i];
     if (v < 0 || v >= n) continue;
     int gn = all[i + 1];
     uint64_t pr = ((uint64_t)(uint32_t)all[i + 3] << 32) | (uint32_t)all[i + 2];
-    cand_gain[v] = gn;
-    cand_prio[v] = pr;
-    cand_list.push_back(v);
+    cands.push_back({v, gn, pr});
   }
-  if (cand_list.empty()) return 0;
+  if (cands.empty()) return 0;
 
   if (!opt.det_jet) {
+    CandLookup clook;
+    clook.build(n, cands);
     // Baseline priority neighbor-conflict suppression over owned small nets (<= tau_net).
     std::vector<int> sup_send;
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
-      int best_v = -1;
+      int best_idx = -1;
       for (int u : g.owned_pins[i]) {
-        if (u < 0 || u >= n || cand_gain[u] == std::numeric_limits<int>::min()) continue;
-        if (best_v < 0 || cand_gain[u] > cand_gain[best_v] ||
-            (cand_gain[u] == cand_gain[best_v] && cand_prio[u] < cand_prio[best_v]) ||
-            (cand_gain[u] == cand_gain[best_v] && cand_prio[u] == cand_prio[best_v] && u < best_v)) {
-          best_v = u;
+        int ui = clook.find(u);
+        if (ui < 0) continue;
+        if (best_idx < 0 || cands[ui].gain > cands[best_idx].gain ||
+            (cands[ui].gain == cands[best_idx].gain && cands[ui].prio < cands[best_idx].prio) ||
+            (cands[ui].gain == cands[best_idx].gain && cands[ui].prio == cands[best_idx].prio &&
+             cands[ui].v < cands[best_idx].v)) {
+          best_idx = ui;
         }
       }
-      if (best_v < 0) continue;
+      if (best_idx < 0) continue;
+      int best_v = cands[best_idx].v;
       for (int u : g.owned_pins[i]) {
-        if (u >= 0 && u < n && u != best_v && cand_gain[u] != std::numeric_limits<int>::min())
-          sup_send.push_back(u);
+        if (u != best_v && clook.find(u) >= 0) sup_send.push_back(u);
       }
     }
     std::sort(sup_send.begin(), sup_send.end());
@@ -137,14 +236,16 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
                    scounts.data(), sdispl.data(), MPI_INT, g.comm);
     g.comm_ints += stot;
 
-    std::vector<char> suppressed_glob(n, 0);
-    for (int i = 0; i < stot; ++i)
-      if (sall[i] >= 0 && sall[i] < n) suppressed_glob[sall[i]] = 1;
+    std::vector<char> suppressed_entry(cands.size(), 0);
+    for (int i = 0; i < stot; ++i) {
+      int ui = clook.find(sall[i]);
+      if (ui >= 0) suppressed_entry[ui] = 1;
+    }
 
     int moved = 0;
-    for (int v : cand_list) {
-      if (suppressed_glob[v]) continue;
-      g.part[v] ^= 1;
+    for (size_t i = 0; i < cands.size(); ++i) {
+      if (suppressed_entry[i]) continue;
+      g.part[cands[i].v] ^= 1;
       moved++;
     }
     return moved;
@@ -152,16 +253,20 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
 
   // Deterministic Jet: sort all active candidates globally by (gain desc, prio asc, v asc)
   // and simulate exact prefix gains across ALL owned and sharded nets in 2 filter passes.
-  std::sort(cand_list.begin(), cand_list.end());
-  cand_list.erase(std::unique(cand_list.begin(), cand_list.end()), cand_list.end());
-  std::sort(cand_list.begin(), cand_list.end(), [&](int a, int b) {
-    if (cand_gain[a] != cand_gain[b]) return cand_gain[a] > cand_gain[b];
-    if (cand_prio[a] != cand_prio[b]) return cand_prio[a] < cand_prio[b];
-    return a < b;
+  std::sort(cands.begin(), cands.end(), [](const CandEntry& a, const CandEntry& b) {
+    return a.v < b.v;
   });
-  const int M = (int)cand_list.size();
-  std::vector<int> cand_idx(n, -1);
-  for (int i = 0; i < M; ++i) cand_idx[cand_list[i]] = i;
+  cands.erase(std::unique(cands.begin(), cands.end(),
+                          [](const CandEntry& a, const CandEntry& b) { return a.v == b.v; }),
+              cands.end());
+  std::sort(cands.begin(), cands.end(), [](const CandEntry& a, const CandEntry& b) {
+    if (a.gain != b.gain) return a.gain > b.gain;
+    if (a.prio != b.prio) return a.prio < b.prio;
+    return a.v < b.v;
+  });
+  const int M = (int)cands.size();
+  CandLookup clook;
+  clook.build(n, cands);
 
   struct SimNet {
     int s0 = 0;
@@ -180,7 +285,8 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
       if (u < 0 || u >= n) continue;
       if (g.part[u] == 0) sn.s0++;
       else sn.s1++;
-      if (cand_idx[u] >= 0) sn.movers.push_back(cand_idx[u]);
+      int ui = clook.find(u);
+      if (ui >= 0) sn.movers.push_back(ui);
     }
     if (!sn.movers.empty() && sn.s0 + sn.s1 >= 2) {
       std::sort(sn.movers.begin(), sn.movers.end());
@@ -212,9 +318,10 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
         if (u < 0 || u >= n) continue;
         if (g.part[u] == 0) sh_s[2 * si]++;
         else sh_s[2 * si + 1]++;
-        if (cand_idx[u] >= 0) {
+        int ui = clook.find(u);
+        if (ui >= 0) {
           ship[owner].push_back(si);
-          ship[owner].push_back(cand_idx[u]);
+          ship[owner].push_back(ui);
         }
       }
     }
@@ -253,7 +360,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
       int s0 = sn.s0, s1 = sn.s1;
       for (int idx : sn.movers) {
         if (!alive[idx]) continue;
-        int v = cand_list[idx];
+        int v = cands[idx].v;
         int from = g.part[v];
         int delta = 0;
         if (from == 0 && s0 > 0) {
@@ -280,7 +387,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor, uint64_t roun
   int moved = 0;
   for (int idx = 0; idx < M; ++idx) {
     if (!alive[idx]) continue;
-    g.part[cand_list[idx]] ^= 1;
+    g.part[cands[idx].v] ^= 1;
     moved++;
   }
   return moved;
@@ -512,9 +619,8 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
   return total_swaps;
 }
 
-}  // namespace
-
-int parallel_64bucket_rebalance(DistGraph& g, const RunOpts& opt) {
+int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
+                                     GpuJetGraph* gpu_jet) {
   if (g.n <= 1) return 0;
   if ((int)g.part.size() != g.n) g.part.assign(g.n, 0);
   int64_t tot = total_weight(g);
@@ -539,10 +645,20 @@ int parallel_64bucket_rebalance(DistGraph& g, const RunOpts& opt) {
   };
   std::vector<RebCand> local_cands;
   long long loc_bw[64] = {0};
+  const int loc = std::max(0, g.v0[g.rank + 1] - g.v0[g.rank]);
+  std::vector<int> gpu_gains;
+  std::vector<uint8_t> gpu_bnd;
+  bool pass_gpu = false;
+  if (gpu_jet && opt.use_cuda != 0) {
+    std::vector<uint8_t> fg0, fg1, ploc;
+    fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
+    pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
+                                   ploc.data(), gpu_gains, gpu_bnd);
+  }
 
   for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
     if (g.part[v] != over_p) continue;
-    int loss = -ghost_gain(g, v);
+    int loss = pass_gpu ? -gpu_gains[v - g.v0[g.rank]] : -ghost_gain(g, v);
     int b = bucket_for_loss(loss);
     int w = std::max(1, g.vw[v]);
     local_cands.push_back({v, w, loss, b});
@@ -618,6 +734,12 @@ int parallel_64bucket_rebalance(DistGraph& g, const RunOpts& opt) {
   return moved;
 }
 
+}  // namespace
+
+int parallel_64bucket_rebalance(DistGraph& g, const RunOpts& opt) {
+  return parallel_64bucket_rebalance_impl(g, opt, nullptr);
+}
+
 int jet_par_refine(DistGraph& g, const RunOpts& opt) {
   if (g.n <= 1) return 0;
   if ((int)g.part.size() != g.n) g.part.assign(g.n, 0);
@@ -638,26 +760,53 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     low_var = (g.n <= 4096) || (max_cta <= 256);
   }
 
-  const int rounds = std::max(2, opt.rounds);
+  int rounds = std::max(2, opt.rounds);
+  if (opt.jet_fine_rounds > 0 && g.n > std::max(1, opt.core) * 32) {
+    rounds = std::min(rounds, std::max(2, opt.jet_fine_rounds));
+  }
   int neg_floor = low_var ? 0 : -std::max(1, (int)std::ceil(std::sqrt((double)std::max(1, init_cut)) * 0.25));
   int total_moved = 0;
+  int stale = 0;
+  const int loc = (g.rank >= 0 && g.rank + 1 < (int)g.v0.size())
+                      ? std::max(0, g.v0[g.rank + 1] - g.v0[g.rank])
+                      : 0;
+  GpuJetGraph gpu_jet;
+  GpuJetGraph* gpu_jet_ptr = nullptr;
+  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0) {
+    std::vector<int> v_ptr(loc + 1, 0), v_nets;
+    for (int li = 0; li < loc; ++li)
+      v_ptr[li + 1] = v_ptr[li] + (int)g.inc[li].size();
+    v_nets.resize((size_t)v_ptr[loc]);
+    for (int li = 0; li < loc; ++li)
+      std::copy(g.inc[li].begin(), g.inc[li].end(), v_nets.begin() + v_ptr[li]);
+    if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), v_nets.data(), g.net_w.data()))
+      gpu_jet_ptr = &gpu_jet;
+  }
 
   for (int r = 0; r < rounds; ++r) {
     // Alternate unconstrained Jet wave + rebalancing + afterburner + optional ejection chains
     bool explore = (r % 2 == 0) && best_bal && r < rounds - 1;
-    int moved = run_jet_wave(g, opt, explore ? neg_floor : 1, opt.seed ^ ((uint64_t)(r + 1) * 0x9e37ull));
-    total_moved += moved;
-    total_moved += parallel_64bucket_rebalance(g, opt);
+    int round_moved = 0;
+    int moved = run_jet_wave(g, opt, explore ? neg_floor : 1,
+                             opt.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
+                             gpu_jet_ptr);
+    round_moved += moved;
+    if (moved > 0 || !best_bal) {
+      round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
+    }
     // Positive-gain afterburner rounds after rebalancing
     for (int ab = 0; ab < 2; ++ab) {
-      int am = run_jet_wave(g, opt, 1, opt.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull));
-      total_moved += am;
-      total_moved += parallel_64bucket_rebalance(g, opt);
+      int am = run_jet_wave(g, opt, 1,
+                            opt.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull),
+                            gpu_jet_ptr);
+      round_moved += am;
       if (am == 0) break;
+      round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
     }
     if (opt.eject_chain) {
-      total_moved += ejection_chain_step(g, opt);
+      round_moved += ejection_chain_step(g, opt);
     }
+    total_moved += round_moved;
 
     refresh_ghosts(g, opt.bins, opt.slack_filter);
     std::vector<int64_t> pw;
@@ -668,10 +817,17 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
       best_bal = bal;
       best_cut = cut;
       best_part = g.part;
-    } else if (!explore && cut > best_cut && best_bal) {
-      // Roll back only from greedy phases when no gain remains.
-      g.part = best_part;
+      stale = 0;
+    } else {
+      if (!explore && cut > best_cut && best_bal) {
+        // Roll back only from greedy phases when no gain remains.
+        g.part = best_part;
+      }
+      if (!explore || round_moved == 0) {
+        stale++;
+      }
     }
+    if (opt.jet_patience > 0 && stale >= opt.jet_patience) break;
   }
 
   g.part = best_part;

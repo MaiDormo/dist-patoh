@@ -1444,26 +1444,30 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
   // the collective. The expensive part was the per-net pin scan, not this
   // O(|E|) reduction.
   const int nh = (int)g.hub_ids.size();
-  std::vector<int> local0(g.nnets, 0), local1(g.nnets, 0);
-  std::vector<int> sum0(g.nnets, 0), sum1(g.nnets, 0);
-  for (int i = 0; i < nh; ++i) {
-    int e = g.hub_ids[i];
-    if (e < 0 || e >= g.nnets) continue;
-    for (int v : g.hub_pins[i]) {
-      if (v < 0 || v >= (int)g.part.size()) continue;
-      if (g.part[v] == 0) local0[e]++;
-      else local1[e]++;
+  int any_hub = nh > 0 ? 1 : 0;
+  MPI_Allreduce(MPI_IN_PLACE, &any_hub, 1, MPI_INT, MPI_MAX, g.comm);
+  std::vector<int> sum0, sum1;
+  if (any_hub && g.nnets > 0) {
+    std::vector<int> local0(g.nnets, 0), local1(g.nnets, 0);
+    sum0.assign(g.nnets, 0);
+    sum1.assign(g.nnets, 0);
+    for (int i = 0; i < nh; ++i) {
+      int e = g.hub_ids[i];
+      if (e < 0 || e >= g.nnets) continue;
+      for (int v : g.hub_pins[i]) {
+        if (v < 0 || v >= (int)g.part.size()) continue;
+        if (g.part[v] == 0) local0[e]++;
+        else local1[e]++;
+      }
     }
-  }
-  if (g.nnets > 0) {
     MPI_Allreduce(local0.data(), sum0.data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
     MPI_Allreduce(local1.data(), sum1.data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
-  }
-  for (int i = 0; i < nh; ++i) {
-    int e = g.hub_ids[i];
-    if (e < 0 || e >= g.nnets) continue;
-    g.sig0[e] = sum0[e];
-    g.sig1[e] = sum1[e];
+    for (int i = 0; i < nh; ++i) {
+      int e = g.hub_ids[i];
+      if (e < 0 || e >= g.nnets) continue;
+      g.sig0[e] = sum0[e];
+      g.sig1[e] = sum1[e];
+    }
   }
 
   std::vector<std::vector<int>> ship(g.nranks);
@@ -1584,7 +1588,6 @@ int64_t global_pins(const DistGraph& g) {
 void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& band_bytes) {
   int local_cut = 0;
   int64_t local_pins = 0;
-  std::vector<char> seen(g.n, 0);
   auto acc = [&](int e, const std::vector<int>& pins, bool authoritative) {
     if (!authoritative) return;
     if (e < 0 || e >= g.nnets || g.net_size[e] <= 1) return;
@@ -1602,8 +1605,6 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
     if (s0 > 0 && s1 > 0) {
       local_cut++;
       local_pins += g.net_size[e];
-      for (int v : pins)
-        if (v >= 0 && v < g.n) seen[v] = 1;
     }
   };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) acc(g.owned_ids[i], g.owned_pins[i], true);
@@ -1641,7 +1642,6 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
   cut_nets = cut;
   band_pins = pins;
   band_bytes = 4 * (pins + (int64_t)verts);
-  (void)seen;
 }
 
 namespace {

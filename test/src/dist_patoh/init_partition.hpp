@@ -20,7 +20,9 @@ void set_scan_feasible(bool on);
 
 // One GHG trial from a seed + serial FM refine (shared-memory equivalent).
 BisectResult ghg_seed_bisect(Hypergraph h, uint64_t seed, double eps);
-void serial_fm_refine(Hypergraph& h, double eps, int maxpasses = 5);
+void serial_fm_refine(Hypergraph& h, double eps, int maxpasses = 5,
+                      const std::vector<char>* locked = nullptr,
+                      int patience = 0);
 
 // CPU emulation of FM on P ranks. Every round each rank runs one FM pass over
 // its own vertices (owner[v]; a slice of the ids when owner does not fit),
