@@ -225,32 +225,35 @@ void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunR
     band_of(fine, cn, pins, bytes);
     int proj_cut = distributed_connectivity(fine, 2);
     auto tr = std::chrono::steady_clock::now();
-    bool polish = opt.refine == "fm" ||
-                  ((opt.refine == "hybrid" || opt.refine == "jet_par") && opt.localize_mb >= 0 &&
-                   (double)bytes <= opt.localize_mb * 1e6 &&
-                   (opt.polish_max_n < 0 || fine.n <= opt.polish_max_n));
-    bool use_band_polish = (opt.refine == "hybrid" || opt.refine == "jet_par") &&
-                           opt.band_polish_max_v > 0;
-    if (use_band_polish) {
-      bool run_band = (last_polish_n < 0 || l == 0 ||
-                       l == (int)stack.size() - 2 ||
-                       fine.n >= (int)((double)last_polish_n * 1.35));
-      int bres = run_band ? band_fm_polish(fine, opt, opt.band_polish_max_v) : 0;
-      if (run_band) last_polish_n = fine.n;
-      if (bres < 0 || !opt.skip_jet_on_polish) {
-        if (opt.refine == "jet_par") jet_par_refine(fine, opt);
-        else impulse_refine(fine, opt);
+    auto refine_uncoarsened_level = [&]() {
+      bool polish = opt.refine == "fm" ||
+                    ((opt.refine == "hybrid" || opt.refine == "jet_par") && opt.localize_mb >= 0 &&
+                     (double)bytes <= opt.localize_mb * 1e6 &&
+                     (opt.polish_max_n < 0 || fine.n <= opt.polish_max_n));
+      bool use_band_polish = (opt.refine == "hybrid" || opt.refine == "jet_par") &&
+                             opt.band_polish_max_v > 0;
+      if (use_band_polish) {
+        bool run_band = (last_polish_n < 0 || l == 0 ||
+                         l == (int)stack.size() - 2 ||
+                         fine.n >= (int)((double)last_polish_n * 1.35));
+        int bres = run_band ? band_fm_polish(fine, opt, opt.band_polish_max_v) : 0;
+        if (run_band) last_polish_n = fine.n;
+        if (bres < 0 || !opt.skip_jet_on_polish) {
+          if (opt.refine == "jet_par") jet_par_refine(fine, opt);
+          else impulse_refine(fine, opt);
+        }
+      } else {
+        if (opt.refine == "jet_par") {
+          if (!opt.skip_jet_on_polish || !polish) jet_par_refine(fine, opt);
+        } else if (opt.refine == "impulse" || opt.refine == "hybrid") {
+          if (!opt.skip_jet_on_polish || !polish) impulse_refine(fine, opt);
+        }
+        if (polish) serial_polish(fine, opt);
       }
-    } else {
-      if (opt.refine == "jet_par") {
-        if (!opt.skip_jet_on_polish || !polish) jet_par_refine(fine, opt);
-      } else if (opt.refine == "impulse" || opt.refine == "hybrid") {
-        if (!opt.skip_jet_on_polish || !polish) impulse_refine(fine, opt);
-      }
-      if (polish) serial_polish(fine, opt);
-    }
-    if (opt.flow_corridor && (opt.flow_corr_max_n <= 0 || fine.n <= opt.flow_corr_max_n))
-      whfc_corridor_flow_refine(fine, opt);
+      if (opt.flow_corridor && (opt.flow_corr_max_n <= 0 || fine.n <= opt.flow_corr_max_n))
+        whfc_corridor_flow_refine(fine, opt);
+    };
+    refine_uncoarsened_level();
     double mr = ms_now(tr);
     R.ms_refine += (int64_t)mr;
     DistLevelRow row;
@@ -583,20 +586,17 @@ RunResult run_partition(DistGraph g, const RunOpts& opt) {
   return R;
 }
 
-int mpi_self_check() {
-  int rank = 0, nr = 1;
-  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &nr);
-  int parity = 1, impulse = 1, gain = 1, project = 1, balance = 1, determ = 1;
+namespace {
 
-  CSR mesh = gen_mesh2d(4, 5);
-  Hypergraph hm = build_hypergraph(mesh);
+int reduce_all_min(int flag) {
+  int out = 0;
+  MPI_Allreduce(&flag, &out, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  return out;
+}
+
+void verify_coarsen_owner_and_project(int rank, int nr, const Hypergraph& hm, const RunOpts& opt,
+                                      int& parity, int& owner, int& project) {
   DistGraph g = slice_hypergraph(hm, rank, nr, true, 64);
-  RunOpts opt;
-  opt.nseeds = 1;
-  opt.rounds = 4;
-  opt.v_fold = 1000;
-  opt.core = 8;
   CoarsenInfo info;
   DistGraph coarse = coarsen_once(g, opt, info);
   std::vector<int> serial = serial_heavy_coarse(hm, c_max_of(hm.total_weight()), true, true);
@@ -605,14 +605,9 @@ int mpi_self_check() {
   if ((int)ks.size() != g.n || (int)kd.size() != g.n) parity = 0;
   for (int v = 0; v < g.n && parity; ++v)
     if (ks[v] != kd[v]) parity = 0;
-  int parity_all = 0;
-  MPI_Allreduce(&parity, &parity_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  parity = parity_all;
+  parity = reduce_all_min(parity);
 
-  // Owner-arbitrated agglomerative coarsening: valid mapping, weight
-  // conservation, and cap on every cluster. This is a protocol check, not a
-  // quality comparison.
-  int owner = 1;
+  // Owner-arbitrated agglomerative coarsening: valid mapping, weight conservation, and cluster cap.
   {
     RunOpts own = opt;
     own.schema = "owner";
@@ -631,9 +626,7 @@ int mpi_self_check() {
     for (int w : og.vw)
       if (w <= 0 || (int64_t)w > tw) owner = 0;
   }
-  int owner_all = 0;
-  MPI_Allreduce(&owner, &owner_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  owner = owner_all;
+  owner = reduce_all_min(owner);
 
   // Projection: a coarse 0/1 labeling pushed through the contraction.
   if (info.shrunk && coarse.n > 0 && (int)info.coarse_of.size() == g.n) {
@@ -650,11 +643,12 @@ int mpi_self_check() {
     int cc = distributed_connectivity(coarse, 2);
     if (cf != cc) project = 0;
   }
-  int project_all = 0;
-  MPI_Allreduce(&project, &project_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  project = project_all;
+  project = reduce_all_min(project);
+}
 
-  // Impulse: one 4-pin net goes cut -> uncut -> cut.
+void verify_impulse_gain_balance_determ(int rank, int nr, const Hypergraph& hm,
+                                        const RunOpts& opt, const RunOpts& det,
+                                        int& impulse, int& gain, int& balance, int& determ) {
   std::vector<int> rows, cols;
   for (int v = 0; v < 4; ++v) {
     rows.push_back(v);
@@ -679,9 +673,7 @@ int mpi_self_check() {
       if (brute[i] != got[i]) impulse = 0;
     if (got.size() < 4 || got[2] <= 0 || got[3] != 0) impulse = 0;
   }
-  int impulse_all = 0;
-  MPI_Allreduce(&impulse, &impulse_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  impulse = impulse_all;
+  impulse = reduce_all_min(impulse);
 
   refresh_ghosts(gt, 2, true);
   for (int v = 0; v < ht.nverts; ++v) {
@@ -690,9 +682,7 @@ int mpi_self_check() {
     MPI_Allreduce(&local, &exact, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if (rank == 0 && exact != exact_gain(ht, v)) gain = 0;
   }
-  int gain_all = 0;
-  MPI_Allreduce(&gain, &gain_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  gain = gain_all;
+  gain = reduce_all_min(gain);
 
   RunOpts bal = opt;
   bal.eps = 0.5;
@@ -702,15 +692,8 @@ int mpi_self_check() {
   std::vector<int64_t> w;
   part_weight_vec(gt, w, 2);
   if (!weights_balanced(w, total_weight(gt), 2, 0.5)) balance = 0;
-  int balance_all = 0;
-  MPI_Allreduce(&balance, &balance_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  balance = balance_all;
+  balance = reduce_all_min(balance);
 
-  RunOpts det = opt;
-  det.nseeds = 1;
-  det.v_fold = 1000;
-  det.core = 8;
-  det.rounds = 2;
   uint64_t h0 = 0;
   for (int i = 0; i < 100; ++i) {
     DistGraph gd = slice_hypergraph(hm, rank, nr, true, 64);
@@ -718,12 +701,13 @@ int mpi_self_check() {
     if (i == 0) h0 = rr.hash;
     else if (rr.hash != h0 || !rr.balanced) determ = 0;
   }
-  int determ_all = 0;
-  MPI_Allreduce(&determ, &determ_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-  determ = determ_all;
+  determ = reduce_all_min(determ);
+}
 
+void verify_round1_features(int rank, int nr, const Hypergraph& hm, const RunOpts& opt,
+                            const RunOpts& det, int& topo_ok, int& flow_oracle,
+                            int& twohop_ok, int& nov_ok) {
   // Oracle gate 1: 2-level node-aggregated collective bit-parity
-  int topo_ok = 1;
   {
     RunOpts to_flat = det;
     to_flat.node_size = 2;
@@ -736,26 +720,20 @@ int mpi_self_check() {
     RunResult r1 = run_partition(g1, to_agg);
     if (!r0.ok || !r1.ok || r0.hash != r1.hash || r0.cut != r1.cut) topo_ok = 0;
   }
-  MPI_Allreduce(MPI_IN_PLACE, &topo_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  topo_ok = reduce_all_min(topo_ok);
 
   // Oracle gate 2: Sync Push-Relabel vs known exact max-flow values
-  int flow_oracle = 1;
   if (rank == 0) {
-    // Classic 4-node diamond: max-flow(0->3) = 15 (paths 0-1-3 cap 10, 0-2-3 cap 5)
     std::vector<std::tuple<int, int, int64_t>> e1 = {
         {0, 1, 10}, {0, 2, 10}, {1, 2, 2}, {1, 3, 5}, {2, 3, 10}};
-    // Max flow: 0->1 cap 10 -> bottlenecked into 1->3 (5) and 1->2 (2) = 7; plus 0->2 (10) with 2->3 (10) -> total out of {1,2} into 3 is min(15, 10+5) = 15, path 0->1->3 (5), 0->2->3 (10) = 15.
     if (sync_push_relabel_maxflow(4, 0, 3, e1) != 15) flow_oracle = 0;
-    // Asymmetric bridge network: s=0, t=5, unique min-cut = 4 + 3 = 7
     std::vector<std::tuple<int, int, int64_t>> e2 = {
         {0, 1, 100}, {1, 2, 4}, {2, 5, 100}, {0, 3, 100}, {3, 4, 3}, {4, 5, 100}, {2, 3, 2}};
-    // Reverse link 2->3 can push flow? s->{1,3}: 1->2 cap 4, 3->4 cap 3, max-cut? S={0,1,3}: cuts (1,2)=4 and (3,4)=3 -> total 7! Can flow >7? No, 1->2 cap 4, 3->4 cap 3, only 3+4=7? Wait: 0->3->4->5 sends 3; 0->1->2->5 sends 4; edge 2->3 doesn't help push past 3->4=3 and 2->5! Exact max-flow = 7.
     if (sync_push_relabel_maxflow(6, 0, 5, e2) != 7) flow_oracle = 0;
   }
-  MPI_Allreduce(MPI_IN_PLACE, &flow_oracle, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  flow_oracle = reduce_all_min(flow_oracle);
 
   // Oracle gate 3: Distributed hub-leaf 2-hop + chunk coarsening breaks hub stall
-  int twohop_ok = 1;
   {
     DistGraph gh = make_hub(400, 80, rank, nr, true, 64);
     RunOpts th = opt;
@@ -771,10 +749,9 @@ int mpi_self_check() {
     RunResult rh = run_partition(gh2, th);
     if (!rh.ok || rh.cut > 1 || rh.coarse_n >= 300) twohop_ok = 0;
   }
-  MPI_Allreduce(MPI_IN_PLACE, &twohop_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  twohop_ok = reduce_all_min(twohop_ok);
 
   // Oracle gate 4: Parallel Jet + WHFC corridor flow + eff_res + V-cycles + Overlay + Deep-MGP
-  int nov_ok = 1;
   {
     CSR m6 = gen_mesh2d(8, 8);
     Hypergraph hm6 = build_hypergraph(m6);
@@ -789,7 +766,6 @@ int mpi_self_check() {
     RunResult rd4 = run_partition(gd4, b1);
     if (!rd4.ok || rd4.cut < 0) nov_ok = 0;
 
-    // V-cycle monotonicity vs single V-cycle on k=2
     RunOpts bv1 = det;
     bv1.v_fold = 32;
     bv1.k = 2;
@@ -801,7 +777,6 @@ int mpi_self_check() {
     RunResult rv2 = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), bv2);
     if (!rv1.ok || !rv2.ok || rv2.cut > rv1.cut) nov_ok = 0;
 
-    // Overlay invariance: cut(overlay M=3) <= min_{m=0..2} cut(seed + m*100003)
     RunOpts bov = bv1;
     bov.overlay = 3;
     RunResult rov = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), bov);
@@ -814,93 +789,113 @@ int mpi_self_check() {
     }
     if (!rov.ok || rov.cut > best_single) nov_ok = 0;
   }
-  MPI_Allreduce(MPI_IN_PLACE, &nov_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  nov_ok = reduce_all_min(nov_ok);
+}
 
-  // Oracle gate 5: Round 2 features (net_dedup, det_jet + eject_chain at eps=0.01,
-  // topo_dedup parity + reduced wire bytes, topo_map + topo_alpha at k=64, twin_contract + minhash)
-  int round2_ok = 1;
+int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts& opt,
+                           const RunOpts& det) {
   int r2a = 1, r2b_h = 1, r2b_b = 1, r2c = 1, r2d = 1;
-  {
-    CSR m6 = gen_mesh2d(8, 8);
-    Hypergraph hm6 = build_hypergraph(m6);
+  CSR m6 = gen_mesh2d(8, 8);
+  Hypergraph hm6 = build_hypergraph(m6);
 
-    // 5a: Lossless net_dedup reduces duplicate parallel hyperedges
-    Hypergraph hdup = hm6;
-    int s0 = hdup.e_ptr[0], e0 = hdup.e_ptr[1];
-    for (int p = s0; p < e0; ++p) hdup.e_pins.push_back(hdup.e_pins[p]);
-    hdup.e_ptr.push_back((int)hdup.e_pins.size());
-    hdup.nnets = (int)hdup.e_ptr.size() - 1;
-    hdup.e_w.push_back(1);
-    DistGraph gdup = slice_hypergraph(hdup, rank, nr, true, 64);
-    int nn_before = gdup.nnets;
-    dedup_compact_nets(gdup);
-    if (gdup.nnets >= nn_before) r2a = 0;
+  // 5a: Lossless net_dedup reduces duplicate parallel hyperedges + det_jet + eject_chain
+  Hypergraph hdup = hm6;
+  int s0 = hdup.e_ptr[0], e0 = hdup.e_ptr[1];
+  for (int p = s0; p < e0; ++p) hdup.e_pins.push_back(hdup.e_pins[p]);
+  hdup.e_ptr.push_back((int)hdup.e_pins.size());
+  hdup.nnets = (int)hdup.e_ptr.size() - 1;
+  hdup.e_w.push_back(1);
+  DistGraph gdup = slice_hypergraph(hdup, rank, nr, true, 64);
+  int nn_before = gdup.nnets;
+  dedup_compact_nets(gdup);
+  if (gdup.nnets >= nn_before) r2a = 0;
 
-    RunOpts d_nd = det;
-    d_nd.v_fold = 16;
-    d_nd.net_dedup = true;
-    d_nd.refine = "jet_par";
-    d_nd.det_jet = true;
-    d_nd.eject_chain = true;
-    d_nd.eps = 0.01;
-    RunResult r_nd = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), d_nd);
-    if (!r_nd.ok || !r_nd.balanced || r_nd.cut < 0 || r_nd.cut > 16) r2a = 0;
+  RunOpts d_nd = det;
+  d_nd.v_fold = 16;
+  d_nd.net_dedup = true;
+  d_nd.refine = "jet_par";
+  d_nd.det_jet = true;
+  d_nd.eject_chain = true;
+  d_nd.eps = 0.01;
+  RunResult r_nd = run_partition(slice_hypergraph(hm6, rank, nr, true, 64), d_nd);
+  if (!r_nd.ok || !r_nd.balanced || r_nd.cut < 0 || r_nd.cut > 16) r2a = 0;
 
-    // 5b: topo_dedup preserves hash/cut parity with flat baseline
-    RunOpts td0 = det;
-    td0.node_size = 2;
-    td0.topo_agg = false;
-    td0.topo_dedup = false;
-    RunOpts td1 = td0;
-    td1.topo_dedup = true;
-    RunResult rtd0 = run_partition(slice_hypergraph(hm, rank, nr, true, 64), td0);
-    RunResult rtd1 = run_partition(slice_hypergraph(hm, rank, nr, true, 64), td1);
-    if (!rtd0.ok || !rtd1.ok || rtd0.hash != rtd1.hash || rtd0.cut != rtd1.cut) r2b_h = 0;
-    if (nr >= 4 && rtd1.inter_node_bytes > rtd0.inter_node_bytes && rtd0.inter_node_bytes > 0)
-      r2b_b = 0;
+  // 5b: topo_dedup preserves hash/cut parity with flat baseline
+  RunOpts td0 = det;
+  td0.node_size = 2;
+  td0.topo_agg = false;
+  td0.topo_dedup = false;
+  RunOpts td1 = td0;
+  td1.topo_dedup = true;
+  RunResult rtd0 = run_partition(slice_hypergraph(hm, rank, nr, true, 64), td0);
+  RunResult rtd1 = run_partition(slice_hypergraph(hm, rank, nr, true, 64), td1);
+  if (!rtd0.ok || !rtd1.ok || rtd0.hash != rtd1.hash || rtd0.cut != rtd1.cut) r2b_h = 0;
+  if (nr >= 4 && rtd1.inter_node_bytes > rtd0.inter_node_bytes && rtd0.inter_node_bytes > 0)
+    r2b_b = 0;
 
-    // 5c: k=64 bitmask fix (parts >= 32) + 2-bit bitplane kway_vol_polish + topo_map + topo_alpha
-    CSR m64x32 = gen_mesh2d(64, 32);
-    Hypergraph hm64x32 = build_hypergraph(m64x32);
-    DistGraph g64_check = slice_hypergraph(hm64x32, rank, nr, true, 64);
-    g64_check.part.resize(g64_check.n);
-    for (int v = 0; v < g64_check.n; ++v) g64_check.part[v] = 32 + ((v / 32) % 32);
-    int cut64_hi = distributed_connectivity(g64_check, 64);
-    int64_t nvol64 = distributed_inter_node_volume(g64_check, 64, 4);
-    if (cut64_hi <= 0 || nvol64 <= 0) r2c = 0;
-    RunOpts tk = det;
-    tk.k = 64;
-    tk.eps = 0.10;
-    tk.v_fold = 32;
-    tk.core = 8;
-    tk.node_size = 4;
-    tk.kway_vol_polish = true;
-    tk.topo_map = true;
-    tk.topo_alpha = 4.0;
-    RunResult rtk = run_partition(slice_hypergraph(hm64x32, rank, nr, true, 64), tk);
-    if (!rtk.ok || rtk.cut <= 0 || rtk.comm_vol <= 0 || rtk.inter_node_soed < 0) {
-      r2c = 0;
-    }
+  // 5c: k=64 bitmask fix + 2-bit bitplane kway_vol_polish + topo_map + topo_alpha
+  CSR m64x32 = gen_mesh2d(64, 32);
+  Hypergraph hm64x32 = build_hypergraph(m64x32);
+  DistGraph g64_check = slice_hypergraph(hm64x32, rank, nr, true, 64);
+  g64_check.part.resize(g64_check.n);
+  for (int v = 0; v < g64_check.n; ++v) g64_check.part[v] = 32 + ((v / 32) % 32);
+  int cut64_hi = distributed_connectivity(g64_check, 64);
+  int64_t nvol64 = distributed_inter_node_volume(g64_check, 64, 4);
+  if (cut64_hi <= 0 || nvol64 <= 0) r2c = 0;
+  RunOpts tk = det;
+  tk.k = 64;
+  tk.eps = 0.10;
+  tk.v_fold = 32;
+  tk.core = 8;
+  tk.node_size = 4;
+  tk.kway_vol_polish = true;
+  tk.topo_map = true;
+  tk.topo_alpha = 4.0;
+  RunResult rtk = run_partition(slice_hypergraph(hm64x32, rank, nr, true, 64), tk);
+  if (!rtk.ok || rtk.cut <= 0 || rtk.comm_vol <= 0 || rtk.inter_node_soed < 0) r2c = 0;
 
-    // 5d: twin_contract + minhash_chunk on hub-rich graph
-    DistGraph gtw = make_hub(200, 40, rank, nr, true, 64);
-    RunOpts tw = opt;
-    tw.twohop_dist = true;
-    tw.hub_chunk = true;
-    tw.twin_contract = true;
-    tw.minhash_chunk = 4;
-    tw.net_dedup = true;
-    tw.core = 16;
-    tw.v_fold = 16;
-    CoarsenInfo twi;
-    DistGraph ctw = coarsen_once(gtw, tw, twi);
-    if (!twi.shrunk || twi.ncoarse >= 200) r2d = 0;
-    RunResult rtw = run_partition(make_hub(200, 40, rank, nr, true, 64), tw);
-    if (!rtw.ok || rtw.cut < 0) r2d = 0;
+  // 5d: twin_contract + minhash_chunk on hub-rich graph
+  DistGraph gtw = make_hub(200, 40, rank, nr, true, 64);
+  RunOpts tw = opt;
+  tw.twohop_dist = true;
+  tw.hub_chunk = true;
+  tw.twin_contract = true;
+  tw.minhash_chunk = 4;
+  tw.net_dedup = true;
+  tw.core = 16;
+  tw.v_fold = 16;
+  CoarsenInfo twi;
+  DistGraph ctw = coarsen_once(gtw, tw, twi);
+  if (!twi.shrunk || twi.ncoarse >= 200) r2d = 0;
+  RunResult rtw = run_partition(make_hub(200, 40, rank, nr, true, 64), tw);
+  if (!rtw.ok || rtw.cut < 0) r2d = 0;
 
-    round2_ok = r2a && r2b_h && r2b_b && r2c && r2d;
-  }
-  MPI_Allreduce(MPI_IN_PLACE, &round2_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d);
+}
+
+}  // namespace
+
+int mpi_self_check() {
+  int rank = 0, nr = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &nr);
+  int parity = 1, impulse = 1, gain = 1, project = 1, balance = 1, determ = 1, owner = 1;
+  int topo_ok = 1, flow_oracle = 1, twohop_ok = 1, nov_ok = 1;
+
+  CSR mesh = gen_mesh2d(4, 5);
+  Hypergraph hm = build_hypergraph(mesh);
+  RunOpts opt;
+  opt.nseeds = 1;
+  opt.rounds = 4;
+  opt.v_fold = 1000;
+  opt.core = 8;
+  RunOpts det = opt;
+  det.rounds = 2;
+
+  verify_coarsen_owner_and_project(rank, nr, hm, opt, parity, owner, project);
+  verify_impulse_gain_balance_determ(rank, nr, hm, opt, det, impulse, gain, balance, determ);
+  verify_round1_features(rank, nr, hm, opt, det, topo_ok, flow_oracle, twohop_ok, nov_ok);
+  int round2_ok = verify_round2_features(rank, nr, hm, opt, det);
 
   int ok = parity && impulse && gain && project && balance && determ && owner &&
            topo_ok && flow_oracle && twohop_ok && nov_ok && round2_ok;

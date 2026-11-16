@@ -86,3 +86,39 @@ bool is_boundary(const Hypergraph& h, int v) {
   }
   return false;
 }
+
+Hypergraph build_hypergraph_csr(int nverts, const std::vector<int>& vw,
+                                const std::vector<std::vector<int>>& net_pins,
+                                const std::vector<int>& net_w,
+                                const std::vector<int>* init_part) {
+  Hypergraph h;
+  h.nverts = nverts;
+  h.nnets = (int)net_pins.size();
+  h.v_w = vw;
+  h.e_w = net_w;
+  h.e_ptr.assign(h.nnets + 1, 0);
+  for (int e = 0; e < h.nnets; ++e) h.e_ptr[e + 1] = h.e_ptr[e] + (int)net_pins[e].size();
+  h.e_pins.reserve((size_t)h.e_ptr.back());
+  for (const auto& pins : net_pins) h.e_pins.insert(h.e_pins.end(), pins.begin(), pins.end());
+
+  h.v_ptr.assign((size_t)h.nverts + 1, 0);
+  for (int u : h.e_pins) {
+    if (u >= 0 && u < h.nverts) h.v_ptr[u + 1]++;
+  }
+  for (int v = 0; v < h.nverts; ++v) h.v_ptr[v + 1] += h.v_ptr[v];
+  h.v_nets.assign(h.e_pins.size(), 0);
+  std::vector<int> fill = h.v_ptr;
+  for (int e = 0; e < h.nnets; ++e) {
+    for (int t = h.e_ptr[e]; t < h.e_ptr[e + 1]; ++t) {
+      int u = h.e_pins[t];
+      if (u >= 0 && u < h.nverts) h.v_nets[fill[u]++] = e;
+    }
+  }
+  if (init_part) {
+    h.part = *init_part;
+  } else {
+    h.part.assign(h.nverts, 0);
+  }
+  recompute_sigma(h);
+  return h;
+}

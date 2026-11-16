@@ -40,7 +40,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       "RESULT name=%s k=%d eps=%.4f seed=%llu ranks=%d cut=%d comm_vol=%lld inter_node_soed=%lld imb=%.5f balanced=%d "
       "n=%d coarse_n=%d v_fold=%d coarsen=%s schema=%s score_buckets=%d star_absorb=%d spoke_contract=%d central_below=%d cmax=%s merge_frac=%.3f scale_hubs=%d refine=%s seam=%s "
       "tau_net=%d hub_cap=%d node_size=%d node_local_rounds=%d locality_boost=%d "
-      "eff_res=%d twohop_dist=%d hub_chunk=%d deep_mgp=%d topo_agg=%d flow_corridor=%d vcycles=%d overlay=%d kway_polish=%d sim_hbm_mb=%d "
+      "eff_res=%d twohop_dist=%d hub_chunk=%d deep_mgp=%d topo_agg=%d flow_corridor=%d vcycles=%d overlay=%d kway_polish=%d sim_hbm_mb=%lld "
       "net_dedup=%d det_jet=%d eject_chain=%d topo_dedup=%d topo_alpha=%.2f topo_map=%d twin_contract=%d minhash_chunk=%d "
       "bins=%d fanout=%d slack=%d fallback=%d hub_fallback=%d stall_fallback=%d hub_vote=%d hub_anchor_k=%d hub_sample=%d isolates=%d flow=%d rounds=%d "
       "ms_total=%lld ms_coarsen=%lld ms_fold=%lld ms_local=%lld ms_refine=%lld "
@@ -56,7 +56,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       opt.node_local_rounds, opt.locality_boost,
       opt.eff_res, opt.twohop_dist ? 1 : 0, opt.hub_chunk ? 1 : 0, opt.deep_mgp ? 1 : 0,
       opt.topo_agg ? 1 : 0, opt.flow_corridor ? 1 : 0, opt.vcycles, opt.overlay,
-      opt.kway_vol_polish ? 1 : 0, opt.sim_hbm_mb,
+      opt.kway_vol_polish ? 1 : 0, (long long)opt.sim_hbm_mb,
       opt.net_dedup ? 1 : 0, opt.det_jet ? 1 : 0, opt.eject_chain ? 1 : 0,
       opt.topo_dedup ? 1 : 0, opt.topo_alpha, opt.topo_map ? 1 : 0,
       opt.twin_contract ? 1 : 0, opt.minhash_chunk,
@@ -92,133 +92,20 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
   std::fflush(stdout);
 }
 
-}  // namespace
+struct CliConfig {
+  std::string mtx;
+  std::string synthetic = "mtx";
+  std::string name;
+  std::string part_out;
+  int seeds = 1;
+  int scale = 16;
+  int avg = 8;
+  int hub_pins = 0;
+  int degree = 0;
+  bool self_check = false;
+};
 
-int main(int argc, char** argv) {
-  MPI_Init(&argc, &argv);
-  int rank = 0, nranks = 1;
-  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &nranks);
-
-  RunOpts opt;
-  std::string mtx, synthetic = "mtx", name, part_out;
-  int seeds = 1, scale = 16, avg = 8, hub_pins = 0, degree = 0;
-  bool self = false;
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    auto need = [&](const char* flag) {
-      if (i + 1 >= argc) {
-        if (rank == 0) std::fprintf(stderr, "missing value for %s\n", flag);
-        return std::string();
-      }
-      return std::string(argv[++i]);
-    };
-    if (a == "--mtx") mtx = need("--mtx");
-    else if (a == "--synthetic") synthetic = need("--synthetic");
-    else if (a == "--scale") scale = std::atoi(need("--scale").c_str());
-    else if (a == "--avg") avg = std::atoi(need("--avg").c_str());
-    else if (a == "--hub-pins") hub_pins = std::atoi(need("--hub-pins").c_str());
-    else if (a == "--degree") degree = std::atoi(need("--degree").c_str());
-    else if (a == "--k") opt.k = std::atoi(need("--k").c_str());
-    else if (a == "--eps") opt.eps = std::atof(need("--eps").c_str());
-    else if (a == "--seed") opt.seed = std::strtoull(need("--seed").c_str(), nullptr, 10);
-    else if (a == "--seeds") seeds = std::atoi(need("--seeds").c_str());
-    else if (a == "--v-fold") opt.v_fold = std::atoi(need("--v-fold").c_str());
-    else if (a == "--core") opt.core = std::atoi(need("--core").c_str());
-    else if (a == "--nseeds") opt.nseeds = std::atoi(need("--nseeds").c_str());
-    else if (a == "--rounds") opt.rounds = std::atoi(need("--rounds").c_str());
-    else if (a == "--frontier") opt.frontier = std::atoi(need("--frontier").c_str());
-    else if (a == "--tau-net") opt.tau_net = std::atoi(need("--tau-net").c_str());
-    else if (a == "--hub-cap") opt.hub_cap = std::atoi(need("--hub-cap").c_str());
-    else if (a == "--node-size") opt.node_size = std::atoi(need("--node-size").c_str());
-    else if (a == "--node-local-rounds")
-      opt.node_local_rounds = std::atoi(need("--node-local-rounds").c_str());
-    else if (a == "--locality-boost")
-      opt.locality_boost = std::atoi(need("--locality-boost").c_str());
-    else if (a == "--bins") opt.bins = std::atoi(need("--bins").c_str());
-    else if (a == "--localize-mb") opt.localize_mb = std::atof(need("--localize-mb").c_str());
-    else if (a == "--coarsen") opt.coarsen = need("--coarsen");
-    else if (a == "--schema") opt.schema = need("--schema");
-    else if (a == "--score-buckets")
-      opt.score_buckets = std::atoi(need("--score-buckets").c_str());
-    else if (a == "--star-absorb") opt.star_absorb = flag(need("--star-absorb"), 1);
-    else if (a == "--spoke-contract") opt.spoke_contract = flag(need("--spoke-contract"), 1);
-    else if (a == "--central-below")
-      opt.central_below = std::atoi(need("--central-below").c_str());
-    else if (a == "--cmax-mode") opt.cmax_mode = need("--cmax-mode");
-    else if (a == "--merge-frac") opt.merge_frac = std::atof(need("--merge-frac").c_str());
-    else if (a == "--scale-hubs") opt.scale_hubs = flag(need("--scale-hubs"), 0);
-    else if (a == "--refine") opt.refine = need("--refine");
-    else if (a == "--seam") opt.seam = need("--seam");
-    else if (a == "--fallback") opt.fallback = flag(need("--fallback"), 1);
-    else if (a == "--hub-fallback") opt.hub_fallback = flag(need("--hub-fallback"), 0);
-    else if (a == "--stall-fallback") opt.stall_fallback = flag(need("--stall-fallback"), 0);
-    else if (a == "--hub-vote") opt.hub_vote = flag(need("--hub-vote"), 0);
-    else if (a == "--hub-anchor-k")
-      opt.hub_anchor_k = std::atoi(need("--hub-anchor-k").c_str());
-    else if (a == "--hub-sample") opt.hub_sample = std::atoi(need("--hub-sample").c_str());
-    else if (a == "--isolates") opt.isolates = flag(need("--isolates"), 1);
-    else if (a == "--flow") opt.flow = flag(need("--flow"), 1);
-    else if (a == "--slack-filter") opt.slack_filter = flag(need("--slack-filter"), 1);
-    else if (a == "--fanout") opt.fanout = flag(need("--fanout"), 1);
-    else if (a == "--eff-res") {
-      opt.eff_res = std::atoi(need("--eff-res").c_str());
-      if (opt.eff_res > 0) opt.eff_res_iters = opt.eff_res;
-    } else if (a == "--eff-res-alpha")
-      opt.eff_res_alpha = std::atof(need("--eff-res-alpha").c_str());
-    else if (a == "--eff-res-iters")
-      opt.eff_res_iters = std::atoi(need("--eff-res-iters").c_str());
-    else if (a == "--twohop-dist") opt.twohop_dist = flag(need("--twohop-dist"), 1);
-    else if (a == "--hub-chunk") opt.hub_chunk = flag(need("--hub-chunk"), 1);
-    else if (a == "--deep-mgp") opt.deep_mgp = flag(need("--deep-mgp"), 1);
-    else if (a == "--topo-agg") opt.topo_agg = flag(need("--topo-agg"), 1);
-    else if (a == "--flow-corridor") opt.flow_corridor = flag(need("--flow-corridor"), 1);
-    else if (a == "--flow-corr-max-v")
-      opt.flow_corr_max_v = std::atoi(need("--flow-corr-max-v").c_str());
-    else if (a == "--flow-corr-tau")
-      opt.flow_corr_tau = std::atoi(need("--flow-corr-tau").c_str());
-    else if (a == "--vcycles") opt.vcycles = std::atoi(need("--vcycles").c_str());
-    else if (a == "--overlay") opt.overlay = std::atoi(need("--overlay").c_str());
-    else if (a == "--kway-vol-polish")
-      opt.kway_vol_polish = flag(need("--kway-vol-polish"), 1);
-    else if (a == "--sim-hbm-mb")
-      opt.sim_hbm_mb = std::atoi(need("--sim-hbm-mb").c_str());
-    else if (a == "--net-dedup") opt.net_dedup = flag(need("--net-dedup"), 1);
-    else if (a == "--det-jet") opt.det_jet = flag(need("--det-jet"), 1);
-    else if (a == "--eject-chain") opt.eject_chain = flag(need("--eject-chain"), 1);
-    else if (a == "--topo-dedup") opt.topo_dedup = flag(need("--topo-dedup"), 1);
-    else if (a == "--topo-alpha")
-      opt.topo_alpha = std::atof(need("--topo-alpha").c_str());
-    else if (a == "--topo-map") opt.topo_map = flag(need("--topo-map"), 1);
-    else if (a == "--twin-contract")
-      opt.twin_contract = flag(need("--twin-contract"), 1);
-    else if (a == "--minhash-chunk")
-      opt.minhash_chunk = std::atoi(need("--minhash-chunk").c_str());
-    else if (a == "--flow-corr-max-n")
-      opt.flow_corr_max_n = std::atoi(need("--flow-corr-max-n").c_str());
-    else if (a == "--polish-max-n")
-      opt.polish_max_n = std::atoi(need("--polish-max-n").c_str());
-    else if (a == "--jet-patience")
-      opt.jet_patience = std::atoi(need("--jet-patience").c_str());
-    else if (a == "--jet-fine-rounds")
-      opt.jet_fine_rounds = std::atoi(need("--jet-fine-rounds").c_str());
-    else if (a == "--parallel-fold-seeds")
-      opt.parallel_fold_seeds = flag(need("--parallel-fold-seeds"), 1);
-    else if (a == "--fold-flow-max-pins")
-      opt.fold_flow_max_pins = std::atoll(need("--fold-flow-max-pins").c_str());
-    else if (a == "--min-shrink-pct")
-      opt.min_shrink_pct = std::atof(need("--min-shrink-pct").c_str());
-    else if (a == "--band-polish-max-v")
-      opt.band_polish_max_v = std::atoi(need("--band-polish-max-v").c_str());
-    else if (a == "--skip-jet-on-polish")
-      opt.skip_jet_on_polish = flag(need("--skip-jet-on-polish"), 1);
-    else if (a == "--cuda") opt.use_cuda = std::atoi(need("--cuda").c_str()) ? 1 : 0;
-    else if (a == "--weights") opt.random_weights = need("--weights") == "random";
-    else if (a == "--self-check") self = true;
-    else if (a == "--name") name = need("--name");
-    else if (a == "--part-out") part_out = need("--part-out");
-    else if (rank == 0) std::fprintf(stderr, "unknown argument %s\n", a.c_str());
-  }
+void normalize_run_opts(RunOpts& opt, CliConfig& cfg) {
   if (opt.k < 2) opt.k = 2;
   if (opt.tau_net < 2) opt.tau_net = 2;
   if (opt.hub_cap < opt.tau_net) opt.hub_cap = opt.tau_net;
@@ -229,15 +116,157 @@ int main(int argc, char** argv) {
   if (opt.central_below < 0) opt.central_below = 0;
   if (opt.hub_anchor_k < 0) opt.hub_anchor_k = 0;
   if (opt.hub_sample < 2) opt.hub_sample = 2;
-  if (opt.k > 2 && (opt.k & (opt.k - 1))) {
-    if (rank == 0) std::fprintf(stderr, "k must be a power of two\n");
-    MPI_Finalize();
-    return 2;
-  }
   if (opt.v_fold < opt.core) opt.v_fold = opt.core;
   if (opt.nseeds < 1) opt.nseeds = 1;
-  if (seeds < 1) seeds = 1;
+  if (cfg.seeds < 1) cfg.seeds = 1;
+}
 
+bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& opt) {
+  struct IntFlag { const char* key; int* dst; };
+  struct I64Flag { const char* key; int64_t* dst; };
+  struct DblFlag { const char* key; double* dst; };
+  struct StrFlag { const char* key; std::string* dst; };
+  struct BoolFlag { const char* key; bool* dst; bool def; };
+
+  const IntFlag int_flags[] = {
+      {"--scale", &cfg.scale},
+      {"--avg", &cfg.avg},
+      {"--hub-pins", &cfg.hub_pins},
+      {"--degree", &cfg.degree},
+      {"--k", &opt.k},
+      {"--seeds", &cfg.seeds},
+      {"--v-fold", &opt.v_fold},
+      {"--core", &opt.core},
+      {"--nseeds", &opt.nseeds},
+      {"--rounds", &opt.rounds},
+      {"--frontier", &opt.frontier},
+      {"--tau-net", &opt.tau_net},
+      {"--hub-cap", &opt.hub_cap},
+      {"--node-size", &opt.node_size},
+      {"--node-local-rounds", &opt.node_local_rounds},
+      {"--locality-boost", &opt.locality_boost},
+      {"--bins", &opt.bins},
+      {"--score-buckets", &opt.score_buckets},
+      {"--central-below", &opt.central_below},
+      {"--hub-anchor-k", &opt.hub_anchor_k},
+      {"--hub-sample", &opt.hub_sample},
+      {"--eff-res-iters", &opt.eff_res_iters},
+      {"--flow-corr-max-v", &opt.flow_corr_max_v},
+      {"--flow-corr-tau", &opt.flow_corr_tau},
+      {"--vcycles", &opt.vcycles},
+      {"--overlay", &opt.overlay},
+      {"--minhash-chunk", &opt.minhash_chunk},
+      {"--flow-corr-max-n", &opt.flow_corr_max_n},
+      {"--polish-max-n", &opt.polish_max_n},
+      {"--jet-patience", &opt.jet_patience},
+      {"--jet-fine-rounds", &opt.jet_fine_rounds},
+      {"--band-polish-max-v", &opt.band_polish_max_v},
+  };
+  const I64Flag i64_flags[] = {
+      {"--sim-hbm-mb", &opt.sim_hbm_mb},
+      {"--fold-flow-max-pins", &opt.fold_flow_max_pins},
+  };
+  const DblFlag dbl_flags[] = {
+      {"--eps", &opt.eps},
+      {"--localize-mb", &opt.localize_mb},
+      {"--merge-frac", &opt.merge_frac},
+      {"--eff-res-alpha", &opt.eff_res_alpha},
+      {"--topo-alpha", &opt.topo_alpha},
+      {"--min-shrink-pct", &opt.min_shrink_pct},
+  };
+  const StrFlag str_flags[] = {
+      {"--mtx", &cfg.mtx},
+      {"--synthetic", &cfg.synthetic},
+      {"--coarsen", &opt.coarsen},
+      {"--schema", &opt.schema},
+      {"--cmax-mode", &opt.cmax_mode},
+      {"--refine", &opt.refine},
+      {"--seam", &opt.seam},
+      {"--name", &cfg.name},
+      {"--part-out", &cfg.part_out},
+  };
+  const BoolFlag bool_flags[] = {
+      {"--star-absorb", &opt.star_absorb, true},
+      {"--spoke-contract", &opt.spoke_contract, true},
+      {"--scale-hubs", &opt.scale_hubs, false},
+      {"--fallback", &opt.fallback, true},
+      {"--hub-fallback", &opt.hub_fallback, false},
+      {"--stall-fallback", &opt.stall_fallback, false},
+      {"--isolates", &opt.isolates, true},
+      {"--flow", &opt.flow, true},
+      {"--slack-filter", &opt.slack_filter, true},
+      {"--fanout", &opt.fanout, true},
+      {"--twohop-dist", &opt.twohop_dist, true},
+      {"--hub-chunk", &opt.hub_chunk, true},
+      {"--deep-mgp", &opt.deep_mgp, true},
+      {"--topo-agg", &opt.topo_agg, true},
+      {"--flow-corridor", &opt.flow_corridor, true},
+      {"--kway-vol-polish", &opt.kway_vol_polish, true},
+      {"--net-dedup", &opt.net_dedup, true},
+      {"--det-jet", &opt.det_jet, true},
+      {"--eject-chain", &opt.eject_chain, true},
+      {"--topo-dedup", &opt.topo_dedup, true},
+      {"--topo-map", &opt.topo_map, true},
+      {"--twin-contract", &opt.twin_contract, true},
+      {"--parallel-fold-seeds", &opt.parallel_fold_seeds, true},
+      {"--skip-jet-on-polish", &opt.skip_jet_on_polish, true},
+  };
+
+  auto find_val = [&](const char* f, int& i) -> std::string {
+    if (i + 1 >= argc) {
+      if (rank == 0) std::fprintf(stderr, "missing value for %s\n", f);
+      return {};
+    }
+    return std::string(argv[++i]);
+  };
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--self-check") {
+      cfg.self_check = true;
+      continue;
+    }
+    bool matched = false;
+    for (const auto& f : int_flags) {
+      if (a == f.key) { *f.dst = std::atoi(find_val(f.key, i).c_str()); matched = true; break; }
+    }
+    if (matched) continue;
+    for (const auto& f : i64_flags) {
+      if (a == f.key) { *f.dst = std::atoll(find_val(f.key, i).c_str()); matched = true; break; }
+    }
+    if (matched) continue;
+    for (const auto& f : dbl_flags) {
+      if (a == f.key) { *f.dst = std::atof(find_val(f.key, i).c_str()); matched = true; break; }
+    }
+    if (matched) continue;
+    for (const auto& f : str_flags) {
+      if (a == f.key) { *f.dst = find_val(f.key, i); matched = true; break; }
+    }
+    if (matched) continue;
+    for (const auto& f : bool_flags) {
+      if (a == f.key) { *f.dst = flag(find_val(f.key, i), f.def); matched = true; break; }
+    }
+    if (matched) continue;
+
+    if (a == "--seed") opt.seed = std::strtoull(find_val("--seed", i).c_str(), nullptr, 10);
+    else if (a == "--hub-vote") opt.hub_vote = flag(find_val("--hub-vote", i), false) ? 1 : 0;
+    else if (a == "--eff-res") {
+      opt.eff_res = std::atoi(find_val("--eff-res", i).c_str());
+      if (opt.eff_res > 0) opt.eff_res_iters = opt.eff_res;
+    } else if (a == "--cuda") opt.use_cuda = std::atoi(find_val("--cuda", i).c_str()) ? 1 : 0;
+    else if (a == "--weights") opt.random_weights = find_val("--weights", i) == "random";
+    else if (rank == 0) std::fprintf(stderr, "unknown argument %s\n", a.c_str());
+  }
+
+  normalize_run_opts(opt, cfg);
+  if (opt.k > 2 && (opt.k & (opt.k - 1))) {
+    if (rank == 0) std::fprintf(stderr, "k must be a power of two\n");
+    return false;
+  }
+  return true;
+}
+
+void bind_local_cuda_device() {
 #ifdef DIST_MPI_CUDA
   int ndev = 0;
   if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
@@ -249,45 +278,76 @@ int main(int argc, char** argv) {
     MPI_Comm_free(&shared);
   }
 #endif
+}
 
-  if (self) {
+bool build_initial_graph(const CliConfig& cfg, const RunOpts& one, int rank, int nranks,
+                         DistGraph& g, std::string& tag, int& fit) {
+  fit = 1;
+  tag = cfg.name;
+  if (cfg.synthetic == "rmat") {
+    g = make_rmat(cfg.scale, cfg.avg, one.seed, rank, nranks, one.fanout, one.hub_cap, &fit);
+    if (tag.empty()) tag = "rmat" + std::to_string(cfg.scale);
+  } else if (cfg.synthetic == "hub") {
+    g = make_hub(cfg.hub_pins, cfg.degree, rank, nranks, one.fanout, one.hub_cap);
+    if (tag.empty()) tag = "hub" + std::to_string(cfg.hub_pins) + "d" + std::to_string(cfg.degree);
+  } else if (cfg.synthetic == "random") {
+    g = make_random(cfg.scale > 0 ? cfg.scale : 200, cfg.avg, one.seed, rank, nranks, one.fanout,
+                    one.hub_cap);
+    if (tag.empty()) tag = "random" + std::to_string(g.n);
+  } else {
+    if (cfg.mtx.empty()) {
+      if (rank == 0) {
+        std::fprintf(stderr,
+                     "usage: eval_dist_mpi --mtx file | --synthetic rmat|hub|random | --self-check\n");
+      }
+      return false;
+    }
+    CSR csr = load_matrix_market(cfg.mtx);
+    Hypergraph h = build_hypergraph(csr);
+    g = slice_hypergraph(h, rank, nranks, one.fanout, one.hub_cap);
+    if (tag.empty()) tag = stem(cfg.mtx);
+  }
+  apply_weights(g, one.seed, one.random_weights);
+  g.tau_net = one.tau_net;
+  g.hub_cap = one.hub_cap;
+  g.node_size = one.node_size;
+  init_topo_comms(g, one.node_size, one.topo_agg, one.topo_dedup);
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  MPI_Init(&argc, &argv);
+  int rank = 0, nranks = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &nranks);
+
+  CliConfig cfg;
+  RunOpts opt;
+  if (!parse_cli_args(argc, argv, rank, cfg, opt)) {
+    MPI_Finalize();
+    return 2;
+  }
+  bind_local_cuda_device();
+
+  if (cfg.self_check) {
     int rc = mpi_self_check();
     MPI_Finalize();
     return rc;
   }
 
   int rc = 0;
-  for (int s = 0; s < seeds; ++s) {
+  for (int s = 0; s < cfg.seeds; ++s) {
     RunOpts one = opt;
     one.seed = opt.seed + (uint64_t)s;
     DistGraph g;
-    std::string tag = name;
+    std::string tag;
     int fit = 1;
-    if (synthetic == "rmat") {
-      g = make_rmat(scale, avg, one.seed, rank, nranks, one.fanout, one.hub_cap, &fit);
-      if (tag.empty()) tag = "rmat" + std::to_string(scale);
-    } else if (synthetic == "hub") {
-      g = make_hub(hub_pins, degree, rank, nranks, one.fanout, one.hub_cap);
-      if (tag.empty()) tag = "hub" + std::to_string(hub_pins) + "d" + std::to_string(degree);
-    } else if (synthetic == "random") {
-      g = make_random(scale > 0 ? scale : 200, avg, one.seed, rank, nranks, one.fanout, one.hub_cap);
-      if (tag.empty()) tag = "random" + std::to_string(g.n);
-    } else {
-      if (mtx.empty()) {
-        if (rank == 0) std::fprintf(stderr, "usage: eval_dist_mpi --mtx file | --synthetic rmat|hub|random | --self-check\n");
-        MPI_Finalize();
-        return 2;
-      }
-      CSR csr = load_matrix_market(mtx);
-      Hypergraph h = build_hypergraph(csr);
-      g = slice_hypergraph(h, rank, nranks, one.fanout, one.hub_cap);
-      if (tag.empty()) tag = stem(mtx);
+    if (!build_initial_graph(cfg, one, rank, nranks, g, tag, fit)) {
+      MPI_Finalize();
+      return 2;
     }
-    apply_weights(g, one.seed, one.random_weights);
-    g.tau_net = one.tau_net;
-    g.hub_cap = one.hub_cap;
-    g.node_size = one.node_size;
-    init_topo_comms(g, one.node_size, one.topo_agg, one.topo_dedup);
     RunResult R;
     if (!fit || g.n <= 0) {
       R.fit = 0;
@@ -297,9 +357,9 @@ int main(int argc, char** argv) {
       R = run_partition(std::move(g), one);
     }
     if (rank == 0) print_result(tag, one, nranks, R);
-    if (rank == 0 && !part_out.empty() && !R.part.empty()) {
-      std::string fn = part_out;
-      if (seeds > 1) fn += "." + std::to_string(one.seed);
+    if (rank == 0 && !cfg.part_out.empty() && !R.part.empty()) {
+      std::string fn = cfg.part_out;
+      if (cfg.seeds > 1) fn += "." + std::to_string(one.seed);
       if (FILE* f = std::fopen(fn.c_str(), "w")) {
         for (int x : R.part) std::fprintf(f, "%d\n", x);
         std::fclose(f);

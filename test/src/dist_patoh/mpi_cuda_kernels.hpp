@@ -7,7 +7,8 @@ struct GpuClusterContext;
 struct GpuJetContext;
 
 // Returns true when built with CUDA support and at least one CUDA device is
-// visible to the calling rank.
+// visible to the calling rank. Selects device via local rank env precedence:
+// OMPI_COMM_WORLD_LOCAL_RANK > MPI_LOCALRANKID > SLURM_LOCALID.
 bool dist_cuda_available();
 
 // Persistent per-level GPU CSR cache for cluster_rounds candidate scoring.

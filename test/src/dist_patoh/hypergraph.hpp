@@ -24,6 +24,11 @@ struct Hypergraph {
 };
 
 Hypergraph build_hypergraph(const CSR& a);
+/// Construct a Hypergraph and its dual v<->e CSR from explicit per-net pin lists.
+Hypergraph build_hypergraph_csr(int nverts, const std::vector<int>& vw,
+                                const std::vector<std::vector<int>>& net_pins,
+                                const std::vector<int>& net_w,
+                                const std::vector<int>* init_part = nullptr);
 void recompute_sigma(Hypergraph& h);
 int cut_size(const Hypergraph& h);  // connectivity cost (bisection: cut nets)
 int brute_move_gain(const Hypergraph& h, int v);  // independent recompute

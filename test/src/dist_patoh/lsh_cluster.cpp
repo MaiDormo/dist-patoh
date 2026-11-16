@@ -230,6 +230,7 @@ Clustering lsh_cluster_level(const Hypergraph& h, const Sketches& s,
 
 Hypergraph contract_hypergraph(const Hypergraph& h, const Clustering& c,
                                CommLog* comm, const Dist* dist) {
+  (void)dist;
   Hypergraph g;
   g.nverts = c.ncoarse;
   g.v_w.assign(g.nverts, 0);
@@ -2033,8 +2034,8 @@ Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
     if (!any) break;
   }
   // Isolates do not change the cut. Pack them so a level full of empty rows
-  // still shrinks. The cap is the per-level 2.5x brick, and never c_max.
-  {
+  // still shrinks; fall back to pairwise packing up to c_max on total stall.
+  auto pack_isolated_clusters = [&]() {
     int tw = std::max(1, h.total_weight());
     int iso_cap = std::max(2, (int)std::ceil(2.5 * (double)tw / (double)n));
     if (c_max < iso_cap) iso_cap = c_max;
@@ -2052,8 +2053,6 @@ Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
         --nclusters;
       }
     }
-    // If the entire level stalled (no connected or iso_cap merges), pair
-    // remaining isolates pairwise up to c_max so coarsening does not stall.
     if (nclusters == n && nclusters > stop_at) {
       int cur2 = -1;
       for (int v : order) {
@@ -2070,7 +2069,8 @@ Clustering phg_cluster_level(const Hypergraph& h, int stop_at, int c_max,
         }
       }
     }
-  }
+  };
+  pack_isolated_clusters();
   std::vector<int> remap(n, -1);
   int nn = 0;
   for (int v = 0; v < n; ++v) {

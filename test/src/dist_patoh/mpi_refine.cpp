@@ -73,9 +73,6 @@ Hypergraph gather_graph(DistGraph& g) {
       i += len;
     }
   }
-  h.nverts = g.n;
-  h.nnets = 0;
-  h.v_w = g.vw;
   std::vector<std::vector<int>> keep;
   std::vector<int> kw;
   for (int e = 0; e < g.nnets; ++e) {
@@ -86,23 +83,7 @@ Hypergraph gather_graph(DistGraph& g) {
     keep.push_back(std::move(p));
     kw.push_back(g.net_w[e]);
   }
-  h.nnets = (int)keep.size();
-  h.e_w = kw;
-  h.e_ptr.assign(h.nnets + 1, 0);
-  for (int e = 0; e < h.nnets; ++e) h.e_ptr[e + 1] = h.e_ptr[e] + (int)keep[e].size();
-  h.e_pins.reserve(h.e_ptr.back());
-  for (auto& p : keep) h.e_pins.insert(h.e_pins.end(), p.begin(), p.end());
-  h.v_ptr.assign(h.nverts + 1, 0);
-  for (int u : h.e_pins)
-    if (u >= 0 && u < h.nverts) h.v_ptr[u + 1]++;
-  for (int v = 0; v < h.nverts; ++v) h.v_ptr[v + 1] += h.v_ptr[v];
-  h.v_nets.assign(h.e_pins.size(), 0);
-  std::vector<int> fill = h.v_ptr;
-  for (int e = 0; e < h.nnets; ++e)
-    for (int t = h.e_ptr[e]; t < h.e_ptr[e + 1]; ++t) h.v_nets[fill[h.e_pins[t]]++] = e;
-  h.part.assign(h.nverts, 0);
-  recompute_sigma(h);
-  return h;
+  return build_hypergraph_csr(g.n, g.vw, keep, kw);
 }
 
 std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
@@ -279,24 +260,19 @@ int serial_polish(DistGraph& g, const RunOpts& opt) {
   return all;
 }
 
-int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
-  if (g.n == 0) return 0;
-  if (g.n <= 8192) return serial_polish(g, opt);
-  const int rank = g.rank;
-  const int nr = g.nranks;
-  if ((int)g.part.size() != g.n) g.part.assign(g.n, 0);
+namespace {
 
+int collect_band_vertices(DistGraph& g, int max_band_v, std::vector<int>& band_ids,
+                          std::vector<int>& v_to_band, std::vector<char>& is_band) {
+  const int rank = g.rank;
   struct BandCand {
-    int v;
-    int score;
-    int crit;
+    int v, score, crit;
   };
   std::vector<BandCand> local_cands;
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
     bool on = false;
-    int gg = 0;
-    int ncrit = 0;
+    int gg = 0, ncrit = 0;
     int my = g.part[v] ? 1 : 0;
     for (int j = 0; j < (int)g.inc[li].size(); ++j) {
       if (li >= (int)g.g0.size() || j >= (int)g.g0[li].size()) continue;
@@ -337,28 +313,11 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
   local_band.reserve(local_cands.size());
   for (const auto& c : local_cands) local_band.push_back(c.v);
 
-  auto allgather_ints = [&](const std::vector<int>& loc) {
-    int lc = (int)loc.size();
-    std::vector<int> counts(nr), displ(nr);
-    MPI_Allgather(&lc, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
-    int tot = 0;
-    for (int r = 0; r < nr; ++r) {
-      displ[r] = tot;
-      tot += counts[r];
-    }
-    std::vector<int> all(std::max(1, tot));
-    MPI_Allgatherv(loc.empty() ? all.data() : loc.data(), lc, MPI_INT, all.data(),
-                   counts.data(), displ.data(), MPI_INT, g.comm);
-    all.resize((size_t)tot);
-    return all;
-  };
-
-  std::vector<char> is_band(g.n, 0);
-  {
-    std::vector<int> all_b = allgather_ints(local_band);
-    for (int v : all_b)
-      if (v >= 0 && v < g.n) is_band[v] = 1;
-  }
+  is_band.assign(g.n, 0);
+  std::vector<int> all_b;
+  allgatherv_ints(g, local_band, all_b, false);
+  for (int v : all_b)
+    if (v >= 0 && v < g.n) is_band[v] = 1;
 
   // Optional bounded 1-hop expansion along small nets so multi-vertex clusters on
   // the cut boundary can unlock together when the boundary is compact.
@@ -379,7 +338,8 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
     }
     std::sort(extra_loc.begin(), extra_loc.end());
     extra_loc.erase(std::unique(extra_loc.begin(), extra_loc.end()), extra_loc.end());
-    std::vector<int> extra_all = allgather_ints(extra_loc);
+    std::vector<int> extra_all;
+    allgatherv_ints(g, extra_loc, extra_all, false);
     std::sort(extra_all.begin(), extra_all.end());
     extra_all.erase(std::unique(extra_all.begin(), extra_all.end()), extra_all.end());
     if (max_band_v <= 0 || band_cnt + (int)extra_all.size() <= max_band_v) {
@@ -388,18 +348,23 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
     }
   }
 
-  std::vector<int> band_ids;
+  band_ids.clear();
   band_ids.reserve((size_t)band_cnt * 2);
-  std::vector<int> v_to_band(g.n, -1);
+  v_to_band.assign(g.n, -1);
   for (int v = 0; v < g.n; ++v) {
     if (!is_band[v]) continue;
     v_to_band[v] = 2 + (int)band_ids.size();
     band_ids.push_back(v);
   }
-  const int nb = (int)band_ids.size();
-  if (nb == 0) return 0;
+  return (int)band_ids.size();
+}
 
-  // Ship only boundary-touching nets' band pins to rank 0.
+bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& band_ids,
+                                       const std::vector<int>& v_to_band,
+                                       const std::vector<char>& is_band, Hypergraph& hb) {
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int nb = (int)band_ids.size();
   // Owned net record: [e, flags(0..3: bit0=anchor0, bit1=anchor1), len, bpins...]
   // Hub net record:   [e, -1, sig0, sig1, len, bpins...]
   std::vector<std::vector<int>> ship(nr);
@@ -470,130 +435,309 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
 
   std::vector<std::vector<int>> recv;
   alltoallv_ints(g, ship, recv);
+  if (rank != 0) return false;
 
-  std::vector<int> updates;
-  if (rank == 0) {
-    for (int r = 1; r < nr; ++r) {
-      const auto& buf = recv[r];
-      for (size_t i = 0; i + 2 < buf.size();) {
-        int e = buf[i++];
-        int flags = buf[i++];
-        if (flags >= 0) {
-          int len = buf[i++];
-          if (i + (size_t)len > buf.size()) break;
-          std::vector<int> bp(buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + len);
-          i += (size_t)len;
-          if (flags & 1) bp.push_back(0);
-          if (flags & 2) bp.push_back(1);
-          if (bp.size() >= 2 && e >= 0 && e < g.nnets) {
-            r0_owned.push_back(std::move(bp));
-            r0_owned_w.push_back(g.net_w[e]);
-          }
-        } else {
-          if (i + 3 > buf.size()) break;
-          int s0 = buf[i++];
-          int s1 = buf[i++];
-          int len = buf[i++];
-          if (i + (size_t)len > buf.size()) break;
-          if (e >= 0 && e < g.nnets) {
-            auto& entry = hub_map[e];
-            entry.second = {s0, s1};
-            entry.first.insert(entry.first.end(), buf.begin() + (ptrdiff_t)i,
-                               buf.begin() + (ptrdiff_t)i + len);
-          }
-          i += (size_t)len;
+  for (int r = 1; r < nr; ++r) {
+    const auto& buf = recv[r];
+    for (size_t i = 0; i + 2 < buf.size();) {
+      int e = buf[i++];
+      int flags = buf[i++];
+      if (flags >= 0) {
+        int len = buf[i++];
+        if (i + (size_t)len > buf.size()) break;
+        std::vector<int> bp(buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + len);
+        i += (size_t)len;
+        if (flags & 1) bp.push_back(0);
+        if (flags & 2) bp.push_back(1);
+        if (bp.size() >= 2 && e >= 0 && e < g.nnets) {
+          r0_owned.push_back(std::move(bp));
+          r0_owned_w.push_back(g.net_w[e]);
         }
-      }
-    }
-    for (auto& kv : hub_map) {
-      int e = kv.first;
-      auto& bp = kv.second.first;
-      std::sort(bp.begin(), bp.end());
-      bp.erase(std::unique(bp.begin(), bp.end()), bp.end());
-      int nb0 = 0, nb1 = 0;
-      for (int bv : bp) {
-        int gv = band_ids[bv - 2];
-        if (g.part[gv] == 0) nb0++;
-        else nb1++;
-      }
-      int s0 = kv.second.second.first;
-      int s1 = kv.second.second.second;
-      if (s0 > nb0) bp.push_back(0);
-      if (s1 > nb1) bp.push_back(1);
-      if (bp.size() >= 2) {
-        r0_owned.push_back(std::move(bp));
-        r0_owned_w.push_back(g.net_w[e]);
-      }
-    }
-
-    if (!r0_owned.empty()) {
-      Hypergraph hb;
-      hb.nverts = nb + 2;
-      hb.nnets = (int)r0_owned.size();
-      hb.v_w.assign(hb.nverts, 0);
-      int64_t w0 = 0, w1 = 0;
-      for (int v = 0; v < g.n; ++v) {
-        if (is_band[v]) continue;
-        int w = std::max(1, g.vw[v]);
-        if (g.part[v] == 0) w0 += w;
-        else w1 += w;
-      }
-      hb.v_w[0] = (int)std::min<int64_t>(w0, INT32_MAX / 4);
-      hb.v_w[1] = (int)std::min<int64_t>(w1, INT32_MAX / 4);
-      for (int i = 0; i < nb; ++i) hb.v_w[2 + i] = std::max(1, g.vw[band_ids[i]]);
-
-      hb.e_w = std::move(r0_owned_w);
-      hb.e_ptr.assign(hb.nnets + 1, 0);
-      for (int e = 0; e < hb.nnets; ++e) hb.e_ptr[e + 1] = hb.e_ptr[e] + (int)r0_owned[e].size();
-      hb.e_pins.reserve(hb.e_ptr.back());
-      for (auto& p : r0_owned) hb.e_pins.insert(hb.e_pins.end(), p.begin(), p.end());
-      hb.v_ptr.assign(hb.nverts + 1, 0);
-      for (int u : hb.e_pins)
-        if (u >= 0 && u < hb.nverts) hb.v_ptr[u + 1]++;
-      for (int v = 0; v < hb.nverts; ++v) hb.v_ptr[v + 1] += hb.v_ptr[v];
-      hb.v_nets.assign(hb.e_pins.size(), 0);
-      std::vector<int> fill = hb.v_ptr;
-      for (int e = 0; e < hb.nnets; ++e)
-        for (int t = hb.e_ptr[e]; t < hb.e_ptr[e + 1]; ++t) hb.v_nets[fill[hb.e_pins[t]]++] = e;
-
-      hb.part.assign(hb.nverts, 0);
-      hb.part[0] = 0;
-      hb.part[1] = 1;
-      for (int i = 0; i < nb; ++i) hb.part[2 + i] = g.part[band_ids[i]] ? 1 : 0;
-      recompute_sigma(hb);
-
-      std::vector<char> locked(hb.nverts, 0);
-      locked[0] = 1;
-      locked[1] = 1;
-      int bp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000) ? 3 : 6;
-      int bp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000)
-                       ? std::max(2048, hb.nverts / 8)
-                       : 0;
-      serial_fm_refine(hb, opt.eps, bp_mp, &locked, bp_pat);
-      for (int i = 0; i < nb; ++i) {
-        int gv = band_ids[i];
-        int np = hb.part[2 + i] ? 1 : 0;
-        if (np != g.part[gv]) {
-          updates.push_back(gv);
-          updates.push_back(np);
+      } else {
+        if (i + 3 > buf.size()) break;
+        int s0 = buf[i++];
+        int s1 = buf[i++];
+        int len = buf[i++];
+        if (i + (size_t)len > buf.size()) break;
+        if (e >= 0 && e < g.nnets) {
+          auto& entry = hub_map[e];
+          entry.second = {s0, s1};
+          entry.first.insert(entry.first.end(), buf.begin() + (ptrdiff_t)i,
+                             buf.begin() + (ptrdiff_t)i + len);
         }
+        i += (size_t)len;
       }
     }
   }
+  for (auto& kv : hub_map) {
+    int e = kv.first;
+    auto& bp = kv.second.first;
+    std::sort(bp.begin(), bp.end());
+    bp.erase(std::unique(bp.begin(), bp.end()), bp.end());
+    int nb0 = 0, nb1 = 0;
+    for (int bv : bp) {
+      int gv = band_ids[bv - 2];
+      if (g.part[gv] == 0) nb0++;
+      else nb1++;
+    }
+    int s0 = kv.second.second.first;
+    int s1 = kv.second.second.second;
+    if (s0 > nb0) bp.push_back(0);
+    if (s1 > nb1) bp.push_back(1);
+    if (bp.size() >= 2) {
+      r0_owned.push_back(std::move(bp));
+      r0_owned_w.push_back(g.net_w[e]);
+    }
+  }
+  if (r0_owned.empty()) return false;
 
+  std::vector<int> vw(nb + 2, 0), init_part(nb + 2, 0);
+  int64_t w0 = 0, w1 = 0;
+  for (int v = 0; v < g.n; ++v) {
+    if (is_band[v]) continue;
+    int w = std::max(1, g.vw[v]);
+    if (g.part[v] == 0) w0 += w;
+    else w1 += w;
+  }
+  vw[0] = (int)std::min<int64_t>(w0, INT32_MAX / 4);
+  vw[1] = (int)std::min<int64_t>(w1, INT32_MAX / 4);
+  init_part[0] = 0;
+  init_part[1] = 1;
+  for (int i = 0; i < nb; ++i) {
+    vw[2 + i] = std::max(1, g.vw[band_ids[i]]);
+    init_part[2 + i] = g.part[band_ids[i]] ? 1 : 0;
+  }
+  hb = build_hypergraph_csr(nb + 2, vw, r0_owned, r0_owned_w, &init_part);
+  return true;
+}
+
+int broadcast_band_updates(DistGraph& g, const RunOpts& opt, std::vector<int>& updates) {
   int upd_sz = (int)updates.size();
   MPI_Bcast(&upd_sz, 1, MPI_INT, 0, g.comm);
-  if (upd_sz > 0) {
-    if (rank != 0) updates.resize((size_t)upd_sz);
-    MPI_Bcast(updates.data(), upd_sz, MPI_INT, 0, g.comm);
-    for (int i = 0; i + 1 < upd_sz; i += 2) {
-      int v = updates[i];
-      if (v >= 0 && v < g.n) g.part[v] = updates[i + 1];
-    }
-    refresh_ghosts(g, opt.bins, opt.slack_filter);
-    return 1;
+  if (upd_sz <= 0) return 0;
+  if (g.rank != 0) updates.resize((size_t)upd_sz);
+  MPI_Bcast(updates.data(), upd_sz, MPI_INT, 0, g.comm);
+  for (int i = 0; i + 1 < upd_sz; i += 2) {
+    int v = updates[i];
+    if (v >= 0 && v < g.n) g.part[v] = updates[i + 1];
   }
-  return 0;
+  refresh_ghosts(g, opt.bins, opt.slack_filter);
+  return 1;
+}
+
+void evaluate_fold_seeds_parallel(const DistGraph& g, const RunOpts& opt, bool valid_fold,
+                                  int nseeds, std::vector<Hypergraph>& hier) {
+  int meta[8] = {0, 0, 0, 0, 0, 0, 0, nseeds};
+  if (valid_fold && !hier.empty() && hier.back().nverts > 0) {
+    const Hypergraph& ch = hier.back();
+    meta[0] = 1;
+    meta[1] = ch.nverts;
+    meta[2] = ch.nnets;
+    meta[3] = (int)ch.v_ptr.size();
+    meta[4] = (int)ch.v_nets.size();
+    meta[5] = (int)ch.e_ptr.size();
+    meta[6] = (int)ch.e_pins.size();
+    if (opt.fold_flow_max_pins >= 0 &&
+        (ch.nverts > 4096 || (int64_t)ch.e_pins.size() > 200000)) {
+      meta[7] = std::min(nseeds, 16);
+    }
+  }
+  MPI_Bcast(meta, 8, MPI_INT, 0, g.comm);
+  nseeds = meta[7];
+  if (meta[0] != 1) return;
+
+  const int64_t total_ints64 = (int64_t)meta[1] + meta[2] + meta[3] + meta[4] + meta[5] + meta[6];
+  std::vector<int> buf((size_t)std::max<int64_t>(1, total_ints64));
+  if (g.rank == 0) {
+    const Hypergraph& ch = hier.back();
+    size_t pos = 0;
+    auto put = [&](const std::vector<int>& src) {
+      std::copy(src.begin(), src.end(), buf.begin() + (ptrdiff_t)pos);
+      pos += src.size();
+    };
+    put(ch.v_w);
+    put(ch.e_w);
+    put(ch.v_ptr);
+    put(ch.v_nets);
+    put(ch.e_ptr);
+    put(ch.e_pins);
+  }
+  MPI_Bcast(buf.data(), (int)total_ints64, MPI_INT, 0, g.comm);
+  Hypergraph local_ch;
+  if (g.rank != 0) {
+    local_ch.nverts = meta[1];
+    local_ch.nnets = meta[2];
+    size_t pos = 0;
+    auto take = [&](std::vector<int>& dst, int sz) {
+      dst.assign(buf.begin() + (ptrdiff_t)pos, buf.begin() + (ptrdiff_t)(pos + (size_t)sz));
+      pos += (size_t)sz;
+    };
+    take(local_ch.v_w, meta[1]);
+    take(local_ch.e_w, meta[2]);
+    take(local_ch.v_ptr, meta[3]);
+    take(local_ch.v_nets, meta[4]);
+    take(local_ch.e_ptr, meta[5]);
+    take(local_ch.e_pins, meta[6]);
+    local_ch.part.assign(local_ch.nverts, 0);
+    local_ch.sigma.assign((size_t)local_ch.nnets * 2, 0);
+  }
+  const Hypergraph& ch = (g.rank == 0) ? hier.back() : local_ch;
+  const uint64_t base = 0x1234ull + opt.seed;
+  BisectResult my_best;
+  bool has_best = false;
+  for (int s = g.rank; s < nseeds; s += g.nranks) {
+    BisectResult cand = ghg_seed_bisect(ch, base + (uint64_t)s * 0x9e3779b9u, opt.eps);
+    if (!has_best || (cand.balanced && !my_best.balanced) ||
+        (cand.balanced == my_best.balanced && cand.cut < my_best.cut) ||
+        (cand.balanced == my_best.balanced && cand.cut == my_best.cut &&
+         cand.imbalance < my_best.imbalance)) {
+      my_best = std::move(cand);
+      has_best = true;
+    }
+  }
+  int my_stat[3] = {has_best ? 1 : 0, my_best.balanced ? 1 : 0, my_best.cut};
+  double my_imb = has_best ? my_best.imbalance : 1e9;
+  std::vector<int> all_stat(g.nranks * 3, 0);
+  std::vector<double> all_imb(g.nranks, 1e9);
+  MPI_Gather(my_stat, 3, MPI_INT, all_stat.data(), 3, MPI_INT, 0, g.comm);
+  MPI_Gather(&my_imb, 1, MPI_DOUBLE, all_imb.data(), 1, MPI_DOUBLE, 0, g.comm);
+  int win_rank = 0;
+  if (g.rank == 0) {
+    bool best_set = false, best_bal = false;
+    int best_cut = 0;
+    double best_imb = 1e9;
+    for (int r = 0; r < g.nranks; ++r) {
+      if (!all_stat[r * 3]) continue;
+      bool rb = all_stat[r * 3 + 1] != 0;
+      int rc = all_stat[r * 3 + 2];
+      double ri = all_imb[r];
+      if (!best_set || (rb && !best_bal) || (rb == best_bal && rc < best_cut) ||
+          (rb == best_bal && rc == best_cut && ri < best_imb)) {
+        best_set = true;
+        best_bal = rb;
+        best_cut = rc;
+        best_imb = ri;
+        win_rank = r;
+      }
+    }
+  }
+  MPI_Bcast(&win_rank, 1, MPI_INT, 0, g.comm);
+  if (win_rank == 0) {
+    if (g.rank == 0) hier.back().part = std::move(my_best.part);
+  } else if (g.rank == win_rank) {
+    MPI_Send(my_best.part.data(), meta[1], MPI_INT, 0, 77, g.comm);
+  } else if (g.rank == 0) {
+    hier.back().part.assign(meta[1], 0);
+    MPI_Recv(hier.back().part.data(), meta[1], MPI_INT, win_rank, 77, g.comm, MPI_STATUS_IGNORE);
+  }
+}
+
+void coarsen_fold_hierarchy(Hypergraph h, const RunOpts& opt, bool prof,
+                            std::vector<Hypergraph>& hier, std::vector<Clustering>& maps,
+                            double& ms_phg, double& ms_contract) {
+  auto clk = []() { return std::chrono::steady_clock::now(); };
+  auto ms_since = [](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+  };
+  hier.push_back(std::move(h));
+  for (int guard = 0; guard < 40 && hier.back().nverts > opt.core; ++guard) {
+    int cap = c_max_of(hier.back().total_weight());
+    auto tc = clk();
+    bool big_fold = opt.fold_flow_max_pins >= 0 && hier.back().nverts > 32768;
+    int lpr = big_fold ? 1 : 4;
+    int bns = big_fold ? 64 : 0;
+    Clustering c = phg_cluster_level(hier.back(), opt.core, cap,
+                                     opt.seed + (uint64_t)guard, 4096, lpr, bns);
+    double cms = ms_since(tc);
+    ms_phg += cms;
+    if (prof && cms >= 50.0) {
+      std::fprintf(stderr, "  [PHG_LV] g=%d n=%d nets=%d pins=%zu c_out=%d %.1fms\n",
+                   guard, hier.back().nverts, hier.back().nnets, hier.back().e_pins.size(),
+                   c.ncoarse, cms);
+    }
+    if (c.ncoarse <= 0 || c.ncoarse >= hier.back().nverts) break;
+    bool bad = (int)c.fine2coarse.size() != hier.back().nverts;
+    for (int x : c.fine2coarse)
+      if (x < 0 || x >= c.ncoarse) bad = true;
+    if (bad) break;
+    maps.push_back(c);
+    auto tk = clk();
+    hier.push_back(contract_hypergraph(hier.back(), c, nullptr, nullptr));
+    ms_contract += ms_since(tk);
+  }
+}
+
+void uncoarsen_fold_hierarchy(const RunOpts& opt, bool prof, std::vector<Hypergraph>& hier,
+                              const std::vector<Clustering>& maps) {
+  auto clk = []() { return std::chrono::steady_clock::now(); };
+  auto ms_since = [](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+  };
+  recompute_sigma(hier.back());
+  if (allow_serial_flow(hier.back(), opt)) flow_refine(hier.back(), opt.eps);
+  for (int l = (int)hier.size() - 2; l >= 0; --l) {
+    hier[l].part.assign(hier[l].nverts, 0);
+    for (int v = 0; v < hier[l].nverts; ++v) {
+      int cv = maps[l].fine2coarse[v];
+      if (cv >= 0 && cv < (int)hier[l + 1].part.size()) hier[l].part[v] = hier[l + 1].part[cv];
+    }
+    bool skip_mid = opt.fold_flow_max_pins >= 0 && l > 2 && l < (int)hier.size() - 2 &&
+                    hier[l].nverts > 16384 &&
+                    hier[l + 1].nverts > (int)(0.92 * hier[l].nverts) && (l & 1);
+    if (skip_mid) continue;
+    auto tfm0 = clk();
+    recompute_sigma(hier[l]);
+    int mp = (opt.fold_flow_max_pins >= 0 &&
+              (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 500000))
+                 ? 3
+                 : 8;
+    int fm_pat = (opt.fold_flow_max_pins >= 0 &&
+                  (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 1000000))
+                     ? std::max(4096, hier[l].nverts / 16)
+                     : 0;
+    serial_fm_refine(hier[l], opt.eps, mp, nullptr, fm_pat);
+    if (allow_serial_flow(hier[l], opt)) flow_refine(hier[l], opt.eps);
+    double fms = ms_since(tfm0);
+    if (prof && fms >= 50.0) {
+      std::fprintf(stderr, "  [FM_LV] l=%d n=%d pins=%zu mp=%d %.1fms\n",
+                   l, hier[l].nverts, hier[l].e_pins.size(), mp, fms);
+    }
+  }
+}
+
+}  // namespace
+
+int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
+  if (g.n == 0) return 0;
+  if (g.n <= 8192) return serial_polish(g, opt);
+  if ((int)g.part.size() != g.n) g.part.assign(g.n, 0);
+
+  std::vector<int> band_ids, v_to_band;
+  std::vector<char> is_band;
+  const int nb = collect_band_vertices(g, max_band_v, band_ids, v_to_band, is_band);
+  if (nb == 0) return 0;
+
+  std::vector<int> updates;
+  Hypergraph hb;
+  if (gather_band_subhypergraph_to_root(g, band_ids, v_to_band, is_band, hb)) {
+    std::vector<char> locked(hb.nverts, 0);
+    locked[0] = 1;
+    locked[1] = 1;
+    int bp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000) ? 3 : 6;
+    int bp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000)
+                     ? std::max(2048, hb.nverts / 8)
+                     : 0;
+    serial_fm_refine(hb, opt.eps, bp_mp, &locked, bp_pat);
+    for (int i = 0; i < nb; ++i) {
+      int gv = band_ids[i];
+      int np = hb.part[2 + i] ? 1 : 0;
+      if (np != g.part[gv]) {
+        updates.push_back(gv);
+        updates.push_back(np);
+      }
+    }
+  }
+  return broadcast_band_updates(g, opt, updates);
 }
 
 void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
@@ -611,144 +755,14 @@ void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   std::vector<Hypergraph> hier;
   std::vector<Clustering> maps;
   if (valid_fold) {
-    hier.push_back(std::move(h));
-    for (int guard = 0; guard < 40 && hier.back().nverts > opt.core; ++guard) {
-      int cap = c_max_of(hier.back().total_weight());
-      auto tc = clk();
-      bool big_fold = opt.fold_flow_max_pins >= 0 && hier.back().nverts > 32768;
-      int lpr = big_fold ? 1 : 4;
-      int bns = big_fold ? 64 : 0;
-      Clustering c = phg_cluster_level(hier.back(), opt.core, cap,
-                                       opt.seed + (uint64_t)guard, 4096, lpr, bns);
-      double cms = ms_since(tc);
-      ms_phg += cms;
-      if (prof && cms >= 50.0) {
-        std::fprintf(stderr, "  [PHG_LV] g=%d n=%d nets=%d pins=%zu c_out=%d %.1fms\n",
-                     guard, hier.back().nverts, hier.back().nnets, hier.back().e_pins.size(), c.ncoarse, cms);
-      }
-      if (c.ncoarse <= 0 || c.ncoarse >= hier.back().nverts) break;
-      bool bad = (int)c.fine2coarse.size() != hier.back().nverts;
-      for (int x : c.fine2coarse)
-        if (x < 0 || x >= c.ncoarse) bad = true;
-      if (bad) break;
-      maps.push_back(c);
-      auto tk = clk();
-      hier.push_back(contract_hypergraph(hier.back(), c, nullptr, nullptr));
-      ms_contract += ms_since(tk);
-    }
+    coarsen_fold_hierarchy(std::move(h), opt, prof, hier, maps, ms_phg, ms_contract);
     coarse_n = hier.back().nverts;
   }
 
   auto t_init0 = clk();
   int nseeds = std::max(1, opt.nseeds);
   if (opt.parallel_fold_seeds && g.nranks > 1 && nseeds > 1) {
-    int meta[8] = {0, 0, 0, 0, 0, 0, 0, nseeds};
-    if (valid_fold && !hier.empty() && hier.back().nverts > 0) {
-      const Hypergraph& ch = hier.back();
-      meta[0] = 1;
-      meta[1] = ch.nverts;
-      meta[2] = ch.nnets;
-      meta[3] = (int)ch.v_ptr.size();
-      meta[4] = (int)ch.v_nets.size();
-      meta[5] = (int)ch.e_ptr.size();
-      meta[6] = (int)ch.e_pins.size();
-      if (opt.fold_flow_max_pins >= 0 &&
-          (ch.nverts > 4096 || (int64_t)ch.e_pins.size() > 200000)) {
-        meta[7] = std::min(nseeds, 16);
-      }
-    }
-    MPI_Bcast(meta, 8, MPI_INT, 0, g.comm);
-    nseeds = meta[7];
-    if (meta[0] == 1) {
-      const int64_t total_ints64 = (int64_t)meta[1] + meta[2] + meta[3] + meta[4] + meta[5] + meta[6];
-      std::vector<int> buf((size_t)std::max<int64_t>(1, total_ints64));
-      if (g.rank == 0) {
-        const Hypergraph& ch = hier.back();
-        size_t pos = 0;
-        auto put = [&](const std::vector<int>& src) {
-          std::copy(src.begin(), src.end(), buf.begin() + (ptrdiff_t)pos);
-          pos += src.size();
-        };
-        put(ch.v_w);
-        put(ch.e_w);
-        put(ch.v_ptr);
-        put(ch.v_nets);
-        put(ch.e_ptr);
-        put(ch.e_pins);
-      }
-      MPI_Bcast(buf.data(), (int)total_ints64, MPI_INT, 0, g.comm);
-      Hypergraph local_ch;
-      if (g.rank != 0) {
-        local_ch.nverts = meta[1];
-        local_ch.nnets = meta[2];
-        size_t pos = 0;
-        auto take = [&](std::vector<int>& dst, int sz) {
-          dst.assign(buf.begin() + (ptrdiff_t)pos, buf.begin() + (ptrdiff_t)(pos + (size_t)sz));
-          pos += (size_t)sz;
-        };
-        take(local_ch.v_w, meta[1]);
-        take(local_ch.e_w, meta[2]);
-        take(local_ch.v_ptr, meta[3]);
-        take(local_ch.v_nets, meta[4]);
-        take(local_ch.e_ptr, meta[5]);
-        take(local_ch.e_pins, meta[6]);
-        local_ch.part.assign(local_ch.nverts, 0);
-        local_ch.sigma.assign((size_t)local_ch.nnets * 2, 0);
-      }
-      const Hypergraph& ch = (g.rank == 0) ? hier.back() : local_ch;
-      const uint64_t base = 0x1234ull + opt.seed;
-      BisectResult my_best;
-      bool has_best = false;
-      for (int s = g.rank; s < nseeds; s += g.nranks) {
-        BisectResult cand = ghg_seed_bisect(ch, base + (uint64_t)s * 0x9e3779b9u, opt.eps);
-        if (!has_best || (cand.balanced && !my_best.balanced) ||
-            (cand.balanced == my_best.balanced && cand.cut < my_best.cut) ||
-            (cand.balanced == my_best.balanced && cand.cut == my_best.cut &&
-             cand.imbalance < my_best.imbalance)) {
-          my_best = std::move(cand);
-          has_best = true;
-        }
-      }
-      int my_stat[3] = {has_best ? 1 : 0, my_best.balanced ? 1 : 0, my_best.cut};
-      double my_imb = has_best ? my_best.imbalance : 1e9;
-      std::vector<int> all_stat(g.nranks * 3, 0);
-      std::vector<double> all_imb(g.nranks, 1e9);
-      MPI_Gather(my_stat, 3, MPI_INT, all_stat.data(), 3, MPI_INT, 0, g.comm);
-      MPI_Gather(&my_imb, 1, MPI_DOUBLE, all_imb.data(), 1, MPI_DOUBLE, 0, g.comm);
-      int win_rank = 0;
-      if (g.rank == 0) {
-        bool best_set = false;
-        bool best_bal = false;
-        int best_cut = 0;
-        double best_imb = 1e9;
-        for (int r = 0; r < g.nranks; ++r) {
-          if (!all_stat[r * 3]) continue;
-          bool rb = all_stat[r * 3 + 1] != 0;
-          int rc = all_stat[r * 3 + 2];
-          double ri = all_imb[r];
-          if (!best_set || (rb && !best_bal) || (rb == best_bal && rc < best_cut) ||
-              (rb == best_bal && rc == best_cut && ri < best_imb)) {
-            best_set = true;
-            best_bal = rb;
-            best_cut = rc;
-            best_imb = ri;
-            win_rank = r;
-          }
-        }
-      }
-      MPI_Bcast(&win_rank, 1, MPI_INT, 0, g.comm);
-      if (win_rank == 0) {
-        if (g.rank == 0) hier.back().part = std::move(my_best.part);
-      } else {
-        if (g.rank == win_rank) {
-          MPI_Send(my_best.part.data(), meta[1], MPI_INT, 0, 77, g.comm);
-        } else if (g.rank == 0) {
-          hier.back().part.assign(meta[1], 0);
-          MPI_Recv(hier.back().part.data(), meta[1], MPI_INT, win_rank, 77, g.comm,
-                   MPI_STATUS_IGNORE);
-        }
-      }
-    }
+    evaluate_fold_seeds_parallel(g, opt, valid_fold, nseeds, hier);
   } else if (valid_fold) {
     if (opt.fold_flow_max_pins >= 0 && !hier.empty() &&
         (hier.back().nverts > 4096 || (int64_t)hier.back().e_pins.size() > 200000)) {
@@ -763,37 +777,7 @@ void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   ms_init = ms_since(t_init0);
   if (valid_fold) {
     auto tf0 = clk();
-    recompute_sigma(hier.back());
-    if (allow_serial_flow(hier.back(), opt)) flow_refine(hier.back(), opt.eps);
-    for (int l = (int)hier.size() - 2; l >= 0; --l) {
-      hier[l].part.assign(hier[l].nverts, 0);
-      for (int v = 0; v < hier[l].nverts; ++v) {
-        int cv = maps[l].fine2coarse[v];
-        if (cv >= 0 && cv < (int)hier[l + 1].part.size()) hier[l].part[v] = hier[l + 1].part[cv];
-      }
-      bool skip_mid = opt.fold_flow_max_pins >= 0 && l > 2 && l < (int)hier.size() - 2 &&
-                      hier[l].nverts > 16384 &&
-                      hier[l + 1].nverts > (int)(0.92 * hier[l].nverts) && (l & 1);
-      if (!skip_mid) {
-        auto tfm0 = clk();
-        recompute_sigma(hier[l]);
-        int mp = (opt.fold_flow_max_pins >= 0 &&
-                  (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 500000))
-                     ? 3
-                     : 8;
-        int fm_pat = (opt.fold_flow_max_pins >= 0 &&
-                      (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 1000000))
-                         ? std::max(4096, hier[l].nverts / 16)
-                         : 0;
-        serial_fm_refine(hier[l], opt.eps, mp, nullptr, fm_pat);
-        if (allow_serial_flow(hier[l], opt)) flow_refine(hier[l], opt.eps);
-        double fms = ms_since(tfm0);
-        if (prof && fms >= 50.0) {
-          std::fprintf(stderr, "  [FM_LV] l=%d n=%d pins=%zu mp=%d %.1fms\n",
-                       l, hier[l].nverts, hier[l].e_pins.size(), mp, fms);
-        }
-      }
-    }
+    uncoarsen_fold_hierarchy(opt, prof, hier, maps);
     ms_fm = ms_since(tf0);
     part = hier[0].part;
     if (prof) {

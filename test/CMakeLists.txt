@@ -98,6 +98,7 @@ endif()
 
 add_executable(check_dist_patoh apps/check_dist_patoh.cpp ${COMMON_SOURCES})
 target_link_libraries(check_dist_patoh OpenMP::OpenMP_CXX)
+target_compile_options(check_dist_patoh PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 
 add_executable(bench_dist_patoh apps/bench_dist_patoh.cpp ${COMMON_SOURCES})
 target_link_libraries(bench_dist_patoh OpenMP::OpenMP_CXX)
@@ -184,6 +185,9 @@ add_executable(eval_dist_mpi apps/eval_dist_mpi.cpp ${COMMON_SOURCES}
   src/dist_patoh/mpi_refine.cpp
   src/dist_patoh/mpi_fold.cpp)
 target_link_libraries(eval_dist_mpi OpenMP::OpenMP_CXX MPI::MPI_CXX)
+target_compile_options(eval_dist_mpi PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
 if(USE_CUDA)
   find_package(CUDAToolkit QUIET)
   if(CUDAToolkit_FOUND)

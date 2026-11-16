@@ -25,6 +25,7 @@ struct TopoComms {
 };
 
 struct RunOpts {
+  // --- Core Problem ---
   int k = 2;
   double eps = 0.05;
   uint64_t seed = 1;
@@ -38,6 +39,8 @@ struct RunOpts {
   int node_size = 4;   // ranks per simulated NVLink node
   int bins = 2;
   double localize_mb = 1.5;
+
+  // --- Coarsening ---
   bool fallback = true;
   bool hub_fallback = false;  // pack hub-only vertices with isolates (power-law safety net)
   bool stall_fallback = false; // pack all remaining roots only when a level stalls
@@ -60,10 +63,12 @@ struct RunOpts {
   int hub_anchor_k = 0;            // >0 = global K anchors per hub, agreed by Allreduce
   int hub_sample = 256;            // pins sampled per hub for voting
   int node_local_rounds = 2;       // twostage: pair inside a node first
+
+  // --- Refinement ---
   std::string refine = "impulse";  // impulse | fm | hybrid | jet_par
   std::string seam = "full";       // full | column | seam
 
-  // New architectural designs (opt-in flags; defaults preserve baseline)
+  // --- Topology / Multi-Node & Architectural Extensions ---
   int eff_res = 0;                 // >0: K Rademacher probes for Jacobi effective-resistance weighting
   double eff_res_alpha = 4.0;      // resistance stretch penalty multiplier
   int eff_res_iters = 6;           // Jacobi smoothing iterations (no global orthogonalization)
@@ -81,7 +86,7 @@ struct RunOpts {
   int64_t sim_hbm_mb = 0;          // >0: simulated per-GPU HBM cap (triggers host-RAM stack offloading)
   bool preserve_part = false;      // internal: forbid cross-part merges during iterated V-cycles
 
-  // Round 2 designs (opt-in flags; defaults preserve prior behavior)
+  // --- Round 2 Structural & Multi-Node Extensions ---
   bool net_dedup = false;          // lossless parallel-hyperedge merge + nnets compaction
   bool det_jet = false;            // deterministic conflict-free prefix-exact all-net Jet refinement
   bool eject_chain = false;        // balanced zero-sum boundary swap/ejection chains
@@ -91,7 +96,7 @@ struct RunOpts {
   bool twin_contract = false;      // distributed structural twin vertex contraction
   int minhash_chunk = 0;           // >0: K-hash weighted MinHash affinity inside --hub-chunk
 
-  // Round 3 speed / scalability controls (opt-in defaults preserve R1/R2 exact behavior)
+  // --- Runtime, Scalability & CUDA Controls ---
   int flow_corr_max_n = 0;          // >0: run whfc_corridor_flow_refine only when fine.n <= flow_corr_max_n
   int polish_max_n = -1;            // >=0: gate serial_polish to fine.n <= polish_max_n (when localize_mb allows)
   int jet_patience = 0;             // >0: early-stop jet_par_refine after K non-improving greedy/stall rounds
@@ -223,6 +228,21 @@ void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
 void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
                              std::vector<std::vector<int>>& recv);
+
+/// Gather variable-length int vectors across `g.comm` into `all`.
+/// When `track_comm` is true, adds total received ints to `g.comm_ints`.
+void allgatherv_ints(DistGraph& g, const std::vector<int>& local, std::vector<int>& all,
+                     bool track_comm = true);
+
+/// Stateless communicator overload (for sub-comms without DistGraph metrics).
+void allgatherv_ints_comm(MPI_Comm comm, const std::vector<int>& local, std::vector<int>& all);
+
+/// Gather variable-length int buffers onto rank 0 of `comm`.
+void gatherv_ints_root(MPI_Comm comm, const std::vector<int>& local,
+                       std::vector<int>& all_on_root);
+
+/// Rebuild local vertex incidence lists (`g.inc`) from `g.owned_pins` and `g.hub_pins`.
+void rebuild_incidence_from_nets(DistGraph& g);
 
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
                            int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);

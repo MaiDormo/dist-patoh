@@ -116,19 +116,10 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     flat.push_back((int)(c.prio & 0xffffffffu));
     flat.push_back((int)(c.prio >> 32));
   }
-  int cnt = (int)flat.size();
-  std::vector<int> counts(nr), displ(nr);
-  MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
-  int total = 0;
-  for (int r = 0; r < nr; ++r) {
-    displ[r] = total;
-    total += counts[r];
-  }
-  std::vector<int> all(std::max(1, total));
-  MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), cnt, MPI_INT, all.data(),
-                 counts.data(), displ.data(), MPI_INT, g.comm);
-  g.ints_sent += cnt;
-  g.comm_ints += total;
+  std::vector<int> all;
+  allgatherv_ints(g, flat, all, true);
+  g.ints_sent += (int)flat.size();
+  int total = (int)all.size();
 
   struct CandEntry {
     int v = -1;
@@ -223,18 +214,9 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     }
     std::sort(sup_send.begin(), sup_send.end());
     sup_send.erase(std::unique(sup_send.begin(), sup_send.end()), sup_send.end());
-    int scnt = (int)sup_send.size();
-    std::vector<int> scounts(nr), sdispl(nr);
-    MPI_Allgather(&scnt, 1, MPI_INT, scounts.data(), 1, MPI_INT, g.comm);
-    int stot = 0;
-    for (int r = 0; r < nr; ++r) {
-      sdispl[r] = stot;
-      stot += scounts[r];
-    }
-    std::vector<int> sall(std::max(1, stot));
-    MPI_Allgatherv(sup_send.empty() ? sall.data() : sup_send.data(), scnt, MPI_INT, sall.data(),
-                   scounts.data(), sdispl.data(), MPI_INT, g.comm);
-    g.comm_ints += stot;
+    std::vector<int> sall;
+    allgatherv_ints(g, sup_send, sall, true);
+    int stot = (int)sall.size();
 
     std::vector<char> suppressed_entry(cands.size(), 0);
     for (int i = 0; i < stot; ++i) {
@@ -397,7 +379,6 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
 int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
   if (g.n <= 2) return 0;
   const int n = g.n;
-  const int nr = g.nranks;
   const int64_t tot = total_weight(g);
   const double cap = (1.0 + opt.eps) * (double)tot / 2.0;
   int total_swaps = 0;
@@ -456,17 +437,9 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
       flat.push_back(c.gain);
       flat.push_back(c.w);
     }
-    int cnt = (int)flat.size();
-    std::vector<int> counts(nr), displ(nr);
-    MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
-    int total = 0;
-    for (int r = 0; r < nr; ++r) {
-      displ[r] = total;
-      total += counts[r];
-    }
-    std::vector<int> all(std::max(1, total));
-    MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), cnt, MPI_INT, all.data(),
-                   counts.data(), displ.data(), MPI_INT, g.comm);
+    std::vector<int> all;
+    allgatherv_ints(g, flat, all, false);
+    int total = (int)all.size();
 
     std::vector<ECand> s0_list, s1_list;
     for (int i = 0; i + 3 < total; i += 4) {
@@ -694,18 +667,9 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     ship_w += c.w;
     if (ship_w >= excess) break;
   }
-  int cnt = (int)ship.size();
-  std::vector<int> counts(g.nranks), displ(g.nranks);
-  MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
-  int total = 0;
-  for (int r = 0; r < g.nranks; ++r) {
-    displ[r] = total;
-    total += counts[r];
-  }
-  std::vector<int> all(std::max(1, total));
-  MPI_Allgatherv(ship.empty() ? all.data() : ship.data(), cnt, MPI_INT, all.data(),
-                 counts.data(), displ.data(), MPI_INT, g.comm);
-  g.comm_ints += total;
+  std::vector<int> all;
+  allgatherv_ints(g, ship, all, true);
+  int total = (int)all.size();
 
   struct Pick {
     int v, loss, w;
@@ -1064,6 +1028,268 @@ void topo_map_parts(DistGraph& g, int k, int node_size) {
   }
 }
 
+namespace {
+
+struct Sat2OpGuard {
+  MPI_Datatype pair_type = MPI_DATATYPE_NULL;
+  MPI_Op op = MPI_OP_NULL;
+  explicit Sat2OpGuard(bool active) {
+    if (!active) return;
+    MPI_Type_contiguous(2, MPI_UNSIGNED_LONG_LONG, &pair_type);
+    MPI_Type_commit(&pair_type);
+    MPI_Op_create(sat2_reduce_fn, /*commute=*/1, &op);
+  }
+  ~Sat2OpGuard() {
+    if (op != MPI_OP_NULL) MPI_Op_free(&op);
+    if (pair_type != MPI_DATATYPE_NULL) MPI_Type_free(&pair_type);
+  }
+  Sat2OpGuard(const Sat2OpGuard&) = delete;
+  Sat2OpGuard& operator=(const Sat2OpGuard&) = delete;
+};
+
+struct KMove {
+  int v, from, to, w;
+  int64_t score;  // fixed-point gain (scaled by 1024)
+};
+
+bool try_serial_kway_polish(DistGraph& g, const RunOpts& opt, int k, int64_t tot,
+                            bool before_bal) {
+  Hypergraph h = gather_graph(g);
+  std::vector<int> out_part = g.part;
+  int accepted = 0;
+  if (g.rank == 0 && h.nverts == g.n && h.nnets > 0) {
+    KWayState ks = kway_from_topology(h, g.part, k);
+    int ks_before = kway_cut(ks);
+    kway_refine(ks, opt.eps, /*phi=*/2.5, /*maxrounds=*/8, /*nemu_gpus=*/4, nullptr,
+                /*gain_floor=*/1.0, nullptr);
+    int ks_after = kway_cut(ks);
+    std::vector<int64_t> kw(k, 0);
+    for (int v = 0; v < g.n; ++v) kw[ks.part[v]] += g.vw[v];
+    bool ks_bal = weights_balanced(kw, tot, k, opt.eps);
+    if ((ks_bal && !before_bal) || (ks_bal == before_bal && ks_after < ks_before)) {
+      out_part = ks.part;
+      accepted = 1;
+    }
+  }
+  MPI_Bcast(&accepted, 1, MPI_INT, 0, g.comm);
+  if (accepted) {
+    MPI_Bcast(out_part.data(), g.n, MPI_INT, 0, g.comm);
+    g.part.swap(out_part);
+    return true;
+  }
+  return false;
+}
+
+void compute_kway_net_bitplanes(DistGraph& g, int k, int W2, int S, int words,
+                                const std::vector<int>& net_to_sh, const Sat2OpGuard& guard,
+                                std::vector<uint64_t>& shard_bits,
+                                std::vector<uint64_t>& small_bits, std::vector<char>& have_small) {
+  shard_bits.assign((size_t)S * W2, 0ULL);
+  if (S > 0) {
+    for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+      int e = g.hub_ids[i];
+      int si = (e >= 0 && e < g.nnets) ? net_to_sh[e] : -1;
+      if (si < 0) continue;
+      uint64_t* dst = &shard_bits[(size_t)si * W2];
+      for (int v : g.hub_pins[i]) {
+        if (v < 0 || v >= g.n) continue;
+        int p = g.part[v];
+        if (p < 0 || p >= k) continue;
+        int w = p >> 6;
+        uint64_t m = 1ULL << (p & 63);
+        dst[2 * w + 1] |= (dst[2 * w] & m);
+        dst[2 * w] |= m;
+      }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, shard_bits.data(), S * words, guard.pair_type, guard.op, g.comm);
+  }
+
+  small_bits.assign((size_t)g.nnets * W2, 0ULL);
+  have_small.assign(g.nnets, 0);
+  std::vector<std::vector<int>> ship(g.topo_dedup ? 0 : g.nranks);
+  std::vector<NetMsg> mcasts;
+  if (g.topo_dedup) mcasts.reserve(g.owned_ids.size());
+  std::vector<char> seen(g.nranks, 0);
+  std::vector<int> dests;
+
+  for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+    int e = g.owned_ids[i];
+    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    uint64_t* dst = &small_bits[(size_t)e * W2];
+    for (int v : g.owned_pins[i]) {
+      if (v < 0 || v >= g.n) continue;
+      int p = g.part[v];
+      if (p < 0 || p >= k) continue;
+      int w = p >> 6;
+      uint64_t m = 1ULL << (p & 63);
+      dst[2 * w + 1] |= (dst[2 * w] & m);
+      dst[2 * w] |= m;
+    }
+    have_small[e] = 1;
+    std::fill(seen.begin(), seen.end(), 0);
+    dests.clear();
+    for (int v : g.owned_pins[i]) {
+      int d = block_owner(g, v);
+      if (d != g.rank && d >= 0 && d < g.nranks && !seen[d]) {
+        seen[d] = 1;
+        dests.push_back(d);
+      }
+    }
+    if (dests.empty()) continue;
+    if (g.topo_dedup) {
+      NetMsg msg;
+      msg.key = e;
+      msg.dest_ranks = dests;
+      msg.payload.resize((size_t)(1 + 2 * W2));
+      msg.payload[0] = e;
+      for (int t = 0; t < W2; ++t) {
+        msg.payload[1 + 2 * t] = (int)(uint32_t)(dst[t] & 0xffffffffu);
+        msg.payload[1 + 2 * t + 1] = (int)(uint32_t)(dst[t] >> 32);
+      }
+      mcasts.push_back(std::move(msg));
+    } else {
+      for (int d : dests) {
+        ship[d].push_back(e);
+        for (int t = 0; t < W2; ++t) {
+          ship[d].push_back((int)(uint32_t)(dst[t] & 0xffffffffu));
+          ship[d].push_back((int)(uint32_t)(dst[t] >> 32));
+        }
+      }
+    }
+  }
+
+  std::vector<std::vector<int>> recv;
+  if (g.topo_dedup) alltoallv_net_multicast(g, mcasts, recv);
+  else alltoallv_ints(g, ship, recv);
+
+  const size_t stride_ints = (size_t)(1 + 2 * W2);
+  for (int r = 0; r < g.nranks; ++r) {
+    const auto& buf = recv[r];
+    for (size_t i = 0; i + stride_ints <= buf.size(); i += stride_ints) {
+      int e = buf[i];
+      if (e >= 0 && e < g.nnets && !have_small[e]) {
+        uint64_t* dst = &small_bits[(size_t)e * W2];
+        for (int t = 0; t < W2; ++t) {
+          uint64_t lo = (uint32_t)buf[i + 1 + 2 * t];
+          uint64_t hi = (uint32_t)buf[i + 1 + 2 * t + 1];
+          dst[t] = lo | (hi << 32);
+        }
+        have_small[e] = 1;
+      }
+    }
+  }
+}
+
+std::vector<KMove> collect_kway_candidate_moves(
+    const DistGraph& g, const RunOpts& opt, int k, int ns, int nnodes, int words, int W2,
+    bool use_alpha, double cap, const std::vector<int64_t>& pw, const std::vector<int>& net_to_sh,
+    const std::vector<uint64_t>& node_masks, const std::vector<uint64_t>& shard_bits,
+    const std::vector<uint64_t>& small_bits, const std::vector<char>& have_small) {
+  std::vector<KMove> loc_moves;
+  std::vector<double> gains(k, 0.0);
+  std::vector<char> node_pres((size_t)nnodes, 0);
+
+  for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
+    int from = g.part[v];
+    int vw = std::max(1, g.vw[v]);
+    if (from < 0 || from >= k) continue;
+    std::fill(gains.begin(), gains.end(), 0.0);
+    int wf = from >> 6;
+    uint64_t mf = 1ULL << (from & 63);
+    int from_node = from / ns;
+
+    int li = v - g.v0[g.rank];
+    for (int e : g.inc[li]) {
+      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+      int ew = std::max(1, g.net_w[e]);
+      const uint64_t* bits = nullptr;
+      if (e < (int)g.sharded.size() && g.sharded[e]) {
+        int si = net_to_sh[e];
+        if (si >= 0) bits = &shard_bits[(size_t)si * W2];
+      } else if (have_small[e]) {
+        bits = &small_bits[(size_t)e * W2];
+      }
+      if (!bits) continue;
+
+      bool lose_from = ((bits[2 * wf] & mf) != 0ULL) && ((bits[2 * wf + 1] & mf) == 0ULL);
+      int bp = 0, bn = 0;
+      bool lose_node_from = false;
+      if (use_alpha) {
+        for (int w = 0; w < words; ++w) bp += __builtin_popcountll(bits[2 * w]);
+        for (int q = 0; q < nnodes; ++q) {
+          bool hp = false;
+          for (int w = 0; w < words; ++w) {
+            if (bits[2 * w] & node_masks[(size_t)q * words + w]) {
+              hp = true;
+              break;
+            }
+          }
+          node_pres[q] = hp ? 1 : 0;
+          if (hp) bn++;
+        }
+        if (lose_from) {
+          bool other_in_node = false;
+          for (int w = 0; w < words; ++w) {
+            uint64_t b1_excl = (w == wf) ? (bits[2 * w] & ~mf) : bits[2 * w];
+            if (b1_excl & node_masks[(size_t)from_node * words + w]) {
+              other_in_node = true;
+              break;
+            }
+          }
+          lose_node_from = !other_in_node;
+        }
+      }
+
+      for (int to = 0; to < k; ++to) {
+        if (to == from) continue;
+        int wt = to >> 6;
+        uint64_t mt = 1ULL << (to & 63);
+        bool gain_to = ((bits[2 * wt] & mt) == 0ULL);
+        if (!use_alpha) {
+          int delta = (lose_from ? 1 : 0) - (gain_to ? 1 : 0);
+          gains[to] += (double)ew * (double)delta;
+        } else {
+          int ap = bp - (lose_from ? 1 : 0) + (gain_to ? 1 : 0);
+          int delta_ps = (bp > 1 ? bp : 0) - (ap > 1 ? ap : 0);
+          int to_node = to / ns;
+          int an = bn;
+          if (to_node != from_node) {
+            if (lose_node_from) an--;
+            if (!node_pres[to_node]) an++;
+          }
+          int delta_ns = (bn > 1 ? bn : 0) - (an > 1 ? an : 0);
+          gains[to] += (double)ew * ((double)delta_ps + (opt.topo_alpha - 1.0) * (double)delta_ns);
+        }
+      }
+    }
+
+    int best_to = -1;
+    double best_g = 0.0;
+    for (int to = 0; to < k; ++to) {
+      if (to == from) continue;
+      if ((double)(pw[to] + vw) > cap + 1e-6) continue;
+      if (gains[to] > best_g + 1e-9) {
+        best_g = gains[to];
+        best_to = to;
+      }
+    }
+    if (best_to >= 0 && best_g > 1e-6) {
+      int64_t sc = (int64_t)std::llround(best_g * 1024.0);
+      if (sc > 0) loc_moves.push_back({v, from, best_to, vw, sc});
+    }
+  }
+
+  std::sort(loc_moves.begin(), loc_moves.end(), [](const KMove& a, const KMove& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.v < b.v;
+  });
+  if ((int)loc_moves.size() > std::max(64, opt.frontier))
+    loc_moves.resize((size_t)std::max(64, opt.frontier));
+  return loc_moves;
+}
+
+}  // namespace
+
 int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
   if (g.n <= 2 || opt.k <= 2) return 0;
   if ((int)g.part.size() != g.n) return 0;
@@ -1086,34 +1312,9 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
 
   // Path 1: On mid/coarse graphs (n <= 32768), run exact KWayState multi-round FM polish on rank 0
   // unless asymmetric inter-node penalty is active with k > node_size.
-  if (g.n <= 32768 && !use_alpha) {
-    Hypergraph h = gather_graph(g);
-    std::vector<int> out_part = g.part;
-    int accepted = 0;
-    if (g.rank == 0 && h.nverts == g.n && h.nnets > 0) {
-      KWayState ks = kway_from_topology(h, g.part, k);
-      int ks_before = kway_cut(ks);
-      kway_refine(ks, opt.eps, /*phi=*/2.5, /*maxrounds=*/8, /*nemu_gpus=*/4, nullptr,
-                  /*gain_floor=*/1.0, nullptr);
-      int ks_after = kway_cut(ks);
-      std::vector<int64_t> kw(k, 0);
-      for (int v = 0; v < g.n; ++v) kw[ks.part[v]] += g.vw[v];
-      bool ks_bal = weights_balanced(kw, tot, k, opt.eps);
-      if ((ks_bal && !before_bal) || (ks_bal == before_bal && ks_after < ks_before)) {
-        out_part = ks.part;
-        accepted = 1;
-      }
-    }
-    MPI_Bcast(&accepted, 1, MPI_INT, 0, g.comm);
-    if (accepted) {
-      MPI_Bcast(out_part.data(), g.n, MPI_INT, 0, g.comm);
-      g.part.swap(out_part);
-      return 1;
-    }
-  }
+  if (g.n <= 32768 && !use_alpha && try_serial_kway_polish(g, opt, k, tot, before_bal)) return 1;
 
-  // Path 2: Distributed k-way boundary polish using 2-bit (b1=present, b2>=2) uint64_t bitplanes,
-  // reducing memory by 16x at k=64 and scoring optional asymmetric inter-node SOED penalties.
+  // Path 2: Distributed k-way boundary polish using 2-bit (b1=present, b2>=2) uint64_t bitplanes.
   const int words = (k + 63) / 64;
   const int W2 = 2 * words;
   const int nnodes = (k + ns - 1) / ns;
@@ -1132,14 +1333,7 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
     }
   }
   const int S = (int)shard_nets.size();
-
-  MPI_Datatype pair_type = MPI_DATATYPE_NULL;
-  MPI_Op sat2_op = MPI_OP_NULL;
-  if (S > 0) {
-    MPI_Type_contiguous(2, MPI_UNSIGNED_LONG_LONG, &pair_type);
-    MPI_Type_commit(&pair_type);
-    MPI_Op_create(sat2_reduce_fn, /*commute=*/1, &sat2_op);
-  }
+  Sat2OpGuard sat2_guard(S > 0);
 
   double cap = (1.0 + opt.eps) * (double)tot / (double)k;
   int any_moved = 0;
@@ -1148,212 +1342,14 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
     std::vector<int64_t> pw;
     part_weight_vec(g, pw, k);
 
-    // 1. Reduce 2-bit bitplanes over sparse sharded nets only.
-    std::vector<uint64_t> shard_bits((size_t)S * W2, 0ULL);
-    if (S > 0) {
-      for (size_t i = 0; i < g.hub_ids.size(); ++i) {
-        int e = g.hub_ids[i];
-        int si = (e >= 0 && e < g.nnets) ? net_to_sh[e] : -1;
-        if (si < 0) continue;
-        uint64_t* dst = &shard_bits[(size_t)si * W2];
-        for (int v : g.hub_pins[i]) {
-          if (v >= 0 && v < g.n) {
-            int p = g.part[v];
-            if (p >= 0 && p < k) {
-              int w = p >> 6;
-              uint64_t m = 1ULL << (p & 63);
-              dst[2 * w + 1] |= (dst[2 * w] & m);
-              dst[2 * w] |= m;
-            }
-          }
-        }
-      }
-      MPI_Allreduce(MPI_IN_PLACE, shard_bits.data(), S * words, pair_type, sat2_op, g.comm);
-    }
+    std::vector<uint64_t> shard_bits, small_bits;
+    std::vector<char> have_small;
+    compute_kway_net_bitplanes(g, k, W2, S, words, net_to_sh, sat2_guard,
+                               shard_bits, small_bits, have_small);
 
-    // 2. Compute and distribute 2-bit bitplanes for owned non-sharded nets.
-    std::vector<uint64_t> small_bits((size_t)g.nnets * W2, 0ULL);
-    std::vector<char> have_small(g.nnets, 0);
-    std::vector<std::vector<int>> ship(g.topo_dedup ? 0 : g.nranks);
-    std::vector<NetMsg> mcasts;
-    if (g.topo_dedup) mcasts.reserve(g.owned_ids.size());
-    std::vector<char> seen(g.nranks, 0);
-    std::vector<int> dests;
-
-    for (size_t i = 0; i < g.owned_ids.size(); ++i) {
-      int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
-      uint64_t* dst = &small_bits[(size_t)e * W2];
-      for (int v : g.owned_pins[i]) {
-        if (v >= 0 && v < g.n) {
-          int p = g.part[v];
-          if (p >= 0 && p < k) {
-            int w = p >> 6;
-            uint64_t m = 1ULL << (p & 63);
-            dst[2 * w + 1] |= (dst[2 * w] & m);
-            dst[2 * w] |= m;
-          }
-        }
-      }
-      have_small[e] = 1;
-      std::fill(seen.begin(), seen.end(), 0);
-      dests.clear();
-      for (int v : g.owned_pins[i]) {
-        int d = block_owner(g, v);
-        if (d != g.rank && d >= 0 && d < g.nranks && !seen[d]) {
-          seen[d] = 1;
-          dests.push_back(d);
-        }
-      }
-      if (dests.empty()) continue;
-      if (g.topo_dedup) {
-        NetMsg msg;
-        msg.key = e;
-        msg.dest_ranks = dests;
-        msg.payload.resize((size_t)(1 + 2 * W2));
-        msg.payload[0] = e;
-        for (int t = 0; t < W2; ++t) {
-          msg.payload[1 + 2 * t] = (int)(uint32_t)(dst[t] & 0xffffffffu);
-          msg.payload[1 + 2 * t + 1] = (int)(uint32_t)(dst[t] >> 32);
-        }
-        mcasts.push_back(std::move(msg));
-      } else {
-        for (int d : dests) {
-          ship[d].push_back(e);
-          for (int t = 0; t < W2; ++t) {
-            ship[d].push_back((int)(uint32_t)(dst[t] & 0xffffffffu));
-            ship[d].push_back((int)(uint32_t)(dst[t] >> 32));
-          }
-        }
-      }
-    }
-
-    std::vector<std::vector<int>> recv;
-    if (g.topo_dedup) alltoallv_net_multicast(g, mcasts, recv);
-    else alltoallv_ints(g, ship, recv);
-
-    const size_t stride_ints = (size_t)(1 + 2 * W2);
-    for (int r = 0; r < g.nranks; ++r) {
-      const auto& buf = recv[r];
-      for (size_t i = 0; i + stride_ints <= buf.size(); i += stride_ints) {
-        int e = buf[i];
-        if (e >= 0 && e < g.nnets && !have_small[e]) {
-          uint64_t* dst = &small_bits[(size_t)e * W2];
-          for (int t = 0; t < W2; ++t) {
-            uint64_t lo = (uint32_t)buf[i + 1 + 2 * t];
-            uint64_t hi = (uint32_t)buf[i + 1 + 2 * t + 1];
-            dst[t] = lo | (hi << 32);
-          }
-          have_small[e] = 1;
-        }
-      }
-    }
-
-    // 3. Evaluate best target partition per local vertex using O(1) bitwise counts & node masks.
-    struct KMove {
-      int v, from, to, w;
-      int64_t score;  // fixed-point gain (scaled by 1024)
-    };
-    std::vector<KMove> loc_moves;
-    std::vector<double> gains(k, 0.0);
-    std::vector<char> node_pres((size_t)nnodes, 0);
-
-    for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
-      int from = g.part[v];
-      int vw = std::max(1, g.vw[v]);
-      if (from < 0 || from >= k) continue;
-      std::fill(gains.begin(), gains.end(), 0.0);
-      int wf = from >> 6;
-      uint64_t mf = 1ULL << (from & 63);
-      int from_node = from / ns;
-
-      int li = v - g.v0[g.rank];
-      for (int e : g.inc[li]) {
-        if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
-        int ew = std::max(1, g.net_w[e]);
-        const uint64_t* bits = nullptr;
-        if (e < (int)g.sharded.size() && g.sharded[e]) {
-          int si = net_to_sh[e];
-          if (si >= 0) bits = &shard_bits[(size_t)si * W2];
-        } else if (have_small[e]) {
-          bits = &small_bits[(size_t)e * W2];
-        }
-        if (!bits) continue;
-
-        bool lose_from = ((bits[2 * wf] & mf) != 0ULL) && ((bits[2 * wf + 1] & mf) == 0ULL);
-        int bp = 0, bn = 0;
-        bool lose_node_from = false;
-        if (use_alpha) {
-          for (int w = 0; w < words; ++w) bp += __builtin_popcountll(bits[2 * w]);
-          for (int q = 0; q < nnodes; ++q) {
-            bool hp = false;
-            for (int w = 0; w < words; ++w) {
-              if (bits[2 * w] & node_masks[(size_t)q * words + w]) {
-                hp = true;
-                break;
-              }
-            }
-            node_pres[q] = hp ? 1 : 0;
-            if (hp) bn++;
-          }
-          if (lose_from) {
-            bool other_in_node = false;
-            for (int w = 0; w < words; ++w) {
-              uint64_t b1_excl = (w == wf) ? (bits[2 * w] & ~mf) : bits[2 * w];
-              if (b1_excl & node_masks[(size_t)from_node * words + w]) {
-                other_in_node = true;
-                break;
-              }
-            }
-            lose_node_from = !other_in_node;
-          }
-        }
-
-        for (int to = 0; to < k; ++to) {
-          if (to == from) continue;
-          int wt = to >> 6;
-          uint64_t mt = 1ULL << (to & 63);
-          bool gain_to = ((bits[2 * wt] & mt) == 0ULL);
-          if (!use_alpha) {
-            int delta = (lose_from ? 1 : 0) - (gain_to ? 1 : 0);
-            gains[to] += (double)ew * (double)delta;
-          } else {
-            int ap = bp - (lose_from ? 1 : 0) + (gain_to ? 1 : 0);
-            int delta_ps = (bp > 1 ? bp : 0) - (ap > 1 ? ap : 0);
-            int to_node = to / ns;
-            int an = bn;
-            if (to_node != from_node) {
-              if (lose_node_from) an--;
-              if (!node_pres[to_node]) an++;
-            }
-            int delta_ns = (bn > 1 ? bn : 0) - (an > 1 ? an : 0);
-            gains[to] += (double)ew * ((double)delta_ps + (opt.topo_alpha - 1.0) * (double)delta_ns);
-          }
-        }
-      }
-
-      int best_to = -1;
-      double best_g = 0.0;
-      for (int to = 0; to < k; ++to) {
-        if (to == from) continue;
-        if ((double)(pw[to] + vw) > cap + 1e-6) continue;
-        if (gains[to] > best_g + 1e-9) {
-          best_g = gains[to];
-          best_to = to;
-        }
-      }
-      if (best_to >= 0 && best_g > 1e-6) {
-        int64_t sc = (int64_t)std::llround(best_g * 1024.0);
-        if (sc > 0) loc_moves.push_back({v, from, best_to, vw, sc});
-      }
-    }
-
-    std::sort(loc_moves.begin(), loc_moves.end(), [](const KMove& a, const KMove& b) {
-      if (a.score != b.score) return a.score > b.score;
-      return a.v < b.v;
-    });
-    if ((int)loc_moves.size() > std::max(64, opt.frontier))
-      loc_moves.resize((size_t)std::max(64, opt.frontier));
+    std::vector<KMove> loc_moves = collect_kway_candidate_moves(
+        g, opt, k, ns, nnodes, words, W2, use_alpha, cap, pw, net_to_sh,
+        node_masks, shard_bits, small_bits, have_small);
 
     std::vector<int> flat;
     flat.reserve(loc_moves.size() * 6);
@@ -1365,18 +1361,9 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
       flat.push_back((int)(uint32_t)(m.score & 0xffffffffll));
       flat.push_back((int)(uint32_t)((uint64_t)m.score >> 32));
     }
-    int cnt = (int)flat.size();
-    std::vector<int> counts(g.nranks), displ(g.nranks);
-    MPI_Allgather(&cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, g.comm);
-    int total = 0;
-    for (int r = 0; r < g.nranks; ++r) {
-      displ[r] = total;
-      total += counts[r];
-    }
-    std::vector<int> all(std::max(1, total));
-    MPI_Allgatherv(flat.empty() ? all.data() : flat.data(), cnt, MPI_INT, all.data(),
-                   counts.data(), displ.data(), MPI_INT, g.comm);
-    g.comm_ints += total;
+    std::vector<int> all;
+    allgatherv_ints(g, flat, all, true);
+    int total = (int)all.size();
 
     std::vector<KMove> allm;
     for (int i = 0; i + 5 < total; i += 6) {
@@ -1442,11 +1429,6 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
       if (allm.size() < 4) break;
     }
     if (!accepted_pass) break;
-  }
-
-  if (S > 0) {
-    MPI_Op_free(&sat2_op);
-    MPI_Type_free(&pair_type);
   }
   return any_moved;
 }

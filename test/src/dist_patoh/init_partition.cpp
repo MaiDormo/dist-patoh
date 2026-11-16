@@ -342,7 +342,9 @@ void run_fm_passes(Hypergraph& h, double eps, int maxpasses,
 
 }  // namespace
 
-// One serial FM pass with rollback to best balanced prefix.
+// Multi-pass serial FM refinement with rollback to best balanced prefix.
+// Optional locked mask pins boundary anchor vertices; patience > 0 stops a pass
+// after that many balanced non-improving steps.
 void serial_fm_refine(Hypergraph& h, double eps, int maxpasses,
                       const std::vector<char>* locked, int patience) {
   std::vector<char> base_moved(h.nverts, 0);

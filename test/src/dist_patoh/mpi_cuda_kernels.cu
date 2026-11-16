@@ -41,6 +41,12 @@ struct GpuBuf {
   }
 };
 
+template <typename T>
+inline bool upload_h2d(GpuBuf<T>& dst, const T* src, size_t count) {
+  if (count == 0) return true;
+  return cudaMemcpy(dst.ptr, src, count * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
 __device__ __forceinline__ uint64_t dev_mix_net(int e, uint64_t seed) {
   uint64_t x = (uint64_t)(uint32_t)e ^ (seed * 0x9e3779b97f4a7c15ull);
   x += 0x9e3779b97f4a7c15ull;
@@ -55,6 +61,42 @@ __device__ __forceinline__ bool dev_better(int64_t sc, int c, int64_t best_sc,
   if (!has_any) return true;
   if (sc != best_sc) return sc > best_sc;
   return dev_mix_net(c, seed) < dev_mix_net(best_c, seed);
+}
+
+__device__ __forceinline__ bool dev_hash_accumulate(
+    int c, int64_t add, uint32_t mask, int max_probes,
+    int* __restrict__ keys, unsigned long long* __restrict__ vals,
+    int* __restrict__ used_ptr, int used_cap) {
+  uint32_t h = (((uint32_t)c * 0x9e3779b1u) >> 16) ^ (uint32_t)c;
+  h &= mask;
+  for (int probe = 0; probe < max_probes; ++probe) {
+    uint32_t slot = (h + (uint32_t)probe) & mask;
+    int prev = atomicCAS(&keys[slot], -1, c);
+    if (prev == -1) {
+      if (used_ptr && atomicAdd(used_ptr, 1) >= used_cap) return false;
+      atomicAdd(&vals[slot], (unsigned long long)add);
+      return true;
+    }
+    if (prev == c) {
+      atomicAdd(&vals[slot], (unsigned long long)add);
+      return true;
+    }
+  }
+  return false;
+}
+
+__device__ __forceinline__ void dev_warp_reduce_best(
+    int& best_c, int64_t& best_sc, bool& any, uint64_t seed) {
+  for (int off = 16; off > 0; off >>= 1) {
+    int oc = __shfl_down_sync(0xffffffffu, best_c, off);
+    int64_t osc = (int64_t)__shfl_down_sync(0xffffffffu, (long long)best_sc, off);
+    int oany = __shfl_down_sync(0xffffffffu, any ? 1 : 0, off);
+    if (oany && dev_better(osc, oc, best_sc, best_c, any, seed)) {
+      any = true;
+      best_c = oc;
+      best_sc = osc;
+    }
+  }
 }
 
 // Fast zero-atomic register path for vertices with <= 16 incident small pins.
@@ -185,19 +227,10 @@ __global__ void k_cluster_propose_warp(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      uint32_t h = (((uint32_t)c * 0x9e3779b1u) >> 16) ^ (uint32_t)c;
-      h &= (uint32_t)(kWarpHashSlots - 1);
-      bool ok = false;
-      for (int probe = 0; probe < 64; ++probe) {
-        uint32_t slot = (h + (uint32_t)probe) & (uint32_t)(kWarpHashSlots - 1);
-        int prev = atomicCAS(&w_keys[slot], -1, c);
-        if (prev == -1 || prev == c) {
-          atomicAdd(&w_vals[slot], (unsigned long long)add);
-          ok = true;
-          break;
-        }
+      if (!dev_hash_accumulate(c, add, (uint32_t)(kWarpHashSlots - 1), 64,
+                               w_keys, w_vals, nullptr, 0)) {
+        atomicExch(&sm_ovf[wid], 1);
       }
-      if (!ok) atomicExch(&sm_ovf[wid], 1);
     }
   }
   __syncwarp();
@@ -226,16 +259,7 @@ __global__ void k_cluster_propose_warp(
     }
   }
 
-  for (int off = 16; off > 0; off >>= 1) {
-    int oc = __shfl_down_sync(0xffffffffu, best_c, off);
-    int64_t osc = (int64_t)__shfl_down_sync(0xffffffffu, (long long)best_sc, off);
-    int oany = __shfl_down_sync(0xffffffffu, any ? 1 : 0, off);
-    if (oany && dev_better(osc, oc, best_sc, best_c, any, seed)) {
-      any = true;
-      best_c = oc;
-      best_sc = osc;
-    }
-  }
+  dev_warp_reduce_best(best_c, best_sc, any, seed);
 
   if (lane == 0) {
     out_target[li] = best_c;
@@ -304,27 +328,10 @@ __global__ void k_cluster_propose_cta(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      uint32_t h = (((uint32_t)c * 0x9e3779b1u) >> 16) ^ (uint32_t)c;
-      h &= (uint32_t)(kCtaHashSlots - 1);
-      bool ok = false;
-      for (int probe = 0; probe < 128; ++probe) {
-        uint32_t slot = (h + (uint32_t)probe) & (uint32_t)(kCtaHashSlots - 1);
-        int prev = atomicCAS(&s_keys[slot], -1, c);
-        if (prev == -1) {
-          if (atomicAdd(&s_used, 1) >= 1600) {
-            atomicExch(&s_ovf, 1);
-            break;
-          }
-          atomicAdd(&s_vals[slot], (unsigned long long)add);
-          ok = true;
-          break;
-        } else if (prev == c) {
-          atomicAdd(&s_vals[slot], (unsigned long long)add);
-          ok = true;
-          break;
-        }
+      if (!dev_hash_accumulate(c, add, (uint32_t)(kCtaHashSlots - 1), 128,
+                               s_keys, s_vals, &s_used, 1600)) {
+        atomicExch(&s_ovf, 1);
       }
-      if (!ok) atomicExch(&s_ovf, 1);
     }
   }
   __syncthreads();
@@ -353,16 +360,7 @@ __global__ void k_cluster_propose_cta(
     }
   }
 
-  for (int off = 16; off > 0; off >>= 1) {
-    int oc = __shfl_down_sync(0xffffffffu, best_c, off);
-    int64_t osc = (int64_t)__shfl_down_sync(0xffffffffu, (long long)best_sc, off);
-    int oany = __shfl_down_sync(0xffffffffu, any ? 1 : 0, off);
-    if (oany && dev_better(osc, oc, best_sc, best_c, any, seed)) {
-      any = true;
-      best_c = oc;
-      best_sc = osc;
-    }
-  }
+  dev_warp_reduce_best(best_c, best_sc, any, seed);
 
   if (lane == 0) {
     s_warp_c[wid] = best_c;
@@ -484,6 +482,29 @@ bool dist_cuda_available() {
   return cached == 1;
 }
 
+namespace {
+
+void classify_vertices_by_pin_tier(int loc, const int* v_ptr, const int* v_nets,
+                                   const int* e_ptr, std::vector<int>& small_v,
+                                   std::vector<int>& large_v, std::vector<int>& cta_v,
+                                   std::vector<int>& ovf_v) {
+  small_v.reserve((size_t)loc);
+  for (int li = 0; li < loc; ++li) {
+    int pins_deg = 0;
+    for (int t = v_ptr[li]; t < v_ptr[li + 1]; ++t) {
+      int e = v_nets[t];
+      pins_deg += (e_ptr[e + 1] - e_ptr[e]);
+      if (pins_deg > kCtaPinCap) break;
+    }
+    if (pins_deg <= kSmallPinCap) small_v.push_back(li);
+    else if (pins_deg <= kWarpPinCap) large_v.push_back(li);
+    else if (pins_deg <= kCtaPinCap) cta_v.push_back(li);
+    else ovf_v.push_back(li);
+  }
+}
+
+}  // namespace
+
 GpuClusterGraph::~GpuClusterGraph() = default;
 
 bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
@@ -500,19 +521,7 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
   impl->seed = seed;
 
   std::vector<int> small_v, large_v, cta_v, ovf_v;
-  small_v.reserve((size_t)loc);
-  for (int li = 0; li < loc; ++li) {
-    int pins_deg = 0;
-    for (int t = v_ptr[li]; t < v_ptr[li + 1]; ++t) {
-      int e = v_nets[t];
-      pins_deg += (e_ptr[e + 1] - e_ptr[e]);
-      if (pins_deg > kCtaPinCap) break;
-    }
-    if (pins_deg <= kSmallPinCap) small_v.push_back(li);
-    else if (pins_deg <= kWarpPinCap) large_v.push_back(li);
-    else if (pins_deg <= kCtaPinCap) cta_v.push_back(li);
-    else ovf_v.push_back(li);
-  }
+  classify_vertices_by_pin_tier(loc, v_ptr, v_nets, e_ptr, small_v, large_v, cta_v, ovf_v);
   impl->num_small = (int)small_v.size();
   impl->num_large = (int)large_v.size();
   impl->num_cta = (int)cta_v.size();
@@ -536,46 +545,15 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
       !impl->d_overflow.ensure((size_t)loc))
     return false;
 
-  if (cudaMemcpy(impl->d_vptr.ptr, v_ptr, (size_t)(loc + 1) * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (total_inc > 0 &&
-      cudaMemcpy(impl->d_vnets.ptr, v_nets, (size_t)total_inc * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (cudaMemcpy(impl->d_eptr.ptr, e_ptr, (size_t)(nnets + 1) * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (total_epins > 0 &&
-      cudaMemcpy(impl->d_epins.ptr, e_pins, (size_t)total_epins * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (nnets > 0 &&
-      cudaMemcpy(impl->d_net_add.ptr, net_add, (size_t)nnets * sizeof(int64_t),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (impl->num_small > 0 &&
-      cudaMemcpy(impl->d_small_verts.ptr, small_v.data(),
-                 small_v.size() * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (impl->num_large > 0 &&
-      cudaMemcpy(impl->d_large_verts.ptr, large_v.data(),
-                 large_v.size() * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (impl->num_cta > 0 &&
-      cudaMemcpy(impl->d_cta_verts.ptr, cta_v.data(),
-                 cta_v.size() * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-  if (impl->num_ovf > 0 &&
-      cudaMemcpy(impl->d_ovf_verts.ptr, ovf_v.data(),
-                 ovf_v.size() * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
-
-  return true;
+  return upload_h2d(impl->d_vptr, v_ptr, (size_t)(loc + 1)) &&
+         upload_h2d(impl->d_vnets, v_nets, (size_t)total_inc) &&
+         upload_h2d(impl->d_eptr, e_ptr, (size_t)(nnets + 1)) &&
+         upload_h2d(impl->d_epins, e_pins, (size_t)total_epins) &&
+         upload_h2d(impl->d_net_add, net_add, (size_t)nnets) &&
+         upload_h2d(impl->d_small_verts, small_v.data(), small_v.size()) &&
+         upload_h2d(impl->d_large_verts, large_v.data(), large_v.size()) &&
+         upload_h2d(impl->d_cta_verts, cta_v.data(), cta_v.size()) &&
+         upload_h2d(impl->d_ovf_verts, ovf_v.data(), ovf_v.size());
 }
 
 bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
