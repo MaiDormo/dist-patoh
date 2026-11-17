@@ -41,7 +41,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       "n=%d coarse_n=%d v_fold=%d coarsen=%s schema=%s score_buckets=%d star_absorb=%d spoke_contract=%d central_below=%d cmax=%s merge_frac=%.3f scale_hubs=%d refine=%s seam=%s "
       "tau_net=%d hub_cap=%d node_size=%d node_local_rounds=%d locality_boost=%d "
       "eff_res=%d twohop_dist=%d hub_chunk=%d deep_mgp=%d topo_agg=%d flow_corridor=%d vcycles=%d overlay=%d kway_polish=%d sim_hbm_mb=%lld "
-      "net_dedup=%d det_jet=%d eject_chain=%d topo_dedup=%d topo_alpha=%.2f topo_map=%d twin_contract=%d minhash_chunk=%d "
+      "net_dedup=%d det_jet=%d jet_oracle=%d eject_chain=%d topo_dedup=%d topo_alpha=%.2f topo_map=%d twin_contract=%d minhash_chunk=%d "
       "bins=%d fanout=%d slack=%d fallback=%d hub_fallback=%d stall_fallback=%d hub_vote=%d hub_anchor_k=%d hub_sample=%d isolates=%d flow=%d rounds=%d "
       "ms_total=%lld ms_coarsen=%lld ms_fold=%lld ms_local=%lld ms_refine=%lld "
       "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld peak_rss_bytes=%lld peak_device_bytes=%lld offload_bytes=%lld "
@@ -57,7 +57,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       opt.eff_res, opt.twohop_dist ? 1 : 0, opt.hub_chunk ? 1 : 0, opt.deep_mgp ? 1 : 0,
       opt.topo_agg ? 1 : 0, opt.flow_corridor ? 1 : 0, opt.vcycles, opt.overlay,
       opt.kway_vol_polish ? 1 : 0, (long long)opt.sim_hbm_mb,
-      opt.net_dedup ? 1 : 0, opt.det_jet ? 1 : 0, opt.eject_chain ? 1 : 0,
+      opt.net_dedup ? 1 : 0, opt.det_jet ? 1 : 0, opt.jet_oracle ? 1 : 0, opt.eject_chain ? 1 : 0,
       opt.topo_dedup ? 1 : 0, opt.topo_alpha, opt.topo_map ? 1 : 0,
       opt.twin_contract ? 1 : 0, opt.minhash_chunk,
       opt.bins, opt.fanout ? 1 : 0, opt.slack_filter ? 1 : 0,
@@ -210,6 +210,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--twin-contract", &opt.twin_contract, true},
       {"--parallel-fold-seeds", &opt.parallel_fold_seeds, true},
       {"--skip-jet-on-polish", &opt.skip_jet_on_polish, true},
+      {"--jet-oracle", &opt.jet_oracle, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {

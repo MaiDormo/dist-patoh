@@ -20,6 +20,65 @@ uint64_t jet_hash(int v, uint64_t seed) {
   return x ^ (x >> 31);
 }
 
+// Boundary-restricted uncoarsening oracle for Jet conflict ordering ord(v)
+// and rebalance eviction fragility. Evaluates only on active boundary candidates in O(deg(v)).
+void eval_boundary_jet_oracle(const DistGraph& g, int v, int64_t& tight_save,
+                              int64_t& frag_syn, int64_t& cut_pen) {
+  tight_save = 0;
+  frag_syn = 0;
+  cut_pen = 0;
+  int li = v - g.v0[g.rank];
+  if (li < 0 || li >= (int)g.inc.size()) return;
+  int p = (v >= 0 && v < (int)g.part.size() && g.part[v]) ? 1 : 0;
+  const auto& nets = g.inc[li];
+  const auto& g0 = g.g0[li];
+  const auto& g1 = g.g1[li];
+  size_t lim = std::min(nets.size(), std::min(g0.size(), g1.size()));
+  for (size_t j = 0; j < lim; ++j) {
+    uint8_t s0 = g0[j], s1 = g1[j];
+    if (s0 == 255 || s1 == 255) continue;
+    int e = nets[j];
+    if (e < 0 || e >= g.nnets) continue;
+    int64_t w = std::max(1, g.net_w[e]);
+    int64_t sz = std::max(2, std::min(64, g.net_size[e]));
+    uint8_t s_my = (p == 0) ? s0 : s1;
+    uint8_t s_oth = (p == 0) ? s1 : s0;
+    if (s_my == 1 && s_oth > 0) {
+      tight_save += (w * 64) / sz;
+    } else if (s_my == 2 && s_oth > 0) {
+      frag_syn += (w * 32) / sz;
+    }
+    if (s_oth == 0) {
+      cut_pen += (w * 48) / sz;
+    }
+  }
+}
+
+uint64_t jet_oracle_prio(const DistGraph& g, const RunOpts& opt, int v, uint64_t round_seed) {
+  uint64_t h = jet_hash(v, round_seed);
+  if (!opt.jet_oracle) return h;
+  int64_t tight_save = 0, frag_syn = 0, cut_pen = 0;
+  eval_boundary_jet_oracle(g, v, tight_save, frag_syn, cut_pen);
+  int64_t scale_num = std::max(1, g.n);
+  int64_t scale_den = std::max(scale_num, (int64_t)(g.n_orig > 0 ? g.n_orig : g.n));
+  // Weight penalty scaled by level ratio |V_i| / |V_0|: penalize heavy coarse supernode moves more.
+  int64_t w_v = std::max(1, v < (int)g.vw.size() ? g.vw[v] : 1);
+  int64_t w_pen = std::min<int64_t>(512, (w_v * 16 * scale_num) / scale_den);
+  int64_t score = 4 * tight_save + 2 * frag_syn - 3 * cut_pen - w_pen;
+  int64_t biased = 0x40000000LL - std::max<int64_t>(-0x3FFFFFF0LL, std::min<int64_t>(0x3FFFFFF0LL, score));
+  uint32_t ord_rank = (uint32_t)biased;
+  return ((uint64_t)ord_rank << 32) | (h & 0xFFFFFFFFULL);
+}
+
+int jet_oracle_rebalance_frag(const DistGraph& g, const RunOpts& opt, int v) {
+  if (!opt.jet_oracle) return 0;
+  int64_t tight_save = 0, frag_syn = 0, cut_pen = 0;
+  eval_boundary_jet_oracle(g, v, tight_save, frag_syn, cut_pen);
+  // Lower fragility score = better rebalance eviction candidate (fewer fresh cuts, higher 2-pin synergy).
+  int64_t frag = 3 * cut_pen - 2 * frag_syn - tight_save;
+  return (int)std::max<int64_t>(-100000000LL, std::min<int64_t>(100000000LL, frag));
+}
+
 int bucket_for_loss(int loss) {
   if (loss <= 0) return 0;
   int b = 1;
@@ -89,7 +148,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       if (!gpu_bnd[li]) continue;
       int gain = gpu_gains[li];
       if (gain < gain_floor) continue;
-      mine.push_back({v, gain, jet_hash(v, round_seed)});
+      mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
       continue;
     }
     bool boundary = false;
@@ -104,7 +163,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     if (!boundary) continue;
     int gain = ghost_gain(g, v);
     if (gain < gain_floor) continue;
-    mine.push_back({v, gain, jet_hash(v, round_seed)});
+    mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
   }
 
   // Exchange active candidates across ranks.
@@ -614,6 +673,7 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     int v = -1;
     int w = 1;
     int loss = 0;
+    int frag = 0;
     int bucket = 0;
   };
   std::vector<RebCand> local_cands;
@@ -634,7 +694,7 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     int loss = pass_gpu ? -gpu_gains[v - g.v0[g.rank]] : -ghost_gain(g, v);
     int b = bucket_for_loss(loss);
     int w = std::max(1, g.vw[v]);
-    local_cands.push_back({v, w, loss, b});
+    local_cands.push_back({v, w, loss, 0, b});
     loc_bw[b] += w;
   }
 
@@ -651,9 +711,16 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     }
   }
 
-  // Sort local candidates by exact (loss asc, w asc, v asc) and cap shipped weight at excess + 1 element.
+  if (opt.jet_oracle) {
+    for (auto& c : local_cands) {
+      if (c.bucket <= cutoff_b) c.frag = jet_oracle_rebalance_frag(g, opt, c.v);
+    }
+  }
+
+  // Sort local candidates by exact (loss asc, frag asc, w asc, v asc) and cap shipped weight at excess + 1 element.
   std::sort(local_cands.begin(), local_cands.end(), [](const RebCand& a, const RebCand& b) {
     if (a.loss != b.loss) return a.loss < b.loss;
+    if (a.frag != b.frag) return a.frag < b.frag;
     if (a.w != b.w) return a.w < b.w;
     return a.v < b.v;
   });
@@ -664,6 +731,7 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     ship.push_back(c.v);
     ship.push_back(c.loss);
     ship.push_back(c.w);
+    ship.push_back(c.frag);
     ship_w += c.w;
     if (ship_w >= excess) break;
   }
@@ -672,13 +740,14 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
   int total = (int)all.size();
 
   struct Pick {
-    int v, loss, w;
+    int v, loss, w, frag;
   };
   std::vector<Pick> picks;
-  picks.reserve((size_t)(total / 3));
-  for (int i = 0; i + 2 < total; i += 3) picks.push_back({all[i], all[i + 1], all[i + 2]});
+  picks.reserve((size_t)(total / 4));
+  for (int i = 0; i + 3 < total; i += 4) picks.push_back({all[i], all[i + 1], all[i + 2], all[i + 3]});
   std::sort(picks.begin(), picks.end(), [](const Pick& a, const Pick& b) {
     if (a.loss != b.loss) return a.loss < b.loss;
+    if (a.frag != b.frag) return a.frag < b.frag;
     if (a.w != b.w) return a.w < b.w;
     return a.v < b.v;
   });

@@ -103,6 +103,7 @@ void bisect_vcycle(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunR
     std::vector<int> up;
   };
   std::vector<Frame> stack;
+  if (g.n_orig <= 0) g.n_orig = g.n;
   stack.push_back(Frame{std::move(g), {}});
   track_storage(stack.back().g, R, opt.sim_hbm_mb);
   int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
@@ -869,6 +870,14 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
   if (!twi.shrunk || twi.ncoarse >= 200) r2d = 0;
   RunResult rtw = run_partition(make_hub(200, 40, rank, nr, true, 64), tw);
   if (!rtw.ok || rtw.cut < 0) r2d = 0;
+  {
+    RunOpts jo = tw;
+    jo.jet_oracle = true;
+    jo.det_jet = true;
+    RunResult rjo1 = run_partition(make_hub(200, 40, rank, nr, true, 64), jo);
+    RunResult rjo2 = run_partition(make_hub(200, 40, rank, nr, true, 64), jo);
+    if (!rjo1.ok || rjo1.cut < 0 || rjo1.hash != rjo2.hash) r2d = 0;
+  }
 
   return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d);
 }

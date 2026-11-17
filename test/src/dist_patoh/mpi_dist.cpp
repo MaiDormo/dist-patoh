@@ -1229,6 +1229,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.inter_node_msgs = g.inter_node_msgs;
   o.alltoall_rounds = g.alltoall_rounds;
   o.peak_bytes = g.peak_bytes;
+  o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
 
   std::vector<int> local_size(g.nnets, 0);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
@@ -1926,6 +1927,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   o.v0 = block_starts(o.n, o.nranks);
   o.vw.resize(o.n);
   for (int u = 0; u < o.n; ++u) o.vw[u] = g.vw[sub_to_orig[my_b][u]];
+  o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
 
   o.net_w.resize(o.nnets);
   o.net_size.resize(o.nnets);

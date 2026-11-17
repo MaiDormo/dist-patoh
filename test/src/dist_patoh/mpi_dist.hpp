@@ -107,6 +107,7 @@ struct RunOpts {
   int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
+  bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
 };
 
 struct DistLevelRow {
@@ -174,6 +175,7 @@ struct RunResult {
 
 struct DistGraph {
   int n = 0;
+  int n_orig = 0;  // original finest-level vertex count |V_0| for level-normalized scoring
   int nnets = 0;
   int rank = 0;
   int nranks = 0;
