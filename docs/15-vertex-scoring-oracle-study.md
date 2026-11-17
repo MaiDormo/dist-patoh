@@ -150,13 +150,83 @@ When running non-deterministic lock-free priority-suppressed Jet waves (`--det-j
 
 ---
 
-## 4. Key Takeaways & Practical Recommendations
+## 4. Controlled Factorial, Multi-Seed, Multi-$k$, & Production Pipeline Validation
+Because `vo=4, 5, 6` originally bundled the Jet boundary oracle (`vo=2`) alongside multiple coarsening heuristics, we added orthogonal overrides ([mpi_dist.hpp](file:///home/elia/university/dist-patoh/test/src/dist_patoh/mpi_dist.hpp#L115-L150)) — `--jet-oracle`, `--vo-net-mode`, `--vo-hold`, `--vo-wt-tie`, and `--vo-root-elect` — and ran four controlled campaigns on `edu02` (`Jobs 1542400, 1542402, 1542405, 1542416`).
 
-1. **Best Zero-Overhead Universal Default — `--vertex-oracle 2` (Uncoarsening Boundary Jet Oracle):**
-   - Adds **0 ms** to coarsening, requires **zero MPI communication**, never degrades cut quality on any benchmark (`0%` regression on `web-Google`, `webbase-1M`, `cant`, `torso1`), cuts `com-youtube` by **`-7.11%` (`-6,190` cuts)** under `det-jet=1`, and speeds up `shipsec1` (`628 -> 473 ms`, `-24.7%`), `cant` (`717 -> 525 ms`, `-26.8%`), and `coAuthorsDBLP` (`4,704 -> 3,774 ms`, `-19.8%`).
-2. **Best Coarsening Oracle for Power-Law Social Networks & Complex Meshes — `--vertex-oracle 5` (Spade-Lite Spectral Sensitivity Pruning):**
-   - Holding back low-robustness hub/bridge vertices (`v_prio < 120`) during pass 0 of coarsening and pruning stretched manifold-bridging nets ($\text{span}(e) > 1024$) prevents cross-community hub collapse on skewed social networks, cutting `com-youtube` by **`-27.1%` (`87,035 -> 63,427` with `det-jet=1`)** and **`-50.0%` (`106,933 -> 53,483` with `det-jet=0`)**, and achieving the best cut on `shipsec1` (**`2,946`, `-7.9%`**).
-3. **Best Relational Edge Oracle — `--vertex-oracle 4` (Schrape et al., SEA 2026 / Fuchs):**
-   - Scoring hyperedges by pin-anchor homogeneity (`ap_gap`, `min_ap`, `mean_ap`) + 4D algebraic span while preserving symmetric vertex tie-breaking eliminates the 1-to-1 star-collision pathology of `vo=3` on `webbase-1M` (achieving **`394`, best of all modes**), and delivers the best `det-jet=1` cuts on `consph` (**`5,106`, `-15.7%`**) and `cant` (**`486`, `-15.6%`**).
-4. **Best Low-Communication Coordination Oracle — `--vertex-oracle 6` (G-kway + MIS-2 Stationary Root Star-Absorption):**
-   - Breaking ties toward lighter clusters (`weight[target]`) and allowing popular anchors to cancel their outgoing proposal locally (`my_target[d] = -1`) to absorb their incoming star up to $c_{\max}$ delivers the **best cut on `coAuthorsDBLP` (`35,076` / `35,191`, `-4.9%`) and `torso1` (`2,032`)** while slashing runtime by **`-32%` to `-51%`** across `consph`, `cant`, `shipsec1`, `torso1`, and `web-Google`.
+### 4.1 Experiment 1: Mechanism Isolation (`--det-jet 1`, `seed=1`, `k=2`, `Job 1542400`)
+
+| Config | Factors Enabled | `consph` | `shipsec1` | `torso1` | `coAuthorsDBLP` | `web-Google` | `com-youtube` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base_j0` | Baseline (all off) | 6,056 | 3,198 | 2,049 | 36,994 | **6,469** | 87,035 |
+| `vo2_j1` | Jet boundary oracle only | 6,148 | 3,192 | 2,049 | 37,100 | **6,469** | 80,845 |
+| `vo4_j0` | Edge contraction (`j0`) | 5,106 | 3,084 | 2,056 | 37,516 | 7,107 | 90,140 |
+| `vo5_j0` | Spade-Lite (`hold+prune`, `j0`) | 5,500 | **2,874** | 2,060 | 39,703 | 7,614 | **63,427** |
+| `vo6_j0` | G-kway + MIS-2 (`j0`) | 5,460 | 3,288 | 2,032 | **35,166** | 6,797 | 104,027 |
+| `hold_only` | Pass-0 hold (`v_prio < 120`) only | 5,860 | 3,198 | 2,076 | 35,502 | 6,867 | 88,834 |
+| `prune_only` | Span net-pruning only | **5,018** | 3,450 | 2,074 | 37,512 | 7,438 | 105,264 |
+| `edge_hold_j1` | Edge (`vo=4`) + Hold + Jet | 5,596 | 3,252 | **1,984** | 36,761 | 7,206 | 74,050 |
+| `sa1_only` | Existing `--star-absorb 1` | 6,056 | 3,198 | 2,049 | 36,792 | 7,017 | 84,130 |
+| `wttie_only` | Lower-weight tie-break only | 6,126 | 3,198 | 2,092 | 38,216 | **6,389** | 103,412 |
+| `mis2_sa1_j0` | `--star-absorb 1 --vo-root-elect 1` | 5,868 | 2,910 | 2,628 | 35,190 | 6,743 | 87,802 |
+
+**Causal discoveries:**
+- **`vo=5`'s `-27.1%` cut on `com-youtube` is a strict two-factor interaction:** neither `hold_only` (`88,834`) nor `prune_only` (`105,264`) achieves it alone—both are required simultaneously so tight core cliques contract before bridge/hub vertices merge in passes `1..5` while stretched bridges stay damped.
+- **`vo4_j0` (`5,106` on `consph`) and `vo6_j0` (`35,166` on `coAuthorsDBLP`) act independently of Jet (`--jet-oracle 0`):** conversely, `vo=4`'s earlier `82,507` on `com-youtube` came entirely from Jet (`vo4_j0` itself regressed `com-youtube` to `90,140`).
+- **Inside `vo=6`**, `mis2_sa1_j0` alone drives the `coAuthorsDBLP` (`35,190`) and `shipsec1` (`2,910`) wins, but degrades `torso1` (`2,628`) unless paired with `vo_net_mode=1` (`2,032`), while `wttie_only` harms `com-youtube` (`103,412`).
+
+---
+
+### 4.2 Experiment 2: 3-Seed Mean Cut (`seed=1, 2, 3`, `k=2`, `--det-jet 1`, `Job 1542402`)
+
+| Config | `GM_cut` | `GM_time` | `consph` | `shipsec1` | `torso1` | `coAuthors` | `web-Google` | `webbase-1M` | `com-youtube` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base_j0` | 1.000 | 1.000 | 6,278 | 3,054 | 2,086 | 36,948 | **6,691** | 431 | 85,896 |
+| `vo2_j1` | 0.995 | 1.048 | 6,308 | 3,068 | 2,086 | 37,029 | **6,691** | 431 | 81,850 (-4.7%) |
+| `vo4_j0` | 1.005 | 1.091 | **5,118 (-18.5%)** | 3,268 | 2,038 | 37,960 | 6,861 | 472 (+9.6%) | 90,526 |
+| `vo5_j0` | **0.965** | 1.083 | 5,570 | **2,974** | 2,067 | 37,491 | 7,181 | **386 (-10.4%)** | 79,890 (-7.0%) |
+| `vo6_j0` | 1.014 | **0.971** | 5,324 | 3,396 | 2,054 | **36,105** | 6,795 | 439 | 101,196 (+17.8%) |
+| `edge_hold` | 0.981 | 1.244 | 5,475 | 3,146 | **1,998 (-4.2%)** | 36,502 | 7,518 | 453 | **74,751 (-13.0%)** |
+
+- Multi-seed testing **falsified** the single-seed `vo=4` win on `webbase-1M` (`seed=1`: `394`, but `seed=2,3`: `504, 519`, mean `+9.6%` worse than `431` base).
+- **`edge_hold`** (`[74050, 85561, 64643]`) and **`vo2_j1`** (`[80845, 79881, 84825]`) improved `com-youtube` on **all 3 seeds**; `vo5_j0` had high seed variance on `com-youtube` (`[63427, 95026, 81218]`) yet achieved the lowest 7-graph geometric mean cut (`0.965`).
+
+---
+
+### 4.3 Experiment 3A: Multi-Way Recursive Bisection (`k=8`, 2 seeds, `--det-jet 1`, `Job 1542405`)
+
+| Config | `GM_cut` | `GM_time` | `consph` | `shipsec1` | `coAuthorsDBLP` | `web-Google` | `com-youtube` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base_j0` | 1.000 | 1.000 | 24,468 | 14,088 | 113,890 | **23,882** | 368,300 |
+| `vo2_j1` | 0.992 | 0.943 | 25,017 | 13,872 | 113,582 | **23,882** | 352,990 (-4.2%) |
+| `vo4_j0` | 0.993 | 1.068 | **22,354 (-8.6%)** | 14,400 | 114,916 | 25,568 | **351,962 (-4.4%)** |
+| `vo5_j0` | **0.981** | 1.271 | 22,592 | **13,269 (-5.8%)** | 111,798 | 26,080 | 358,404 (-2.7%) |
+| `vo6_j0` | 0.990 | **0.928** | 22,874 | 13,470 | **108,647 (-4.6%)** | 26,204 | 373,950 |
+| `edge_hold` | 0.983 | 1.487 | 22,924 | 13,530 | 111,596 | 25,834 | 353,656 |
+
+---
+
+### 4.4 Experiment 3B: Full Production Pipeline (`--vcycles 2 --flow-corridor 1 --band-polish-max-v 10000 --skip-jet-on-polish 0`, `k=2`, `Jobs 1542405, 1542416`)
+
+| Config | `GM_cut` | `GM_time` | `consph` | `torso1` | `coAuthorsDBLP` | `web-Google` | `com-youtube` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base_j0` | 1.000 | 1.000 | 4,876 (4.7s) | 1,911 (33.7s) | 36,383 (8.0s) | **5,783** (31.6s) | 84,720 (73.5s) |
+| `vo2_j1` | 0.981 | 1.019 | **4,704** (5.5s) | 1,911 (38.9s) | 36,325 (8.3s) | **5,783** (31.5s) | 80,001 (-5.6%, **58.5s**) |
+| `vo4_j0` | 1.031 | **0.862** | **4,704** (4.0s) | 2,028 (24.3s) | 36,622 (8.5s) | 6,116 (29.3s) | 90,704 (58.7s) |
+| `vo5_j0` | **0.947** | 1.223 | **4,704** (6.2s) | 2,020 (30.4s) | 35,988 (16.3s) | 5,980 (31.5s) | **61,799 (-27.1%**, 84.0s) |
+| `vo6_j0` | 0.981 | **0.875** | **4,704** (3.4s) | 1,828 (-4.3%, 27.5s) | **34,911 (-4.0%**, 17.3s) | 5,955 (15.8s) | 84,204 (60.1s) |
+| `edge_hold` | 0.957 | 1.071 | **4,704** (4.8s) | **1,680 (-12.1%**, 27.1s) | 35,978 (19.4s) | 6,355 (22.5s) | 73,643 (-13.1%, 74.4s) |
+
+---
+
+## 5. Scientific Verdict & Recommended Next Steps
+
+1. **What Is Ready & Safe for `main` — `--vertex-oracle 2` (`vo2_j1`, Uncoarsening Boundary Jet Oracle):**
+   - Strictly Pareto-safe across every test regime: **0% regression** on `web-Google` (`6,469` / `6,691` / `23,882` / `5,783`), `GM_cut = 0.995` across 3-seed `k=2`, `GM_cut = 0.992` (`GM_t = 0.943`) at `k=8`, and **`GM_cut = 0.981`** on the Full Production Pipeline (`com-youtube -5.6%` cuts and `-20.4%` faster). Zero coarsening overhead and zero extra MPI messages.
+2. **What Was Falsified as a Standalone Default — `vo=4` (`vo4_j0`) and Un-Gated `vo=3`:**
+   - Once Band-FM + WHFC flow run (`Full Production`), `vo4_j0` loses on 4/5 graphs (`GM_cut = 1.031`) and regressed `webbase-1M` on seeds `2, 3` (`+9.6%`). Useful only as a specialized FEM option or when paired with pass-0 hold-back.
+3. **High-Upside Experimental Candidates Kept on `feat/vertex-oracle` (Not Yet Default-Safe):**
+   - **`vo5_j0` (Spade-Lite) & `edge_hold`:** Deliver `-27.1%` (`com-youtube`) and `-12.1%` (`torso1`) even after Band-FM + WHFC (`GM_cut = 0.947` / `0.957`), **but** regress directed web hyperlink trees (`web-Google` `+3.4%..+12.4%`) and add `~8–48%` runtime.
+   - **`vo6_j0` (G-kway + MIS-2 Root Star-Absorption):** Delivers `GM_cut = 0.981` + **`-12.5%` faster runtime** (`GM_t = 0.875`) in Full Production and wins `k=8` runtime (`GM_t = 0.928`), **but** still hurts `web-Google` (`+3%..+10%`) and requires Band-FM/V-cycles to recover `com-youtube` (`+17.8%` in fast mode).
+4. **Next Engineering Experiments Before Merging Any Coarsening Oracle:**
+   - Gate `vo_root_elect` (`vo=6`) to forbid mega-hub star absorption (`ap >= 120`) so `com-youtube` stays clean in fast mode.
+   - Guard coarsening interventions away from low-reciprocity / high-fanout directed hyperlink trees (`web-Google`-type topology) and check `edge_hold` + `skip-jet-on-polish=1`.

@@ -56,7 +56,7 @@ void eval_boundary_vertex_oracle(const DistGraph& g, int v, int64_t& tight_save,
 
 uint64_t jet_oracle_prio(const DistGraph& g, const RunOpts& opt, int v, uint64_t round_seed) {
   uint64_t h = jet_hash(v, round_seed);
-  if (opt.vertex_oracle != 1 && opt.vertex_oracle != 2 && opt.vertex_oracle < 4) return h;
+  if (!oracle_jet_enabled(opt)) return h;
   int64_t tight_save = 0, frag_syn = 0, cut_pen = 0;
   eval_boundary_vertex_oracle(g, v, tight_save, frag_syn, cut_pen);
   int64_t scale_num = std::max(1, g.n);
@@ -71,7 +71,7 @@ uint64_t jet_oracle_prio(const DistGraph& g, const RunOpts& opt, int v, uint64_t
 }
 
 int jet_oracle_rebalance_frag(const DistGraph& g, const RunOpts& opt, int v) {
-  if (opt.vertex_oracle != 1 && opt.vertex_oracle != 2 && opt.vertex_oracle < 4) return 0;
+  if (!oracle_jet_enabled(opt)) return 0;
   int64_t tight_save = 0, frag_syn = 0, cut_pen = 0;
   eval_boundary_vertex_oracle(g, v, tight_save, frag_syn, cut_pen);
   // Lower fragility score = better rebalance eviction candidate (fewer fresh cuts, higher 2-pin synergy).
@@ -711,7 +711,7 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     }
   }
 
-  if (opt.vertex_oracle == 1 || opt.vertex_oracle == 2 || opt.vertex_oracle >= 4) {
+  if (oracle_jet_enabled(opt)) {
     for (auto& c : local_cands) {
       if (c.bucket <= cutoff_b) c.frag = jet_oracle_rebalance_frag(g, opt, c.v);
     }

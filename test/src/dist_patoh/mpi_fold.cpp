@@ -110,7 +110,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   };
   std::vector<Frame> stack;
   if (g.n_orig <= 0) g.n_orig = g.n;
-  if ((opt.vertex_oracle == 1 || opt.vertex_oracle >= 3) && g.v_coord.empty()) {
+  if (oracle_h0_needed(opt) && g.v_coord.empty()) {
     auto to0 = std::chrono::steady_clock::now();
     init_vertex_oracle_h0(g, std::max(2, opt.k), opt.seed);
     R.ms_coarsen += (int64_t)ms_now(to0);

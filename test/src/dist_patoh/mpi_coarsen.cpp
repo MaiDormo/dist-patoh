@@ -590,7 +590,7 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
         (int)g.v_prio.size() == n && pr.target >= 0 && pr.target < n) {
       uint64_t inv_ap = (uint64_t)(256 - std::max(0, std::min(256, g.v_prio[pr.target])));
       h = (inv_ap << 55) | (h & 0x007FFFFFFFFFFFFFULL);
-    } else if (opt.vertex_oracle == 6 && pr.target >= 0 && pr.target < n) {
+    } else if (oracle_wt_tie_enabled(opt) && pr.target >= 0 && pr.target < n) {
       // G-kway lower-weight tie-breaking: prefer lighter clusters on equal score, symmetric hash within weight tier.
       uint64_t wt_rank = (uint64_t)std::min(255, std::max(1, weight[pr.target]));
       h = (wt_rank << 56) | (h & 0x00FFFFFFFFFFFFFFULL);
@@ -631,7 +631,8 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
     acc[dest].push_back(d);
   };
 
-  if (opt.star_absorb || opt.vertex_oracle == 6) {
+  const bool do_root_elect = oracle_root_elect_enabled(opt);
+  if (opt.star_absorb || do_root_elect) {
     std::unordered_map<int, std::vector<In>> inc;
     inc.reserve(recv.size() * 2 + 1);
     for (int r = 0; r < nr; ++r) {
@@ -657,10 +658,10 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
       // A target that still has an outgoing proposal must not both absorb
       // sources and move upward: its own target did not account for the
       // absorbed weight. Only a sink may absorb many sources.
-      // In MIS-2 stationary root mode (vo=6), a popular anchor target cancels
+      // In MIS-2 stationary root mode, a popular anchor target cancels
       // its outgoing proposal locally to become a stationary star center.
       if (my_target[d] >= 0) {
-        bool elect_root = (opt.vertex_oracle == 6 && (int)v.size() >= 2 &&
+        bool elect_root = (do_root_elect && (int)v.size() >= 2 &&
                            ((int)g.v_prio.size() == n && g.v_prio[d] >= g.v_prio[v[0].src]));
         if (elect_root) {
           my_target[d] = -1;
@@ -778,7 +779,7 @@ int owner_star_round(DistGraph& g, const RunOpts& opt,
         (int)g.v_prio.size() == n && pr.target >= 0 && pr.target < n) {
       uint64_t inv_ap = (uint64_t)(256 - std::max(0, std::min(256, g.v_prio[pr.target])));
       h = (inv_ap << 55) | (h & 0x007FFFFFFFFFFFFFULL);
-    } else if (opt.vertex_oracle == 6 && pr.target >= 0 && pr.target < n) {
+    } else if (oracle_wt_tie_enabled(opt) && pr.target >= 0 && pr.target < n) {
       // G-kway lower-weight tie-breaking: prefer lighter clusters on equal score, symmetric hash within weight tier.
       uint64_t wt_rank = (uint64_t)std::min(255, std::max(1, weight[pr.target]));
       h = (wt_rank << 56) | (h & 0x00FFFFFFFFFFFFFFULL);
@@ -1212,8 +1213,8 @@ std::vector<int> compute_local_hub_anchors(const DistGraph& g, const RunOpts& op
 int64_t oracle_net_add(const DistGraph& g, const RunOpts& opt, int e,
                        const int* pb, const int* pe) {
   int64_t base = net_add(g.net_size[e], g.net_w[e]);
-  if ((opt.vertex_oracle != 1 && (opt.vertex_oracle < 3 || opt.vertex_oracle > 6)) ||
-      (int)g.v_coord.size() != g.n || !pb || !pe || pb >= pe) {
+  int nmode = oracle_net_mode(opt);
+  if (nmode <= 0 || (int)g.v_coord.size() != g.n || !pb || !pe || pb >= pe) {
     return base;
   }
   int16_t lo[4] = {32767, 32767, 32767, 32767};
@@ -1244,7 +1245,7 @@ int64_t oracle_net_add(const DistGraph& g, const RunOpts& opt, int e,
   for (int d = 0; d < 4; ++d) span += (int64_t)(hi[d] - lo[d]);
 
   int64_t scaled = base;
-  if (opt.vertex_oracle == 4) {
+  if (nmode == 2) {
     // Edge Contraction Oracle (Schrape et al., SEA 2026 / Fuchs):
     // Combine hyperedge algebraic span with pin-anchor homogeneity (ap_gap, min_ap, mean_ap).
     int ap_gap = has_prio ? (max_ap - min_ap) : 0;
@@ -1257,7 +1258,7 @@ int64_t oracle_net_add(const DistGraph& g, const RunOpts& opt, int e,
       int64_t denom = std::min<int64_t>(2560LL, std::max<int64_t>(1280LL, span + 4LL * ap_gap));
       scaled = (base * 1024LL) / denom;
     }
-  } else if (opt.vertex_oracle == 5) {
+  } else if (nmode == 3) {
     // Spade-Lite Spectral Sensitivity Pruning Oracle:
     // Strongly prune high-stretch manifold-bridging nets while leaving interior nets intact.
     if (span > 1536) {
@@ -1515,7 +1516,7 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
       int my = parent[v];
       if (!label_prop && weight[my] >= c_max) continue;
       if (label_prop && my == v && weight[v] != std::max(1, g.vw[v])) continue;
-      if (opt.vertex_oracle == 5 && pass == 0 && !label_prop &&
+      if (oracle_hold_enabled(opt) && pass == 0 && !label_prop &&
           n > opt.core * 4 && (int)g.v_prio.size() == n && g.v_prio[my] < 120) {
         continue;
       }

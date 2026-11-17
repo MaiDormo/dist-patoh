@@ -113,7 +113,42 @@ struct RunOpts {
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
   int vertex_oracle = 0;            // 0: off, 1: full (H0+Jet), 2: Jet only, 3: H0 only, 4: Edge oracle+Jet, 5: Spade-Lite+Jet, 6: G-kway/MIS-2+Jet
+  int jet_oracle = -1;              // -1: follow vertex_oracle (1,2,4,5,6), 0: force off, 1: force on
+  int vo_net_mode = -1;             // -1: follow vertex_oracle (0=off, 1=mild, 2=edge, 3=spade-prune)
+  int vo_hold = -1;                 // -1: follow vertex_oracle (1 for vo==5), 0: off, 1: pass-0 hold-back
+  int vo_wt_tie = -1;               // -1: follow vertex_oracle (1 for vo==6), 0: off, 1: G-kway lower-weight tie-break
+  int vo_root_elect = -1;           // -1: follow vertex_oracle (1 for vo==6), 0: off, 1: MIS-2 stationary root + star absorb
 };
+
+inline bool oracle_jet_enabled(const RunOpts& opt) {
+  if (opt.jet_oracle >= 0) return opt.jet_oracle != 0;
+  return opt.vertex_oracle == 1 || opt.vertex_oracle == 2 || opt.vertex_oracle >= 4;
+}
+
+inline int oracle_net_mode(const RunOpts& opt) {
+  if (opt.vo_net_mode >= 0) return opt.vo_net_mode;
+  if (opt.vertex_oracle == 4) return 2;
+  if (opt.vertex_oracle == 5) return 3;
+  if (opt.vertex_oracle == 1 || opt.vertex_oracle == 3 || opt.vertex_oracle == 6) return 1;
+  return 0;
+}
+
+inline bool oracle_hold_enabled(const RunOpts& opt) {
+  return opt.vo_hold >= 0 ? (opt.vo_hold != 0) : (opt.vertex_oracle == 5);
+}
+
+inline bool oracle_wt_tie_enabled(const RunOpts& opt) {
+  return opt.vo_wt_tie >= 0 ? (opt.vo_wt_tie != 0) : (opt.vertex_oracle == 6);
+}
+
+inline bool oracle_root_elect_enabled(const RunOpts& opt) {
+  return opt.vo_root_elect >= 0 ? (opt.vo_root_elect != 0) : (opt.vertex_oracle == 6);
+}
+
+inline bool oracle_h0_needed(const RunOpts& opt) {
+  return opt.vertex_oracle == 1 || opt.vertex_oracle >= 3 ||
+         oracle_net_mode(opt) > 0 || oracle_hold_enabled(opt) || oracle_root_elect_enabled(opt);
+}
 
 struct DistLevelRow {
   char phase[16] = {};

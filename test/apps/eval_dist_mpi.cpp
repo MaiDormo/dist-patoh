@@ -160,6 +160,11 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--jet-fine-rounds", &opt.jet_fine_rounds},
       {"--band-polish-max-v", &opt.band_polish_max_v},
       {"--vertex-oracle", &opt.vertex_oracle},
+      {"--jet-oracle", &opt.jet_oracle},
+      {"--vo-net-mode", &opt.vo_net_mode},
+      {"--vo-hold", &opt.vo_hold},
+      {"--vo-wt-tie", &opt.vo_wt_tie},
+      {"--vo-root-elect", &opt.vo_root_elect},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
