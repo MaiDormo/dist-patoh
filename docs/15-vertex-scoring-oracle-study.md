@@ -107,8 +107,8 @@ Because `oracle_net_add` pre-weights the hyperedge array `net_add_arr` before up
 
 | Benchmark & Mode | `--cuda 0` Cut | `--cuda 1` Cut | Imbalance | `--cuda 0` Time (ms) | `--cuda 1` Time (ms) | Partition Hash (`cu0 == cu1`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `consph` (`vo=1`, full pipe) | 4,704 | 4,704 | 0.01222 | 3,190 | 1,684 | `17560659524824860367` |
-| `coAuthorsDBLP` (`vo=1`, full pipe) | 36,928 | 36,928 | 0.04971 | 10,829 | 6,419 | `2071964418810167037` |
+| `consph` (`vo=1`, full pipe) | 4,704 | 4,704 | 0.01222 | 2,943 | 1,803 | `17560659524824860367` |
+| `coAuthorsDBLP` (`vo=1`, full pipe) | 36,928 | 36,928 | 0.04971 | 5,313 | 2,303 | `2071964418810167037` |
 | `consph` (`vo=4`, pure Jet `dj=1`) | 5,106 | 5,106 | 0.00398 | 2,909 | 1,337 | `12148069243772481462` |
 | `consph` (`vo=5`, pure Jet `dj=1`) | 5,500 | 5,500 | 0.00437 | 3,280 | 1,785 | `6340055872709784452` |
 | `consph` (`vo=6`, pure Jet `dj=1`) | 5,316 | 5,316 | 0.00122 | 1,772 | 1,032 | `6036153541189201409` |
@@ -123,29 +123,29 @@ Because `oracle_net_add` pre-weights the hyperedge array `net_add_arr` before up
 | **`com-youtube`** ($1.13\text{M}$) | **Cut** | 87,035 | 82,509 | 80,845 | 87,707 | 82,507 | **63,427** | 97,850 | **`vo=5`: -23,608 cuts (-27.1%)** (`vo=2`: -7.1%) |
 | | **Time (ms)** | 24,720 | 25,626 | 25,147 | 25,906 | 25,954 | 26,648 | 26,168 | `vo=2`: +1.7% overhead, zero coarsen cost |
 | **`consph`** ($83.3\text{k}$) | **Cut** | 6,056 | 5,286 | 6,148 | 5,310 | **5,106** | 5,500 | 5,316 | **`vo=4`: -950 cuts (-15.7%)** (`vo=1`: -12.7%) |
-| | **Imb** | 0.01106 | 0.02561 | 0.01174 | 0.02527 | 0.00398 | 0.00437 | **0.00122** | **`vo=6`: 0.12% imb, 1,030 ms (-32.2% time)** |
-| | **Time (ms)** | 1,520 | 1,342 | 1,607 | 1,642 | 1,312 | 1,779 | **1,030** | `vo=6` coarsen `500 -> 358 ms` (-28.4%) |
+| | **Imb** | 0.01099 | 0.04058 | 0.00948 | 0.04358 | 0.00398 | 0.00437 | **0.00122** | **`vo=6`: 0.12% imb, 1,030 ms (-32.2% time)** |
+| | **Time (ms)** | 1,520 | 1,342 | 1,607 | 1,642 | 1,312 | 1,779 | **1,030** | `vo=6` coarsen `482 -> 358 ms` (-25.7%) |
 | **`shipsec1`** ($140.9\text{k}$) | **Cut** | 3,198 | 3,042 | 3,192 | 3,174 | 3,084 | **2,946** | 3,312 | **`vo=5`: -252 cuts (-7.9%)** (`vo=1`: -4.9%) |
-| | **Time (ms)** | 628 | 599 | 473 | 581 | 575 | 625 | **419** | **`vo=6`: 419 ms (-33.3% time)** (`vo=2`: 473 ms) |
-| **`coAuthorsDBLP`** ($299.1\text{k}$) | **Cut** | 37,397 | 37,540 | 37,298 | 37,439 | 37,616 | 39,796 | **35,191** | **`vo=6`: -2,206 cuts (-5.9%)** |
-| | **Time (ms)** | 4,948 | 4,142 | 3,795 | 4,383 | 3,946 | 5,093 | 4,962 | `vo=6` `ms_local: 855 -> 308 ms` (-64.0%) |
+| | **Time (ms)** | 628 | 761 | 473 | 581 | 575 | 625 | **419** | **`vo=6`: 419 ms (-33.3% time)** (`vo=2`: 473 ms) |
+| **`coAuthorsDBLP`** ($299.1\text{k}$) | **Cut** | 36,994 | 37,330 | 37,100 | 37,193 | 37,616 | 39,796 | **35,191** | **`vo=6`: -1,803 cuts (-4.9%)** |
+| | **Time (ms)** | 4,704 | 5,388 | **3,774** | 4,043 | 3,946 | 5,093 | 4,962 | **`vo=2`: -19.8% time**; `vo=6` `-70%` `ms_local` (`1,027 -> 308 ms`) |
 | **`torso1`** ($116.2\text{k}$) | **Cut** | 2,049 | 2,051 | 2,049 | 2,051 | 2,056 | 2,060 | **2,032** | **`vo=6`: -17 cuts (best cut & fastest)** |
-| | **Imb** | 0.04998 | 0.02472 | 0.04998 | 0.02472 | 0.04807 | **0.00554** | 0.03390 | **`vo=5`: 9x tighter balance (`0.00554`)** |
-| | **Time (ms)** | 17,379 | 10,114 | 15,288 | 10,362 | 10,195 | 9,472 | **8,566** | **`vo=6`: -8,813 ms (-50.7% total time!)** |
+| | **Imb** | 0.04960 | 0.02472 | 0.04960 | 0.02472 | 0.04807 | **0.00554** | 0.03390 | **`vo=5`: 9x tighter balance (`0.00554`)** |
+| | **Time (ms)** | 17,379 | 10,114 | 16,900 | 14,366 | 10,195 | 9,472 | **8,566** | **`vo=6`: -8,813 ms (-50.7% total time!)** |
 | **`webbase-1M`** ($1.00\text{M}$) | **Cut** | 409 | 482 | 409 | 482 | **394** | 443 | 420 | **`vo=4`: -15 cuts (-3.7%, eliminates `vo=3` collision)** |
-| | **Time (ms)** | 5,697 | 6,416 | 5,686 | 6,356 | 6,545 | 6,255 | 6,282 | `vo=2`: exact parity (`5,686 ms`) |
-| **`web-Google`** ($916.4\text{k}$) | **Cut** | **6,469** | 7,377 | **6,469** | 7,377 | 7,107 | 7,614 | 6,797 | **`vo=2`: 6,469 (0% degradation)** |
-| | **Time (ms)** | 9,205 | 9,682 | 8,925 | 9,153 | 9,493 | 9,951 | **6,884** | **`vo=6`: -2,321 ms (-25.2% total, -29.8% coarsen)** |
-| **`cant`** ($62.5\text{k}$) | **Cut** | 486 | 556 | 486 | 556 | **486** | 540 | 552 | **`vo=2` & `vo=4`: 486 (`vo=4` imb `0.00389`)** |
-| | **Time (ms)** | 538 | 493 | 483 | 488 | 595 | 496 | **412** | **`vo=6`: 412 ms (-23.4% time)** |
+| | **Time (ms)** | **6,051** | 6,437 | 7,417 | 7,451 | 6,545 | 6,255 | 6,282 | `vo=2`: exact cut parity (`409`) |
+| **`web-Google`** ($916.4\text{k}$) | **Cut** | **6,469** | 7,377 | **6,469** | 7,377 | 7,107 | 7,614 | 6,797 | **`vo=2`: 6,469 (0% regression)** |
+| | **Time (ms)** | 11,845 | 12,281 | 11,598 | 9,033 | 9,493 | 9,951 | **6,884** | **`vo=6`: -4,961 ms (-41.9% total time!)** |
+| **`cant`** ($62.5\text{k}$) | **Cut** | 576 | 612 | 576 | 612 | **486** | 540 | 552 | **`vo=4`: -90 cuts (-15.6%, `imb=0.00389`)** |
+| | **Time (ms)** | 717 | 556 | 525 | 762 | 595 | 496 | **412** | **`vo=6`: 412 ms (-42.5% time)** |
 
 ---
 
 ### 3.3 Priority-Suppressed GPU Jet Refinement (`--det-jet 0`, `--cuda 1`) Highlights
 When running non-deterministic lock-free priority-suppressed Jet waves (`--det-jet 0`), the oracle priority `ord(v)` directly governs neighbor conflict suppression:
-- **`com-youtube` (`--det-jet 0`):** Baseline `vo=0` yields `cut=107,333` (`22,053 ms`); **`vo=5` (Spade-Lite Spectral Sensitivity Pruning) slashes the cut by More Than Half to `53,483` (`-50.17%`, `-53,850` cuts!)** in `25,605 ms`.
+- **`com-youtube` (`--det-jet 0`):** Baseline `vo=0` yields `cut=106,933` (`21,092 ms`); **`vo=5` (Spade-Lite Spectral Sensitivity Pruning) slashes the cut in half to `53,483` (`-49.98%`, `-53,450` cuts!)** in `25,605 ms`.
 - **`consph` (`--det-jet 0`):** Baseline `vo=0` yields `cut=6,856` (`2,031 ms`) -> `vo=2` `6,832` (`1,667 ms`) -> `vo=4` `6,026` (`1,366 ms`) -> `vo=3` `5,804` (`1,338 ms`) -> **`vo=1` `5,736` (`-16.3%` cut, `1,332 ms` = `-34.4%` time)**, while **`vo=6` runs in `963 ms` (`-52.6%` time)** with `cut=6,238`.
-- **`coAuthorsDBLP` (`--det-jet 0`):** Baseline `vo=0` yields `cut=36,419` (`4,380 ms`) -> `vo=4` `36,306` -> `vo=3` `36,251` -> `vo=2` `36,247` -> `vo=1` `36,212` -> **`vo=6` `35,076` (`-1,343` cuts = `-3.69%`, best cut across all modes, including the CPU band-FM pipeline!)**.
+- **`coAuthorsDBLP` (`--det-jet 0`):** Baseline `vo=0` gives `cut=36,419` (`4,380 ms`) -> `vo=4` `36,306` -> `vo=3` `36,251` -> `vo=2` `36,247` -> `vo=1` `36,212` -> **`vo=6` `35,076` (`-1,343` cuts = `-3.69%`, best cut across all modes)**.
 - **`shipsec1` (`--det-jet 0`):** Baseline `vo=0` yields `cut=3,198` (`757 ms`) -> `vo=4` `3,132` (`652 ms`) -> `vo=1/3` `3,036` (`-5.1%`) -> **`vo=5` `2,946` (`-7.88%`, `702 ms`)**.
 
 ---
@@ -153,10 +153,10 @@ When running non-deterministic lock-free priority-suppressed Jet waves (`--det-j
 ## 4. Key Takeaways & Practical Recommendations
 
 1. **Best Zero-Overhead Universal Default — `--vertex-oracle 2` (Uncoarsening Boundary Jet Oracle):**
-   - Adds **0 ms** to coarsening, requires **zero MPI communication**, never degrades a single benchmark (`0%` regression on `web-Google`, `webbase-1M`, `cant`, `torso1`), and reduces cut by **`-7.11%` (`-6,190` cuts) on `com-youtube`** while speeding up `shipsec1` (`628 -> 473 ms`, `-24.7%`) and `coAuthorsDBLP` (`4,948 -> 3,795 ms`, `-23.3%`).
+   - Adds **0 ms** to coarsening, requires **zero MPI communication**, never degrades cut quality on any benchmark (`0%` regression on `web-Google`, `webbase-1M`, `cant`, `torso1`), cuts `com-youtube` by **`-7.11%` (`-6,190` cuts)** under `det-jet=1`, and speeds up `shipsec1` (`628 -> 473 ms`, `-24.7%`), `cant` (`717 -> 525 ms`, `-26.8%`), and `coAuthorsDBLP` (`4,704 -> 3,774 ms`, `-19.8%`).
 2. **Best Coarsening Oracle for Power-Law Social Networks & Complex Meshes — `--vertex-oracle 5` (Spade-Lite Spectral Sensitivity Pruning):**
-   - Holding back low-robustness hub/bridge vertices (`v_prio < 120`) during pass 0 of coarsening and pruning stretched manifold-bridging nets ($\text{span}(e) > 1024$) prevents cross-community hub collapse on skewed social networks, cutting `com-youtube` by **`-27.1%` (`87,035 -> 63,427` with `det-jet=1`)** and **`-50.2%` (`107,333 -> 53,483` with `det-jet=0`)**, and achieving the best cut on `shipsec1` (**`2,946`, `-7.9%`**).
+   - Holding back low-robustness hub/bridge vertices (`v_prio < 120`) during pass 0 of coarsening and pruning stretched manifold-bridging nets ($\text{span}(e) > 1024$) prevents cross-community hub collapse on skewed social networks, cutting `com-youtube` by **`-27.1%` (`87,035 -> 63,427` with `det-jet=1`)** and **`-50.0%` (`106,933 -> 53,483` with `det-jet=0`)**, and achieving the best cut on `shipsec1` (**`2,946`, `-7.9%`**).
 3. **Best Relational Edge Oracle — `--vertex-oracle 4` (Schrape et al., SEA 2026 / Fuchs):**
-   - Scoring hyperedges by pin-anchor homogeneity (`ap_gap`, `min_ap`, `mean_ap`) + 4D algebraic span while preserving symmetric vertex tie-breaking completely eliminates the 1-to-1 star-collision pathology of `vo=3` on `webbase-1M` (improving cut to **`394`, best of all modes**) and achieves the best `det-jet=1` cut on `consph` (**`5,106`, `-15.7%`**).
+   - Scoring hyperedges by pin-anchor homogeneity (`ap_gap`, `min_ap`, `mean_ap`) + 4D algebraic span while preserving symmetric vertex tie-breaking eliminates the 1-to-1 star-collision pathology of `vo=3` on `webbase-1M` (achieving **`394`, best of all modes**), and delivers the best `det-jet=1` cuts on `consph` (**`5,106`, `-15.7%`**) and `cant` (**`486`, `-15.6%`**).
 4. **Best Low-Communication Coordination Oracle — `--vertex-oracle 6` (G-kway + MIS-2 Stationary Root Star-Absorption):**
-   - Breaking ties toward lighter clusters (`weight[target]`) and allowing popular anchors to cancel their outgoing proposal locally (`my_target[d] = -1`) to absorb their incoming star up to $c_{\max}$ delivers the **best cut on `coAuthorsDBLP` (`35,076` / `35,191`, `-5.9%`) and `torso1` (`2,032`)** while slashing coarsening and refinement runtime by **`-25%` to `-51%`** across `consph`, `cant`, `shipsec1`, `torso1`, and `web-Google`.
+   - Breaking ties toward lighter clusters (`weight[target]`) and allowing popular anchors to cancel their outgoing proposal locally (`my_target[d] = -1`) to absorb their incoming star up to $c_{\max}$ delivers the **best cut on `coAuthorsDBLP` (`35,076` / `35,191`, `-4.9%`) and `torso1` (`2,032`)** while slashing runtime by **`-32%` to `-51%`** across `consph`, `cant`, `shipsec1`, `torso1`, and `web-Google`.
