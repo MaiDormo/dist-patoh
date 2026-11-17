@@ -535,7 +535,9 @@ bool flow_refine(Hypergraph& h, double eps) {
     recompute_sigma(h);
     return false;
   }
+#ifndef DIST_BENCHMARK
   if (now < cut0)
     std::fprintf(stderr, "[flow] n=%d region=%d cut %d -> %d\n", n, R, cut0, now);
+#endif
   return true;
 }

@@ -28,9 +28,9 @@ struct GpuClusterGraph {
               const int64_t* net_add);
 
   // Computes exact best (target[li], score[li]) for 0 <= li < loc when
-  // weight[parent[v0 + li]] < c_max. Rare ultra-hub vertices that exceed GPU
-  // shared hash table capacity are flagged with out_overflow[li] = 1 so the
-  // caller evaluates them identically on CPU.
+  // weight[parent[v0 + li]] < c_max. CTA shared-memory overflows and
+  // >kCtaPinCap hubs run in k_cluster_propose_global via a sparse-reset HBM
+  // hash pool; out_overflow[li] = 1 only triggers if even the pool overflows.
   bool propose(int n_total, int loc, int v0, int c_max,
                const int* parent, const int* weight,
                std::vector<int>& out_target,

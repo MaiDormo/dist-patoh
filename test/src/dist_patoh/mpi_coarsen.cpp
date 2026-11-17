@@ -479,7 +479,8 @@ std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallba
 }
 
 DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int> weight,
-                           const std::vector<char>& seam_net, CoarsenInfo& info) {
+                           const std::vector<char>& seam_net, CoarsenInfo& info,
+                           bool build_inc = true) {
   flatten_parent(parent);
   int n = g.n;
   int nr = g.nranks;
@@ -530,7 +531,7 @@ DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int
     int r = parent[v];
     if (r == v) vw_new[root_id[r]] = std::max(1, weight[r]);
   }
-  DistGraph out = remap_graph(g, info.coarse_of, info.ncoarse, v0, vw_new);
+  DistGraph out = remap_graph(g, info.coarse_of, info.ncoarse, v0, vw_new, build_inc);
   out.ints_sent = g.ints_sent;
   out.comm_ints = g.comm_ints;
   out.ghost_msgs = g.ghost_msgs;
@@ -1498,7 +1499,8 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
                                                 std::max(1, opt.core), packable);
   }
   auto tf1 = std::chrono::steady_clock::now();
-  DistGraph c_out = contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+  DistGraph c_out = contract_parents(std::move(g), std::move(parent), std::move(weight),
+                                     seam_net, info, !opt.net_dedup);
   if (cprof) {
     auto tf2 = std::chrono::steady_clock::now();
     std::fprintf(stderr, "  [CR_TAIL] n=%d fb=%.1fms contract=%.1fms\n",
@@ -1701,7 +1703,8 @@ DistGraph owner_match_level(DistGraph g, const RunOpts& opt, CoarsenInfo& info,
   MPI_Allreduce(&local_unmatched, &info.unmatched_connected, 1, MPI_INT, MPI_SUM,
                 g.comm);
   MPI_Allreduce(&local_hub_only, &info.hub_only, 1, MPI_INT, MPI_SUM, g.comm);
-  return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+  return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info,
+                          !opt.net_dedup);
 }
 
 // Contract degree-1 leaves that hang off the same hub net. This is the safe
@@ -2380,7 +2383,8 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
   int unmatched_all = 0;
   MPI_Allreduce(&local_unmatched, &unmatched_all, 1, MPI_INT, MPI_SUM, g.comm);
   info.unmatched_connected = unmatched_all;
-  return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info);
+  return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info,
+                          !opt.net_dedup);
 }
 
 DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {

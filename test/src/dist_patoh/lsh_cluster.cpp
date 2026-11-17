@@ -1888,6 +1888,7 @@ Clustering ref_cluster_level(const Hypergraph& h, int stop_at, int c_max,
     if (hubs > 0 && nclusters > stop_at)
       slash_merge_into(h, rep, cw, matched, nclusters, c_max, hubs, stop_at);
   }
+#ifndef DIST_BENCHMARK
   if (bf_oracle && !bf_rating) {
     int64_t ag = 0, tot = 0, ag32 = 0, tot32 = 0;
     double kept = 0, ex = 0, kept32 = 0, ex32 = 0;
@@ -1908,6 +1909,7 @@ Clustering ref_cluster_level(const Hypergraph& h, int stop_at, int c_max,
                  (long long)ag, (long long)tot, (long long)ag32, (long long)tot32,
                  ex > 0 ? kept / ex : 1.0, ex32 > 0 ? kept32 / ex32 : 1.0);
   }
+#endif
   std::vector<int> remap(n, -1);
   int nn = 0;
   for (int v = 0; v < n; ++v) {

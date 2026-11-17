@@ -182,7 +182,8 @@ __global__ void k_cluster_propose_warp(
     const int* __restrict__ e_pins, const int64_t* __restrict__ net_add,
     const int* __restrict__ parent, const int* __restrict__ weight,
     int* __restrict__ out_target, int64_t* __restrict__ out_score,
-    uint8_t* __restrict__ out_overflow) {
+    uint8_t* __restrict__ out_overflow, int* __restrict__ ovf_state,
+    int* __restrict__ ovf_list) {
   __shared__ unsigned long long sm_vals[kWarpsPerBlock][kWarpHashSlots];
   __shared__ int sm_keys[kWarpsPerBlock][kWarpHashSlots];
   __shared__ int sm_ovf[kWarpsPerBlock];
@@ -227,7 +228,7 @@ __global__ void k_cluster_propose_warp(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      if (!dev_hash_accumulate(c, add, (uint32_t)(kWarpHashSlots - 1), 64,
+      if (!dev_hash_accumulate(c, add, (uint32_t)(kWarpHashSlots - 1), kWarpHashSlots,
                                w_keys, w_vals, nullptr, 0)) {
         atomicExch(&sm_ovf[wid], 1);
       }
@@ -237,9 +238,14 @@ __global__ void k_cluster_propose_warp(
 
   if (sm_ovf[wid] != 0) {
     if (lane == 0) {
-      out_target[li] = -1;
-      out_score[li] = 0;
-      out_overflow[li] = 1;
+      if (ovf_list) {
+        int idx = atomicAdd(&ovf_state[0], 1);
+        ovf_list[idx] = li;
+      } else {
+        out_target[li] = -1;
+        out_score[li] = 0;
+        out_overflow[li] = 1;
+      }
     }
     return;
   }
@@ -276,7 +282,8 @@ __global__ void k_cluster_propose_cta(
     const int* __restrict__ e_pins, const int64_t* __restrict__ net_add,
     const int* __restrict__ parent, const int* __restrict__ weight,
     int* __restrict__ out_target, int64_t* __restrict__ out_score,
-    uint8_t* __restrict__ out_overflow) {
+    uint8_t* __restrict__ out_overflow, int* __restrict__ ovf_state,
+    int* __restrict__ ovf_list) {
   __shared__ unsigned long long s_vals[kCtaHashSlots];
   __shared__ int s_keys[kCtaHashSlots];
   __shared__ int s_ovf;
@@ -328,7 +335,7 @@ __global__ void k_cluster_propose_cta(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      if (!dev_hash_accumulate(c, add, (uint32_t)(kCtaHashSlots - 1), 128,
+      if (!dev_hash_accumulate(c, add, (uint32_t)(kCtaHashSlots - 1), kCtaHashSlots,
                                s_keys, s_vals, &s_used, 1600)) {
         atomicExch(&s_ovf, 1);
       }
@@ -338,9 +345,14 @@ __global__ void k_cluster_propose_cta(
 
   if (s_ovf != 0) {
     if (tid == 0) {
-      out_target[li] = -1;
-      out_score[li] = 0;
-      out_overflow[li] = 1;
+      if (ovf_list) {
+        int idx = atomicAdd(&ovf_state[0], 1);
+        ovf_list[idx] = li;
+      } else {
+        out_target[li] = -1;
+        out_score[li] = 0;
+        out_overflow[li] = 1;
+      }
     }
     return;
   }
@@ -386,16 +398,165 @@ __global__ void k_cluster_propose_cta(
   }
 }
 
-__global__ void k_cluster_mark_overflow(
-    int num_ovf, const int* __restrict__ ovf_verts,
+// Persistent-CTA global-memory sparse-reset hash path for CTA overflows & mega-hubs (>16384 pins).
+__global__ void k_cluster_propose_global(
+    int pool_slots, int v0, int n_total, int c_max, uint64_t seed,
+    const int* __restrict__ v_ptr, const int* __restrict__ v_nets,
+    const int* __restrict__ e_ptr, const int* __restrict__ e_pins,
+    const int64_t* __restrict__ net_add, const int* __restrict__ parent,
+    const int* __restrict__ weight, int* __restrict__ ovf_state,
+    const int* __restrict__ ovf_list, int* __restrict__ pool_keys,
+    unsigned long long* __restrict__ pool_vals, int* __restrict__ pool_touched,
     int* __restrict__ out_target, int64_t* __restrict__ out_score,
     uint8_t* __restrict__ out_overflow) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= num_ovf) return;
-  int li = ovf_verts[tid];
-  out_target[li] = -1;
-  out_score[li] = 0;
-  out_overflow[li] = 1;
+  __shared__ int s_ovf;
+  __shared__ int s_used;
+  __shared__ int s_work_idx;
+  __shared__ int s_warp_c[kWarpsPerBlock];
+  __shared__ int64_t s_warp_sc[kWarpsPerBlock];
+  __shared__ int s_warp_any[kWarpsPerBlock];
+
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+
+  int* keys = pool_keys + (size_t)blockIdx.x * (size_t)pool_slots;
+  unsigned long long* vals = pool_vals + (size_t)blockIdx.x * (size_t)pool_slots;
+  int* touched = pool_touched + (size_t)blockIdx.x * (size_t)pool_slots;
+  const uint32_t mask = (uint32_t)(pool_slots - 1);
+  const int used_cap = min(pool_slots - 512, (pool_slots * 3) / 4);
+  const int max_probes = min(pool_slots, 512);
+
+  while (true) {
+    if (tid == 0) {
+      s_work_idx = atomicAdd(&ovf_state[1], 1);
+      s_ovf = 0;
+      s_used = 0;
+    }
+    __syncthreads();
+    int total_ovf = *(volatile int*)&ovf_state[0];
+    if (s_work_idx >= total_ovf) break;
+
+    int li = ovf_list[s_work_idx];
+    int gv = v0 + li;
+    int my = parent[gv];
+    if (weight[my] >= c_max) {
+      if (tid == 0) {
+        out_target[li] = -1;
+        out_score[li] = 0;
+        out_overflow[li] = 0;
+      }
+      __syncthreads();
+      continue;
+    }
+
+    int nb = v_ptr[li];
+    int ne = v_ptr[li + 1];
+    for (int t = nb + wid; t < ne; t += kWarpsPerBlock) {
+      if (__any_sync(0xffffffffu, *(volatile int*)&s_ovf != 0)) break;
+      int e = v_nets[t];
+      int64_t add = net_add[e];
+      if (add <= 0) continue;
+      int pb = e_ptr[e];
+      int pe = e_ptr[e + 1];
+      for (int p = pb + lane; p < pe; p += 32) {
+        if (*(volatile int*)&s_ovf != 0) break;
+        int u = e_pins[p];
+        if (u == gv || u < 0 || u >= n_total) continue;
+        int c = parent[u];
+        if (c < 0 || c == my) continue;
+        uint32_t h = (((uint32_t)c * 0x9e3779b1u) >> 16) ^ (uint32_t)c;
+        h &= mask;
+        bool inserted = false;
+        for (int probe = 0; probe < max_probes; ++probe) {
+          uint32_t slot = (h + (uint32_t)probe) & mask;
+          int prev = atomicCAS(&keys[slot], -1, c);
+          if (prev == -1) {
+            int pos = atomicAdd(&s_used, 1);
+            if (pos < pool_slots) touched[pos] = (int)slot;
+            if (pos >= used_cap) {
+              atomicExch(&s_ovf, 1);
+            } else {
+              atomicAdd(&vals[slot], (unsigned long long)add);
+            }
+            inserted = true;
+            break;
+          }
+          if (prev == c) {
+            atomicAdd(&vals[slot], (unsigned long long)add);
+            inserted = true;
+            break;
+          }
+        }
+        if (!inserted) atomicExch(&s_ovf, 1);
+      }
+    }
+    __syncthreads();
+
+    int n_touched = s_used;
+    if (s_ovf != 0) {
+      if (n_touched >= pool_slots) {
+        for (int s = tid; s < pool_slots; s += kWarpThreads) {
+          keys[s] = -1;
+          vals[s] = 0ULL;
+        }
+      } else {
+        for (int i = tid; i < n_touched; i += kWarpThreads) {
+          int slot = touched[i];
+          keys[slot] = -1;
+          vals[slot] = 0ULL;
+        }
+      }
+      if (tid == 0) {
+        out_target[li] = -1;
+        out_score[li] = 0;
+        out_overflow[li] = 1;
+      }
+      __syncthreads();
+      continue;
+    }
+
+    int best_c = -1;
+    int64_t best_sc = 0;
+    bool any = false;
+    for (int i = tid; i < n_touched; i += kWarpThreads) {
+      int slot = touched[i];
+      int kc = keys[slot];
+      int64_t sc = (int64_t)vals[slot];
+      keys[slot] = -1;
+      vals[slot] = 0ULL;
+      if (kc >= 0 && dev_better(sc, kc, best_sc, best_c, any, seed)) {
+        any = true;
+        best_c = kc;
+        best_sc = sc;
+      }
+    }
+
+    dev_warp_reduce_best(best_c, best_sc, any, seed);
+    if (lane == 0) {
+      s_warp_c[wid] = best_c;
+      s_warp_sc[wid] = best_sc;
+      s_warp_any[wid] = any ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      int fc = -1;
+      int64_t fsc = 0;
+      bool fany = false;
+      for (int w = 0; w < kWarpsPerBlock; ++w) {
+        if (s_warp_any[w] && dev_better(s_warp_sc[w], s_warp_c[w], fsc, fc, fany, seed)) {
+          fany = true;
+          fc = s_warp_c[w];
+          fsc = s_warp_sc[w];
+        }
+      }
+      out_target[li] = fc;
+      out_score[li] = fsc;
+      out_overflow[li] = 0;
+    }
+    __syncthreads();
+  }
 }
 
 __global__ void k_jet_eval_gains(
@@ -440,11 +601,15 @@ struct GpuClusterContext {
   int num_large = 0;
   int num_cta = 0;
   int num_ovf = 0;
+  int pool_slots = 0;
+  int pool_ctas = 0;
   uint64_t seed = 1;
 
   GpuBuf<int> d_vptr, d_vnets, d_eptr, d_epins;
   GpuBuf<int64_t> d_net_add;
-  GpuBuf<int> d_small_verts, d_large_verts, d_cta_verts, d_ovf_verts;
+  GpuBuf<int> d_small_verts, d_large_verts, d_cta_verts, d_ovf_list, d_ovf_state;
+  GpuBuf<int> d_pool_keys, d_pool_touched;
+  GpuBuf<unsigned long long> d_pool_vals;
   GpuBuf<int> d_parent, d_weight;
   GpuBuf<int> d_target;
   GpuBuf<int64_t> d_score;
@@ -484,23 +649,33 @@ bool dist_cuda_available() {
 
 namespace {
 
-void classify_vertices_by_pin_tier(int loc, const int* v_ptr, const int* v_nets,
-                                   const int* e_ptr, std::vector<int>& small_v,
-                                   std::vector<int>& large_v, std::vector<int>& cta_v,
-                                   std::vector<int>& ovf_v) {
+int64_t classify_vertices_by_pin_tier(int loc, const int* v_ptr, const int* v_nets,
+                                      const int* e_ptr, std::vector<int>& small_v,
+                                      std::vector<int>& large_v, std::vector<int>& cta_v,
+                                      std::vector<int>& ovf_v) {
   small_v.reserve((size_t)loc);
+  int64_t max_heavy_pins = 0;
   for (int li = 0; li < loc; ++li) {
-    int pins_deg = 0;
+    int64_t pins_deg = 0;
     for (int t = v_ptr[li]; t < v_ptr[li + 1]; ++t) {
       int e = v_nets[t];
-      pins_deg += (e_ptr[e + 1] - e_ptr[e]);
-      if (pins_deg > kCtaPinCap) break;
+      pins_deg += (int64_t)(e_ptr[e + 1] - e_ptr[e]);
     }
     if (pins_deg <= kSmallPinCap) small_v.push_back(li);
     else if (pins_deg <= kWarpPinCap) large_v.push_back(li);
-    else if (pins_deg <= kCtaPinCap) cta_v.push_back(li);
-    else ovf_v.push_back(li);
+    else {
+      if (pins_deg > max_heavy_pins) max_heavy_pins = pins_deg;
+      if (pins_deg <= kCtaPinCap) cta_v.push_back(li);
+      else ovf_v.push_back(li);
+    }
   }
+  return max_heavy_pins;
+}
+
+size_t next_pow2_sz(size_t x) {
+  size_t p = 1;
+  while (p < x) p <<= 1;
+  return p;
 }
 
 }  // namespace
@@ -521,14 +696,29 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
   impl->seed = seed;
 
   std::vector<int> small_v, large_v, cta_v, ovf_v;
-  classify_vertices_by_pin_tier(loc, v_ptr, v_nets, e_ptr, small_v, large_v, cta_v, ovf_v);
+  int64_t max_heavy_pins = classify_vertices_by_pin_tier(loc, v_ptr, v_nets, e_ptr,
+                                                     small_v, large_v, cta_v, ovf_v);
   impl->num_small = (int)small_v.size();
   impl->num_large = (int)large_v.size();
   impl->num_cta = (int)cta_v.size();
   impl->num_ovf = (int)ovf_v.size();
 
+  int heavy_total = impl->num_cta + impl->num_ovf;
+  if (impl->num_ovf > 0 || (impl->num_cta > 0 && max_heavy_pins >= 1600)) {
+    size_t bound = (size_t)std::min<int64_t>(max_heavy_pins, n_total) * 2ULL;
+    size_t slots = std::min<size_t>(262144ULL, std::max<size_t>(4096ULL, next_pow2_sz(bound)));
+    impl->pool_slots = (int)slots;
+    int max_ctas = std::min(128, std::max(32, (int)(8388608ULL / (size_t)impl->pool_slots)));
+    impl->pool_ctas = std::min(max_ctas, heavy_total);
+  } else {
+    impl->pool_slots = 0;
+    impl->pool_ctas = 0;
+  }
+
   int total_inc = v_ptr[loc];
   int total_epins = e_ptr[nnets];
+  size_t need_pool = (size_t)impl->pool_slots * (size_t)impl->pool_ctas;
+  size_t old_pool_cap = impl->d_pool_keys.cap;
   if (!impl->d_vptr.ensure((size_t)loc + 1) ||
       !impl->d_vnets.ensure((size_t)std::max(1, total_inc)) ||
       !impl->d_eptr.ensure((size_t)nnets + 1) ||
@@ -537,13 +727,23 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
       !impl->d_small_verts.ensure((size_t)std::max(1, impl->num_small)) ||
       !impl->d_large_verts.ensure((size_t)std::max(1, impl->num_large)) ||
       !impl->d_cta_verts.ensure((size_t)std::max(1, impl->num_cta)) ||
-      !impl->d_ovf_verts.ensure((size_t)std::max(1, impl->num_ovf)) ||
+      !impl->d_ovf_list.ensure((size_t)std::max(1, loc)) ||
+      !impl->d_ovf_state.ensure(2) ||
+      (need_pool > 0 && (!impl->d_pool_keys.ensure(need_pool) ||
+                         !impl->d_pool_vals.ensure(need_pool) ||
+                         !impl->d_pool_touched.ensure(need_pool))) ||
       !impl->d_parent.ensure((size_t)n_total) ||
       !impl->d_weight.ensure((size_t)n_total) ||
       !impl->d_target.ensure((size_t)loc) ||
       !impl->d_score.ensure((size_t)loc) ||
       !impl->d_overflow.ensure((size_t)loc))
     return false;
+
+  if (need_pool > 0 && impl->d_pool_keys.cap != old_pool_cap) {
+    if (cudaMemset(impl->d_pool_keys.ptr, 0xFF, impl->d_pool_keys.cap * sizeof(int)) != cudaSuccess ||
+        cudaMemset(impl->d_pool_vals.ptr, 0, impl->d_pool_vals.cap * sizeof(unsigned long long)) != cudaSuccess)
+      return false;
+  }
 
   return upload_h2d(impl->d_vptr, v_ptr, (size_t)(loc + 1)) &&
          upload_h2d(impl->d_vnets, v_nets, (size_t)total_inc) &&
@@ -553,7 +753,7 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
          upload_h2d(impl->d_small_verts, small_v.data(), small_v.size()) &&
          upload_h2d(impl->d_large_verts, large_v.data(), large_v.size()) &&
          upload_h2d(impl->d_cta_verts, cta_v.data(), cta_v.size()) &&
-         upload_h2d(impl->d_ovf_verts, ovf_v.data(), ovf_v.size());
+         upload_h2d(impl->d_ovf_list, ovf_v.data(), ovf_v.size());
 }
 
 bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
@@ -564,9 +764,12 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
   if (!impl || impl->loc != loc || impl->n_total != n_total || loc <= 0)
     return false;
 
+  int ovf_init[2] = {impl->num_ovf, 0};
   if (cudaMemcpy(impl->d_parent.ptr, parent, (size_t)n_total * sizeof(int),
                  cudaMemcpyHostToDevice) != cudaSuccess ||
       cudaMemcpy(impl->d_weight.ptr, weight, (size_t)n_total * sizeof(int),
+                 cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(impl->d_ovf_state.ptr, ovf_init, 2 * sizeof(int),
                  cudaMemcpyHostToDevice) != cudaSuccess)
     return false;
 
@@ -579,6 +782,7 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->d_weight.ptr, impl->d_target.ptr, impl->d_score.ptr,
         impl->d_overflow.ptr);
   }
+  int* ovf_list_arg = (impl->pool_ctas > 0 && impl->pool_slots > 0) ? impl->d_ovf_list.ptr : nullptr;
   if (impl->num_large > 0) {
     int blocks = (impl->num_large + kWarpsPerBlock - 1) / kWarpsPerBlock;
     k_cluster_propose_warp<<<blocks, kWarpThreads>>>(
@@ -586,7 +790,7 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->seed, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
         impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
         impl->d_weight.ptr, impl->d_target.ptr, impl->d_score.ptr,
-        impl->d_overflow.ptr);
+        impl->d_overflow.ptr, impl->d_ovf_state.ptr, ovf_list_arg);
   }
   if (impl->num_cta > 0) {
     k_cluster_propose_cta<<<impl->num_cta, kWarpThreads>>>(
@@ -594,12 +798,15 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->seed, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
         impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
         impl->d_weight.ptr, impl->d_target.ptr, impl->d_score.ptr,
-        impl->d_overflow.ptr);
+        impl->d_overflow.ptr, impl->d_ovf_state.ptr, ovf_list_arg);
   }
-  if (impl->num_ovf > 0) {
-    int blocks = (impl->num_ovf + 255) / 256;
-    k_cluster_mark_overflow<<<blocks, 256>>>(
-        impl->num_ovf, impl->d_ovf_verts.ptr,
+  if (impl->pool_ctas > 0 && impl->pool_slots > 0) {
+    k_cluster_propose_global<<<impl->pool_ctas, kWarpThreads>>>(
+        impl->pool_slots, v0, n_total, c_max, impl->seed,
+        impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
+        impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
+        impl->d_weight.ptr, impl->d_ovf_state.ptr, impl->d_ovf_list.ptr,
+        impl->d_pool_keys.ptr, impl->d_pool_vals.ptr, impl->d_pool_touched.ptr,
         impl->d_target.ptr, impl->d_score.ptr, impl->d_overflow.ptr);
   }
   if (cudaGetLastError() != cudaSuccess) return false;
