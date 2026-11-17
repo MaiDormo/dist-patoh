@@ -7,6 +7,7 @@
 #include "mpi_coarsen.hpp"
 #include "mpi_jet_par.hpp"
 #include "mpi_refine.hpp"
+#include "mpi_spectral.hpp"
 #include "mpi_whfc_flow.hpp"
 
 #include <algorithm>
@@ -108,6 +109,12 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     std::vector<int> up;
   };
   std::vector<Frame> stack;
+  if (g.n_orig <= 0) g.n_orig = g.n;
+  if ((opt.vertex_oracle == 1 || opt.vertex_oracle >= 3) && g.v_coord.empty()) {
+    auto to0 = std::chrono::steady_clock::now();
+    init_vertex_oracle_h0(g, std::max(2, opt.k), opt.seed);
+    R.ms_coarsen += (int64_t)ms_now(to0);
+  }
   stack.push_back(Frame{std::move(g), {}});
   if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
   int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
@@ -915,6 +922,14 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
   if (!twi.shrunk || twi.ncoarse >= 200) r2d = 0;
   RunResult rtw = run_partition(make_hub(200, 40, rank, nr, true, 64), tw);
   if (!rtw.ok || rtw.cut < 0) r2d = 0;
+  for (int vo_mode : {1, 2, 3, 4, 5, 6}) {
+    RunOpts vo = tw;
+    vo.vertex_oracle = vo_mode;
+    vo.det_jet = true;
+    RunResult rvo1 = run_partition(make_hub(200, 40, rank, nr, true, 64), vo);
+    RunResult rvo2 = run_partition(make_hub(200, 40, rank, nr, true, 64), vo);
+    if (!rvo1.ok || rvo1.cut < 0 || rvo1.hash != rvo2.hash) r2d = 0;
+  }
 
   // 5e: load_and_slice_mtx exact parity vs legacy load_matrix_market + slice_hypergraph
   int mtx_parity = 1;

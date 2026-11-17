@@ -112,6 +112,7 @@ struct RunOpts {
   int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
+  int vertex_oracle = 0;            // 0: off, 1: full (H0+Jet), 2: Jet only, 3: H0 only, 4: Edge oracle+Jet, 5: Spade-Lite+Jet, 6: G-kway/MIS-2+Jet
 };
 
 struct DistLevelRow {
@@ -209,6 +210,9 @@ struct DistGraph {
   std::vector<std::vector<uint8_t>> g0, g1;
   std::vector<int> sig0, sig1;
   std::vector<int> part;
+  int n_orig = 0;                     // starting |V_0| scale for vertex oracle conditioning
+  std::vector<uint64_t> v_coord;      // packed int16_t[4] one-shot H0 algebraic coordinates
+  std::vector<int> v_prio;            // scale-normalized anchor priority pi(v) in [0, 256]
   int64_t ints_sent = 0;
   int64_t comm_ints = 0;
   int64_t intra_node_ints = 0;

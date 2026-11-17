@@ -1582,6 +1582,46 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.inter_node_msgs = g.inter_node_msgs;
   o.alltoall_rounds = g.alltoall_rounds;
   o.peak_bytes = g.peak_bytes;
+  o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
+  if ((int)g.v_coord.size() == g.n && (int)g.v_prio.size() == g.n && n_new > 0) {
+    std::vector<int64_t> c_sum((size_t)n_new * 4, 0);
+    std::vector<int64_t> p_sum((size_t)n_new, 0);
+    std::vector<int64_t> w_sum((size_t)n_new, 0);
+    for (int v = 0; v < g.n; ++v) {
+      int c = map[v];
+      if (c < 0 || c >= n_new) continue;
+      int64_t wv = std::max(1, v < (int)g.vw.size() ? g.vw[v] : 1);
+      int16_t q[4];
+      q[0] = (int16_t)(uint16_t)(g.v_coord[v] & 0xFFFFULL);
+      q[1] = (int16_t)(uint16_t)((g.v_coord[v] >> 16) & 0xFFFFULL);
+      q[2] = (int16_t)(uint16_t)((g.v_coord[v] >> 32) & 0xFFFFULL);
+      q[3] = (int16_t)(uint16_t)((g.v_coord[v] >> 48) & 0xFFFFULL);
+      for (int d = 0; d < 4; ++d) c_sum[(size_t)c * 4 + d] += wv * (int64_t)q[d];
+      p_sum[c] += wv * (int64_t)g.v_prio[v];
+      w_sum[c] += wv;
+    }
+    o.v_coord.resize((size_t)n_new, 0);
+    o.v_prio.resize((size_t)n_new, 0);
+    int64_t tot_w = 0;
+    for (int c = 0; c < n_new; ++c) tot_w += std::max(1, vw_new[c]);
+    int64_t avg_w = std::max<int64_t>(1, tot_w / std::max(1, n_new));
+    for (int c = 0; c < n_new; ++c) {
+      int64_t ws = std::max<int64_t>(1, w_sum[c]);
+      int16_t qc[4];
+      for (int d = 0; d < 4; ++d) {
+        int64_t val = c_sum[(size_t)c * 4 + d] / ws;
+        qc[d] = (int16_t)std::max<int64_t>(-4096, std::min<int64_t>(4096, val));
+      }
+      o.v_coord[c] = ((uint64_t)(uint16_t)qc[0]) |
+                     (((uint64_t)(uint16_t)qc[1]) << 16) |
+                     (((uint64_t)(uint16_t)qc[2]) << 32) |
+                     (((uint64_t)(uint16_t)qc[3]) << 48);
+      int64_t base_p = p_sum[c] / ws;
+      // Scale-conditioned cluster weight damping: penalize anchor priority as supernode grows heavy.
+      int64_t w_pen = std::min<int64_t>(64, (std::max<int64_t>(1, vw_new[c]) * 16) / avg_w);
+      o.v_prio[c] = (int)std::max<int64_t>(0, std::min<int64_t>(256, base_p - w_pen + 16));
+    }
+  }
 
   std::vector<int> local_size(g.nnets, 0);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
@@ -2332,6 +2372,16 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   o.v0 = block_starts(o.n, o.nranks);
   o.vw.resize(o.n);
   for (int u = 0; u < o.n; ++u) o.vw[u] = g.vw[sub_to_orig[my_b][u]];
+  o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
+  if ((int)g.v_coord.size() == g.n && (int)g.v_prio.size() == g.n) {
+    o.v_coord.resize(o.n);
+    o.v_prio.resize(o.n);
+    for (int u = 0; u < o.n; ++u) {
+      int orig_v = sub_to_orig[my_b][u];
+      o.v_coord[u] = g.v_coord[orig_v];
+      o.v_prio[u] = g.v_prio[orig_v];
+    }
+  }
 
   o.net_w.resize(o.nnets);
   o.net_size.resize(o.nnets);

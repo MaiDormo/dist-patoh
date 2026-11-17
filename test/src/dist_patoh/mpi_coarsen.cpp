@@ -580,7 +580,21 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
     int64_t sc = pr.score;
     if (opt.locality_boost > 0 && same_node)
       sc = sc * (1000 + opt.locality_boost) / 1000;
+    if ((opt.vertex_oracle == 1 || opt.vertex_oracle == 3) &&
+        (int)g.v_prio.size() == n && pr.target >= 0 && pr.target < n) {
+      int ap = std::max(0, std::min(256, g.v_prio[pr.target]));
+      sc = sc * (4096 + (ap - 128)) / 4096;
+    }
     uint64_t h = mix_net(pr.target, opt.seed);
+    if ((opt.vertex_oracle == 1 || opt.vertex_oracle == 3) &&
+        (int)g.v_prio.size() == n && pr.target >= 0 && pr.target < n) {
+      uint64_t inv_ap = (uint64_t)(256 - std::max(0, std::min(256, g.v_prio[pr.target])));
+      h = (inv_ap << 55) | (h & 0x007FFFFFFFFFFFFFULL);
+    } else if (opt.vertex_oracle == 6 && pr.target >= 0 && pr.target < n) {
+      // G-kway lower-weight tie-breaking: prefer lighter clusters on equal score, symmetric hash within weight tier.
+      uint64_t wt_rank = (uint64_t)std::min(255, std::max(1, weight[pr.target]));
+      h = (wt_rank << 56) | (h & 0x00FFFFFFFFFFFFFFULL);
+    }
     bool better = my_target[s] < 0 || sc > my_score[s] ||
                   (sc == my_score[s] && h < my_hash[s]) ||
                   (sc == my_score[s] && h == my_hash[s] && pr.target < my_target[s]);
@@ -617,7 +631,7 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
     acc[dest].push_back(d);
   };
 
-  if (opt.star_absorb) {
+  if (opt.star_absorb || opt.vertex_oracle == 6) {
     std::unordered_map<int, std::vector<In>> inc;
     inc.reserve(recv.size() * 2 + 1);
     for (int r = 0; r < nr; ++r) {
@@ -643,9 +657,17 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
       // A target that still has an outgoing proposal must not both absorb
       // sources and move upward: its own target did not account for the
       // absorbed weight. Only a sink may absorb many sources.
+      // In MIS-2 stationary root mode (vo=6), a popular anchor target cancels
+      // its outgoing proposal locally to become a stationary star center.
       if (my_target[d] >= 0) {
-        push_acc(v[0].src, d);
-        continue;
+        bool elect_root = (opt.vertex_oracle == 6 && (int)v.size() >= 2 &&
+                           ((int)g.v_prio.size() == n && g.v_prio[d] >= g.v_prio[v[0].src]));
+        if (elect_root) {
+          my_target[d] = -1;
+        } else {
+          push_acc(v[0].src, d);
+          continue;
+        }
       }
       int64_t cap_weight = weight[d];
       for (const In& in : v) {
@@ -746,7 +768,21 @@ int owner_star_round(DistGraph& g, const RunOpts& opt,
     int64_t sc = pr.score;
     if (opt.locality_boost > 0 && same_node)
       sc = sc * (1000 + opt.locality_boost) / 1000;
+    if ((opt.vertex_oracle == 1 || opt.vertex_oracle == 3) &&
+        (int)g.v_prio.size() == n && pr.target >= 0 && pr.target < n) {
+      int ap = std::max(0, std::min(256, g.v_prio[pr.target]));
+      sc = sc * (4096 + (ap - 128)) / 4096;
+    }
     uint64_t h = mix_net(pr.target, opt.seed);
+    if ((opt.vertex_oracle == 1 || opt.vertex_oracle == 3) &&
+        (int)g.v_prio.size() == n && pr.target >= 0 && pr.target < n) {
+      uint64_t inv_ap = (uint64_t)(256 - std::max(0, std::min(256, g.v_prio[pr.target])));
+      h = (inv_ap << 55) | (h & 0x007FFFFFFFFFFFFFULL);
+    } else if (opt.vertex_oracle == 6 && pr.target >= 0 && pr.target < n) {
+      // G-kway lower-weight tie-breaking: prefer lighter clusters on equal score, symmetric hash within weight tier.
+      uint64_t wt_rank = (uint64_t)std::min(255, std::max(1, weight[pr.target]));
+      h = (wt_rank << 56) | (h & 0x00FFFFFFFFFFFFFFULL);
+    }
     bool better = my_target[s] < 0 || sc > my_score[s] ||
                   (sc == my_score[s] && h < my_hash[s]) ||
                   (sc == my_score[s] && h == my_hash[s] && pr.target < my_target[s]);
@@ -1173,6 +1209,74 @@ std::vector<int> compute_local_hub_anchors(const DistGraph& g, const RunOpts& op
   return hub_anchor;
 }
 
+int64_t oracle_net_add(const DistGraph& g, const RunOpts& opt, int e,
+                       const int* pb, const int* pe) {
+  int64_t base = net_add(g.net_size[e], g.net_w[e]);
+  if ((opt.vertex_oracle != 1 && (opt.vertex_oracle < 3 || opt.vertex_oracle > 6)) ||
+      (int)g.v_coord.size() != g.n || !pb || !pe || pb >= pe) {
+    return base;
+  }
+  int16_t lo[4] = {32767, 32767, 32767, 32767};
+  int16_t hi[4] = {-32767, -32767, -32767, -32767};
+  int cnt = 0;
+  int min_ap = 256, max_ap = 0;
+  int64_t sum_ap = 0;
+  const bool has_prio = ((int)g.v_prio.size() == g.n);
+  for (const int* it = pb; it != pe; ++it) {
+    int u = *it;
+    if (u < 0 || u >= g.n) continue;
+    int16_t q[4];
+    unpack_oracle_coord(g.v_coord[u], q);
+    for (int d = 0; d < 4; ++d) {
+      if (q[d] < lo[d]) lo[d] = q[d];
+      if (q[d] > hi[d]) hi[d] = q[d];
+    }
+    if (has_prio) {
+      int ap = std::max(0, std::min(256, g.v_prio[u]));
+      if (ap < min_ap) min_ap = ap;
+      if (ap > max_ap) max_ap = ap;
+      sum_ap += ap;
+    }
+    cnt++;
+  }
+  if (cnt < 2) return base;
+  int64_t span = 0;
+  for (int d = 0; d < 4; ++d) span += (int64_t)(hi[d] - lo[d]);
+
+  int64_t scaled = base;
+  if (opt.vertex_oracle == 4) {
+    // Edge Contraction Oracle (Schrape et al., SEA 2026 / Fuchs):
+    // Combine hyperedge algebraic span with pin-anchor homogeneity (ap_gap, min_ap, mean_ap).
+    int ap_gap = has_prio ? (max_ap - min_ap) : 0;
+    int mean_ap = has_prio ? (int)(sum_ap / cnt) : 128;
+    if (span < 640 && ap_gap <= 64 && min_ap >= 100 && mean_ap >= 135) {
+      scaled = (base * 1216LL) / 1024LL;
+    } else if (span < 384) {
+      scaled = (base * 1120LL) / 1024LL;
+    } else if (span > 1280 || (ap_gap > 96 && span > 640)) {
+      int64_t denom = std::min<int64_t>(2560LL, std::max<int64_t>(1280LL, span + 4LL * ap_gap));
+      scaled = (base * 1024LL) / denom;
+    }
+  } else if (opt.vertex_oracle == 5) {
+    // Spade-Lite Spectral Sensitivity Pruning Oracle:
+    // Strongly prune high-stretch manifold-bridging nets while leaving interior nets intact.
+    if (span > 1536) {
+      scaled = std::max<int64_t>(1, base / 4);
+    } else if (span > 1024) {
+      scaled = (base * 1024LL) / span;
+    }
+  } else {
+    // Selective bridge damping (vo=1, 3, 6): preserve exact heavy-edge scores inside normal communities,
+    // gently boost ultra-tight algebraic clusters, and damp only high-stretch bridge nets.
+    if (span < 384) {
+      scaled = (base * 1088LL) / 1024LL;
+    } else if (span > 1536) {
+      scaled = (base * 1536LL) / std::min<int64_t>(3072LL, span);
+    }
+  }
+  return std::max<int64_t>(1, scaled);
+}
+
 bool try_setup_gpu_cluster_level(const DistGraph& g, const RunOpts& opt, const SmallPins& pins,
                                  bool label_prop, GpuClusterGraph& gpu_cg) {
   const int n = g.n;
@@ -1215,7 +1319,7 @@ bool try_setup_gpu_cluster_level(const DistGraph& g, const RunOpts& opt, const S
     const int* pe = nullptr;
     pins.span(g, e, pb, pe);
     e_pins.insert(e_pins.end(), pb, pe);
-    net_add_arr[le] = net_add(g.net_size[e], g.net_w[e]);
+    net_add_arr[le] = oracle_net_add(g, opt, e, pb, pe);
   }
   e_ptr[loc_nnets] = (int)e_pins.size();
   std::vector<int> v_ptr(loc + 1, 0), v_nets;
@@ -1243,10 +1347,10 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
   for (int e : g.inc[li]) {
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
     if (!pins.has(e)) continue;
-    int64_t add = net_add(g.net_size[e], g.net_w[e]);
     const int* pb = nullptr;
     const int* pe = nullptr;
     pins.span(g, e, pb, pe);
+    int64_t add = oracle_net_add(g, opt, e, pb, pe);
     for (const int* it_p = pb; it_p != pe; ++it_p) {
       int u = *it_p;
       if (u == v || u < 0 || u >= n) continue;
@@ -1411,6 +1515,10 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
       int my = parent[v];
       if (!label_prop && weight[my] >= c_max) continue;
       if (label_prop && my == v && weight[v] != std::max(1, g.vw[v])) continue;
+      if (opt.vertex_oracle == 5 && pass == 0 && !label_prop &&
+          n > opt.core * 4 && (int)g.v_prio.size() == n && g.v_prio[my] < 120) {
+        continue;
+      }
       if (pass_gpu) {
         int li = v - g.v0[rank];
         if (!gpu_ovf[li]) {

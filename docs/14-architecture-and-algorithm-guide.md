@@ -484,6 +484,7 @@ The cluster benchmark preset in [eval_dist_cuda_ab.sbatch](file:///home/elia/uni
 3. [docs/10-novel-designs-report.md](file:///home/elia/university/dist-patoh/docs/10-novel-designs-report.md) — Round 1 designs (`TopoComms`, `--eff-res`, `jet_par`, `sync_push_relabel_maxflow` + WHFC, `--vcycles`, `--overlay`, `--deep-mgp`, `--kway-vol-polish`).
 4. [docs/11-round2-findings-report.md](file:///home/elia/university/dist-patoh/docs/11-round2-findings-report.md) — Round 2 findings (`--net-dedup`, `--det-jet`, `--eject-chain`, `--topo-dedup` ZigZag delta-varint, Weighted MinHash inside `--hub-chunk`, `--twin-contract`, 2-bit bitplanes).
 5. [docs/13-cluster-r3-cuda-report.md](file:///home/elia/university/dist-patoh/docs/13-cluster-r3-cuda-report.md) — Round 3 CUDA 3-tier warp/CTA kernels, `band_fm_polish`, and L40S benchmarks.
+6. [docs/15-vertex-scoring-oracle-study.md](file:///home/elia/university/dist-patoh/docs/15-vertex-scoring-oracle-study.md) — Theoretical critique, mathematical formulation, and `edu02` L40S GPU ablation of `--vertex-oracle 1..6` (Vertex, Edge, Spade-Lite, and G-kway/MIS-2 Oracles).
 
 ### External Algorithms & Literature Cited in Project Docs
 - **PaToH:** *PaToH User Manual (`patoh_manual.pdf` §2–3)* — multilevel hypergraph partitioning & heavy-edge metric.

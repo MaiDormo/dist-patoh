@@ -159,6 +159,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--jet-patience", &opt.jet_patience},
       {"--jet-fine-rounds", &opt.jet_fine_rounds},
       {"--band-polish-max-v", &opt.band_polish_max_v},
+      {"--vertex-oracle", &opt.vertex_oracle},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
