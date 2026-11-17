@@ -103,6 +103,11 @@ struct RunOpts {
   int jet_fine_rounds = 0;          // >0: cap jet_par_refine rounds on large fine levels (g.n > core * 32)
   bool parallel_fold_seeds = false; // distribute fold_solve nseeds across all g.nranks
   int64_t fold_flow_max_pins = -1;  // >=0: skip serial flow_refine above this pin count in fold_solve/polish
+#ifdef DIST_BENCHMARK
+  bool profile_levels = false;      // compile-time benchmark default: zero per-level telemetry
+#else
+  bool profile_levels = true;       // emit per-level LEVEL telemetry rows via if-constexpr path
+#endif
   double min_shrink_pct = 0.0;      // >0: stop coarsen tail after 2 consecutive levels shrink < min_shrink_pct (level >= 4)
   int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
@@ -173,6 +178,10 @@ struct RunResult {
   std::vector<DistLevelRow> levels;
 };
 
+struct LocalNetSlotIndex {
+  std::vector<int> net_ptr, slot_li, slot_j;
+};
+
 struct DistGraph {
   int n = 0;
   int n_orig = 0;  // original finest-level vertex count |V_0| for level-normalized scoring
@@ -181,6 +190,7 @@ struct DistGraph {
   int nranks = 0;
   MPI_Comm comm = MPI_COMM_WORLD;
   std::shared_ptr<TopoComms> topo;
+  std::shared_ptr<const LocalNetSlotIndex> slot_idx;  // cached inverse of inc; reset when inc changes
   int tau_net = 64;
   int hub_cap = 64;
   int node_size = 4;
@@ -248,6 +258,9 @@ void rebuild_incidence_from_nets(DistGraph& g);
 
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
                            int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
+/// Load a MatrixMarket file on rank 0 directly to CSC and scatter rank slices.
+DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
+                             int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 // Column-net RMAT. fit=0 and an empty graph when the estimate exceeds 2 GB/rank.
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
                     bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD);
@@ -264,7 +277,8 @@ int c_max_of(int64_t total_w);
 // Rewrite pins through map (-1 drops). New vertex blocks are v0_new.
 // vw_new is replicated, size n_new.
 DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new,
-                      const std::vector<int>& v0_new, const std::vector<int>& vw_new);
+                      const std::vector<int>& v0_new, const std::vector<int>& vw_new,
+                      bool build_inc = true);
 
 // Losslessly merge parallel hyperedges with identical coarse pin sets and compact nnets.
 void dedup_compact_nets(DistGraph& g);

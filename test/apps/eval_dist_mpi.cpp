@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 
-#include "csr.hpp"
-#include "mm_loader.hpp"
 #include "../src/dist_patoh/hypergraph.hpp"
 #include "../src/dist_patoh/mpi_cuda_kernels.hpp"
 #include "../src/dist_patoh/mpi_fold.hpp"
@@ -210,6 +208,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--twin-contract", &opt.twin_contract, true},
       {"--parallel-fold-seeds", &opt.parallel_fold_seeds, true},
       {"--skip-jet-on-polish", &opt.skip_jet_on_polish, true},
+      {"--profile-levels", &opt.profile_levels, true},
       {"--jet-oracle", &opt.jet_oracle, true},
   };
 
@@ -255,6 +254,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       opt.eff_res = std::atoi(find_val("--eff-res", i).c_str());
       if (opt.eff_res > 0) opt.eff_res_iters = opt.eff_res;
     } else if (a == "--cuda") opt.use_cuda = std::atoi(find_val("--cuda", i).c_str()) ? 1 : 0;
+    else if (a == "--bench") opt.profile_levels = !flag(find_val("--bench", i), false);
     else if (a == "--weights") opt.random_weights = find_val("--weights", i) == "random";
     else if (rank == 0) std::fprintf(stderr, "unknown argument %s\n", a.c_str());
   }
@@ -303,9 +303,7 @@ bool build_initial_graph(const CliConfig& cfg, const RunOpts& one, int rank, int
       }
       return false;
     }
-    CSR csr = load_matrix_market(cfg.mtx);
-    Hypergraph h = build_hypergraph(csr);
-    g = slice_hypergraph(h, rank, nranks, one.fanout, one.hub_cap);
+    g = load_and_slice_mtx(cfg.mtx, rank, nranks, one.fanout, one.hub_cap);
     if (tag.empty()) tag = stem(cfg.mtx);
   }
   apply_weights(g, one.seed, one.random_weights);

@@ -83,6 +83,7 @@ Hypergraph gather_graph(DistGraph& g) {
     keep.push_back(std::move(p));
     kw.push_back(g.net_w[e]);
   }
+  std::vector<std::vector<int>>().swap(pins);
   return build_hypergraph_csr(g.n, g.vw, keep, kw);
 }
 

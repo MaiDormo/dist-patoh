@@ -125,6 +125,15 @@ void add_step(MlStats* stats, double MlStats::* acc, CoarsenStep* step,
 
 void log_coarsen_level(int lv, int n_before, int n_after, int stalled,
                        const CoarsenStep& step, double contract_ms, int cmax) {
+#ifdef DIST_BENCHMARK
+  (void)lv;
+  (void)n_before;
+  (void)n_after;
+  (void)stalled;
+  (void)step;
+  (void)contract_ms;
+  (void)cmax;
+#else
   fprintf(stderr,
           "[coarsen] lv=%d n=%d n_after=%d stalled=%d nets=%d largest_net=%d "
           "sumsq=%lld hub_nets=%d hub_thr=%d sketch_ms=%.1f lsh_ms=%.1f "
@@ -135,6 +144,7 @@ void log_coarsen_level(int lv, int n_before, int n_after, int stalled,
           step.lsh_ms, step.netmatch_ms, step.shrink_ms, step.dup_contract_ms,
           contract_ms, cmax);
   fflush(stderr);
+#endif
 }
 
 Clustering coarsen_one_level(const Hypergraph& h, int target, int cmax,

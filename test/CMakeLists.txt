@@ -176,7 +176,9 @@ target_link_libraries(eval_pipeline OpenMP::OpenMP_CXX)
 # Real MPI split of the heavy-connectivity rating. Separate from eval_pipeline,
 # which never calls MPI_Init.
 find_package(MPI REQUIRED COMPONENTS CXX)
-add_executable(eval_dist_mpi apps/eval_dist_mpi.cpp ${COMMON_SOURCES}
+set(DIST_MPI_SOURCES
+  apps/eval_dist_mpi.cpp
+  ${COMMON_SOURCES}
   src/dist_patoh/mpi_dist.cpp
   src/dist_patoh/mpi_coarsen.cpp
   src/dist_patoh/mpi_spectral.cpp
@@ -184,24 +186,32 @@ add_executable(eval_dist_mpi apps/eval_dist_mpi.cpp ${COMMON_SOURCES}
   src/dist_patoh/mpi_whfc_flow.cpp
   src/dist_patoh/mpi_refine.cpp
   src/dist_patoh/mpi_fold.cpp)
-target_link_libraries(eval_dist_mpi OpenMP::OpenMP_CXX MPI::MPI_CXX)
-target_compile_options(eval_dist_mpi PRIVATE
-  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
-  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
 if(USE_CUDA)
   find_package(CUDAToolkit QUIET)
-  if(CUDAToolkit_FOUND)
-    set_property(TARGET eval_dist_mpi PROPERTY CUDA_ARCHITECTURES 80 89)
-    target_sources(eval_dist_mpi PRIVATE src/dist_patoh/mpi_cuda_kernels.cu)
-    target_link_libraries(eval_dist_mpi CUDA::cudart)
-    target_compile_definitions(eval_dist_mpi PRIVATE DIST_MPI_CUDA)
-    message(STATUS "eval_dist_mpi binds one rank to one GPU")
-  else()
-    target_sources(eval_dist_mpi PRIVATE src/dist_patoh/mpi_cuda_kernels_stub.cpp)
-    message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
+endif()
+
+foreach(mpi_tgt IN ITEMS eval_dist_mpi eval_dist_mpi_bench)
+  add_executable(${mpi_tgt} ${DIST_MPI_SOURCES})
+  target_link_libraries(${mpi_tgt} OpenMP::OpenMP_CXX MPI::MPI_CXX)
+  target_compile_options(${mpi_tgt} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+  if(mpi_tgt STREQUAL "eval_dist_mpi_bench")
+    target_compile_definitions(${mpi_tgt} PRIVATE DIST_BENCHMARK=1)
   endif()
-else()
-  target_sources(eval_dist_mpi PRIVATE src/dist_patoh/mpi_cuda_kernels_stub.cpp)
+  if(USE_CUDA AND CUDAToolkit_FOUND)
+    set_property(TARGET ${mpi_tgt} PROPERTY CUDA_ARCHITECTURES 80 89)
+    target_sources(${mpi_tgt} PRIVATE src/dist_patoh/mpi_cuda_kernels.cu)
+    target_link_libraries(${mpi_tgt} CUDA::cudart)
+    target_compile_definitions(${mpi_tgt} PRIVATE DIST_MPI_CUDA)
+  else()
+    target_sources(${mpi_tgt} PRIVATE src/dist_patoh/mpi_cuda_kernels_stub.cpp)
+  endif()
+endforeach()
+if(USE_CUDA AND CUDAToolkit_FOUND)
+  message(STATUS "eval_dist_mpi binds one rank to one GPU")
+elseif(USE_CUDA)
+  message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
 endif()
 if(USE_CUDA)
   set_property(TARGET eval_pipeline PROPERTY CUDA_ARCHITECTURES 80 89)
