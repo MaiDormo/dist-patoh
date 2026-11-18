@@ -469,6 +469,7 @@ The cluster benchmark preset in [eval_dist_cuda_ab.sbatch](file:///home/elia/uni
 | `--eff-res` | Spectral rubber-band probe multipliers to protect fragile bridges | [Section D2](#2-spectral-effective-resistance---eff-res-in-mpi_spectralcpp) |
 | `--vcycles 2 --overlay` | 2 restricted refinement V-cycles + $M$-bit consensus overlay | [Section G3–G4](#3-iterated-v-cycles---vcycles--bisect_vcycle) |
 | `--det-jet --eject-chain` | Deterministic sorted prefix gain verification + compound balance swaps | [Section F2](#2-parallel-jet-refinement-jet_par_refine--run_jet_wave) |
+| `--jet-oracle 1` | Boundary-restricted Jet priority ordering `ord(v)` & rebalance fragility (`vo=2`) | [15-vertex-and-edge-oracles-guide.md](file:///home/elia/university/dist-patoh/docs/15-vertex-and-edge-oracles-guide.md#section-c-deep-dive-into-every-oracle-tested-vo16--combinations) |
 | `--deep-mgp` | Split MPI communicators at each recursion level (`MPI_Comm_split`) | [Section G2](#2-deep-mgp-communicator-splitting---deep-mgp--extract_subhypergraph_comm) |
 | `--kway-vol-polish` | Final $k$-way $(\lambda - 1)$ polish using 16-byte `(b1, b2)` bitplanes | [Section H2](#2-k-way-volume-polish--2-bit-bitplanes---kway-vol-polish--kway_vol_polish) |
 | `--cuda 0` / `--cuda 1` | CPU baseline vs. 3-tier CUDA acceleration with bit-exact parity | [Section E](#section-e-cuda-gpu-acceleration--bit-exact-parity-mpi_cuda_kernelscu) |
@@ -484,6 +485,7 @@ The cluster benchmark preset in [eval_dist_cuda_ab.sbatch](file:///home/elia/uni
 3. [docs/10-novel-designs-report.md](file:///home/elia/university/dist-patoh/docs/10-novel-designs-report.md) — Round 1 designs (`TopoComms`, `--eff-res`, `jet_par`, `sync_push_relabel_maxflow` + WHFC, `--vcycles`, `--overlay`, `--deep-mgp`, `--kway-vol-polish`).
 4. [docs/11-round2-findings-report.md](file:///home/elia/university/dist-patoh/docs/11-round2-findings-report.md) — Round 2 findings (`--net-dedup`, `--det-jet`, `--eject-chain`, `--topo-dedup` ZigZag delta-varint, Weighted MinHash inside `--hub-chunk`, `--twin-contract`, 2-bit bitplanes).
 5. [docs/13-cluster-r3-cuda-report.md](file:///home/elia/university/dist-patoh/docs/13-cluster-r3-cuda-report.md) — Round 3 CUDA 3-tier warp/CTA kernels, `band_fm_polish`, and L40S benchmarks.
+6. [docs/15-vertex-and-edge-oracles-guide.md](file:///home/elia/university/dist-patoh/docs/15-vertex-and-edge-oracles-guide.md) — Plain-English guide & study of all vertex, edge, spectral, and coordination oracles (`--jet-oracle`, `vo=1..6`, and their combinations).
 
 ### External Algorithms & Literature Cited in Project Docs
 - **PaToH:** *PaToH User Manual (`patoh_manual.pdf` §2–3)* — multilevel hypergraph partitioning & heavy-edge metric.
