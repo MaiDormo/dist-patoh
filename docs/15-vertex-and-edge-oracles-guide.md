@@ -82,27 +82,169 @@ flowchart LR
 
 ---
 
-## 4. Signal Primitives (How Oracles Measure Structure Without Locks)
+## 4. Linear-Algebraic, Spectral & Algorithmic Signal Foundations
 
-### 4.1 One-Shot Algebraic Distance (Bipartite Jacobi Relaxation)
-- **Concept:** Compute a smooth low-dimensional geometric embedding **once** on the finest hypergraph $H_0$, then propagate coordinates downward by weight averaging rather than re-running an embedding or neural network at every coarsening level.
-- **Mechanism:** Initialize every vertex with $D = 4$ independent **Rademacher random vectors** ($\pm c$). Perform $T = 3$ sweeps of **damped Bipartite Jacobi relaxation**:
-  1. Each hyperedge $e$ averages the coordinates of its incident pins.
-  2. Each vertex pulls 75% of the way toward the hyperedge-size-weighted average of its neighboring pins, then all coordinates are recentered and normalized by Mean Absolute Deviation (MAD) so distances stay scale-invariant.
-- **Geometric Meaning:** Pins trapped inside dense triangles (`Hyperedges 1, 6`) end up close in $\mathbb{R}^4$ (**small coordinate span**). Pins connected only across long narrow bridges or giant hubs (`Hyperedge 3` or `4`) stay far apart (**large coordinate span**).
-- **Zero-Communication Multilevel Propagation:** When clusters contract from level $H_i$ to $H_{i+1}$, each supernode takes the weight-weighted average of its constituent vertices' quantized coordinates locally.
+Before comparing specific vertex and edge oracles, it helps to build the mathematical machinery underneath them. Every oracle in this guide avoids expensive global eigensolvers and dynamic locks by replacing them with local linear operators, polynomial spectral filters, submodular marginal approximations, and total-order tie breaking.
 
-### 4.2 Scale-Normalized Anchor Priority ($\pi(v)$)
-- **Concept:** Measure whether a vertex sits inside tight local cliques (`good stationary anchor`) versus giant loose hubs or dangling leaves (`bad stationary anchor`).
-- **Inputs:** Average harmonic hyperedge tightness $\frac{1}{\deg(v)} \sum_{e \in I(v)} \frac{w(e)}{\lvert e \rvert - 1}$, logarithmic degree ratio $\log_2(1 + \deg(v)) / \log_2(1 + \lvert V_0 \rvert)$ with a penalty above threshold $0.35$, and normalized cluster weight $w(v) / c_{\max}$.
-- **Multilevel Decay:** As a cluster absorbs neighbors and grows heavier than average, its anchor priority decays so mega-clusters stop acting as greedy attractors.
+### 4.1 Hypergraph Incidence Matrices & Normalized Laplacians
 
-### 4.3 Partition Boundary Cardinality Signals ($0, 1, 2+$ Saturated Counts)
-- **Concept:** During 2-way refinement, a net's cut impact under single-vertex flips depends *only* on whether each side holds **`0` pins**, **`1` pin**, or **`2+` pins** (never the exact count above 2).
-- **Extracted Boundary Features (for a vertex $v$ on side `my` facing side `other`):**
-  - **Immediate Uncut Leverage ($S_{\text{uncut}}$):** Weighted sum over tight nets where `my = 1` and `other >= 1` (flipping $v$ immediately removes this net from the cut).
-  - **Two-Pin Cascade Synergy ($S_{\text{syn}}$):** Weighted sum over tight nets where `my = 2` and `other >= 1` (flipping $v$ reduces `my` from `2` to `1`, exposing a domino partner for the next wave).
-  - **Fresh Cut Risk ($R_{\text{cut}}$):** Weighted sum over tight nets where `other = 0` (flipping $v$ creates a new cut net).
+Let $H = (V, E, w)$ be a weighted hypergraph with vertex count $n = \lvert V \rvert$ and hyperedge count $m = \lvert E \rvert$. We encode its topology via three fundamental matrices:
+
+1. **Incidence Matrix** $\mathbf{B} \in \{0, 1\}^{n \times m}$, where $B_{u,e} = 1$ if vertex $u \in e$ and $0$ otherwise.
+2. **Hyperedge Weight & Cardinality Matrices** $\mathbf{W}_e = \operatorname{diag}(w(e_1), \dots, w(e_m))$ and $\mathbf{D}_e = \operatorname{diag}(\lvert e_1 \rvert, \dots, \lvert e_m \rvert)$, where $\lvert e \rvert = (\mathbf{B}^T \mathbf{1})_e$ is the number of pins in $e$.
+3. **Vertex Weighted Degree Matrix** $\mathbf{D}_v = \operatorname{diag}(d_v(1), \dots, d_v(n))$, where $d_v(u) = \sum_{e \in I(u)} w(e) = (\mathbf{B} \mathbf{W}_e \mathbf{1})_u$.
+
+A two-step bipartite random walk moves from vertex $u \in e$ to an edge $e \ni u$ proportional to $w(e) / d_v(u)$, and then moves to a neighbor $v \in e$. In Bolla and Zhou's **normalized hypergraph Laplacian**, the walk allows returning to $u$ ($v = u$ with probability $1/\lvert e \rvert$). Subtracting that lazy self-transition yields a **leave-one-out walk** where each pin $u$ transitions strictly to $v \in e \setminus \{u\}$ with probability $\frac{1}{\lvert e \rvert - 1}$.
+
+Look at what happens when we multiply out the resulting **clique-expansion adjacency matrix** $\mathbf{A}_C$ (zero diagonal, no self-loops):
+
+$$(\mathbf{A}_C)_{uv} = \sum_{e \ni u, v,\; u \neq v} \frac{w(e)}{\lvert e \rvert - 1} \qquad \Longleftrightarrow \qquad \mathbf{A}_C = \mathbf{B}\mathbf{W}_e(\mathbf{D}_e - \mathbf{I})^{-1}\mathbf{B}^T - \operatorname{diag}\!\left(\mathbf{B}\mathbf{W}_e(\mathbf{D}_e - \mathbf{I})^{-1}\mathbf{B}^T\right)$$
+
+Check the row sums of $\mathbf{A}_C$:
+
+$$(\mathbf{A}_C \mathbf{1})_u = \sum_{e \in I(u)} \sum_{v \in e \setminus \{u\}} \frac{w(e)}{\lvert e \rvert - 1} = \sum_{e \in I(u)} (\lvert e \rvert - 1) \frac{w(e)}{\lvert e \rvert - 1} = \sum_{e \in I(u)} w(e) = (\mathbf{D}_v)_{uu}$$
+
+> [!IMPORTANT]
+> **Why $\frac{w(e)}{\lvert e \rvert - 1}$ is not an ad-hoc heuristic:** Dividing each hyperedge's weight by $\lvert e \rvert - 1$ is the unique normalization under which the pairwise clique expansion preserves exact vertex weighted degree $d_v(u)$ without inflating giant nets ($O(\lvert e \rvert^2)$ quadratic blow-up). Moreover, factoring the operator through $\mathbf{B}$ avoids ever constructing $\mathbf{A}_C$ explicitly: first form net sums $\mathbf{s}_e = \sum_{v \in e} \mathbf{x}_v$, then read off the leave-one-out neighbor average $\bar{\mathbf{x}}_{e \setminus u} = (\mathbf{s}_e - \mathbf{x}_u) / (\lvert e \rvert - 1)$ in $O(\text{nnz})$ total work.
+
+From $\mathbf{A}_C$ and $\mathbf{D}_v$, we obtain the **row-stochastic transition matrix** $\mathbf{P} = \mathbf{D}_v^{-1}\mathbf{A}_C$ ($\mathbf{P}\mathbf{1} = \mathbf{1}$), the **combinatorial clique Laplacian** $\mathbf{L}_C = \mathbf{D}_v - \mathbf{A}_C$, the **random-walk Laplacian** $\mathbf{L}_{\text{rw}} = \mathbf{I} - \mathbf{P}$, and the **symmetric normalized Laplacian** $\mathbf{L}_{\text{sym}} = \mathbf{D}_v^{-1/2} \mathbf{L}_C \mathbf{D}_v^{-1/2} = \mathbf{I} - \mathbf{D}_v^{-1/2}\mathbf{A}_C\mathbf{D}_v^{-1/2}$. Because $\mathbf{L}_{\text{rw}} = \mathbf{D}_v^{-1/2}\mathbf{L}_{\text{sym}}\mathbf{D}_v^{1/2}$ is similar to a real symmetric positive semi-definite matrix, $\mathbf{L}_{\text{rw}}$ has real eigenvalues $0 = \lambda_1 \le \lambda_2 \le \dots \le \lambda_n \le 2$, and $\mathbf{P} = \mathbf{I} - \mathbf{L}_{\text{rw}}$ has eigenvalues $\mu_i = 1 - \lambda_i$ satisfying $-1 \le \mu_i \le 1$.
+
+---
+
+### 4.2 Spectral Clustering, Rayleigh Quotients & Damped Jacobi Filtering
+
+To understand what algebraic distance actually computes, consider the **generalized Rayleigh quotient** of a coordinate vector $\mathbf{x} \in \mathbb{R}^n$:
+
+$$R(\mathbf{x}) = \frac{\mathbf{x}^T \mathbf{L}_C \mathbf{x}}{\mathbf{x}^T \mathbf{D}_v \mathbf{x}} = \frac{\sum_{\{u, v\}} (\mathbf{A}_C)_{uv} (x_u - x_v)^2}{\sum_{u \in V} d_v(u) x_u^2}$$
+
+Minimizing $R(\mathbf{x})$ over all vectors $\mathbf{D}_v$-orthogonal to the trivial constant eigenvector $\phi_1 = \mathbf{1}$ ($\lambda_1 = 0$) recovers the **Fiedler vector** $\phi_2$ ($\lambda_2$). Coordinates along $\phi_2$ stay close within dense clusters (so $(x_u - x_v)^2$ stays small across heavy internal edges) and separate across sparse bottleneck cuts.
+
+Computing $\phi_2$ directly via Lanczos or LOBPCG requires global inner products and orthogonalizations across processors. Instead, **one-shot algebraic distance** acts as a fast **low-pass polynomial spectral filter** starting from random test signals on the finest hypergraph $H_0$.
+
+One sweep of **damped Bipartite Jacobi relaxation** with damping factor $\omega = 0.75$ applies the linear operator:
+
+$$\mathbf{x}^{(t+1)} = \big((1 - \omega)\mathbf{I} + \omega\mathbf{P}\big)\mathbf{x}^{(t)} = (\mathbf{I} - \omega \mathbf{L}_{\text{rw}})\mathbf{x}^{(t)}$$
+
+Expand any initial vector in the $\mathbf{L}_{\text{rw}}$-eigenbasis, $\mathbf{x}^{(0)} = \sum_{i=1}^n \alpha_i \phi_i$. After $T = 3$ sweeps, every eigenmode is scaled independently by the polynomial **spectral transfer function** $g(\mu)^T$:
+
+$$\mathbf{x}^{(T)} = \sum_{i=1}^n \alpha_i \, g(\mu_i)^T \, \phi_i, \qquad g(\mu) = (1 - \omega) + \omega \mu = 0.25 + 0.75\mu$$
+
+Evaluating $g(\mu)^3$ across the spectrum reveals why $\omega = 0.75$ and $T = 3$ work without eigensolvers:
+
+| Spectral Regime | Laplacian $\lambda_i$ | Walk Eigenvalue $\mu_i = 1 - \lambda_i$ | Single-Step Gain $g(\mu_i)$ | After $T=3$ Sweeps ($g(\mu_i)^3$) | Physical Meaning |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Trivial constant mode | $\lambda_1 = 0$ | $\mu_1 = +1$ | $+1.00$ | $+1.000$ | Uniform shift $\mathbf{1}$ (**removed by mean-centering**) |
+| Smooth Fiedler / cluster modes | $\lambda_2 \approx 0.05$ | $\mu_2 \approx +0.95$ | $+0.9625$ | $+0.892$ | **Preserved**: dense communities stay separated cleanly |
+| Mid-frequency local noise | $\lambda_i = 1.00$ | $\mu_i = 0$ | $+0.25$ | $+0.016$ | **Crushed $64\times$**: pin-level local randomness vanishes |
+| High-frequency / bipartite checkerboard | $\lambda_n = 2.00$ | $\mu_n = -1$ | $-0.50$ | $-0.125$ | **Crushed $8\times$**: undamped Jacobi ($\omega=1$) would oscillate $\pm 1$ forever! |
+
+Four design pieces complete the statistical geometry:
+
+1. **Johnson–Lindenstrauss / Hutchinson Subspace Sketch ($D = 4$ Rademacher Probes):** Rather than smoothing a single vector (which can accidentally miss a cluster boundary if $\alpha_2 \approx 0$), we initialize $D = 4$ independent **Rademacher vectors** $X_{u,d}^{(0)} \in \{-c, +c\}$ ($\mathbb{E}[\mathbf{x}\mathbf{x}^T] = c^2 \mathbf{I}$). Because $4$ i.i.d. sub-Gaussian probes project isotropically onto $\operatorname{span}\{\phi_2, \dots, \phi_k\}$, the $4$-dimensional coordinate difference captures multiple independent community cuts simultaneously.
+2. **Mean-Centering Kills $\phi_1$:** Subtracting the coordinate mean after smoothing projects out the $\lambda_1 = 0$ eigenvector $\mathbf{1}$ (whose filter response is $1.0$), preventing coordinates from drifting to a constant bias.
+3. **MAD Normalization Prevents Subspace Collapse:** Because damping shrinks high-frequency variance every sweep, coordinates are rescaled by the **Mean Absolute Deviation** ($\text{MAD}(\mathbf{x}) = \frac{1}{n}\sum_u \lvert x_u - \bar{x} \rvert$) rather than standard deviation ($\ell_2$), preventing a few high-degree outlier leaves from compressing the dynamic range inside dense cores.
+4. **Effective Resistance Upper Bound ($\ell_1$ Net Span):** In electrical network theory, the **effective resistance** between vertices $u$ and $v$ is:
+
+$$R_{\text{eff}}(u, v) = (\mathbf{e}_u - \mathbf{e}_v)^T \mathbf{L}_C^+ (\mathbf{e}_u - \mathbf{e}_v) = \sum_{i=2}^n \frac{1}{\lambda_i}\big(\phi_i(u) - \phi_i(v)\big)^2$$
+
+Compare $R_{\text{eff}}(u, v)$ directly with the filtered embedding difference $\lVert \mathbf{x}_u^{(T)} - \mathbf{x}_v^{(T)} \rVert_2^2 \approx \sum_{i=2}^n g(1 - \lambda_i)^{2T} (\phi_i(u) - \phi_i(v))^2$. Both weight low-eigenvalue eigenvectors heavily! Vertices trapped inside dense triangles (`Hyperedges 1, 6`) have low effective resistance and small coordinate difference; pins linked only by sparse bridges or huge loose hubs (`Hyperedges 3, 4`) have high effective resistance and large **$\ell_1$ hyperedge coordinate span** $\operatorname{span}(e) = \sum_{d=1}^D (\max_{u \in e} X_{u,d}^{(T)} - \min_{u \in e} X_{u,d}^{(T)})$.
+5. **Zero-Communication Multilevel Propagation:** When clusters contract from level $H_i$ to $H_{i+1}$, each supernode takes the weight-weighted average of its constituent vertices' quantized coordinates locally, avoiding re-smoothing on coarse graphs.
+
+---
+
+### 4.3 Generalized Eigenvalues & Spectral Sensitivity (*Spade* vs. *Spade-Lite*)
+
+Why do giant hubs and fragile bridge vertices ruin greedy coarsening? In spectral perturbation theory (**Spade**), structural fragility between two representations sharing vertex set $V$—say, the true structural hypergraph Laplacian $\mathbf{L}_X$ and a target local/coarsened similarity Laplacian $\mathbf{L}_Y$—is governed by the **generalized eigenvalue problem**:
+
+$$\mathbf{L}_X \mathbf{x} = \lambda \mathbf{L}_Y \mathbf{x}, \qquad \lambda_{\max}\!\left(\mathbf{L}_Y^+ \mathbf{L}_X\right) = \max_{\mathbf{x} \perp \mathbf{1}} \frac{\mathbf{x}^T \mathbf{L}_X \mathbf{x}}{\mathbf{x}^T \mathbf{L}_Y \mathbf{x}}$$
+
+A large generalized eigenvalue corresponds to a mode $\mathbf{x}$ with high energy in $X$ (cut or stretched heavily by a bridge/hub) relative to low energy in $Y$ (locally indistinguishable neighbors), identifying exactly the nodes where local merging creates severe global metric distortion.
+
+Computing $\mathbf{L}_Y^+ \mathbf{L}_X$ requires an explicit $k$-nearest-neighbor manifold graph plus a generalized eigensolver ($O(n \log n)$ or worse). **Spade-Lite** replaces the eigensolver with two fast algebraic proxies evaluated in linear pass time:
+
+1. **Scale-Normalized Anchor Priority ($\pi(v)$):** Measures whether a vertex sits inside tight local cliques (`high` $\pi(v)$) versus giant loose hubs or dangling bridges (`low` $\pi(v)$) using three signals:
+   - *Harmonic hyperedge tightness:* $\frac{1}{\deg(v)} \sum_{e \in I(v)} \frac{w(e)}{\lvert e \rvert - 1}$, measuring average clique-conductance density per incident pin.
+   - *Logarithmic hub penalty:* $\log_2(1 + \deg(v)) / \log_2(1 + \lvert V_0 \rvert)$, incurring a linear penalty once degree ratio exceeds $0.35$ so star centers cannot greedily swallow whole regions early.
+   - *Multilevel mass saturation:* normalized cluster weight $w(v) / c_{\max}$, decaying $\pi(v)$ as a supernode absorbs neighbors so heavy clusters stop acting as runaway attractors.
+2. **Dual-Factor Structural Suppression:** Combines **algebraic span attenuation** (hyperedges with high coordinate span $\operatorname{span}(e)$ receive steep affinity decay) with **pass-0 anchor hold-back** (low-$\pi(v)$ bridge/hub pins wait until pass 1 so tight cliques lock in locally first).
+
+---
+
+### 4.4 Boundary Equivalence Classes $\{0, 1, 2+\}$
+
+During 2-way refinement on a bipartition $(V_0, V_1)$, let $\gamma_e(s) = \lvert e \cap V_s \rvert$ denote the number of pins of hyperedge $e$ currently on partition side $s \in \{0, 1\}$. If a single vertex $v \in V_{\text{my}}$ flips to $V_{\text{other}}$, the exact change in global cut weight due to net $e$ depends **only** on the saturated pair $(\min(\gamma_e(\text{my}), 2),\, \min(\gamma_e(\text{other}), 2))$—never on exact pin counts above $2$:
+
+- **Uncut Opportunity ($\gamma_e(\text{my}) = 1,\, \gamma_e(\text{other}) \ge 1$):** Flipping $v$ immediately removes $e$ from the cut ($+w(e)$ gain). Aggregating over tight nets gives **Immediate Uncut Leverage** $S_{\text{uncut}}(v)$.
+- **Domino Cascade State ($\gamma_e(\text{my}) = 2,\, \gamma_e(\text{other}) \ge 1$):** Flipping $v$ yields $0$ immediate gain, *but* transitions $\gamma_e(\text{my}) : 2 \to 1$, promoting the remaining partner on side `my` into an immediate uncut candidate on the next wave. Aggregating this gives **Two-Pin Cascade Synergy** $S_{\text{syn}}(v)$.
+- **Fresh Cut Penalty ($\gamma_e(\text{other}) = 0$):** All pins of $e$ reside on `my`; flipping $v$ tears $e$ into the cut ($-w(e)$ loss). Aggregating this gives **Fresh Cut Risk** $R_{\text{cut}}(v)$.
+
+Letting normalized inverse net weight be $\tilde{w}(e) = \frac{w(e)}{\min(\max(\lvert e \rvert, 2),\, 64)}$ and balanced cluster-mass penalty $\Pi_w(v) = \min\!\left(512,\, \lfloor 16\, w(v)\, \lvert V_i \rvert / \lvert V_0 \rvert \rfloor\right)$, boundary refinement scores each boundary vertex via a linear functional over $\{S_{\text{uncut}}, S_{\text{syn}}, R_{\text{cut}}, \Pi_w\}$:
+
+$$\Phi_{\text{ord}}(v) = 4 S_{\text{uncut}}(v) + 2 S_{\text{syn}}(v) - 3 R_{\text{cut}}(v) - \Pi_w(v)$$
+
+And during legal capacity rebalancing, move **fragility** ranks which vertex hurts boundary structure least if forced across:
+
+$$\Phi_{\text{frag}}(v) = 3 R_{\text{cut}}(v) - 2 S_{\text{syn}}(v) - S_{\text{uncut}}(v)$$
+
+---
+
+### 4.5 Submodularity, Interference & Parallel Order Theory
+
+Why can a shared-memory FM mover evaluate one move at a time accurately, whereas parallel distributed movers suffer negative gains when flipping many vertices at once?
+
+1. **Symmetric Submodularity of Hypergraph Cut:** Define the cut function $f(A) = \sum_{e:\, e \cap A \neq \emptyset,\, e \cap (V\setminus A) \neq \emptyset} w(e)$ for $A \subseteq V$. Because hyperedge cut indicator $1_{\{0 < \lvert e \cap A \rvert < \lvert e \rvert\}}$ is concave in pin fraction, $f$ is **symmetric submodular** ($f(A) = f(V \setminus A)$ and diminishing marginal returns):
+
+$$f(A \cup \{v\}) - f(A) \;\ge\; f(B \cup \{v\}) - f(B) \qquad \forall\, A \subseteq B \subseteq V \setminus \{v\}$$
+
+As a direct consequence, single-vertex marginal gains are **non-additive** when applied concurrently:
+- *Same-side collision:* If two vertices $u, v$ on a $2$-pin uncut net $\{u, v\}$ (or a $2$-pin cascade net) flip simultaneously, the actual joint delta differs sharply from $\Delta(u) + \Delta(v)$—turning predicted $0$-loss synergy into a fresh cut.
+- *Opposite-side swap collision:* If $u \in V_0$ and $v \in V_1$ on $\{u, v\}$ swap sides in the same wave, both appear to gain $+w(e)$, yet the net remains cut ($0$ real gain).
+2. **Distance-2 Maximal Independent Sets (MIS-2) & Chain Prevention:** During distributed coarsening, simultaneous greedy neighbor matching creates **distance-1 collisions** (two vertices targeting one partner) and **distance-2 directed chains or cycles** ($a \to b \to c \to d$). Restricting synchronous proposals to an **MIS-2** (no two active winners within 2 hops of the attraction conflict edge) or a strict **deterministic handshaking round** prevents chain collapse without global locks.
+3. **64-Bit Lexicographic Total Orders (`rank | hash`):** To resolve both coarsening contention and parallel boundary wave ordering identically across every MPI rank without collective tie-breaking, keys pack a $32$-bit structural rank in the high bits and a $32$-bit deterministic vertex permutation hash in the low bits:
+
+$$k(v) = \big(\text{rank}_{32}(v) \ll 32\big) \;\lor\; \text{hash}_{32}(v)$$
+
+Because $\text{hash}_{32}$ is injective over active vertex IDs, $(V, \prec_k)$ is a **strict total order**, guaranteeing a unique $\arg\max$ on every hyperedge or boundary batch in zero extra communication rounds.
+
+---
+
+### 4.6 Worked Numerical Trace (5-Vertex Boundary Sub-Motif)
+
+To see both linear-algebraic smoothing and boundary cascade dynamics end-to-end, trace a concrete 5-vertex bipartition slice with Side $0 = \{0, 1, 2\}$ and Side $1 = \{3, 4\}$:
+
+- **Internal cliques:** $e_A = \{0, 1, 2\}$ ($w = 1$, inside Side $0$) and $e_D = \{3, 4\}$ ($w = 2$, inside Side $1$).
+- **Boundary nets:** $e_B = \{2, 3\}$ ($w = 2$, 1 pin each side) and $e_C = \{1, 2, 3\}$ ($w = 3$, 2 pins on Side $0$, 1 on Side $1$).
+
+#### Step A — One Sweep of Leave-One-Out Jacobi Smoothing ($\omega = 0.75$)
+Start with one 1D Rademacher probe vector $\mathbf{x}^{(0)} = (+1,\; -1,\; +1,\; -1,\; +1)^T$:
+
+1. **Leave-one-out net centroids** $\bar{x}_{e \setminus u} = \frac{s_e - x_u}{\lvert e \rvert - 1}$:
+   - $e_A$ ($s = +1$, denom $2$): $\bar{x}_{e_A \setminus 0} = 0$, $\bar{x}_{e_A \setminus 1} = +1$, $\bar{x}_{e_A \setminus 2} = 0$.
+   - $e_B$ ($s = 0$, denom $1$): $\bar{x}_{e_B \setminus 2} = -1$, $\bar{x}_{e_B \setminus 3} = +1$.
+   - $e_C$ ($s = -1$, denom $2$): $\bar{x}_{e_C \setminus 1} = 0$, $\bar{x}_{e_C \setminus 2} = -1$, $\bar{x}_{e_C \setminus 3} = 0$.
+   - $e_D$ ($s = 0$, denom $1$): $\bar{x}_{e_D \setminus 3} = +1$, $\bar{x}_{e_D \setminus 4} = -1$.
+2. **Damped Jacobi update** $x_u^{(1)} = 0.25\, x_u^{(0)} + 0.75\, (\mathbf{P}\mathbf{x}^{(0)})_u$:
+   - $u=0$ ($d_v = 1$): $(\mathbf{P}\mathbf{x})_0 = 0 \implies x_0^{(1)} = +0.250$.
+   - $u=1$ ($d_v = 4$): $(\mathbf{P}\mathbf{x})_1 = \frac{1(+1)+3(0)}{4} = +0.250 \implies x_1^{(1)} = 0.25(-1) + 0.75(0.25) = -0.0625$.
+   - $u=2$ ($d_v = 6$): $(\mathbf{P}\mathbf{x})_2 = \frac{1(0)+2(-1)+3(-1)}{6} = -\frac{5}{6} \implies x_2^{(1)} = 0.25(+1) + 0.75(-\frac{5}{6}) = -0.375$.
+   - $u=3$ ($d_v = 7$): $(\mathbf{P}\mathbf{x})_3 = \frac{2(+1)+3(0)+2(+1)}{7} = +\frac{4}{7} \implies x_3^{(1)} = 0.25(-1) + 0.75(+\frac{4}{7}) \approx +0.179$.
+   - $u=4$ ($d_v = 2$): $(\mathbf{P}\mathbf{x})_4 = -1 \implies x_4^{(1)} = 0.25(+1) + 0.75(-1) = -0.500$.
+
+Already after **one** sweep, the initial $\pm 1$ checkerboard contrast between $\{3, 4\}$ collapses by nearly $3\times$ ($2.0 \to 0.679$), while $\{0, 1\}$ pulls together ($2.0 \to 0.3125$) and vertex $2$ visibly drifts negative toward its $e_B + e_C$ neighbor $3$.
+
+#### Step B — Two-Wave Boundary Domino Cascade
+Now score Side-$0$ boundary vertices $2$ and $1$ using exact normalized integers ($64\,\tilde{w}(e)$ for $S_{\text{uncut}}$, $32\,\tilde{w}(e)$ for $S_{\text{syn}}$, $48\,\tilde{w}(e)$ for $R_{\text{cut}}$, and mass penalty $\Pi_w = 16$):
+
+1. **Wave 1 (Initial State $\{0, 1, 2\} \mid \{3, 4\}$):**
+   - **Vertex $2$:** $e_B$ (`my=1, other=1`) $\implies S_{\text{uncut}} = 64$; $e_C$ (`my=2, other=1`) $\implies S_{\text{syn}} = 32$; $e_A$ (`my=3, other=0`) $\implies R_{\text{cut}} = 16$.
+     $$\Phi_{\text{ord}}(2) = 4(64) + 2(32) - 3(16) - 16 = +256$$
+   - **Vertex $1$:** $e_B$ not incident ($S_{\text{uncut}} = 0$); $e_C$ (`my=2, other=1`) $\implies S_{\text{syn}} = 32$; $e_A$ (`my=3, other=0`) $\implies R_{\text{cut}} = 16$.
+     $$\Phi_{\text{ord}}(1) = 4(0) + 2(32) - 3(16) - 16 = 0$$
+   - Result: **only Vertex $2$ flips to Side $1$**, avoiding a simultaneous double move of $\{1, 2\}$ on $e_C$.
+2. **Wave 2 (After Vertex $2$ Moves to Side $1$: $\{0, 1\} \mid \{2, 3, 4\}$):**
+   - **Vertex $1$ re-scored:** $e_C = \{1, 2, 3\}$ now has `my = 1, other = 2`, promoting it from $S_{\text{syn}}$ to **$S_{\text{uncut}} = 64$**! Meanwhile $e_A = \{0, 1, 2\}$ is already cut (`my = 2, other = 1`), shifting $R_{\text{cut}}$ down to $0$ and adding $S_{\text{syn}} = \lfloor 32 / 3 \rfloor = 10$:
+     $$\Phi_{\text{ord}}(1) = 4(64) + 2(10) - 3(0) - 16 = +260$$
+   - Result: Vertex $1$ immediately surges from $0 \to +260$ and completes the **2-pin domino cascade**, reducing total cut weight from $w(e_B) + w(e_C) = 5$ down to just $w(e_A) = 1$!
 
 ---
 
