@@ -323,15 +323,13 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
   double mean_dv = sum_dv / (double)n;
   double var_dv = std::max(0.0, sum_dv2 / (double)n - mean_dv * mean_dv);
   double cv_dv = (mean_dv > 1e-12) ? (std::sqrt(var_dv) / mean_dv) : 0.0;
-  bool any_sharded = false;
+  int sharded_nets = 0;
   for (int e = 0; e < m; ++e) {
-    if (g.sharded[e]) {
-      any_sharded = true;
-      break;
-    }
+    if (g.sharded[e]) sharded_nets++;
   }
-  // Homogeneous meshes/lattices lack community/hub skew; standard heavy-edge agg already excels.
-  if (!any_sharded && cv_dv < 0.60) return {};
+  // Homogeneous meshes/lattices and regular 3D FEM stiffness matrices lack community/hub skew;
+  // standard heavy-edge agg already excels.
+  if ((int64_t)sharded_nets * 20 < (int64_t)m && cv_dv < 0.65) return {};
 
   double two_m = sum_dv;
   for (int e = 0; e < m; ++e) two_m += de[e];
@@ -468,15 +466,52 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
     if (sweep >= 1 && (int64_t)moved * 100 < n) break;
   }
 
-  // Degeneracy guard: drop community restriction if >80% singletons or >80% in one community.
+  // Absorb size-1 stragglers into their highest-weight incident net community, and group
+  // true degree-0 isolates into community 0 so isolate fallback packing is never blocked.
   std::vector<int> csz((size_t)N, 0);
-  int n_comms = 0, max_csz = 0;
+  for (int v = 0; v < n; ++v) {
+    if (dv[v] <= 1e-12) comm[v] = 0;
+    csz[comm[v]]++;
+  }
+  std::vector<int> fix_loc((size_t)nloc);
+  for (int li = 0; li < nloc; ++li) {
+    int v = v_beg + li;
+    int c = comm[v];
+    if (dv[v] > 1e-12 && csz[c] <= 1) {
+      int best_c = c;
+      double best_w = -1.0;
+      for (int e : g.inc[li]) {
+        if (e >= 0 && e < m && !g.sharded[e] && g.net_size[e] >= 2) {
+          int nc = net_comm[e];
+          if (nc >= 0 && nc < N && csz[nc] >= 1 && w_star[e] > best_w) {
+            best_w = w_star[e];
+            best_c = nc;
+          }
+        }
+      }
+      c = best_c;
+    }
+    fix_loc[li] = c;
+  }
+  if (nr > 1) {
+    MPI_Allgatherv(fix_loc.empty() ? comm.data() : fix_loc.data(), nloc, MPI_INT,
+                   comm.data(), counts.data(), displ.data(), MPI_INT, g.comm);
+  } else if (nloc == n) {
+    comm.swap(fix_loc);
+  }
+
+  std::fill(csz.begin(), csz.end(), 0);
+  int n_comms = 0, max_csz = 0, singletons = 0;
   for (int v = 0; v < n; ++v) {
     int c = comm[v];
     if (csz[c] == 0) n_comms++;
     if (++csz[c] > max_csz) max_csz = csz[c];
   }
-  if ((int64_t)n_comms * 5 > (int64_t)n * 4 || (int64_t)max_csz * 5 > (int64_t)n * 4) {
+  for (int v = 0; v < n; ++v) {
+    if (dv[v] > 1e-12 && csz[comm[v]] <= 1) singletons++;
+  }
+  if ((int64_t)n_comms * 4 > (int64_t)n || (int64_t)singletons * 10 > (int64_t)n * 3 ||
+      (int64_t)max_csz * 5 > (int64_t)n * 4) {
     return {};
   }
   return comm;

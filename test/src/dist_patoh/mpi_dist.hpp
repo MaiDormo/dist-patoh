@@ -264,6 +264,10 @@ DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanou
 /// Load a MatrixMarket file on rank 0 directly to CSC and scatter rank slices.
 DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
                              int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
+/// Parallel MPI byte-range MatrixMarket loader: each rank reads 1/P of the file and
+/// assembles 1/P of the CSC columns without full-graph residency on rank 0.
+DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nranks, bool fanout,
+                                      int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 // Column-net RMAT. fit=0 and an empty graph when the estimate exceeds 2 GB/rank.
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
                     bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD);

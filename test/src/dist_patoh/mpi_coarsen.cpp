@@ -57,14 +57,20 @@ struct Proposal {
 };
 
 // Reusable sparse accumulator. A std::map per vertex is allocation-bound and
-// dominated the agglomerative pass on million-vertex graphs.
+// dominated the agglomerative pass on million-vertex graphs. Allocated lazily
+// on first CPU vertex score so GPU-handled levels pay 0 bytes for TouchAcc.
 struct TouchAcc {
+  int n_cap = 0;
   std::vector<int64_t> acc;
   std::vector<int> mark;
   std::vector<int> touched;
   int gen = 0;
-  explicit TouchAcc(int n) : acc((size_t)std::max(0, n), 0), mark((size_t)std::max(0, n), -1) {}
+  explicit TouchAcc(int n) : n_cap(std::max(0, n)) {}
   void begin() {
+    if ((int)acc.size() < n_cap) {
+      acc.assign((size_t)n_cap, 0);
+      mark.assign((size_t)n_cap, -1);
+    }
     if (++gen == INT_MAX) {
       std::fill(mark.begin(), mark.end(), -1);
       gen = 1;
@@ -939,6 +945,7 @@ int pack_remaining_roots(DistGraph& g, const RunOpts& opt, std::vector<int>& par
       return g.part[x.first] < g.part[y.first];
     });
   }
+  const bool comm_active = opt.louvain_comm && (int)g.comm_id.size() == g.n;
   std::vector<int> accw(roots.size(), 0);
   for (size_t i = 0; i < roots.size(); ++i) accw[i] = roots[i].second;
   std::vector<std::pair<int, int>> pairs;
@@ -946,6 +953,7 @@ int pack_remaining_roots(DistGraph& g, const RunOpts& opt, std::vector<int>& par
   for (int i = 0; i < (int)roots.size(); ++i) {
     if ((int)roots.size() - (int)pairs.size() <= stop_at) break;
     if (cur < 0 || !same_part(g, opt, roots[cur].first, roots[i].first) ||
+        (comm_active && g.comm_id[roots[cur].first] != g.comm_id[roots[i].first]) ||
         (int64_t)accw[cur] + accw[i] > c_max)
       cur = i;
     else {
@@ -1512,7 +1520,7 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
     std::vector<char> all_roots((size_t)n, 1);
     info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
                                                 std::max(1, opt.core), all_roots);
-  } else if (!comm_active && opt.fallback && n > opt.core) {
+  } else if (opt.fallback && n > opt.core) {
     info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
                                                 std::max(1, opt.core), packable);
   }
