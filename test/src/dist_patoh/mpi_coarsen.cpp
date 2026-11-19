@@ -2330,6 +2330,11 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
   int c_max = c_max_of(total_weight(g));
   if (opt.cmax_mode == "level" || do_match || do_agg || do_lp)
     c_max = level_cap_of(g, std::max(1, opt.core));
+  if (opt.gpu_hub_sample > 0) {
+    int glob_cap = c_max_of(total_weight(g));
+    int relaxed = (c_max > glob_cap / 16) ? glob_cap : (c_max * 16);
+    c_max = std::min(glob_cap, std::max(c_max, std::max(32, relaxed)));
+  }
 
   std::vector<uint64_t> hash = lsh ? compute_lsh_min_hashes(g, opt.seed) : std::vector<uint64_t>(g.n, 0);
   std::vector<char> seam_net = mark_seam_nets_for_level(g, opt.seam);

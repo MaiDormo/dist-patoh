@@ -159,7 +159,8 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
       }
       if (opt.gpu_deep && level_opt.gpu_hub_sample <= 0 &&
           stack.back().g.n > std::max(fold_at * 2, 65536)) {
-        level_opt.gpu_hub_sample = 64;
+        level_opt.gpu_hub_sample = (opt.gpu_hub_sample > 0) ? opt.gpu_hub_sample : 64;
+        level_opt.star_absorb = true;
         stall_levels = 0;
         continue;
       }
@@ -208,7 +209,8 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
         if (opt.gpu_deep && level_opt.gpu_hub_sample <= 0 &&
             stack.back().g.n > std::max(fold_at * 2, 65536)) {
           stack.back().g.comm_id.clear();
-          level_opt.gpu_hub_sample = 64;
+          level_opt.gpu_hub_sample = (opt.gpu_hub_sample > 0) ? opt.gpu_hub_sample : 64;
+          level_opt.star_absorb = true;
           stall_levels = 0;
         } else {
           break;
