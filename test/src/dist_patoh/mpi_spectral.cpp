@@ -315,8 +315,25 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
     dv.swap(loc_dv);
   }
 
-  double two_m = 0.0;
-  for (int v = 0; v < n; ++v) two_m += dv[v];
+  double sum_dv = 0.0, sum_dv2 = 0.0;
+  for (int v = 0; v < n; ++v) {
+    sum_dv += dv[v];
+    sum_dv2 += dv[v] * dv[v];
+  }
+  double mean_dv = sum_dv / (double)n;
+  double var_dv = std::max(0.0, sum_dv2 / (double)n - mean_dv * mean_dv);
+  double cv_dv = (mean_dv > 1e-12) ? (std::sqrt(var_dv) / mean_dv) : 0.0;
+  bool any_sharded = false;
+  for (int e = 0; e < m; ++e) {
+    if (g.sharded[e]) {
+      any_sharded = true;
+      break;
+    }
+  }
+  // Homogeneous meshes/lattices lack community/hub skew; standard heavy-edge agg already excels.
+  if (!any_sharded && cv_dv < 0.60) return {};
+
+  double two_m = sum_dv;
   for (int e = 0; e < m; ++e) two_m += de[e];
   if (two_m <= 1e-12) return {};
   const double inv_2m = 1.0 / two_m;
@@ -451,7 +468,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
     if (sweep >= 1 && (int64_t)moved * 100 < n) break;
   }
 
-  // Degeneracy guard: drop community restriction if >90% singletons or >90% in one community.
+  // Degeneracy guard: drop community restriction if >80% singletons or >80% in one community.
   std::vector<int> csz((size_t)N, 0);
   int n_comms = 0, max_csz = 0;
   for (int v = 0; v < n; ++v) {
@@ -459,7 +476,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
     if (csz[c] == 0) n_comms++;
     if (++csz[c] > max_csz) max_csz = csz[c];
   }
-  if ((int64_t)n_comms * 10 > (int64_t)n * 9 || (int64_t)max_csz * 10 > (int64_t)n * 9) {
+  if ((int64_t)n_comms * 5 > (int64_t)n * 4 || (int64_t)max_csz * 5 > (int64_t)n * 4) {
     return {};
   }
   return comm;

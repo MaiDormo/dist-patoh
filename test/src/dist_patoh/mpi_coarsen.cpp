@@ -1506,11 +1506,12 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   MPI_Allreduce(&local_roots, &roots, 1, MPI_INT, MPI_SUM, g.comm);
   const bool stalled = last_joins == 0 || (int64_t)roots * 100 > (int64_t)n * 95;
   const int pack_limit = std::max(1, opt.core) * 4;
-  if (opt.stall_fallback && n > opt.core && stalled && roots <= pack_limit) {
+  const bool comm_active = opt.louvain_comm && (int)g.comm_id.size() == n;
+  if (!comm_active && opt.stall_fallback && n > opt.core && stalled && roots <= pack_limit) {
     std::vector<char> all_roots((size_t)n, 1);
     info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
                                                 std::max(1, opt.core), all_roots);
-  } else if (opt.fallback && n > opt.core) {
+  } else if (!comm_active && opt.fallback && n > opt.core) {
     info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
                                                 std::max(1, opt.core), packable);
   }
