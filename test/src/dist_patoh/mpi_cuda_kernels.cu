@@ -600,6 +600,41 @@ __global__ void k_jet_eval_gains(
   out_boundary[li] = bnd;
 }
 
+__global__ void k_det_jet_sim(int n_nets, const int* __restrict__ sn_ptr,
+                              const int* __restrict__ sn_movers,
+                              const int* __restrict__ sn_s0,
+                              const int* __restrict__ sn_s1,
+                              const int* __restrict__ sn_w,
+                              const uint8_t* __restrict__ cand_from,
+                              const uint8_t* __restrict__ alive,
+                              int* __restrict__ real_gain) {
+  int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= n_nets) return;
+  int s0 = sn_s0[e];
+  int s1 = sn_s1[e];
+  int w = sn_w[e];
+  int beg = sn_ptr[e];
+  int end = sn_ptr[e + 1];
+  for (int i = beg; i < end; ++i) {
+    int idx = sn_movers[i];
+    if (!alive[idx]) continue;
+    int from = (int)cand_from[idx];
+    int delta = 0;
+    if (from == 0 && s0 > 0) {
+      if (s0 == 1 && s1 > 0) delta += w;
+      if (s1 == 0 && s0 > 1) delta -= w;
+      s0--;
+      s1++;
+    } else if (from == 1 && s1 > 0) {
+      if (s1 == 1 && s0 > 0) delta += w;
+      if (s0 == 0 && s1 > 1) delta -= w;
+      s1--;
+      s0++;
+    }
+    if (delta != 0) atomicAdd(&real_gain[idx], delta);
+  }
+}
+
 }  // namespace
 
 struct GpuClusterContext {
@@ -632,6 +667,14 @@ struct GpuJetContext {
   GpuBuf<uint8_t> d_g0, d_g1, d_part;
   GpuBuf<int> d_gains;
   GpuBuf<uint8_t> d_boundary;
+};
+
+struct GpuDetJetContext {
+  int n_nets = 0;
+  int m_cands = 0;
+  GpuBuf<int> d_sn_ptr, d_sn_movers, d_sn_s0, d_sn_s1, d_sn_w;
+  GpuBuf<uint8_t> d_cand_from, d_alive;
+  GpuBuf<int> d_real_gain;
 };
 
 bool dist_cuda_available() {
@@ -910,4 +953,59 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
                  cudaMemcpyDeviceToHost) != cudaSuccess)
     return false;
   return true;
+}
+
+GpuDetJetSim::~GpuDetJetSim() = default;
+
+bool GpuDetJetSim::upload(int n_nets, int m_cands, const int* sn_ptr,
+                          const int* sn_movers, const int* sn_s0,
+                          const int* sn_s1, const int* sn_w,
+                          const uint8_t* cand_from) {
+  if (!dist_cuda_available() || n_nets <= 0 || m_cands <= 0) return false;
+  if (!impl) {
+    static GpuDetJetContext pool;
+    impl = &pool;
+  }
+  impl->n_nets = n_nets;
+  impl->m_cands = m_cands;
+  int total_movers = sn_ptr[n_nets];
+  if (!impl->d_sn_ptr.ensure((size_t)n_nets + 1) ||
+      !impl->d_sn_movers.ensure((size_t)std::max(1, total_movers)) ||
+      !impl->d_sn_s0.ensure((size_t)n_nets) ||
+      !impl->d_sn_s1.ensure((size_t)n_nets) ||
+      !impl->d_sn_w.ensure((size_t)n_nets) ||
+      !impl->d_cand_from.ensure((size_t)m_cands) ||
+      !impl->d_alive.ensure((size_t)m_cands) ||
+      !impl->d_real_gain.ensure((size_t)m_cands))
+    return false;
+
+  if (!upload_h2d(impl->d_sn_ptr, sn_ptr, (size_t)n_nets + 1) ||
+      !upload_h2d(impl->d_sn_movers, sn_movers, (size_t)total_movers) ||
+      !upload_h2d(impl->d_sn_s0, sn_s0, (size_t)n_nets) ||
+      !upload_h2d(impl->d_sn_s1, sn_s1, (size_t)n_nets) ||
+      !upload_h2d(impl->d_sn_w, sn_w, (size_t)n_nets) ||
+      !upload_h2d(impl->d_cand_from, cand_from, (size_t)m_cands))
+    return false;
+  return true;
+}
+
+bool GpuDetJetSim::eval_pass(const uint8_t* alive,
+                             std::vector<int>& out_real_gain) {
+  if (!impl || impl->n_nets <= 0 || impl->m_cands <= 0) return false;
+  if (!upload_h2d(impl->d_alive, alive, (size_t)impl->m_cands)) return false;
+  if (cudaMemset(impl->d_real_gain.ptr, 0,
+                 (size_t)impl->m_cands * sizeof(int)) != cudaSuccess)
+    return false;
+
+  int blocks = (impl->n_nets + 255) / 256;
+  k_det_jet_sim<<<blocks, 256>>>(
+      impl->n_nets, impl->d_sn_ptr.ptr, impl->d_sn_movers.ptr,
+      impl->d_sn_s0.ptr, impl->d_sn_s1.ptr, impl->d_sn_w.ptr,
+      impl->d_cand_from.ptr, impl->d_alive.ptr, impl->d_real_gain.ptr);
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  out_real_gain.resize((size_t)impl->m_cands);
+  return cudaMemcpy(out_real_gain.data(), impl->d_real_gain.ptr,
+                    (size_t)impl->m_cands * sizeof(int),
+                    cudaMemcpyDeviceToHost) == cudaSuccess;
 }

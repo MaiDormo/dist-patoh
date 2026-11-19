@@ -26,3 +26,14 @@ bool GpuJetGraph::eval_gains(int, int, const uint8_t*, const uint8_t*,
                              std::vector<uint8_t>&) {
   return false;
 }
+
+GpuDetJetSim::~GpuDetJetSim() = default;
+
+bool GpuDetJetSim::upload(int, int, const int*, const int*, const int*,
+                          const int*, const int*, const uint8_t*) {
+  return false;
+}
+
+bool GpuDetJetSim::eval_pass(const uint8_t*, std::vector<int>&) {
+  return false;
+}

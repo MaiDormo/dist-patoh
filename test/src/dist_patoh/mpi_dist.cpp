@@ -49,12 +49,6 @@ int64_t mix64(uint64_t x) {
   return (int64_t)(x ^ (x >> 31));
 }
 
-void index_owned(const std::vector<int>& ids, std::unordered_map<int, int>& ix) {
-  ix.clear();
-  ix.reserve(ids.size() * 2 + 1);
-  for (int i = 0; i < (int)ids.size(); ++i) ix[ids[i]] = i;
-}
-
 }  // namespace
 
 int block_owner(const DistGraph& g, int v) {
@@ -1844,13 +1838,19 @@ uint64_t hash_sorted_pins(const std::vector<int>& pins) {
   return h ^ (h >> 31);
 }
 
-struct DedupNetRec {
+struct DedupSpan {
   uint64_t h;
+  size_t off;
+  int len;
   int64_t w;
-  std::vector<int> pins;
 };
 
-std::vector<DedupNetRec> bucket_and_merge_owned_nets(DistGraph& g) {
+struct DedupMerged {
+  std::vector<DedupSpan> spans;
+  std::vector<int> arena;
+};
+
+DedupMerged bucket_and_merge_owned_nets(DistGraph& g) {
   const int nr = g.nranks;
   std::vector<std::vector<int>> ship(nr);
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
@@ -1869,7 +1869,12 @@ std::vector<DedupNetRec> bucket_and_merge_owned_nets(DistGraph& g) {
   alltoallv_ints(g, ship, recv);
   std::vector<std::vector<int>>().swap(ship);
 
-  std::vector<DedupNetRec> recs;
+  size_t total_pins_recv = 0;
+  for (int r = 0; r < nr; ++r) total_pins_recv += recv[r].size();
+  DedupMerged out;
+  out.arena.reserve(total_pins_recv);
+  std::vector<DedupSpan> spans;
+  spans.reserve(total_pins_recv / 6 + 16);
   for (int r = 0; r < nr; ++r) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 3 < buf.size();) {
@@ -1878,36 +1883,39 @@ std::vector<DedupNetRec> bucket_and_merge_owned_nets(DistGraph& g) {
       int len = buf[i + 3];
       i += 4;
       if (len <= 1 || i + (size_t)len > buf.size()) break;
-      DedupNetRec rec;
-      rec.h = h;
-      rec.w = std::max<int64_t>(1, w);
-      rec.pins.assign(buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + len);
-      recs.push_back(std::move(rec));
+      size_t off = out.arena.size();
+      out.arena.insert(out.arena.end(), buf.begin() + (ptrdiff_t)i,
+                       buf.begin() + (ptrdiff_t)i + len);
+      spans.push_back({h, off, len, std::max<int64_t>(1, w)});
       i += (size_t)len;
     }
     std::vector<int>().swap(recv[r]);
   }
   std::vector<std::vector<int>>().swap(recv);
-  std::sort(recs.begin(), recs.end(), [](const DedupNetRec& a, const DedupNetRec& b) {
-    if (a.pins.size() != b.pins.size()) return a.pins.size() < b.pins.size();
+
+  const int* base = out.arena.data();
+  std::sort(spans.begin(), spans.end(), [base](const DedupSpan& a, const DedupSpan& b) {
+    if (a.len != b.len) return a.len < b.len;
     if (a.h != b.h) return a.h < b.h;
-    return a.pins < b.pins;
+    return std::lexicographical_compare(base + a.off, base + a.off + a.len,
+                                        base + b.off, base + b.off + b.len);
   });
 
-  std::vector<DedupNetRec> merged;
-  merged.reserve(recs.size());
-  for (size_t i = 0; i < recs.size();) {
-    int64_t sum_w = recs[i].w;
+  out.spans.reserve(spans.size());
+  for (size_t i = 0; i < spans.size();) {
+    int64_t sum_w = spans[i].w;
     size_t j = i + 1;
-    while (j < recs.size() && recs[j].h == recs[i].h && recs[j].pins == recs[i].pins) {
-      sum_w = std::min<int64_t>(1000000000LL, sum_w + recs[j].w);
+    while (j < spans.size() && spans[j].len == spans[i].len && spans[j].h == spans[i].h &&
+           std::equal(base + spans[i].off, base + spans[i].off + spans[i].len,
+                      base + spans[j].off)) {
+      sum_w = std::min<int64_t>(1000000000LL, sum_w + spans[j].w);
       j++;
     }
-    recs[i].w = sum_w;
-    merged.push_back(std::move(recs[i]));
+    spans[i].w = sum_w;
+    out.spans.push_back(spans[i]);
     i = j;
   }
-  return merged;
+  return out;
 }
 
 }  // namespace
@@ -2050,8 +2058,8 @@ void dedup_compact_nets(DistGraph& g) {
   const int rank = g.rank;
   const int nr = std::max(1, g.nranks);
 
-  std::vector<DedupNetRec> merged = bucket_and_merge_owned_nets(g);
-  int local_owned = (int)merged.size();
+  DedupMerged merged = bucket_and_merge_owned_nets(g);
+  int local_owned = (int)merged.spans.size();
   std::vector<int> rank_cnts(nr, local_owned);
   if (nr > 1) MPI_Allgather(&local_owned, 1, MPI_INT, rank_cnts.data(), 1, MPI_INT, g.comm);
 
@@ -2078,10 +2086,12 @@ void dedup_compact_nets(DistGraph& g) {
   std::vector<int> loc_meta((size_t)local_owned * 2);
   for (int j = 0; j < local_owned; ++j) {
     int ne = owned_base + j;
+    const DedupSpan& sp = merged.spans[(size_t)j];
     g.owned_ids[j] = ne;
-    g.owned_pins[j] = std::move(merged[j].pins);
-    loc_meta[(size_t)j * 2] = (int)merged[j].w;
-    loc_meta[(size_t)j * 2 + 1] = (int)g.owned_pins[j].size();
+    g.owned_pins[j].assign(merged.arena.data() + sp.off,
+                           merged.arena.data() + sp.off + sp.len);
+    loc_meta[(size_t)j * 2] = (int)sp.w;
+    loc_meta[(size_t)j * 2 + 1] = sp.len;
   }
 
   // Sync owned-net weights/sizes via 1 compact Allgatherv (owner/sharded=0 are implicit by rank range).

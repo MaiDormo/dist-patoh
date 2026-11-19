@@ -5,6 +5,7 @@
 
 struct GpuClusterContext;
 struct GpuJetContext;
+struct GpuDetJetContext;
 
 // Returns true when built with CUDA support and at least one CUDA device is
 // visible to the calling rank. Selects device via local rank env precedence:
@@ -55,4 +56,20 @@ struct GpuJetGraph {
                   const uint8_t* flat_g1, const uint8_t* part_loc,
                   std::vector<int>& out_gains,
                   std::vector<uint8_t>& out_boundary);
+};
+
+// Persistent per-wave GPU simulator for deterministic prefix-exact --det-jet passes.
+struct GpuDetJetSim {
+  GpuDetJetContext* impl = nullptr;
+
+  GpuDetJetSim() = default;
+  ~GpuDetJetSim();
+  GpuDetJetSim(const GpuDetJetSim&) = delete;
+  GpuDetJetSim& operator=(const GpuDetJetSim&) = delete;
+
+  bool upload(int n_nets, int m_cands, const int* sn_ptr, const int* sn_movers,
+              const int* sn_s0, const int* sn_s1, const int* sn_w,
+              const uint8_t* cand_from);
+
+  bool eval_pass(const uint8_t* alive, std::vector<int>& out_real_gain);
 };
