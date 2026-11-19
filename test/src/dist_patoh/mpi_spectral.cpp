@@ -510,7 +510,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
   for (int v = 0; v < n; ++v) {
     if (dv[v] > 1e-12 && csz[comm[v]] <= 1) singletons++;
   }
-  if ((int64_t)n_comms * 4 > (int64_t)n || (int64_t)singletons * 10 > (int64_t)n * 3 ||
+  if ((int64_t)n_comms * 5 > (int64_t)n * 4 || (int64_t)singletons * 2 > (int64_t)n ||
       (int64_t)max_csz * 5 > (int64_t)n * 4) {
     return {};
   }

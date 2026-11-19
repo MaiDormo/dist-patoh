@@ -697,12 +697,12 @@ void uncoarsen_fold_hierarchy(const RunOpts& opt, bool prof, std::vector<Hypergr
     auto tfm0 = clk();
     recompute_sigma(hier[l]);
     int mp = (opt.fold_flow_max_pins >= 0 &&
-              (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 400000))
-                 ? ((int64_t)hier[l].e_pins.size() > 1000000 ? 2 : 3)
+              (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 500000))
+                 ? ((int64_t)hier[l].e_pins.size() > 1500000 ? 2 : 4)
                  : 8;
     int fm_pat = (opt.fold_flow_max_pins >= 0 &&
                   (hier[l].nverts > 4096 || (int64_t)hier[l].e_pins.size() > 250000))
-                     ? std::min(2048, std::max(64, hier[l].nverts / 12))
+                     ? std::min(4096, std::max(256, hier[l].nverts / 4))
                      : 0;
     serial_fm_refine(hier[l], opt.eps, mp, nullptr, fm_pat);
     if (allow_serial_flow(hier[l], opt)) flow_refine(hier[l], opt.eps);
@@ -738,11 +738,11 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
     std::vector<char> locked(hb.nverts, 0);
     locked[0] = 1;
     locked[1] = 1;
-    int bp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000)
-                    ? ((int64_t)hb.e_pins.size() > 800000 ? 2 : 3)
+    int bp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 300000)
+                    ? ((int64_t)hb.e_pins.size() > 1000000 ? 2 : 4)
                     : 6;
-    int bp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000)
-                     ? std::min(1024, std::max(64, hb.nverts / 12))
+    int bp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 300000)
+                     ? std::min(2048, std::max(256, hb.nverts / 4))
                      : 0;
     serial_fm_refine(hb, opt.eps, bp_mp, &locked, bp_pat);
     for (int i = 0; i < nb; ++i) {
