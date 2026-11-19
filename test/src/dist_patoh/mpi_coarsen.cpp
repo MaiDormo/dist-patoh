@@ -1202,6 +1202,7 @@ bool try_setup_gpu_cluster_level(const DistGraph& g, const RunOpts& opt, const S
     }
   }
   if (work_pins < 4ULL * (size_t)n || local_inc_cnt < 2ULL * (size_t)loc) return false;
+  if (work_pins > (size_t)INT_MAX || local_inc_cnt > (size_t)INT_MAX) return false;
 
   std::vector<int> global_to_loc(g.nnets, -1);
   std::vector<int> touched_nets;
