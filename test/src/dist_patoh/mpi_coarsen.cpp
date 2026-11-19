@@ -32,9 +32,13 @@ int64_t eff_net_add(int e, int esz, int w, const std::vector<double>& eff_mult) 
 }
 
 bool same_part(const DistGraph& g, const RunOpts& opt, int u, int v) {
-  if (!opt.preserve_part || (int)g.part.size() != g.n) return true;
+  const bool check_part = opt.preserve_part && (int)g.part.size() == g.n;
+  const bool check_comm = opt.louvain_comm && (int)g.comm_id.size() == g.n;
+  if (!check_part && !check_comm) return true;
   if (u < 0 || u >= g.n || v < 0 || v >= g.n) return false;
-  return g.part[u] == g.part[v];
+  if (check_part && g.part[u] != g.part[v]) return false;
+  if (check_comm && g.comm_id[u] != g.comm_id[v]) return false;
+  return true;
 }
 
 uint64_t mix_net(int e, uint64_t seed) {
@@ -923,6 +927,12 @@ int pack_remaining_roots(DistGraph& g, const RunOpts& opt, std::vector<int>& par
   for (size_t i = 0; i < all_ids.size(); ++i)
     roots.push_back({all_ids[i], i < all_w.size() ? all_w[i] : 1});
   std::sort(roots.begin(), roots.end());
+  if (opt.louvain_comm && (int)g.comm_id.size() == g.n) {
+    std::stable_sort(roots.begin(), roots.end(), [&](const std::pair<int, int>& x,
+                                                      const std::pair<int, int>& y) {
+      return g.comm_id[x.first] < g.comm_id[y.first];
+    });
+  }
   if (opt.preserve_part && (int)g.part.size() == g.n) {
     std::stable_sort(roots.begin(), roots.end(), [&](const std::pair<int, int>& x,
                                                       const std::pair<int, int>& y) {
@@ -1251,7 +1261,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = *it_p;
       if (u == v || u < 0 || u >= n) continue;
       int c = parent[u];
-      if (c != my) acc.add(c, add);
+      if (c != my && (!opt.louvain_comm || same_part(g, opt, my, c))) acc.add(c, add);
     }
   }
   if (opt.scale_hubs) {
@@ -1261,7 +1271,8 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = seeded_best[e];
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c != my) acc.add(c, net_add(g.net_size[e], g.net_w[e]));
+      if (c != my && (!opt.louvain_comm || same_part(g, opt, my, c)))
+        acc.add(c, net_add(g.net_size[e], g.net_w[e]));
     }
   }
   if (opt.hub_vote > 0) {
@@ -1271,7 +1282,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = (e < (int)hub_anchor.size()) ? hub_anchor[e] : -1;
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c == my) continue;
+      if (c == my || (opt.louvain_comm && !same_part(g, opt, my, c))) continue;
       int esz = std::min(g.net_size[e], sample);
       acc.add(c, net_add(esz, g.net_w[e]));
     }
@@ -1290,7 +1301,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
         int u = hub_anchors[(size_t)idx];
         if (u < 0 || u >= n || u == v) continue;
         int c = parent[u];
-        if (c != my) acc.add(c, add);
+        if (c != my && (!opt.louvain_comm || same_part(g, opt, my, c))) acc.add(c, add);
       }
     }
   }
@@ -1394,7 +1405,9 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   TouchAcc acc(n);
   const int loc = std::max(0, g.v0[rank + 1] - g.v0[rank]);
   GpuClusterGraph gpu_cg;
-  bool gpu_cg_ok = try_setup_gpu_cluster_level(g, opt, pins, label_prop, gpu_cg);
+  bool gpu_cg_ok = (opt.louvain_comm && (int)g.comm_id.size() == g.n)
+                       ? false
+                       : try_setup_gpu_cluster_level(g, opt, pins, label_prop, gpu_cg);
 
   for (int pass = 0; pass < 6 && moved < limit; ++pass) {
     const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);

@@ -113,6 +113,8 @@ struct RunOpts {
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
   bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
+  bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
+  bool init_sssp = false;           // include 2-source farthest-pair weighted SSSP seeds in fold initial partitioning
 };
 
 struct DistLevelRow {
@@ -199,6 +201,7 @@ struct DistGraph {
   bool fanout = true;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
+  std::vector<int> comm_id;  // optional Louvain community labels for community-restricted coarsening
   std::vector<int> net_w;
   std::vector<int> net_size;
   std::vector<int> net_owner;

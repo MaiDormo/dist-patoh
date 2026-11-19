@@ -587,7 +587,10 @@ void evaluate_fold_seeds_parallel(const DistGraph& g, const RunOpts& opt, bool v
   BisectResult my_best;
   bool has_best = false;
   for (int s = g.rank; s < nseeds; s += g.nranks) {
-    BisectResult cand = ghg_seed_bisect(ch, base + (uint64_t)s * 0x9e3779b9u, opt.eps);
+    uint64_t sd = base + (uint64_t)s * 0x9e3779b9u;
+    BisectResult cand = (opt.init_sssp && (s % 3 == 2))
+                            ? sssp_2src_bisect(ch, sd, opt.eps)
+                            : ghg_seed_bisect(ch, sd, opt.eps);
     if (!has_best || (cand.balanced && !my_best.balanced) ||
         (cand.balanced == my_best.balanced && cand.cut < my_best.cut) ||
         (cand.balanced == my_best.balanced && cand.cut == my_best.cut &&
@@ -771,7 +774,7 @@ void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     }
     CommLog log;
     BisectResult init =
-        init_partition_dist(hier.back(), opt.eps, nseeds, &log, opt.seed);
+        init_partition_dist(hier.back(), opt.eps, nseeds, &log, opt.seed, opt.init_sssp);
     hier.back().part = std::move(init.part);
   }
 
