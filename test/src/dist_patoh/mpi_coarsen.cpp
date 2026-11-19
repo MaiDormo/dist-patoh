@@ -1238,8 +1238,11 @@ bool try_setup_gpu_cluster_level(const DistGraph& g, const RunOpts& opt, const S
     }
   }
   v_ptr[loc] = (int)v_nets.size();
+  const int* comm_ptr = (opt.louvain_comm && (int)g.comm_id.size() == n)
+                            ? g.comm_id.data()
+                            : nullptr;
   return gpu_cg.upload(n, loc, loc_nnets, opt.seed, v_ptr.data(), v_nets.data(), e_ptr.data(),
-                       e_pins.data(), net_add_arr.data());
+                       e_pins.data(), net_add_arr.data(), comm_ptr);
 }
 
 void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
@@ -1249,6 +1252,8 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
                          int64_t& out_score, bool& out_any) {
   const int n = g.n;
   const int li = v - g.v0[g.rank];
+  const bool check_comm = opt.louvain_comm && (int)g.comm_id.size() == n;
+  const int my_comm = check_comm ? g.comm_id[my] : 0;
   acc.begin();
   for (int e : g.inc[li]) {
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
@@ -1261,7 +1266,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = *it_p;
       if (u == v || u < 0 || u >= n) continue;
       int c = parent[u];
-      if (c != my && (!opt.louvain_comm || same_part(g, opt, my, c))) acc.add(c, add);
+      if (c != my && (!check_comm || g.comm_id[c] == my_comm)) acc.add(c, add);
     }
   }
   if (opt.scale_hubs) {
@@ -1271,7 +1276,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = seeded_best[e];
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c != my && (!opt.louvain_comm || same_part(g, opt, my, c)))
+      if (c != my && (!check_comm || g.comm_id[c] == my_comm))
         acc.add(c, net_add(g.net_size[e], g.net_w[e]));
     }
   }
@@ -1282,7 +1287,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = (e < (int)hub_anchor.size()) ? hub_anchor[e] : -1;
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c == my || (opt.louvain_comm && !same_part(g, opt, my, c))) continue;
+      if (c == my || (check_comm && g.comm_id[c] != my_comm)) continue;
       int esz = std::min(g.net_size[e], sample);
       acc.add(c, net_add(esz, g.net_w[e]));
     }
@@ -1301,7 +1306,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
         int u = hub_anchors[(size_t)idx];
         if (u < 0 || u >= n || u == v) continue;
         int c = parent[u];
-        if (c != my && (!opt.louvain_comm || same_part(g, opt, my, c))) acc.add(c, add);
+        if (c != my && (!check_comm || g.comm_id[c] == my_comm)) acc.add(c, add);
       }
     }
   }
@@ -1405,9 +1410,7 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   TouchAcc acc(n);
   const int loc = std::max(0, g.v0[rank + 1] - g.v0[rank]);
   GpuClusterGraph gpu_cg;
-  bool gpu_cg_ok = (opt.louvain_comm && (int)g.comm_id.size() == g.n)
-                       ? false
-                       : try_setup_gpu_cluster_level(g, opt, pins, label_prop, gpu_cg);
+  bool gpu_cg_ok = try_setup_gpu_cluster_level(g, opt, pins, label_prop, gpu_cg);
 
   for (int pass = 0; pass < 6 && moved < limit; ++pass) {
     const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);

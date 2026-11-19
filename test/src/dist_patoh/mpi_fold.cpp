@@ -110,7 +110,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   };
   std::vector<Frame> stack;
   if (g.n_orig <= 0) g.n_orig = g.n;
-  if (opt.louvain_comm && g.comm_id.empty() && g.n > opt.core * 4) {
+  if (opt.louvain_comm && !opt.preserve_part && g.comm_id.empty() && g.n > opt.core * 4) {
     auto tl = std::chrono::steady_clock::now();
     g.comm_id = compute_louvain_communities(g, opt.seed, 8);
     R.ms_coarsen += (int64_t)ms_now(tl);
