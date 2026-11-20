@@ -4,6 +4,7 @@
 #include "init_partition.hpp"
 #include "lsh_cluster.hpp"
 #include "mpi_coarsen.hpp"
+#include "mpi_cuda_kernels.hpp"
 #include "mpi_jet_par.hpp"
 #include "refine_flow.hpp"
 
@@ -1319,7 +1320,31 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
       CoarsenInfo info;
-      DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
+      DistGraph nxt;
+      bool took_cluster_lvl = false;
+      if (dist_cuda_available() && opt.use_cuda != 0 && ref.n > 65536 &&
+          ref.hub_ids.size() <= 100000) {
+        RunOpts gopt = opt;
+        gopt.louvain_comm = false;
+        gopt.star_absorb = false;
+        gopt.spoke_contract = false;
+        gopt.gpu_deep = false;
+        gopt.gpu_hub_sample = (opt.gpu_hub_sample > 0) ? opt.gpu_hub_sample : 64;
+        gopt.cmax_mode = "level";
+        gopt.fallback = false;
+        gopt.stall_fallback = false;
+        gopt.preserve_part = false;
+        CoarsenInfo ginfo;
+        DistGraph gnxt = coarsen_once(ref, gopt, ginfo);
+        if (ginfo.shrunk && ginfo.ncoarse > 0 && ginfo.ncoarse <= (int)((double)ref.n * 0.85)) {
+          info = std::move(ginfo);
+          nxt = std::move(gnxt);
+          took_cluster_lvl = true;
+        }
+      }
+      if (!took_cluster_lvl) {
+        nxt = dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
+      }
       if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
       ml_up.push_back(std::move(info.coarse_of));
       if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
@@ -1359,7 +1384,7 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
                      : (opt.jet_fine_rounds > 0 ? std::min(opt.jet_fine_rounds, dense_cap)
                                                 : dense_cap);
         jet_par_refine(fine, lvl_opt);
-        if (l == 0 && opt.band_polish_max_v > 0) {
+        if (opt.band_polish_max_v > 0 && (l == 0 || fine.nnets <= 500000)) {
           band_fm_polish(fine, opt, std::min(opt.band_polish_max_v, 10000));
         }
         rebalance_and_refresh(fine, opt);

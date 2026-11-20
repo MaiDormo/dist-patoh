@@ -2338,10 +2338,15 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
   int c_max = c_max_of(total_weight(g));
   if (opt.cmax_mode == "level" || do_match || do_agg || do_lp)
     c_max = level_cap_of(g, std::max(1, opt.core));
-  if (opt.gpu_hub_sample > 0) {
+  if (opt.gpu_deep && opt.gpu_hub_sample > 0) {
     int glob_cap = c_max_of(total_weight(g));
     int relaxed = (c_max > glob_cap / 16) ? glob_cap : (c_max * 16);
     c_max = std::min(glob_cap, std::max(c_max, std::max(32, relaxed)));
+  } else if (opt.gpu_hub_sample > 0) {
+    const int64_t tot_w = total_weight(g);
+    int cap_320 = std::max(2, (int)std::min<int64_t>(tot_w / std::max(1, std::max(opt.core, 320)),
+                                                     (int64_t)(0.02 * (double)tot_w)));
+    c_max = std::min(cap_320, std::max(c_max, std::min(cap_320, c_max * 4)));
   }
 
   std::vector<uint64_t> hash = lsh ? compute_lsh_min_hashes(g, opt.seed) : std::vector<uint64_t>(g.n, 0);
@@ -2615,20 +2620,30 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
       roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
       if (roots.size() < 2) continue;
 
-      int a0 = -1, a1 = -1;
-      for (int r : roots) {
-        if (a0 < 0 || better_anchor(r, a0)) {
-          a1 = a0;
-          a0 = r;
-        } else if (a1 < 0 || better_anchor(r, a1)) {
-          a1 = r;
-        }
-      }
       int64_t w_net = (int64_t)std::max(1, g.net_w[e]);
       int64_t w_add = std::max<int64_t>(1, (1024LL * w_net) / std::max(1, (int)roots.size() - 1));
-      for (int r : roots) {
-        if (r != a0) emit_pair_score(r, a0, w_add);
-        else if (a1 >= 0) emit_pair_score(r, a1, w_add);
+      if ((int)roots.size() <= 32) {
+        for (int r : roots) {
+          if (is_sink(r)) continue;
+          for (int u : roots) {
+            if (r == u || !is_sink(u)) continue;
+            emit_pair_score(r, u, w_add);
+          }
+        }
+      } else {
+        int a0 = -1, a1 = -1;
+        for (int r : roots) {
+          if (a0 < 0 || better_anchor(r, a0)) {
+            a1 = a0;
+            a0 = r;
+          } else if (a1 < 0 || better_anchor(r, a1)) {
+            a1 = r;
+          }
+        }
+        for (int r : roots) {
+          if (r != a0) emit_pair_score(r, a0, w_add);
+          else if (a1 >= 0) emit_pair_score(r, a1, w_add);
+        }
       }
     }
 
