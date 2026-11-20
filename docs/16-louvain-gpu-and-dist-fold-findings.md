@@ -327,7 +327,16 @@ To address the `nlpkkt240` `ml_diff` slowdown/cut gap (`1543069`) without datase
 - **`aff-orkut-user2groups` (`2.32M` V, `15.3M` nets):** Zoltan (`np=4`, `211.1s`), Parkway (`np=4`, `196.5s`), Mt-KaHyPar `default` (`8t`, `210.1s`), Mt-KaHyPar `quality` (`8t`, `210.1s`) **all timed out (`rc=124`)**.
 - **`uk-2002` (`18.5M` V) & `arabic-2005` (`22.7M` V):** All four timed out (`rc=124` at `210s–244s`).
 - **`nlpkkt240` (`27.99M` V):** **Mt-KaHyPar `default` (`8t`) finished in `191.3s` (`part_ms=172.3s`) with `cut=292,194` (`imb=0.00661`)**; Zoltan (`np=4`), Parkway (`np=4`), and Mt-KaHyPar `quality` (`8t`) timed out at `210s–238s`.
-*(Note: `np=4 / 210s` caps reflect equal-rank CPU comparison on an `8`-CPU slice; `eval_comp_scale32.sbatch` / Job `1543085` runs `np=8, 16` Zoltan, `np=16` Parkway, and `16t` Mt-KaHyPar at `300s–450s` caps.)*
+*(Note: `np=4 / 210s` caps reflect equal-rank CPU comparison on an `8`-CPU slice; see Job `1543086` / `1543087` below for `np=8, 16` Zoltan, `np=8` Parkway, and `600s` Mt-KaHyPar `8t` scaling results.)*
+
+#### Part 1b: Higher-Concurrency & Extended-Timeout Competitor Benchmarks (Jobs `1543086` & `1543087`, `edu01`, `Zoltan np=8, 16` at `450s`, `Parkway np=8` at `360s`, `Mt-KaHyPar 8t` at `600s`)
+| Matrix (`k=2`) | Zoltan PHG (`np=8`, `450s`) | Zoltan PHG (`np=16`, `450s`) | Parkway (`np=8`, `360s`) | Mt-KaHyPar `default` (`8t`, `600s`) | `dist-patoh` **`ml_diff`** (Zero-Rank-0) | `dist-patoh` **`ml`** (Rank-0 at `320`) |
+|---|---|---|---|---|---|---|
+| **`aff-orkut-user2groups`** (`2.32M` V, `15.3M` nets) | **`68,905` (`240.7s`)** | TIMEOUT (`451.1s`) | TIMEOUT (`376.2s`) | **`72,283` (`302.8s`)** | `80,072` (`276.6s`, **`4.05 GiB`**) | `80,165` (`242.1s`, `4.82 GiB`) |
+| **`nlpkkt240`** (`27.99M` V, `760.6M` pins) | TIMEOUT (`452.0s`) | TIMEOUT (`451.1s`) | TIMEOUT (`418.6s`) | **`292,194` (`191.3s`)** | `446,319` (`700.2s`, `17.74 GiB`) | `430,234` (`468.9s` in `1543060`) |
+| **`uk-2002`** (`18.52M` V, `298.1M` pins) | TIMEOUT (`451.0s`) | TIMEOUT (`451.1s`) | TIMEOUT (`394.7s`) | **`40,518` (`151.7s`)** | **`42,529` (`140.3s` `np=8`, `3.46 GiB`)** / `42,835` (`133.4s` `np=8`) / `43,213` (`136.4s` `np=4`) | `43,336` (`174.0s` `np=4`) |
+| **`arabic-2005`** (`22.74M` V, `640.0M` pins) | TIMEOUT (`451.0s`) | TIMEOUT (`451.1s`) | `to_hgr_fail` (`rc=1`) | TIMEOUT (`600.2s`) | **`7,207` (`225.9s`, `9.45 GiB`)** / `8,094` (`315.3s`, **`8.45 GiB`**) | `9,083` (`333.1s`) |
+| **`europe_osm`** (`50.91M` V, `108.1M` pins) | `429` (`147.3s` `np=4`) | — | TIMEOUT (`195.8s` `np=4`) | `588` (`65.0s`) | **`503` (`95.7s`, `9.66 GiB`)** | **`434` (`144.8s`, `9.66 GiB`)** |
 
 #### Part 2 & 3: Held-Out `50.9M`-V `europe_osm` + Fixed `ml_diff` & `ml` (`rc=0` on all 8 runs)
 | Matrix (`k=2`, `np`) | Config (`30fc682`, `1543071`) | `coarse_n` | Cut | `ms_total` | `ms_local` | Host RSS / rank | Key Comparison |
