@@ -1300,12 +1300,217 @@ void run_dist_gggp_init(DistGraph& g, const RunOpts& opt, bool use_gggp) {
   rebalance_and_refresh(g, opt);
 }
 
+/// Distributed normalized hypergraph diffusion bisection (immune to high BFS diameter).
+void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
+  const int n = g.n;
+  const int nr = g.nranks;
+  const int max_net_sz = std::max(64, n / 4);
+  if (n <= 2) {
+    g.part.assign(n, 0);
+    if (n == 2) g.part[1] = 1;
+    refresh_ghosts(g, opt.bins, opt.slack_filter);
+    return;
+  }
+
+  std::vector<int> hub_idx(g.nnets, -1);
+  std::vector<int> hub_glob;
+  for (int e = 0; e < g.nnets; ++e) {
+    if (g.sharded[e] && g.net_size[e] >= 2 && g.net_size[e] <= max_net_sz) {
+      hub_idx[e] = (int)hub_glob.size();
+      hub_glob.push_back(e);
+    }
+  }
+  const int n_sharded = (int)hub_glob.size();
+
+  // Compute weighted vertex degree D[v] once across owned + sharded nets.
+  std::vector<double> deg_w(n, 0.0);
+  for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+    int e = g.owned_ids[i];
+    if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+    int esz = (int)g.owned_pins[i].size();
+    if (esz < 2) continue;
+    double w = (double)std::max(1, g.net_w[e]) / (double)(esz - 1);
+    for (int u : g.owned_pins[i]) {
+      if (u >= 0 && u < n) deg_w[u] += w * (double)(esz - 1);
+    }
+  }
+  for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+    int e = g.hub_ids[i];
+    if (e < 0 || e >= g.nnets || hub_idx[e] < 0) continue;
+    int esz = g.net_size[e];
+    double w = (double)std::max(1, g.net_w[e]) / (double)std::max(1, esz - 1);
+    for (int u : g.hub_pins[i]) {
+      if (u >= 0 && u < n) deg_w[u] += w * (double)(esz - 1);
+    }
+  }
+  if (nr > 1) MPI_Allreduce(MPI_IN_PLACE, deg_w.data(), n, MPI_DOUBLE, MPI_SUM, g.comm);
+
+  const int nseeds = 3;
+  int best_cut = INT_MAX;
+  bool best_bal = false;
+  std::vector<int> best_part(n, 0);
+  const int64_t tot_w = total_weight(g);
+
+  std::vector<double> x(n), dx(n), hub_sums(std::max(1, n_sharded) * 2, 0.0);
+  std::vector<int> order(n);
+  for (int v = 0; v < n; ++v) order[v] = v;
+
+  for (int s = 0; s < nseeds; ++s) {
+    const uint64_t sd = opt.seed + (uint64_t)s * 1009ull;
+    double wsum = 0.0;
+    for (int v = 0; v < n; ++v) {
+      int64_t vw = std::max(1, g.vw[v]);
+      double r = ((double)((df_mix64(sd ^ (uint64_t)v) >> 11) + 1ULL)) / 9007199254740994.0 - 0.5;
+      x[v] = r;
+      wsum += (double)vw * r;
+    }
+    double shift = wsum / (double)std::max<int64_t>(1, tot_w);
+    double norm2 = 0.0;
+    for (int v = 0; v < n; ++v) {
+      x[v] -= shift;
+      norm2 += x[v] * x[v];
+    }
+    double inv_n = 1.0 / std::sqrt(std::max(1e-18, norm2));
+    for (int v = 0; v < n; ++v) x[v] *= inv_n;
+
+    for (int it = 0; it < 24; ++it) {
+      std::fill(dx.begin(), dx.end(), 0.0);
+      for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+        int e = g.owned_ids[i];
+        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+        const auto& pins = g.owned_pins[i];
+        int esz = (int)pins.size();
+        if (esz < 2) continue;
+        double nsum = 0.0;
+        for (int u : pins)
+          if (u >= 0 && u < n) nsum += x[u];
+        double mean = nsum / (double)esz;
+        double w = (double)std::max(1, g.net_w[e]) / (double)(esz - 1);
+        for (int u : pins) {
+          if (u >= 0 && u < n) dx[u] += w * ((double)esz * mean - x[u]);
+        }
+      }
+      if (n_sharded > 0) {
+        std::fill(hub_sums.begin(), hub_sums.end(), 0.0);
+        for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+          int hi = hub_idx[g.hub_ids[i]];
+          if (hi < 0) continue;
+          for (int u : g.hub_pins[i]) {
+            if (u >= 0 && u < n) {
+              hub_sums[(size_t)hi * 2] += x[u];
+              hub_sums[(size_t)hi * 2 + 1] += 1.0;
+            }
+          }
+        }
+        if (nr > 1) {
+          MPI_Allreduce(MPI_IN_PLACE, hub_sums.data(), n_sharded * 2, MPI_DOUBLE, MPI_SUM, g.comm);
+        }
+        for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+          int e = g.hub_ids[i];
+          int hi = hub_idx[e];
+          if (hi < 0) continue;
+          double cnt = std::max(2.0, hub_sums[(size_t)hi * 2 + 1]);
+          double nsum = hub_sums[(size_t)hi * 2];
+          double w = (double)std::max(1, g.net_w[e]) / (cnt - 1.0);
+          for (int u : g.hub_pins[i]) {
+            if (u >= 0 && u < n) dx[u] += w * (nsum - x[u]);
+          }
+        }
+      }
+      if (nr > 1) MPI_Allreduce(MPI_IN_PLACE, dx.data(), n, MPI_DOUBLE, MPI_SUM, g.comm);
+
+      double wmean = 0.0;
+      for (int v = 0; v < n; ++v) {
+        double avg = (deg_w[v] > 1e-12) ? (dx[v] / deg_w[v]) : x[v];
+        x[v] = 0.25 * x[v] + 0.75 * avg;
+        wmean += (double)std::max(1, g.vw[v]) * x[v];
+      }
+      wmean /= (double)std::max<int64_t>(1, tot_w);
+      norm2 = 0.0;
+      for (int v = 0; v < n; ++v) {
+        x[v] -= wmean;
+        norm2 += x[v] * x[v];
+      }
+      inv_n = 1.0 / std::sqrt(std::max(1e-18, norm2));
+      for (int v = 0; v < n; ++v) x[v] *= inv_n;
+    }
+
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      if (x[a] != x[b]) return x[a] < x[b];
+      return a < b;
+    });
+    g.part.assign(n, 1);
+    int64_t acc_w = 0;
+    const int64_t target_w = tot_w / 2;
+    for (int v : order) {
+      if (acc_w < target_w) {
+        g.part[v] = 0;
+        acc_w += std::max(1, g.vw[v]);
+      } else {
+        break;
+      }
+    }
+    rebalance_and_refresh(g, opt);
+    std::vector<int64_t> pw;
+    part_weight_vec(g, pw, 2);
+    bool bal = weights_balanced(pw, tot_w, 2, opt.eps);
+    int cut = distributed_connectivity(g, 2);
+    if (s == 0 || (bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
+      best_bal = bal;
+      best_cut = cut;
+      best_part = g.part;
+    }
+  }
+  // Include 1 fast distributed 2-source GGGP seed so disconnected/component cuts compete with diffusion.
+  {
+    DistFoldCtx ctx(g);
+    uint64_t sd = opt.seed + 7919ull;
+    int r0 = (int)(df_mix64(sd ^ 0xbf58476d1ce4e5b9ull) % (uint64_t)std::max(1, n));
+    int s0 = ctx.farthest_vertex(r0, sd);
+    int s1 = ctx.farthest_vertex(s0, sd + 17ull);
+    if (s1 == s0) s1 = (s0 + std::max(1, n / 2)) % std::max(1, n);
+    std::vector<int> loc_part;
+    ctx.grow_2src_balanced(s0, s1, sd, opt, true, loc_part);
+    std::vector<int> full_part;
+    allgatherv_ints(g, loc_part, full_part, false);
+    if ((int)full_part.size() == n) {
+      g.part = std::move(full_part);
+      rebalance_and_refresh(g, opt);
+      std::vector<int64_t> pw;
+      part_weight_vec(g, pw, 2);
+      bool bal = weights_balanced(pw, tot_w, 2, opt.eps);
+      int cut = distributed_connectivity(g, 2);
+      if ((bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
+        best_bal = bal;
+        best_cut = cut;
+        best_part = g.part;
+      }
+    }
+  }
+  g.part = std::move(best_part);
+  refresh_ghosts(g, opt.bins, opt.slack_filter);
+
+  RunOpts ropt = opt;
+  ropt.jet_fine_rounds = std::max(12, opt.jet_fine_rounds);
+  ropt.jet_patience = std::max(3, opt.jet_patience);
+  jet_par_refine(g, ropt);
+  if (opt.band_polish_max_v > 0) {
+    band_fm_polish(g, opt, std::min(opt.band_polish_max_v, 10000));
+  }
+  rebalance_and_refresh(g, opt);
+}
+
 void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   auto t0 = std::chrono::steady_clock::now();
   const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
 
-  if (opt.dist_fold_mode == "ml") {
-    const int small_thresh = std::max(opt.core * 8, 4096);
+  const std::string& mode = opt.dist_fold_mode;
+  const bool is_ml = (mode == "ml" || mode == "ml_mh" || mode == "ml_diff" || mode == "ml_mh_diff");
+  if (is_ml) {
+    const bool use_mh = (mode == "ml_mh" || mode == "ml_mh_diff");
+    const bool use_diff = (mode == "ml_diff" || mode == "ml_mh_diff");
+    const int small_thresh = (use_diff || use_mh) ? std::max(opt.core * 2, 512)
+                                                  : std::max(opt.core * 8, 4096);
     const int64_t tot_w = total_weight(g);
     const int c_max =
         std::max(2, (int)std::min<int64_t>(tot_w / std::max(opt.core, 320),
@@ -1319,7 +1524,8 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
       CoarsenInfo info;
-      DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
+      DistGraph nxt = use_mh ? dist_minhash_coarsen_once(ref, opt, c_max, info, lvl)
+                             : dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
       if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
       ml_up.push_back(std::move(info.coarse_of));
       if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
@@ -1331,10 +1537,14 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     RunOpts ropt = opt;
     ropt.jet_patience = std::max(3, opt.jet_patience);
     if (cur_is_g) {
-      run_dist_gggp_init(g, opt, true);
+      if (use_diff) run_dist_diffusion_init(g, opt);
+      else run_dist_gggp_init(g, opt, true);
       coarse_n = g.n;
     } else {
-      if (cur.n <= small_thresh) {
+      if (use_diff) {
+        run_dist_diffusion_init(cur, opt);
+        coarse_n = cur.n;
+      } else if (cur.n <= small_thresh) {
         fold_solve_serial(cur, opt, coarse_n);
       } else {
         run_dist_gggp_init(cur, opt, true);
@@ -1373,15 +1583,19 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       double ref_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
       std::fprintf(stderr,
-                   "[DIST_FOLD_PROF] mode=ml g_n=%d levels=%zu coarse_n=%d cut=%d total=%.1fms uncoarsen=%.1fms\n",
-                   g.n, ml_up.size(), coarse_n, fcut, tot_ms, ref_ms);
+                   "[DIST_FOLD_PROF] mode=%s g_n=%d levels=%zu coarse_n=%d cut=%d total=%.1fms uncoarsen=%.1fms\n",
+                   mode.c_str(), g.n, ml_up.size(), coarse_n, fcut, tot_ms, ref_ms);
     }
     return;
   }
 
   auto tr0 = std::chrono::steady_clock::now();
-  const bool use_gggp = (opt.dist_fold_mode == "gggp");
-  run_dist_gggp_init(g, opt, use_gggp);
+  if (mode == "diff") {
+    run_dist_diffusion_init(g, opt);
+  } else {
+    const bool use_gggp = (mode == "gggp");
+    run_dist_gggp_init(g, opt, use_gggp);
+  }
   coarse_n = g.n;
   int fcut = prof ? distributed_connectivity(g, 2) : 0;
   if (prof && g.rank == 0) {

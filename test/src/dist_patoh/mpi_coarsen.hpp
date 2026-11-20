@@ -25,6 +25,10 @@ DistGraph coarsen_once(const DistGraph& g, const RunOpts& opt, CoarsenInfo& info
 DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
                                        CoarsenInfo& info, int pass_seed = 0);
 
+// Global Weighted MinHash O(K * (pins + n log n)) distributed coarsening across all net sizes.
+DistGraph dist_minhash_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
+                                    CoarsenInfo& info, int pass_seed = 0);
+
 // Serial twin of the small-net rule, used by the parity check.
 std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallback,
                                      bool isolates, int tau_net = 4096);

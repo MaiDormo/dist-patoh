@@ -2538,6 +2538,65 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
   return out;
 }
 
+namespace {
+
+void pack_isolated_roots_dist(const DistGraph& g, std::vector<int>& parent,
+                              std::vector<int>& weight, int c_max) {
+  const int n = g.n;
+  const int nr = g.nranks;
+  std::vector<uint8_t> has_ge2(n, 0);
+  for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+    int e = g.owned_ids[i];
+    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    int first_r = -1;
+    bool multi = false;
+    for (int u : g.owned_pins[i]) {
+      if (u < 0 || u >= n) continue;
+      int r = parent[u];
+      if (first_r < 0) first_r = r;
+      else if (r != first_r) { multi = true; break; }
+    }
+    if (multi) {
+      for (int u : g.owned_pins[i]) {
+        if (u >= 0 && u < n) has_ge2[parent[u]] = 1;
+      }
+    }
+  }
+  for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+    int e = g.hub_ids[i];
+    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    for (int u : g.hub_pins[i]) {
+      if (u >= 0 && u < n) has_ge2[parent[u]] = 1;
+    }
+  }
+  if (nr > 1) MPI_Allreduce(MPI_IN_PLACE, has_ge2.data(), n, MPI_UNSIGNED_CHAR, MPI_LOR, g.comm);
+
+  int active_roots = 0;
+  int64_t tot_w = 0;
+  for (int v = 0; v < n; ++v) {
+    if (parent[v] == v) {
+      ++active_roots;
+      tot_w += weight[v];
+    }
+  }
+  const int iso_cap =
+      std::min(c_max, std::max(2, (int)std::ceil(2.5 * (double)tot_w / std::max(1, active_roots))));
+  for (int rk = 0; rk < nr; ++rk) {
+    int cur = -1;
+    for (int v = g.v0[rk]; v < g.v0[rk + 1]; ++v) {
+      if (parent[v] != v || has_ge2[v]) continue;
+      if (cur < 0 || (int64_t)weight[cur] + weight[v] > iso_cap) {
+        cur = v;
+      } else {
+        parent[v] = cur;
+        weight[cur] += weight[v];
+      }
+    }
+  }
+}
+
+}  // namespace
+
 DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
                                        CoarsenInfo& info, int pass_seed) {
   DistGraph g = src;
@@ -2756,58 +2815,207 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     if (got == 0) break;
   }
 
-  // Pack truly isolated roots (zero active size>=2 incident nets) deterministically
-  // per rank slice, mirroring serial phg_cluster_level::pack_isolated_clusters().
-  std::vector<uint8_t> has_ge2(n, 0);
-  for (size_t i = 0; i < g.owned_ids.size(); ++i) {
-    int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
-    int first_r = -1;
-    bool multi = false;
-    for (int u : g.owned_pins[i]) {
-      if (u < 0 || u >= n) continue;
-      int r = parent[u];
-      if (first_r < 0) first_r = r;
-      else if (r != first_r) { multi = true; break; }
-    }
-    if (multi) {
-      for (int u : g.owned_pins[i]) {
-        if (u >= 0 && u < n) has_ge2[parent[u]] = 1;
-      }
-    }
-  }
-  for (size_t i = 0; i < g.hub_ids.size(); ++i) {
-    int e = g.hub_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
-    for (int u : g.hub_pins[i]) {
-      if (u >= 0 && u < n) has_ge2[parent[u]] = 1;
-    }
-  }
-  if (nr > 1) MPI_Allreduce(MPI_IN_PLACE, has_ge2.data(), n, MPI_UNSIGNED_CHAR, MPI_LOR, g.comm);
+  pack_isolated_roots_dist(g, parent, weight, c_max);
 
-  int active_roots = 0;
-  int64_t tot_w = 0;
+  DistGraph out = contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info,
+                                   true);
+  if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
+  return out;
+}
+
+DistGraph dist_minhash_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
+                                    CoarsenInfo& info, int pass_seed) {
+  DistGraph g = src;
+  info = CoarsenInfo();
+  info.coarse_of.assign(g.n, 0);
+  if (g.n <= 2) {
+    info.ncoarse = g.n;
+    return g;
+  }
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  const int v_beg = g.v0[rank], v_end = g.v0[rank + 1];
+  const int max_net_sz = std::max(64, n / 4);
+
+  std::vector<int> parent(n), weight(n);
   for (int v = 0; v < n; ++v) {
-    if (parent[v] == v) {
-      ++active_roots;
-      tot_w += weight[v];
-    }
-  }
-  const int iso_cap =
-      std::min(c_max, std::max(2, (int)std::ceil(2.5 * (double)tot_w / std::max(1, active_roots))));
-  for (int rk = 0; rk < nr; ++rk) {
-    int cur = -1;
-    for (int v = g.v0[rk]; v < g.v0[rk + 1]; ++v) {
-      if (parent[v] != v || has_ge2[v]) continue;
-      if (cur < 0 || (int64_t)weight[cur] + weight[v] > iso_cap) {
-        cur = v;
-      } else {
-        parent[v] = cur;
-        weight[cur] += weight[v];
-      }
-    }
+    parent[v] = v;
+    weight[v] = std::max(1, g.vw[v]);
   }
 
+  std::vector<float> edge_cost((size_t)std::max(1, g.nnets) * 4ULL, 1e30f);
+  for (int pass = 0; pass < 4; ++pass) {
+    // Compute 4 independent weighted MinHash winning net IDs per local vertex,
+    // hoisting -ln(u) / w_eff once per hyperedge per pass (O(nnets) logs, O(pins) compares).
+    uint64_t khash[4];
+    for (int h = 0; h < 4; ++h) {
+      khash[h] = opt.seed ^ ((uint64_t)(pass_seed * 29 + pass * 4 + h + 1) * 0x9e3779b97f4a7c15ull);
+    }
+    for (int e = 0; e < g.nnets; ++e) {
+      if (g.net_size[e] < 2 || g.net_size[e] > max_net_sz) {
+        for (int h = 0; h < 4; ++h) edge_cost[(size_t)e * 4 + h] = 1e30f;
+        continue;
+      }
+      double inv_w = (double)std::max(1, g.net_size[e] - 1) / (double)std::max(1, g.net_w[e]);
+      for (int h = 0; h < 4; ++h) {
+        uint64_t rbits = mix_net(e, khash[h]);
+        double u = ((double)((rbits >> 11) + 1ULL)) * (1.0 / 9007199254740994.0);
+        edge_cost[(size_t)e * 4 + h] = (float)(-std::log(u) * inv_w);
+      }
+    }
+    struct LocVote {
+      int e[4] = {-1, -1, -1, -1};
+      uint64_t q[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+    };
+    const int loc_n = std::max(0, v_end - v_beg);
+    std::vector<LocVote> local_votes(loc_n);
+    auto acc_vote = [&](int r, int h, int e, uint64_t qsc) {
+      int lr = r - v_beg;
+      if (lr < 0 || lr >= loc_n || e < 0) return;
+      LocVote& lv = local_votes[lr];
+      if (lv.e[h] < 0 || qsc < lv.q[h] || (qsc == lv.q[h] && e < lv.e[h])) {
+        lv.q[h] = qsc;
+        lv.e[h] = e;
+      }
+    };
+    std::vector<std::vector<int>> send_buf(nr);
+    for (int li = 0; li < v_end - v_beg && li < (int)g.inc.size(); ++li) {
+      int v = v_beg + li;
+      int r = parent[v];
+      if (weight[r] >= c_max) continue;
+      int be[4] = {-1, -1, -1, -1};
+      float bs[4] = {1e30f, 1e30f, 1e30f, 1e30f};
+      for (int e : g.inc[li]) {
+        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+        const float* ec = &edge_cost[(size_t)e * 4];
+        for (int h = 0; h < 4; ++h) {
+          if (ec[h] < bs[h]) {
+            bs[h] = ec[h];
+            be[h] = e;
+          }
+        }
+      }
+      if (be[0] < 0) continue;
+      int own = block_owner(g, r);
+      if (own == rank) {
+        for (int h = 0; h < 4; ++h) {
+          if (be[h] >= 0) {
+            uint64_t qsc = (uint64_t)std::min<double>(1e18, bs[h] * 1e9);
+            acc_vote(r, h, be[h], qsc);
+          }
+        }
+      } else {
+        auto& dst = send_buf[own];
+        dst.push_back(r);
+        for (int h = 0; h < 4; ++h) {
+          uint64_t qsc = (be[h] >= 0) ? (uint64_t)std::min<double>(1e18, bs[h] * 1e9) : ~0ull;
+          dst.push_back(be[h]);
+          dst.push_back((int)(qsc & 0xffffffffu));
+          dst.push_back((int)(qsc >> 32));
+        }
+      }
+    }
+    std::vector<std::vector<int>> recv_buf;
+    alltoallv_ints(g, send_buf, recv_buf);
+
+    for (int q = 0; q < nr; ++q) {
+      const auto& buf = recv_buf[q];
+      for (size_t i = 0; i + 12 < buf.size(); i += 13) {
+        int r = buf[i];
+        for (int h = 0; h < 4; ++h) {
+          int e = buf[i + 1 + h * 3];
+          uint64_t qsc = ((uint64_t)(uint32_t)buf[i + 3 + h * 3] << 32) |
+                         (uint32_t)buf[i + 2 + h * 3];
+          acc_vote(r, h, e, qsc);
+        }
+      }
+    }
+    std::vector<int> loc_sigs;
+    loc_sigs.reserve((size_t)loc_n * 5);
+    for (int lr = 0; lr < loc_n; ++lr) {
+      if (local_votes[lr].e[0] < 0) continue;
+      loc_sigs.push_back(v_beg + lr);
+      for (int h = 0; h < 4; ++h) loc_sigs.push_back(local_votes[lr].e[h]);
+    }
+    std::vector<int> all_sigs;
+    allgatherv_ints(g, loc_sigs, all_sigs, true);
+
+    struct MHBucket {
+      int bucket_e;
+      uint64_t tie;
+      int r;
+      int sig[4];
+    };
+    std::vector<MHBucket> items;
+    items.reserve(all_sigs.size() / 5);
+    for (size_t i = 0; i + 4 < all_sigs.size(); i += 5) {
+      int r = all_sigs[i];
+      if (r >= 0 && r < n && parent[r] == r && weight[r] < c_max) {
+        int b_e = all_sigs[i + 1 + (pass & 3)];
+        if (b_e < 0) b_e = all_sigs[i + 1];
+        if (b_e < 0) continue;
+        int s1 = all_sigs[i + 1 + ((pass + 1) & 3)];
+        int s2 = all_sigs[i + 1 + ((pass + 2) & 3)];
+        MHBucket mb;
+        mb.bucket_e = b_e;
+        mb.tie = ((uint64_t)(s1 >= 0 ? (uint32_t)s1 : 0xffffffffu) << 32) |
+                 (uint32_t)(s2 >= 0 ? (uint32_t)s2 : 0xffffffffu);
+        mb.r = r;
+        for (int h = 0; h < 4; ++h) mb.sig[h] = all_sigs[i + 1 + h];
+        items.push_back(mb);
+      }
+    }
+    std::sort(items.begin(), items.end(), [](const MHBucket& a, const MHBucket& b) {
+      if (a.bucket_e != b.bucket_e) return a.bucket_e < b.bucket_e;
+      if (a.tie != b.tie) return a.tie < b.tie;
+      return a.r < b.r;
+    });
+
+    int merges = 0;
+    std::vector<uint8_t> paired(n, 0);
+    for (size_t i = 0; i < items.size();) {
+      int e = items[i].bucket_e;
+      size_t j = i;
+      while (j < items.size() && items[j].bucket_e == e) j++;
+      for (size_t t = i; t < j; ++t) {
+        int r = items[t].r;
+        if (paired[r] || parent[r] != r) continue;
+        // Pick partner inside small window with maximum multi-hash overlap (Jaccard filter).
+        int best_p = -1;
+        int best_ov = -1;
+        size_t win_end = std::min(j, t + 9);
+        for (size_t u = t + 1; u < win_end; ++u) {
+          int cand = items[u].r;
+          if (paired[cand] || parent[cand] != cand) continue;
+          if ((int64_t)weight[r] + weight[cand] > c_max) continue;
+          int ov = 0;
+          for (int h = 0; h < 4; ++h) {
+            if (items[t].sig[h] >= 0 && items[t].sig[h] == items[u].sig[h]) ov++;
+          }
+          if (ov > best_ov) {
+            best_ov = ov;
+            best_p = cand;
+            if (best_ov == 4) break;
+          }
+        }
+        if (best_p >= 0 && (best_ov >= 2 || (int)(j - i) <= 4)) {
+          int keep = r, drop = best_p;
+          if (weight[keep] < weight[drop]) std::swap(keep, drop);
+          parent[drop] = keep;
+          weight[keep] += weight[drop];
+          paired[keep] = paired[drop] = 1;
+          merges++;
+        }
+      }
+      i = j;
+    }
+    flatten_parent(parent);
+    info.rated_merges += merges;
+    if (merges == 0) break;
+  }
+
+  pack_isolated_roots_dist(g, parent, weight, c_max);
   DistGraph out = contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info,
                                    true);
   if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
