@@ -145,4 +145,40 @@ To understand why `dist_fold v1` (`wave`) regressed `rmat` (`85 -> 243`), we tes
 2. **Why `ml` closed nearly the whole gap (`243 -> 98`):** Running `O(pins)` linear distributed net-anchor PHG (`4964 -> 1723 -> 630 -> 320`) and running distributed `jet_par_refine` at every uncoarsening level dropped `rmat` cut from `243` to **`98`** while preserving `1` on single-hub (`hub`) and `11,864` on `random`.
 3. **Next test target on `baldo`:** Measure `ml` vs `wave` vs Rank-0 `[PHG_LV]` on `uk-2002` (`18.5M`), `arabic-2005` (`22.7M`), and `nlpkkt240` (`28M`) once Job `1543049` (`wave` + `compact_stack` + `optA`) completes at `~10:31`.
 
+---
+
+## 7. `1543049` Cluster `optB` (`wave`) on `uk-2002` + `65K` Stress Test (`ml` & Fixed `optA`)
+
+### `uk-2002` (`18.52M` V, `edu01`, `2× A30`) — `compact_stack` + `wave` Scaling
+| Config (`k=2`) | Ranks (`np`) | Cut | `ms_total` | `ms_coarsen` | `ms_local` | `ms_refine` | Host RSS / rank | GPU VRAM / rank |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `louvain_base` (`1542990`, `compact=0`) | `4` | **`31,090`** | `244.1s` | `64.7s` | `163.8s` | `2.83s` | `8.09 GiB` | `937.7 MiB` |
+| `compact_base` (`1543049`, `compact=1`) | `4` | **`31,090`** | `261.4s` | `65.9s` | `171.8s` | `2.84s` | **`5.12 GiB`** (`-36.7%`) | `937.7 MiB` |
+| `optB_distfold` (`wave`) | `4` | `325,473` (`+947%`) | **`177.2s`** | `83.7s` | **`60.8s`** (`-64.6%`) | `4.05s` | **`4.76 GiB`** (`-41.2%`) | `937.7 MiB` |
+| `optB_distfold` (`wave`) | `8` | `326,560` | **`135.5s`** | `66.9s` | **`43.6s`** | `3.02s` | **`3.46 GiB`** | `494.9 MiB` |
+
+**Diagnosis:** Eliminating Rank-0 `[PHG_LV]` via `dist_fold` unlocked **true multi-rank scaling** (`np=4 -> np=8`: `ms_local` dropped `60.8s -> 43.6s`, `ms_total` `177.2s -> 135.5s` vs. completely flat `172.3s -> 171.6s` earlier) and slashed Host RSS up to `-57.2%` (`np=8`). However, **exactly as predicted by the local `rmat` run**, flat 1-level `wave` on `7.30M` stalled vertices destroyed cut quality (`31,090 -> 325,473`) because hub-heavy crawls cannot be partitioned cleanly without multilevel contraction across `65..0.25n` hubs.
+
+### Local `65K`-Scale Stress Test (`283622d`, `np=4`, CPU)
+- **`rmat16` (`65,536` V, `avg=8`, `isolates=1`):**
+  - `rmat16_base`: `cut=0`, `coarse_n=320`, `ms_total=3,622`, `ms_local=2,037`, `peak_rss=237.30 MB`.
+  - `rmat16_ml` (`--dist-fold-mode ml`): `cut=0`, `coarse_n=2,202` (`4` distributed PHG levels), `ms_total=1,807` (**`2.0×` faster**), `ms_local=247` (**`8.2×` faster**), `peak_rss=71.09 MB` (**`-70.0%` RAM**).
+  - `rmat16_optA` (`spoke_contract` fixed): `cut=0`, `coarse_n=320`, `ms_total=2,737`, `ms_coarsen=631` (vs `1,026`), pre-fold `g_n=10,608` (vs `15,332`).
+- **`hub16` (`16,384` V, single `16K`-pin hub):** `hub16_ml` finished in `30ms` (`ms_local=11ms`, `cut=1`, `25.71 MB` RSS).
+
+### Additional `1543049` Cluster `optB` (`wave`) Results (`arabic-2005`, `aff-orkut`, `edu01`, `np=4`)
+| Graph (`k=2`, `np=4`) | Mode | Cut | `ms_total` | `ms_local` | Host RSS / rank |
+|---|---|---:|---:|---:|---:|
+| `arabic-2005` (`22.74M` V) | `louvain_fast` (`1542958`, L40S) | **`9,071`** | `374.3s` | `288.1s` | `15.80 GiB` |
+| `arabic-2005` (`22.74M` V) | `optB` (`wave`, `1543049`, A30) | `656,224` | **`213.4s`** (`1.75×` faster) | **`58.8s`** (`4.9×` faster) | **`8.38 GiB`** (`-47.0%`) |
+| `aff-orkut` (`2.32M` V) | `louvain_fast` (`1542958`, L40S) | **`71,645`** | `404.5s` | `303.4s` | `9.55 GiB` |
+| `aff-orkut` (`2.32M` V) | `optB` (`wave`, `1543049`, A30) | `586,428` | **`185.5s`** (`2.18×` faster) | **`82.7s`** (`3.7×` faster) | **`3.79 GiB`** (`-60.3%`) |
+
+- `nlpkkt240__compact_base_np4_k2`: hit `720s` step cap (`rc=124`) inside `[PHG_LV] g=0` (`25.6s`) on `edu01`.
+- `nlpkkt240__optB_distfold_np4_k2` (`wave`): timed out at `720s` (`rc=124`); `[DIST_FOLD_PROF] g_n=1896971 cut=624267 total=165974.9ms refine=33370.9ms seeds=3`. On high-diameter 3D FEM meshes (`1.90M` stalled vertices), `3` seeds x (`2` BFS sweeps + balanced growing) took **`132.6s` just for synchronous wave expansions** before reaching uncoarsening (`cut=624,267` vs `413,321` baseline on L40S).
+- `com-Friendster__optB_distfold_np4_k2`: timed out at `900s` (`rc=124`) before finishing `.mtx` load + Louvain/Level-0 setup on 4 ranks (`3.6B` pins on 1 node).
+- Overall `1543049` conclusion across all giant graphs: `compact_stack` + `dist_fold` cuts host RSS by 41%-60% and speeds up `ms_local` 2.8x-4.9x on irregular crawls, while flat `wave` destroys cut quality — making `ml` mode + fixed `spoke_contract` (`eval_ml_and_optA.sbatch`) the critical evaluation next.
+- Confirms uniformly across all 3 giant irregular graphs (`uk-2002`, `arabic-2005`, `aff-orkut`): `compact_stack` + `dist_fold` cuts host RSS by **`41%–60%`** and speeds up `ms_local` by **`2.8×–4.9×`**, while flat `wave` destroys cut quality (`8×–72×` worse) — making `dist_fold_mode = "ml"` (`eval_ml_and_optA.sbatch`) the critical next test.
+
+
 
