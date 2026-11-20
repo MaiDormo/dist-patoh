@@ -2756,6 +2756,58 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     if (got == 0) break;
   }
 
+  // Pack truly isolated roots (zero active size>=2 incident nets) deterministically
+  // per rank slice, mirroring serial phg_cluster_level::pack_isolated_clusters().
+  std::vector<uint8_t> has_ge2(n, 0);
+  for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+    int e = g.owned_ids[i];
+    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    int first_r = -1;
+    bool multi = false;
+    for (int u : g.owned_pins[i]) {
+      if (u < 0 || u >= n) continue;
+      int r = parent[u];
+      if (first_r < 0) first_r = r;
+      else if (r != first_r) { multi = true; break; }
+    }
+    if (multi) {
+      for (int u : g.owned_pins[i]) {
+        if (u >= 0 && u < n) has_ge2[parent[u]] = 1;
+      }
+    }
+  }
+  for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+    int e = g.hub_ids[i];
+    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    for (int u : g.hub_pins[i]) {
+      if (u >= 0 && u < n) has_ge2[parent[u]] = 1;
+    }
+  }
+  if (nr > 1) MPI_Allreduce(MPI_IN_PLACE, has_ge2.data(), n, MPI_UNSIGNED_CHAR, MPI_LOR, g.comm);
+
+  int active_roots = 0;
+  int64_t tot_w = 0;
+  for (int v = 0; v < n; ++v) {
+    if (parent[v] == v) {
+      ++active_roots;
+      tot_w += weight[v];
+    }
+  }
+  const int iso_cap =
+      std::min(c_max, std::max(2, (int)std::ceil(2.5 * (double)tot_w / std::max(1, active_roots))));
+  for (int rk = 0; rk < nr; ++rk) {
+    int cur = -1;
+    for (int v = g.v0[rk]; v < g.v0[rk + 1]; ++v) {
+      if (parent[v] != v || has_ge2[v]) continue;
+      if (cur < 0 || (int64_t)weight[cur] + weight[v] > iso_cap) {
+        cur = v;
+      } else {
+        parent[v] = cur;
+        weight[cur] += weight[v];
+      }
+    }
+  }
+
   DistGraph out = contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info,
                                    true);
   if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);

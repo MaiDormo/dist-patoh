@@ -178,7 +178,47 @@ To understand why `dist_fold v1` (`wave`) regressed `rmat` (`85 -> 243`), we tes
 - `nlpkkt240__optB_distfold_np4_k2` (`wave`): timed out at `720s` (`rc=124`); `[DIST_FOLD_PROF] g_n=1896971 cut=624267 total=165974.9ms refine=33370.9ms seeds=3`. On high-diameter 3D FEM meshes (`1.90M` stalled vertices), `3` seeds x (`2` BFS sweeps + balanced growing) took **`132.6s` just for synchronous wave expansions** before reaching uncoarsening (`cut=624,267` vs `413,321` baseline on L40S).
 - `com-Friendster__optB_distfold_np4_k2`: timed out at `900s` (`rc=124`) before finishing `.mtx` load + Louvain/Level-0 setup on 4 ranks (`3.6B` pins on 1 node).
 - Overall `1543049` conclusion across all giant graphs: `compact_stack` + `dist_fold` cuts host RSS by 41%-60% and speeds up `ms_local` 2.8x-4.9x on irregular crawls, while flat `wave` destroys cut quality — making `ml` mode + fixed `spoke_contract` (`eval_ml_and_optA.sbatch`) the critical evaluation next.
-- Confirms uniformly across all 3 giant irregular graphs (`uk-2002`, `arabic-2005`, `aff-orkut`): `compact_stack` + `dist_fold` cuts host RSS by **`41%–60%`** and speeds up `ms_local` by **`2.8×–4.9×`**, while flat `wave` destroys cut quality (`8×–72×` worse) — making `dist_fold_mode = "ml"` (`eval_ml_and_optA.sbatch`) the critical next test.
+
+---
+
+## 8. Job `1543052` (`opt-ml` on `edu01`, `2× A30`) — `optA_fixed` vs. `optB` (`wave` vs. `ml`)
+
+Executed on `edu01` (`2× NVIDIA A30 24GB`, `8` CPUs, commit `283622d`) comparing fixed Option A (`--star-absorb 1 --star-sink-role 1 --spoke-contract 1 --dist-fold 0`) against Distributed Multilevel Fold (`--dist-fold 1 --dist-fold-mode ml --compact-stack 1`), alongside prior `wave` (`1543049`) and Baseline (`1542958` / `1543049`):
+
+| Matrix (`k=2`, `np`) | Config | Cut | `ms_total` | `ms_local` | Host RSS / rank | GPU VRAM / rank | Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| `uk-2002` (`np=4`) | Baseline + `compact=1` (`1543049`, A30) | **`31,090`** | `261.4s` | `171.8s` | `5.12 GiB` | `937.7 MiB` | Rank-0 serial `PHG_LV` to `727` |
+| `uk-2002` (`np=4`) | `optA_fixed` (`1543052`, A30) | `56,264` (`+81.0%`) | `243.6s` | `111.3s` | `5.24 GiB` | `937.7 MiB` | `phg=104.1s` at `g_n=3.03M` |
+| `uk-2002` (`np=4`) | `optB_wave` (`1543049`, A30) | `325,473` (`+947%`) | `177.2s` | `60.8s` | `4.76 GiB` | `937.7 MiB` | Flat 1-level cut collapse |
+| `uk-2002` (`np=4`) | **`optB_ml` (`1543052`, A30)** | **`46,077`** | **`179.6s`** | **`61.7s`** | `5.32 GiB` | `937.7 MiB` | `levels=6`, stopped at `coarse_n=346,636` |
+| `uk-2002` (`np=8`) | **`optB_ml` (`1543052`, A30)** | **`43,735`** | **`139.5s`** | **`47.4s`** | **`3.49 GiB`** | **`494.9 MiB`** | `levels=5`, stopped at `coarse_n=352,896` |
+| `arabic-2005` (`np=4`) | Baseline (`1542958`, L40S) | **`9,071`** | `374.3s` | `288.1s` | `15.80 GiB` | `1.75 GiB` | Rank-0 `PHG_LV`: `271.6s` |
+| `arabic-2005` (`np=4`) | `optA_fixed` (`1543052`, A30) | timeout (`>600s`) | `>600s` | `277.2s` serial fold | — | — | `g_n=3.49M`, `phg=267.1s` |
+| `arabic-2005` (`np=4`) | `optB_wave` (`1543049`, A30) | `656,224` | `213.4s` | `58.8s` | `8.38 GiB` | — | `72×` cut collapse |
+| `arabic-2005` (`np=4`) | **`optB_ml` (`1543052`, A30)** | **`11,394`** | **`347.8s`** | **`114.8s`** | **`9.45 GiB`** | `1.75 GiB` | `57.6×` better cut vs `wave`; `-40.2%` RSS; `coarse_n=371,199` |
+| `aff-orkut` (`np=4`) | Baseline (`1542958`, L40S) | **`71,645`** | `404.5s` | `303.4s` | `9.55 GiB` | `462.7 MiB` | Mt-KaHyPar timed out |
+| `aff-orkut` (`np=4`) | `optB_wave` (`1543049`, A30) | `586,428` | `185.5s` | `82.7s` | `3.79 GiB` | — | `8.2×` cut collapse |
+| `aff-orkut` (`np=4`) | **`optB_ml` (`1543052`, A30)** | **`81,734`** | `395.3s` | `242.1s` | **`4.80 GiB`** | `462.7 MiB` | `7.2×` better cut vs `wave`; `-49.7%` RSS; `coarse_n=320` |
+| `nlpkkt240` (`np=4`) | Baseline (`1542958`, L40S) | **`413,321`** | `685.5s` | `82.7s` | `38.70 GiB` | `2.04 GiB` | Timed out at `720s` on A30 (`1543049`) |
+| `nlpkkt240` (`np=4`) | `optB_wave` (`1543049`, A30) | timeout (`>720s`) | `>720s` | `166.0s` fold | — | — | `cut=624,267`; 3 BFS seeds took `132.6s` |
+| `nlpkkt240` (`np=4`) | **`optB_ml` (`1543052`, A30)** | **`433,098`** | **`692.9s`** | **`69.4s`** | **`18.39 GiB`** | `2.04 GiB` | **Finished cleanly on `edu01`**; `1,014` V core took `108 ms`; **`>2.1×` less RSS** |
+
+### Verified Decisions & Mistakes Discovered (`M9`–`M11`)
+1. **Option A (`--star-sink-role 1 --spoke-contract 1 --star-absorb 1`) rejected as default:** Even after fixing the `O(n²)` loop (`M7`), Option A degraded `uk-2002` cut by **`+81.0%`** (`31,090 -> 56,264`), degraded local `rmat14` (`85 -> 98`), and timed out (`>600s`) on `arabic-2005` while still stalling with `3.03M–3.49M` vertices in serial Rank-0 `[PHG_LV]` (`104.1s–267.1s`). Keep disabled (`0`) by default.
+2. **M9 — `c_max` `std::min` vs. `std::max` bug in `dist_fold_bisect` (`mpi_refine.cpp:1300`) + Missing Isolate Packing (`mpi_coarsen.cpp`):**
+   - **Symptom (`1543052`):** `optB_ml` stalled early at `levels=6, coarse_n=346,636` (`uk-2002`) and `levels=6, coarse_n=371,199` (`arabic-2005`) — falling back to `run_dist_gggp_init` on `~350K` vertices instead of shrinking to `<= 2,048` and running exact SSSP+FM+flow (`fold_solve_serial`), explaining the `31,090 -> 46,077` cut gap on `uk-2002`.
+   - **Root Cause:** `dist_fold_bisect` computed `min(W/320, 0.02*W)` instead of `c_max_of` (`max(W/320, 0.02*W)` — **6.4× smaller** cluster cap), AND `dist_linear_phg_coarsen_once` lacked `phg_cluster_level`'s degree-0 isolate packing (`lsh_cluster.cpp:2040`), leaving `~340K` dangling isolated supernodes unpacked while serial `[PHG_LV]` kept shrinking `609K -> 292K -> ... -> 727`.
+3. **M10 — Uncapped Jet Rounds on Dense Coarse Nets (`aff-orkut` `uncoarsen=179.6s`, `init=56.3s`):**
+   - **Symptom (`1543052`):** On `aff-orkut`, `ml` shrank vertices `605,693 -> 2,030 -> 320`, yet `2,030` vertices still retained `1,535,336` distinct hyperedges (`16.90M` pins). `fold_solve_serial` spent `56.3s` running `16` init seeds on Rank 0, and `uncoarsen` spent `179.6s` across `7` levels.
+   - **Root Cause:** `mpi_jet_par.cpp:822` only applied `jet_fine_rounds` when `g.n > core * 32` (`10,240`), letting `2K–10K` vertex coarse levels with `1.54M–2.31M` nets run all `20` rounds across `7` levels (`ropt.jet_fine_rounds = max(8, opt.jet_fine_rounds)`), while `parallel_fold_seeds` defaulted to `false`.
+4. **M11 — Local Verification of `ml` v2 Fixes (5 Graph Structures, `np=4`, CPU):**
+   Fixed all three (`c_max_of` + lossless deterministic local-slice isolate packing + `jet_fine_rounds=4` for intermediate `ml` levels / `g.nnets > 100K` + parallel seed eval above `200K` core pins, `ctest` `5/5` passed `14.95s`):
+   - **`random` (`16K` V):** Bit-exact `cut=11,834` (`hash=7169936605249814557`), `2,566ms` (`base=2,616ms`).
+   - **`dense` (`2K` V, `avg=24`):** Bit-exact `cut=1,969` (`hash=448082817943510504`), `201ms` (`base=200ms`).
+   - **`rmat14` (`16K` V):** `base=100` (`1,975ms`), `ml_v2=111` (`2,189ms`, shrank `3,776 -> 850 <= 2,048` in `1` level).
+   - **`rmat16` (`65K` V):** `cut=0` (both), `ml_v2` cut `ms_local` **`1,738ms -> 1,296ms` (`-25.4%`)**, `ms_total` `8,896 -> 8,477ms`, `peak_rss` `256.4 -> 232.1 MB` (`12,603 -> 694` in `2` distributed levels).
+   - **`hub16` (`16K` V, single `16K`-pin star):** **`cut=1` (`ms_total=26ms` vs `4,167ms` base -> `160×` faster!; `ms_local=9ms`, `peak_rss=26.6 -> 43.3 MB`, `-38.5%`)**.
+   - **Upgrade Policy:** Keep `--compact-stack 1` enabled by default (`100%` bit-exact parity, `-36.7%` to `-60%` host RSS). Keep `--star-sink-role 0` / `--spoke-contract 0` off by default. Keep `--dist-fold 0` as default until `ml` v2 is benchmarked on `baldo` (`uk-2002`, `arabic-2005`, `aff-orkut`, `nlpkkt240`) to confirm `ml` v2 matches baseline cut quality on crawls before default promotion.
 
 
 

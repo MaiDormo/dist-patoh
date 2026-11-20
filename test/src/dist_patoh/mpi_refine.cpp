@@ -1214,13 +1214,16 @@ void fold_solve_serial(DistGraph& g, const RunOpts& opt, int& coarse_n) {
 
   auto t_init0 = clk();
   int nseeds = std::max(1, opt.nseeds);
-  if (opt.parallel_fold_seeds && g.nranks > 1 && nseeds > 1) {
+  const int64_t core_pins = hier.empty() ? 0 : (int64_t)hier.back().e_pins.size();
+  if ((opt.fold_flow_max_pins >= 0 && !hier.empty() &&
+       (hier.back().nverts > 4096 || core_pins > 200000)) ||
+      core_pins > 2000000) {
+    nseeds = std::min(nseeds, core_pins > 2000000 ? 8 : 16);
+  }
+  const bool par_seeds = opt.parallel_fold_seeds || core_pins > 200000;
+  if (par_seeds && g.nranks > 1 && nseeds > 1 && !hier.empty()) {
     evaluate_fold_seeds_parallel(g, opt, valid_fold, nseeds, hier);
   } else if (valid_fold) {
-    if (opt.fold_flow_max_pins >= 0 && !hier.empty() &&
-        (hier.back().nverts > 4096 || (int64_t)hier.back().e_pins.size() > 200000)) {
-      nseeds = std::min(nseeds, 16);
-    }
     CommLog log;
     BisectResult init =
         init_partition_dist(hier.back(), opt.eps, nseeds, &log, opt.seed, opt.init_sssp);
@@ -1297,14 +1300,13 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
 
   if (opt.dist_fold_mode == "ml") {
     const int small_thresh = std::max(opt.core * 4, 2048);
-    const int c_max = std::max(2, (int)std::min<int64_t>(total_weight(g) / 320,
-                                                         (int64_t)(0.02 * (double)total_weight(g))));
+    const int c_max = c_max_of(total_weight(g));
     std::vector<CompactDistGraph> ml_cg;
     std::vector<std::vector<int>> ml_up;
     DistGraph cur;
     bool cur_is_g = true;
 
-    for (int lvl = 0; lvl < 12; ++lvl) {
+    for (int lvl = 0; lvl < 20; ++lvl) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
       CoarsenInfo info;
@@ -1318,7 +1320,6 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
 
     auto tr0 = std::chrono::steady_clock::now();
     RunOpts ropt = opt;
-    ropt.jet_fine_rounds = std::max(8, opt.jet_fine_rounds);
     ropt.jet_patience = std::max(3, opt.jet_patience);
     if (cur_is_g) {
       run_dist_gggp_init(g, opt, true);
@@ -1342,7 +1343,11 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
           if (c >= 0 && c < (int)cur.part.size()) fine.part[v] = cur.part[c];
         }
         refresh_ghosts(fine, opt.bins, opt.slack_filter);
-        jet_par_refine(fine, ropt);
+        RunOpts lvl_opt = ropt;
+        lvl_opt.jet_fine_rounds =
+            (l == 0) ? std::max(8, opt.jet_fine_rounds)
+                     : (opt.jet_fine_rounds > 0 ? std::min(opt.jet_fine_rounds, 4) : 4);
+        jet_par_refine(fine, lvl_opt);
         if (l == 0 && opt.band_polish_max_v > 0) {
           band_fm_polish(fine, opt, std::min(opt.band_polish_max_v, 10000));
         }

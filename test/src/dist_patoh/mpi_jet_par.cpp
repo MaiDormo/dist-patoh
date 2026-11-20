@@ -819,7 +819,8 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
   }
 
   int rounds = std::max(2, opt.rounds);
-  if (opt.jet_fine_rounds > 0 && g.n > std::max(1, opt.core) * 32) {
+  if (opt.jet_fine_rounds > 0 &&
+      (g.n > std::max(1, opt.core) * 32 || g.nnets > 100000)) {
     rounds = std::min(rounds, std::max(2, opt.jet_fine_rounds));
   }
   int neg_floor = low_var ? 0 : -std::max(1, (int)std::ceil(std::sqrt((double)std::max(1, init_cut)) * 0.25));
