@@ -7,8 +7,8 @@ parts. It implements distributed coarsening, FM/Jet refinement and recursive-bis
 partitioning, with GPU kernels for the coarsening phases. The target workload is irregular sparse
 graphs that do not fit on one rank.
 
-This is my M.S. thesis code (University of Trento, expected March 2027). The public case study is
-at [MaiDormo/dist-patoh-case-study](https://github.com/MaiDormo/dist-patoh-case-study).
+This is my M.S. thesis code (University of Trento, expected March 2027). It is private while the
+thesis is being written; a public release follows submission.
 
 ## Verified results
 
