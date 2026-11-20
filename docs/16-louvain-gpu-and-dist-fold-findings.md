@@ -255,5 +255,55 @@ With all `M9`/`M10`/`M12` fixes active (`Rank-0 MPI_Bcast init_ctrl`, `W/320` ca
   2. **Tentative `coarsen_once` rejection tax:** Running `collect_sampled_hub_pins` + `cluster_rounds` and discarding results below `15%` shrink burnt redundant setup/communication time on `arabic-2005` and `uk-2002 np=8`.
 - **Conclusion:** Reverted back to proven `ml` v3 (`29d25cb`). Future quality upgrades for `ml` must stay strictly **`O(pins)` per rank** — e.g., **global GPU Weighted MinHash coarsening** (sorting vertices by `K` MinHash buckets so `O(n log n)` replaces `O(k²)`) and **GPU 2-hop colored boundary FM** — rather than shipping `O(k²)` score pairs over MPI or retrying rejected coarsen passes.
 
+---
+
+## 10. Multi-Structure Local & Cluster Prototype Matrix (`1543067`, `1543069`, Commit `8bcdf91`)
+
+To avoid overfitting to web crawls and to eliminate Rank-0 serialization across all graph topologies, we tested multiple `O(pins)` distributed coarsening and coarsest-bisection designs across **6–7 diverse structures locally** (3D 27-pt FEM `mesh3d_32`, dense overlapping `bipart_8k`, web-crawl hubs `web_32k`, sparse `100K` crawl `crawl_100k`, `rmat14`/`rmat16`, `hub16`) and validated the viable contenders on **`baldo` (`edu01`, `2× A30`)**:
+
+### M14. Negative Prototype Results (Local Multi-Structure + Job `1543067`)
+1. **`ml_cfm` (2-hop Colored Boundary FM, local `np=4`):** Matched `ml` cuts (`0` improvement) with extra graph coloring overhead; rejected and removed.
+2. **`ml_sketch` (8K-Net Core Proxy, local `np=4`):** Cut `bipart_8k` time `-33.5%` and host RSS `-41%` (`53,973` cut), **but** regressed sparse `rmat16` (`cut=0 -> 40`) — rejected as a non-general dataset-specific patch and removed.
+3. **`ml_mh` / `ml_mh_diff` (Weighted 4-Hash MinHash Pairwise LSH Coarsening, `037e761`, Job `1543067`):**
+   - **Misleading local `32K` signal:** Locally beat Rank-0 `base` on `mesh3d_32` (`2,095` `np=4`, `2,048` optimal `np=8`) and `web_32k` (`2,446`), kept `cut=0` on `rmat16`, and reduced `bipart_8k` RSS `-36%` (`54,949`).
+   - **Verified cluster failure (`1543067`):** Because 1-to-1 bucket matching shrinks slowly (`~12%–14%/level` vs. `~3.5×/level` star absorption in `owner_pair_round`), all 4 tested cluster runs hit `levels=20` and stalled early:
+     - `uk-2002 np=4`: `coarse_n=359,470`, `cut=67,422`, `240.0s` (`ms_local=122.4s`, `uncoarsen=88.6s`)
+     - `uk-2002 np=8`: `coarse_n=359,275`, `cut=72,090`, `209.3s` (`ms_local=116.7s`)
+     - `arabic-2005 np=4`: `coarse_n=721,284`, `cut=69,346`, `308.5s` (`ms_local=156.4s`)
+     - `aff-orkut np=4`: `coarse_n=55,784`, **timed out (`rc=124` at `600s`; `ms_local=456.2s`)** — job cancelled cleanly.
+   - **Local reproduction & ablation (`crawl_100k`, `V=100K`, `E=83.7K`):** `crawl_100k` reproduced the exact `levels=20` stall (`cn=1,018`, `cut=6,149–6,207`). Lowering MinHash overlap threshold to `min_ov=1` on passes `2–3` still stalled (`levels=19`, `cn=989`, `6,017–6,113`) while degrading `bipart_8k` (`54,949 -> 58,044`) and `mesh3d_32` (`2,095 -> 2,250`). Removed `dist_minhash_coarsen_once` (`8bcdf91`).
+
+### M15. Coherent Linear PHG Upgrade (`ml` v5) + Zero-Rank-0 Spectral/Dipole Diffusion (`ml_diff`, Commit `8bcdf91`, Job `1543069`)
+Keeping the fast star-contraction `dist_linear_phg_coarsen_once` engine, `8bcdf91` added: (a) sink-pruning in `emit_pair_score` (`50%` fewer discarded `is_sink` sends), (b) exact heavy-edge scoring on small nets (`|roots| <= 6`) + dual anchors `(a0, a1)` for `|roots| > 6`, and (c) in `ml_diff`, **zero Rank-0 coarsest solve** using Normalized Laplacian Diffusion (2 random Fiedler seeds + 1 geodesic harmonic electrical dipole seed between `(s0, s1)` + 1 discrete 2-source GGGP seed):
+
+- **Local Verification (`ctest 5/5` passed in `14.00s`, `np=4`, `COMMON_FAST` flags):**
+  - `crawl_100k`: `base=5,904` (`686ms`), `ml` v5=`5,938` (`709ms`), `ml_diff`=`6,015` (**`573ms`**, `loc=91ms`)
+  - `bipart_8k`: `base=53,930` (`643ms`, `108.7MB`), `ml` v5=`53,903`, `ml_diff`=`53,997` (**`497ms`**, **`76.7MB` `-29.4%` RAM**)
+  - `mesh3d_32`: `base=2,190` (`3,547ms`), **`ml_diff=2,153` (`1,033ms`, `3.4×` faster and better cut!)**
+  - `web_32k`: `base=2,466` (`1,736ms`), **`ml_diff=2,458` (`1,630ms`, `loc=61ms` vs `207ms`)**
+  - `rmat16`: `base=0` (`2,497ms`, `80.4MB`), `ml_diff=0` (**`1,321ms`, `loc=182ms` vs `1,360ms`, `-30%` RAM**)
+
+- **Cluster Results on `baldo` (`1543069`, `edu01`, `2× A30`) vs. `ml` v3 (`1543060`) & Baseline:**
+
+| Matrix (`k=2`, `np`) | Baseline (Rank-0) | `ml` v3 (`1543060`) | `ml` v5 (`1543069`) | **`ml_diff` (`1543069`, Zero Rank-0)** |
+|---|---|---|---|---|
+| **`uk-2002`** (`np=4`) | **`31,090`** \| `261.4s` \| `5.12 GiB` | `42,566` \| `200.4s` (`65.5s` loc) \| `5.33 GiB` | `43,336` \| `174.0s` (`56.5s` loc) | `43,213` \| **`136.4s` (`45.5s` loc, `1.92×` faster)** \| `5.32 GiB` (`coarse_n=3,339`) |
+| **`uk-2002`** (`np=8`) | `ms_local ~172s` (flat) | `45,122` \| `137.3s` (`43.8s` loc) \| `3.47 GiB` | `43,394` \| **`136.5s`** \| `3.46 GiB` | **`42,529`** \| `140.3s` (`45.9s` loc) \| **`3.46 GiB`** (`coarse_n=3,200`) |
+| **`arabic-2005`** (`np=4`) | `9,071` \| `374.3s` \| `15.80 GiB` | `9,470` \| `224.2s` (`71.9s` loc) \| `9.45 GiB` | `9,083` \| `333.1s` (`105.5s` loc) | **`7,207` (`-20.5%` vs base!)** \| `225.9s` (`71.2s` loc) \| `9.45 GiB` (`coarse_n=3,487`) |
+| **`aff-orkut`** (`np=4`) | **`71,645`** \| `404.5s` \| `9.55 GiB` | `81,982` \| `340.1s` (`191.9s` loc) \| `4.83 GiB` | **`80,165`** \| **`242.1s`** (`136.7s` loc, Rank-0 init `20.6s`) \| `4.82 GiB` | **`80,179`** \| `327.6s` (`184.9s` loc) \| **`4.16 GiB` (`-56.4%` vs base!)** (`coarse_n=892`) |
+| **`nlpkkt240`** (`np=4`) | `413,321` (L40S; A30 timeout) | **`430,234`** \| **`718.3s`** (`68.7s` loc) \| `18.36 GiB` | timeout (`>950s`; `ms_local=103.3s`, `fold_cut=512,346`) | timeout (`>950s`*; `ms_local=105.8s`, `coarse_n=3,800`, `fold_cut=613,895`) |
+
+*\*Note on `nlpkkt240` (`1543069`): `edu01` also experienced severe outer-coarsen `arb` slowdown vs `1543060` (`361ms -> 3,535ms` per late pass, adding `~300s` outside `dist_fold`), while inside `dist_fold` dual-anchor `(a0, a1)` increased `ms_local` (`68.6s -> 103.3s–105.8s`) and diffusion at `3,800` V on high-diameter 3D FEM raised intermediate cut (`499,112 -> 613,895`).*
+
+### Key Lessons & Remaining Open Questions
+1. **`ml_diff` eliminated Rank-0 completely and proved huge wins on irregular giant graphs:** On `arabic-2005`, `ml_diff` beat full Rank-0 baseline cut by **`-20.5%`** (`7,207` vs `9,071`) in `1.66×` less time and `-40.2%` RAM; on `uk-2002`, it cut total runtime nearly **2×** (`261.4s -> 136.4s`) at `np=4`; on `aff-orkut`, it hit `80,179` (`-1,803` vs `ml` v3) while dropping RAM **`-56.4%`** (`9.55 -> 4.16 GiB`).
+2. **Why `ml` v3 remains the safer default (`--dist-fold-mode ml`) until 3D FEM & `uk-2002` cut gaps are closed:**
+   - Dual-anchor `(a0, a1)` slowed `nlpkkt240` `dist_fold` (`68.6s -> 103.3s`) without helping `uk-2002` (`43.3K` vs `42.5K`).
+   - `ml_diff` stopped coarsening at `~3,200–3,800` vertices because cluster weight saturation (`weight[a] + weight[b] > c_max = W/320`) froze merges — fine for crawls/bipartite, **but** 24 diffusion steps at `3,800` vertices cannot span a high-diameter 3D FEM mesh (`nlpkkt240` `fold_cut=613,895` vs `499,112`).
+3. **Competitor Context Honesty (`comp-scale-1542936` + `docs/16` Section 1):**
+   - Zoltan (`np=4`), Parkway (`np=4`), and Mt-KaHyPar (`8t`) have **direct measurements on the 28-pair `comp-scale-1542936` benchmark** (up to `50.9M`-V `europe_osm`, `16.8M` `delaunay_n24`, `4.8M` `soc-LiveJournal1`) plus `aff-orkut` (both Mt-KaHyPar presets timed out at `240.1s`), **not** yet on `uk-2002`, `arabic-2005`, or `nlpkkt240` (where `comp-scale-1542936` hit its time limit).
+   - Where `louvain_fast` already stalls above `dist_fold_min_n = 65,536`, `ml` v3 / `ml_diff` apply cleanly without changing medium-graph behavior (`0.687×` cut / `3.12×` speed vs Parkway; `0.983×` cut / `1.25×` speed vs Zoltan; `aff-orkut` completes where Mt-KaHyPar times out).
+
+
 
 
