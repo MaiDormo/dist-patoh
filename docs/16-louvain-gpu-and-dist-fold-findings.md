@@ -224,5 +224,24 @@ Executed on `edu01` (`2× NVIDIA A30 24GB`, `8` CPUs, commit `283622d`) comparin
    - **Root Cause 1 (Collective Mismatch):** `fold_solve_serial` (`mpi_refine.cpp:1224`) guarded `evaluate_fold_seeds_parallel` with `&& !hier.empty()`, where `hier` is **only populated on Rank 0** — so Rank 0 entered `evaluate_fold_seeds_parallel` (`MPI_Bcast meta[7]`) while Ranks 1–3 skipped straight to `MPI_Bcast(part.data())`. Fixed by broadcasting `init_ctrl[2] = {par_seeds, nseeds}` unconditionally from Rank 0 (`MPI_Bcast`), and adding `eval_dist_mpi_bench --parallel-fold-seeds 1` local regression tests (5/5 `ctest` `15.80s` + 5 structures).
    - **Root Cause 2 (`0.02*W` Cap Too Loose):** Loosening `c_max` 6.4x (`W/320 -> 0.02*W`) on `uk-2002` let distributed coarsening merge hubs up to `2%` of the whole graph across 9 levels (`cut=43,735 -> 54,409`). Fixed in `ml` v3: restore `min(W/320, 0.02*W)` cluster granularity + keep lossless isolate packing (`small_thresh = max(core*8, 4096)`) + use `4` Jet rounds only when `nnets > 500K` (`6` otherwise).
 
+---
+
+## 9. Job `1543060` (`opt-ml-v3` on `edu01`, `2× A30`, Commit `33f3395`) — Verified End-to-End Results
+
+With all `M9`/`M10`/`M12` fixes active (`Rank-0 MPI_Bcast init_ctrl`, `W/320` cap, lossless isolate packing to `small_thresh=4096`, `6` vs `4` Jet rounds), **all 5 giant benchmarks completed (`rc=0`, `balanced=1`, `ok=1`) reaching `coarse_n=320`**:
+
+| Matrix (`k=2`, `np`) | Baseline (`1542958`/`1543049`) | `optB` `wave` (`1543049`) | `optB` `ml` v1 (`1543052`) | **`optB` `ml` v3 (`1543060`)** | Delta (`ml` v3 vs. Baseline) |
+|---|---|---|---|---|---|
+| **`uk-2002`** (`np=4`) | **`31,090`** \| `261.4s` \| `5.12 GiB` | `325,473` \| `177.2s` | `46,077` \| `179.6s` | **`42,566`** \| **`200.4s`** (`ms_local=65.5s`) \| `5.33 GiB` | `2.6×` faster `ms_local` (`-23%` total); `+36.9%` cut |
+| **`uk-2002`** (`np=8`) | `ms_local ~172s` (flat) | `326,560` \| `135.5s` | `43,735` \| `139.5s` | **`45,122`** \| **`137.3s`** (`ms_local=43.8s`) \| **`3.47 GiB`** | **`1.90×` faster** than `np=4` base; `1.50×` `ms_local` scaling; `-32%` RAM |
+| **`arabic-2005`** (`np=4`) | **`9,071`** \| `374.3s` \| `15.80 GiB` | `656,224` \| `213.4s` | `11,394` \| `347.8s` | **`9,470`** \| **`224.2s`** (`ms_local=71.9s`) \| **`9.45 GiB`** | **`1.67×` faster total (`4.0×` `ms_local`)**, **`-40.2%` RAM**, within **`+4.4%` cut** (`69.3×` vs `wave`) |
+| **`aff-orkut`** (`np=4`) | **`71,645`** \| `404.5s` \| `9.55 GiB` | `586,428` \| `185.5s` | `81,734` \| `395.3s` | **`81,982`** \| **`340.1s`** (`ms_local=191.9s`) \| **`4.83 GiB`** | **`1.19×` faster** (`-64.4s`), **`-49.4%` RAM**, `+14.4%` cut (`7.15×` vs `wave`) |
+| **`nlpkkt240`** (`np=4`) | `413,321` (L40S; A30 **timeout**) \| `38.7–40 GiB` | **timeout** (`624,267`) | `433,098` \| `692.9s` | **`430,234`** \| **`718.3s`** (`ms_local=68.7s`) \| **`18.36 GiB`** | **Completes on A30 (`18.36` vs `~40 GiB`, `>2.1×` less RAM)**, `+4.1%` cut (`-31.1%` vs `wave`) |
+
+### Final Parameter Policy (Grounded in `1542958`–`1543060`)
+1. **`compact_stack = true` (Default ON):** Proven `100%` bit-exact parity across every local & cluster run; saves `36.7%–60%` host CPU RAM with zero downside.
+2. **`star_sink_role = false` / `spoke_contract = false` (Default OFF):** Rejected as default (`uk-2002` `+81.0%` cut regression, `arabic-2005` `>600s` timeout, still dumps `3M+` vertices on Rank 0).
+3. **`dist_fold_mode = "ml"` (Default mode when `--dist-fold 1`), `dist_fold = false` (Quality-first default):** Whenever distributed coarsest partitioning (`--dist-fold 1`) is enabled, `"ml"` is now the default strategy (replacing `"wave"` so callers never hit `wave`'s `8×–72×` cut collapse). `dist_fold = false` stays the quality-first default because Rank-0 serial `PHG_LV` still retains a `-27%` (`31,090` vs `42,566`) cut edge on `uk-2002`, while `--dist-fold 1` is the recommended high-scale mode when memory (`~50%` RAM savings), `np=4 -> 8+` scaling, or speed on `arabic-2005`/`aff-orkut`/`nlpkkt240` are needed.
+
 
 
