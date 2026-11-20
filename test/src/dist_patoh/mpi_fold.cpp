@@ -106,6 +106,8 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   int fold_at = std::max(opt.core, opt.v_fold);
   struct Frame {
     DistGraph g;
+    CompactDistGraph cg;
+    bool compacted = false;
     std::vector<int> up;
   };
   std::vector<Frame> stack;
@@ -115,7 +117,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     g.comm_id = compute_louvain_communities(g, opt.seed, 8);
     R.ms_coarsen += (int64_t)ms_now(tl);
   }
-  stack.push_back(Frame{std::move(g), {}});
+  stack.push_back(Frame{std::move(g), {}, false, {}});
   if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
   int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
   int64_t live_dev = (ProfileLevels || hbm_budget > 0) ? device_level_bytes(stack.back().g) : 0;
@@ -200,7 +202,11 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
       if (max_live > R.peak_device_bytes) R.peak_device_bytes = max_live;
     }
     stack.back().up = std::move(info.coarse_of);
-    stack.push_back(Frame{std::move(nxt), {}});
+    if (opt.compact_stack) {
+      stack.back().cg = compact_dist_graph(std::move(stack.back().g));
+      stack.back().compacted = true;
+    }
+    stack.push_back(Frame{std::move(nxt), {}, false, {}});
     if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
     level++;
     if (opt.min_shrink_pct > 0.0 && level >= 4 &&
@@ -267,6 +273,10 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   const int first_uncoarsen_l = (int)stack.size() - 2;
   int last_polish_n = -1;
   for (int l = first_uncoarsen_l; l >= 0; --l) {
+    if (stack[l].compacted) {
+      stack[l].g = restore_dist_graph(std::move(stack[l].cg));
+      stack[l].compacted = false;
+    }
     DistGraph& fine = stack[l].g;
     const DistGraph& coarse = stack[l + 1].g;
     fine.part.assign(fine.n, 0);
@@ -378,7 +388,13 @@ void bisect_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunRes
       vo.preserve_part = true;
       vo.seed = o.seed + (uint64_t)vc * 1009ull;
       std::vector<int> vp;
-      bisect_vcycle_impl<ProfileLevels>(std::move(gv), vo, vp, R);
+      if (o.compact_stack) {
+        CompactDistGraph chk_c = compact_dist_graph(std::move(chk));
+        bisect_vcycle_impl<ProfileLevels>(std::move(gv), vo, vp, R);
+        chk = restore_dist_graph(std::move(chk_c));
+      } else {
+        bisect_vcycle_impl<ProfileLevels>(std::move(gv), vo, vp, R);
+      }
       int vc_cut = 0;
       bool vc_bal = false;
       eval_bisect_part(chk, vp, o, vc_cut, vc_bal);

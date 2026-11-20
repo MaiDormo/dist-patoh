@@ -658,10 +658,16 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
                      const std::vector<Proposal>& mine, std::vector<int>& parent,
                      std::vector<int>& weight, int c_max, bool node_local,
                      int64_t score_lo, int64_t score_hi,
-                     int& moved_w, int& joins) {
+                     int& moved_w, int& joins, int pass_id = 0) {
   const int rank = g.rank;
   const int nr = g.nranks;
   const int n = g.n;
+  const bool sink_role = opt.star_absorb && opt.star_sink_role;
+  auto is_sink = [&](int v) -> bool {
+    return ((mix_net(v, opt.seed + (uint64_t)pass_id * 0x9e3779b97f4a7c15ull) ^
+             (uint64_t)pass_id) &
+            1ull) == 0;
+  };
   std::vector<int> my_target(n, -1);
   std::vector<int64_t> my_score(n, 0);
   std::vector<uint64_t> my_hash(n, ~0ull);
@@ -669,6 +675,7 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
     int s = pr.v;
     if (s < 0 || s >= n || pr.target < 0 || pr.target >= n) continue;
     if (parent[s] != s || s == pr.target) continue;
+    if (sink_role && is_sink(s)) continue;
     if (pr.score < score_lo || pr.score > score_hi) continue;
     int ns = std::max(1, g.node_size);
     bool same_node = (rank / ns) == (block_owner(g, pr.target) / ns);
@@ -963,7 +970,7 @@ int owner_star_round(DistGraph& g, const RunOpts& opt,
 int owner_bucket_round(DistGraph& g, const RunOpts& opt,
                        const std::vector<Proposal>& mine, std::vector<int>& parent,
                        std::vector<int>& weight, int c_max, bool node_local,
-                       int buckets, int& moved_w, int& joins) {
+                       int buckets, int& moved_w, int& joins, int pass_id = 0) {
   int64_t local_max = 0;
   for (const Proposal& pr : mine)
     if (pr.score > local_max) local_max = pr.score;
@@ -973,7 +980,7 @@ int owner_bucket_round(DistGraph& g, const RunOpts& opt,
     moved_w = 0;
     joins = 0;
     return owner_pair_round(g, opt, mine, parent, weight, c_max, node_local,
-                            LLONG_MIN, LLONG_MAX, moved_w, joins);
+                            LLONG_MIN, LLONG_MAX, moved_w, joins, pass_id);
   }
   int64_t width = (max_score + buckets - 1) / buckets;
   if (width < 1) width = 1;
@@ -983,7 +990,7 @@ int owner_bucket_round(DistGraph& g, const RunOpts& opt,
     int64_t lo = (int64_t)b * width;
     int64_t hi = (b == buckets - 1) ? INT64_MAX : (int64_t)(b + 1) * width - 1;
     int mv = 0, jn = 0;
-    owner_pair_round(g, opt, mine, parent, weight, c_max, node_local, lo, hi, mv, jn);
+    owner_pair_round(g, opt, mine, parent, weight, c_max, node_local, lo, hi, mv, jn, pass_id);
     moved_w += mv;
     joins += jn;
   }
@@ -1564,10 +1571,10 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
                          got_vertices, got_joins);
       else if (opt.score_buckets > 1)
         owner_bucket_round(g, opt, mine, parent, weight, c_max, node_local,
-                           opt.score_buckets, got_vertices, got_joins);
+                           opt.score_buckets, got_vertices, got_joins, pass);
       else
         owner_pair_round(g, opt, mine, parent, weight, c_max, node_local, LLONG_MIN,
-                         LLONG_MAX, got_vertices, got_joins);
+                         LLONG_MAX, got_vertices, got_joins, pass);
     } else {
       std::vector<Proposal> props = gather_proposals(g, mine);
       if (rank == 0) {

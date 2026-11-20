@@ -117,6 +117,10 @@ struct RunOpts {
   bool init_sssp = false;           // include 2-source farthest-pair weighted SSSP seeds in fold initial partitioning
   int gpu_hub_sample = 0;           // >0: sample up to K pins per sharded hub net (<= n/4) for distributed GPU coarsening
   bool gpu_deep = false;            // continue distributed coarsening on GPUs via hub sampling when small nets stall
+  bool compact_stack = true;        // compact inactive V-cycle stack frames (flat CSR + drop inc/g0/g1/slot_idx)
+  bool dist_fold = false;           // distributed coarsest bisection across ranks/GPUs instead of Rank-0 gather_graph
+  int dist_fold_min_n = 32768;      // use distributed coarsest bisection above this vertex count
+  bool star_sink_role = false;      // Option A: deterministic alternating sink role for star_absorb
 };
 
 struct DistLevelRow {
@@ -300,6 +304,54 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
 
 void refresh_ghosts(DistGraph& g, int bins, bool slack_filter);
 int ghost_gain(const DistGraph& g, int v);
+
+/// Host-memory compact representation of an inactive DistGraph stack frame.
+/// Flattens owned/hub pin arrays into CSR and drops rebuildable incidence/ghost caches.
+struct CompactDistGraph {
+  int n = 0;
+  int n_orig = 0;
+  int nnets = 0;
+  int rank = 0;
+  int nranks = 0;
+  MPI_Comm comm = MPI_COMM_WORLD;
+  std::shared_ptr<TopoComms> topo;
+  int tau_net = 64;
+  int hub_cap = 64;
+  int node_size = 4;
+  bool topo_agg = false;
+  bool topo_dedup = false;
+  bool fanout = true;
+  bool unit_vw = false;
+  bool unit_net_w = false;
+  int64_t ints_sent = 0;
+  int64_t comm_ints = 0;
+  int64_t intra_node_ints = 0;
+  int64_t inter_node_ints = 0;
+  int64_t inter_node_bytes = 0;
+  int64_t intra_node_msgs = 0;
+  int64_t inter_node_msgs = 0;
+  int64_t alltoall_rounds = 0;
+  int64_t ghost_msgs = 0;
+  int64_t peak_bytes = 0;
+  std::vector<int> v0;
+  std::vector<int> vw;
+  std::vector<int> net_w;
+  std::vector<uint32_t> net_size_sharded;
+  std::vector<uint16_t> net_owner16;
+  std::vector<int> net_owner32;
+  std::vector<int> owned_ids;
+  std::vector<int64_t> owned_off;
+  std::vector<int> owned_data;
+  std::vector<int> hub_ids;
+  std::vector<int64_t> hub_off;
+  std::vector<int> hub_data;
+};
+
+/// Flatten `g` into compact host CSR and release incidence/ghost caches.
+CompactDistGraph compact_dist_graph(DistGraph&& g);
+
+/// Restore a compacted DistGraph frame and rebuild local incidence cleanly.
+DistGraph restore_dist_graph(CompactDistGraph&& cg);
 int64_t global_pins(const DistGraph& g);
 void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& band_bytes);
 int distributed_connectivity(const DistGraph& g, int k);

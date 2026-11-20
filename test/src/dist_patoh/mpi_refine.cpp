@@ -3,13 +3,17 @@
 #include "comm.hpp"
 #include "init_partition.hpp"
 #include "lsh_cluster.hpp"
+#include "mpi_jet_par.hpp"
 #include "refine_flow.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -757,8 +761,463 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
   return broadcast_band_updates(g, opt, updates);
 }
 
+namespace {
+
+inline uint64_t df_mix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+int lut_find(const std::vector<std::pair<int, int>>& lut, int key) {
+  auto it = std::lower_bound(lut.begin(), lut.end(), key,
+                             [](const std::pair<int, int>& a, int k) { return a.first < k; });
+  return (it != lut.end() && it->first == key) ? it->second : -1;
+}
+
+struct DistFoldCtx {
+  DistGraph& g;
+  int rank = 0;
+  int nr = 1;
+  int n = 0;
+  int v_beg = 0;
+  int v_end = 0;
+  int nloc = 0;
+  std::vector<std::pair<int, int>> owned_lut;
+  std::vector<std::pair<int, int>> hub_lut;
+
+  explicit DistFoldCtx(DistGraph& graph)
+      : g(graph),
+        rank(graph.rank),
+        nr(graph.nranks),
+        n(graph.n),
+        v_beg(graph.v0.empty() ? 0 : graph.v0[rank]),
+        v_end(graph.v0.empty() ? 0 : graph.v0[rank + 1]),
+        nloc(std::max(0, v_end - v_beg)) {
+    owned_lut.reserve(g.owned_ids.size());
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) owned_lut.push_back({g.owned_ids[i], i});
+    std::sort(owned_lut.begin(), owned_lut.end());
+    hub_lut.reserve(g.hub_ids.size());
+    for (int i = 0; i < (int)g.hub_ids.size(); ++i) hub_lut.push_back({g.hub_ids[i], i});
+    std::sort(hub_lut.begin(), hub_lut.end());
+  }
+
+  /// Expand one distributed hypergraph frontier wave using nets of size <= `net_cap`.
+  void expand_wave(const std::vector<int>& front, int net_cap,
+                   std::vector<uint8_t>& owned_done,
+                   std::unordered_set<int>& hub_coord_done,
+                   std::vector<uint8_t>& hub_done,
+                   std::vector<int>& out_cands) const {
+    out_cands.clear();
+    std::vector<int> touched_owned, touched_hub;
+    for (int v : front) {
+      if (v < v_beg || v >= v_end) continue;
+      int li = v - v_beg;
+      for (int e : g.inc[li]) {
+        if (e < 0 || e >= g.nnets) continue;
+        int esz = g.net_size[e];
+        if (esz < 2 || esz > net_cap) continue;
+        if (g.sharded[e]) touched_hub.push_back(e);
+        else touched_owned.push_back(e);
+      }
+    }
+    std::sort(touched_owned.begin(), touched_owned.end());
+    touched_owned.erase(std::unique(touched_owned.begin(), touched_owned.end()), touched_owned.end());
+    std::sort(touched_hub.begin(), touched_hub.end());
+    touched_hub.erase(std::unique(touched_hub.begin(), touched_hub.end()), touched_hub.end());
+
+    std::vector<std::vector<int>> ship_net(nr);
+    for (int e : touched_owned) {
+      int own = g.net_owner[e];
+      if (own >= 0 && own < nr) ship_net[own].push_back(e);
+    }
+    std::vector<std::vector<int>> recv_net;
+    alltoallv_ints(g, ship_net, recv_net);
+
+    std::vector<std::vector<int>> ship_v(nr);
+    for (int r = 0; r < nr; ++r) {
+      for (int e : recv_net[r]) {
+        int idx = lut_find(owned_lut, e);
+        if (idx < 0 || owned_done[idx]) continue;
+        owned_done[idx] = 1;
+        for (int u : g.owned_pins[idx]) {
+          if (u < 0 || u >= n) continue;
+          int d = block_owner(g, u);
+          if (d >= 0 && d < nr) ship_v[d].push_back(u);
+        }
+      }
+    }
+
+    int loc_hub = touched_hub.empty() ? 0 : 1, glob_hub = 0;
+    MPI_Allreduce(&loc_hub, &glob_hub, 1, MPI_INT, MPI_MAX, g.comm);
+    if (glob_hub) {
+      std::vector<std::vector<int>> ship_h(nr);
+      for (int e : touched_hub) {
+        int own = g.net_owner[e];
+        if (own >= 0 && own < nr) ship_h[own].push_back(e);
+      }
+      std::vector<std::vector<int>> recv_h;
+      alltoallv_ints(g, ship_h, recv_h);
+      std::vector<int> loc_new_hubs;
+      for (int r = 0; r < nr; ++r) {
+        for (int e : recv_h[r]) {
+          if (hub_coord_done.insert(e).second) loc_new_hubs.push_back(e);
+        }
+      }
+      std::vector<int> all_new_hubs;
+      allgatherv_ints(g, loc_new_hubs, all_new_hubs);
+      for (int e : all_new_hubs) {
+        int hix = lut_find(hub_lut, e);
+        if (hix < 0 || hub_done[hix]) continue;
+        hub_done[hix] = 1;
+        for (int u : g.hub_pins[hix]) {
+          if (u >= v_beg && u < v_end) out_cands.push_back(u);
+        }
+      }
+    }
+
+    std::vector<std::vector<int>> recv_v;
+    alltoallv_ints(g, ship_v, recv_v);
+    for (int r = 0; r < nr; ++r) {
+      for (int u : recv_v[r]) {
+        if (u >= v_beg && u < v_end) out_cands.push_back(u);
+      }
+    }
+    std::sort(out_cands.begin(), out_cands.end());
+    out_cands.erase(std::unique(out_cands.begin(), out_cands.end()), out_cands.end());
+  }
+
+  /// Distributed synchronous BFS returning a globally farthest vertex from `start_v`.
+  int farthest_vertex(int start_v, uint64_t seed) const {
+    std::vector<int> dist(nloc, -1);
+    std::vector<int> front, next_front, cands;
+    std::vector<uint8_t> owned_done(g.owned_ids.size(), 0);
+    std::vector<uint8_t> hub_done(g.hub_ids.size(), 0);
+    std::unordered_set<int> hub_coord_done;
+
+    if (start_v >= v_beg && start_v < v_end) {
+      dist[start_v - v_beg] = 0;
+      front.push_back(start_v);
+    }
+
+    int net_cap = std::max(g.hub_cap * 4, 512);
+    bool widened = false;
+    int step = 0;
+    int64_t reached = 1;
+    while (step < 80) {
+      expand_wave(front, net_cap, owned_done, hub_coord_done, hub_done, cands);
+      next_front.clear();
+      for (int u : cands) {
+        int li = u - v_beg;
+        if (dist[li] < 0) {
+          dist[li] = step + 1;
+          next_front.push_back(u);
+        }
+      }
+      int64_t loc_f = (int64_t)next_front.size(), glob_f = 0;
+      MPI_Allreduce(&loc_f, &glob_f, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+      reached += glob_f;
+      if (glob_f == 0) {
+        if (!widened && reached < std::min<int64_t>(n / 10, 4096)) {
+          widened = true;
+          net_cap = INT_MAX;
+          front.clear();
+          for (int li = 0; li < nloc; ++li) {
+            if (dist[li] >= 0) front.push_back(v_beg + li);
+          }
+          continue;
+        }
+        break;
+      }
+      front.swap(next_front);
+      step++;
+    }
+
+    int loc_far = start_v;
+    int loc_d = -1;
+    uint64_t loc_tie = ~0ull;
+    for (int li = 0; li < nloc; ++li) {
+      if (dist[li] < 0) continue;
+      int gv = v_beg + li;
+      uint64_t t = df_mix64(seed ^ ((uint64_t)gv * 0x94d049bb133111ebull));
+      if (dist[li] > loc_d || (dist[li] == loc_d && t < loc_tie)) {
+        loc_d = dist[li];
+        loc_tie = t;
+        loc_far = gv;
+      }
+    }
+    struct FarMsg {
+      int dist;
+      int v;
+      uint64_t tie;
+    };
+    FarMsg lmsg{loc_d, loc_far, loc_tie};
+    std::vector<FarMsg> all((size_t)nr);
+    MPI_Allgather(&lmsg, (int)sizeof(FarMsg), MPI_BYTE, all.data(), (int)sizeof(FarMsg), MPI_BYTE,
+                  g.comm);
+    FarMsg best = all[0];
+    for (int r = 1; r < nr; ++r) {
+      if (all[r].dist > best.dist || (all[r].dist == best.dist && all[r].tie < best.tie)) {
+        best = all[r];
+      }
+    }
+    return best.v;
+  }
+
+  /// Balanced 2-source multi-tier wave growing across MPI ranks without Rank-0 gather.
+  void grow_2src_balanced(int s0, int s1, uint64_t seed, const RunOpts& opt,
+                          std::vector<int>& out_loc_part) const {
+    out_loc_part.assign(nloc, -1);
+    std::vector<int> front[2];
+    int64_t lw[2] = {0, 0};
+    if (s0 >= v_beg && s0 < v_end) {
+      out_loc_part[s0 - v_beg] = 0;
+      lw[0] += std::max(1, g.vw[s0]);
+      front[0].push_back(s0);
+    }
+    if (s1 >= v_beg && s1 < v_end && s1 != s0) {
+      out_loc_part[s1 - v_beg] = 1;
+      lw[1] += std::max(1, g.vw[s1]);
+      front[1].push_back(s1);
+    }
+    int64_t gw[2] = {0, 0};
+    MPI_Allreduce(lw, gw, 2, MPI_LONG_LONG, MPI_SUM, g.comm);
+
+    const int64_t tot_w = total_weight(g);
+    const int64_t max_side_w = (int64_t)std::floor((1.0 + opt.eps) * (double)tot_w / 2.0);
+    const int tiers[] = {8, 32, std::max(64, g.tau_net), 512, 4096, INT_MAX};
+    constexpr int kNumTiers = 6;
+    int tier = 0;
+    int prev_cap = 0;
+
+    std::vector<uint8_t> owned_done[2] = {std::vector<uint8_t>(g.owned_ids.size(), 0),
+                                          std::vector<uint8_t>(g.owned_ids.size(), 0)};
+    std::vector<uint8_t> hub_done[2] = {std::vector<uint8_t>(g.hub_ids.size(), 0),
+                                        std::vector<uint8_t>(g.hub_ids.size(), 0)};
+    std::unordered_set<int> hub_coord_done[2];
+    std::vector<int> cands;
+    int disc_rounds = 0;
+
+    while (true) {
+      int64_t lf[2] = {(int64_t)front[0].size(), (int64_t)front[1].size()};
+      int64_t gf[2] = {0, 0};
+      MPI_Allreduce(lf, gf, 2, MPI_LONG_LONG, MPI_SUM, g.comm);
+
+      if (gf[0] == 0 && gf[1] == 0) {
+        if (tier + 1 < kNumTiers) {
+          prev_cap = tiers[tier];
+          tier++;
+          int cap = tiers[tier];
+          for (int li = 0; li < nloc; ++li) {
+            int p = out_loc_part[li];
+            if (p < 0 || gw[p] >= max_side_w) continue;
+            bool has_new_edge = false;
+            for (int e : g.inc[li]) {
+              int esz = g.net_size[e];
+              if (esz > prev_cap && esz <= cap) {
+                has_new_edge = true;
+                break;
+              }
+            }
+            if (has_new_edge) front[p].push_back(v_beg + li);
+          }
+          continue;
+        }
+        // Disconnected leftovers: count unassigned global min vertex & remaining weight.
+        int loc_min_u = n;
+        int64_t loc_rem_w = 0;
+        for (int li = 0; li < nloc; ++li) {
+          if (out_loc_part[li] < 0) {
+            int gv = v_beg + li;
+            if (gv < loc_min_u) loc_min_u = gv;
+            loc_rem_w += std::max(1, g.vw[gv]);
+          }
+        }
+        int glob_min_u = n;
+        int64_t glob_rem_w = 0;
+        MPI_Allreduce(&loc_min_u, &glob_min_u, 1, MPI_INT, MPI_MIN, g.comm);
+        MPI_Allreduce(&loc_rem_w, &glob_rem_w, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+        if (glob_min_u >= n || glob_rem_w == 0) break;
+
+        if (disc_rounds >= 8) {
+          // Batch assign remaining disconnected isolates proportionally in 1 pass.
+          int64_t target0 = std::max<int64_t>(0, (tot_w + 1) / 2 - gw[0]);
+          double frac0 = (glob_rem_w > 0) ? std::min(1.0, std::max(0.0, (double)target0 / glob_rem_w))
+                                          : 0.5;
+          int64_t loc_take0 = (int64_t)std::llround(frac0 * (double)loc_rem_w);
+          int64_t acc0 = 0;
+          for (int li = 0; li < nloc; ++li) {
+            if (out_loc_part[li] >= 0) continue;
+            int w = std::max(1, g.vw[v_beg + li]);
+            if (acc0 < loc_take0) {
+              out_loc_part[li] = 0;
+              acc0 += w;
+            } else {
+              out_loc_part[li] = 1;
+            }
+          }
+          break;
+        }
+
+        int s = (gw[0] <= gw[1]) ? 0 : 1;
+        if (glob_min_u >= v_beg && glob_min_u < v_end) {
+          out_loc_part[glob_min_u - v_beg] = s;
+          int w = std::max(1, g.vw[glob_min_u]);
+          lw[0] = (s == 0) ? w : 0;
+          lw[1] = (s == 1) ? w : 0;
+          front[s].push_back(glob_min_u);
+        } else {
+          lw[0] = lw[1] = 0;
+        }
+        int64_t dlw[2] = {0, 0};
+        MPI_Allreduce(lw, dlw, 2, MPI_LONG_LONG, MPI_SUM, g.comm);
+        gw[0] += dlw[0];
+        gw[1] += dlw[1];
+        disc_rounds++;
+        continue;
+      }
+
+      int s = 0;
+      if (gf[0] > 0 && gf[1] > 0) s = (gw[0] <= gw[1]) ? 0 : 1;
+      else s = (gf[0] > 0) ? 0 : 1;
+
+      expand_wave(front[s], tiers[tier], owned_done[s], hub_coord_done[s], hub_done[s], cands);
+      front[s].clear();
+
+      std::vector<int> avail;
+      avail.reserve(cands.size());
+      int64_t loc_cand_w = 0;
+      for (int u : cands) {
+        if (u >= v_beg && u < v_end && out_loc_part[u - v_beg] < 0) {
+          avail.push_back(u);
+          loc_cand_w += std::max(1, g.vw[u]);
+        }
+      }
+      int64_t glob_cand_w = 0;
+      MPI_Allreduce(&loc_cand_w, &glob_cand_w, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+      if (glob_cand_w <= 0) continue;
+
+      int64_t budget = std::max<int64_t>(0, max_side_w - gw[s]);
+      // When both sides still grow, keep single waves well shy of swallowing >60% of tot_w.
+      int64_t soft_cap = (gf[s ^ 1] > 0) ? std::max<int64_t>(256, max_side_w - gw[s]) : max_side_w;
+      int64_t take_lim = std::min(budget, soft_cap);
+      bool stop_side = false;
+      if (take_lim <= 0) {
+        // Already at cap: retire this side's frontier so the other side grows cleanly.
+        front[s].clear();
+        continue;
+      }
+      if (glob_cand_w > take_lim) {
+        std::sort(avail.begin(), avail.end(), [&](int a, int b) {
+          uint64_t ha = df_mix64(seed ^ ((uint64_t)a * 0x9e3779b97f4a7c15ull));
+          uint64_t hb = df_mix64(seed ^ ((uint64_t)b * 0x9e3779b97f4a7c15ull));
+          if (ha != hb) return ha < hb;
+          return a < b;
+        });
+        int64_t loc_take = std::max<int64_t>(
+            1, (int64_t)std::llround((double)take_lim * ((double)loc_cand_w / (double)glob_cand_w)));
+        int64_t kept_w = 0;
+        size_t keep_n = 0;
+        for (; keep_n < avail.size() && kept_w < loc_take; ++keep_n) {
+          kept_w += std::max(1, g.vw[avail[keep_n]]);
+        }
+        avail.resize(keep_n);
+        stop_side = true;
+      }
+
+      int64_t my_add_w = 0;
+      for (int u : avail) {
+        out_loc_part[u - v_beg] = s;
+        my_add_w += std::max(1, g.vw[u]);
+        if (!stop_side) front[s].push_back(u);
+      }
+      int64_t glob_add_w = 0;
+      MPI_Allreduce(&my_add_w, &glob_add_w, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+      gw[s] += glob_add_w;
+    }
+  }
+};
+
+void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
+  auto t0 = std::chrono::steady_clock::now();
+  const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
+  DistFoldCtx ctx(g);
+  const int nseeds = 3;
+  int best_cut = INT_MAX;
+  bool best_bal = false;
+  std::vector<int> best_part(g.n, 0);
+
+  for (int s = 0; s < nseeds; ++s) {
+    uint64_t sd = opt.seed + (uint64_t)s * 1009ull;
+    int r0 = (int)(df_mix64(sd ^ 0xbf58476d1ce4e5b9ull) % (uint64_t)std::max(1, g.n));
+    int s0 = ctx.farthest_vertex(r0, sd);
+    int s1 = ctx.farthest_vertex(s0, sd + 17ull);
+    if (s1 == s0) s1 = (s0 + std::max(1, g.n / 2)) % std::max(1, g.n);
+
+    std::vector<int> loc_part;
+    ctx.grow_2src_balanced(s0, s1, sd, opt, loc_part);
+    std::vector<int> full_part;
+    allgatherv_ints(g, loc_part, full_part, false);
+    if ((int)full_part.size() != g.n) full_part.assign(g.n, 0);
+    g.part = std::move(full_part);
+
+    for (int rp = 0; rp < 4; ++rp) {
+      std::vector<int64_t> pw;
+      part_weight_vec(g, pw, 2);
+      if (weights_balanced(pw, total_weight(g), 2, opt.eps)) break;
+      if (parallel_64bucket_rebalance(g, opt) == 0) break;
+    }
+    refresh_ghosts(g, opt.bins, opt.slack_filter);
+    std::vector<int64_t> pw;
+    part_weight_vec(g, pw, 2);
+    bool bal = weights_balanced(pw, total_weight(g), 2, opt.eps);
+    int cut = distributed_connectivity(g, 2);
+    if (s == 0 || (bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
+      best_bal = bal;
+      best_cut = cut;
+      best_part = g.part;
+    }
+  }
+  g.part = std::move(best_part);
+  refresh_ghosts(g, opt.bins, opt.slack_filter);
+
+  auto tr0 = std::chrono::steady_clock::now();
+  RunOpts ropt = opt;
+  ropt.jet_fine_rounds = std::max(12, opt.jet_fine_rounds);
+  ropt.jet_patience = std::max(3, opt.jet_patience);
+  jet_par_refine(g, ropt);
+  if (opt.band_polish_max_v > 0) {
+    band_fm_polish(g, opt, std::min(opt.band_polish_max_v, 10000));
+  }
+  for (int rp = 0; rp < 4; ++rp) {
+    std::vector<int64_t> pw;
+    part_weight_vec(g, pw, 2);
+    if (weights_balanced(pw, total_weight(g), 2, opt.eps)) break;
+    if (parallel_64bucket_rebalance(g, opt) == 0) break;
+  }
+  refresh_ghosts(g, opt.bins, opt.slack_filter);
+  coarse_n = g.n;
+  int fcut = prof ? distributed_connectivity(g, 2) : 0;
+  if (prof && g.rank == 0) {
+    double tot_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double ref_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+    std::fprintf(stderr,
+                 "[DIST_FOLD_PROF] g_n=%d cut=%d total=%.1fms refine=%.1fms seeds=%d\n",
+                 g.n, fcut, tot_ms, ref_ms, nseeds);
+  }
+}
+
+}  // namespace
+
 void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   coarse_n = g.n;
+  if (opt.dist_fold && g.nranks > 1 && g.n > std::max(opt.core * 4, opt.dist_fold_min_n)) {
+    dist_fold_bisect(g, opt, coarse_n);
+    return;
+  }
   const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
   auto clk = []() { return std::chrono::steady_clock::now(); };
   auto ms_since = [](std::chrono::steady_clock::time_point t) {

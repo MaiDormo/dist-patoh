@@ -2812,3 +2812,181 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   finish_slice(o);
   return o;
 }
+
+namespace {
+
+void flatten_jagged_pins(std::vector<std::vector<int>>& src, std::vector<int64_t>& off,
+                         std::vector<int>& data) {
+  off.resize(src.size() + 1);
+  int64_t tot = 0;
+  for (size_t i = 0; i < src.size(); ++i) {
+    off[i] = tot;
+    tot += (int64_t)src[i].size();
+  }
+  off[src.size()] = tot;
+  data.resize((size_t)tot);
+  for (size_t i = 0; i < src.size(); ++i) {
+    if (!src[i].empty()) {
+      std::copy(src[i].begin(), src[i].end(), data.begin() + (ptrdiff_t)off[i]);
+    }
+  }
+  std::vector<std::vector<int>>().swap(src);
+}
+
+void expand_jagged_pins(std::vector<int64_t>& off, std::vector<int>& data,
+                        std::vector<std::vector<int>>& dst) {
+  size_t m = off.empty() ? 0 : off.size() - 1;
+  dst.assign(m, {});
+  for (size_t i = 0; i < m; ++i) {
+    int64_t b = off[i], e = off[i + 1];
+    if (e > b) dst[i].assign(data.begin() + (ptrdiff_t)b, data.begin() + (ptrdiff_t)e);
+  }
+  std::vector<int64_t>().swap(off);
+  std::vector<int>().swap(data);
+}
+
+bool all_unit_ints(const std::vector<int>& v, int expected_n) {
+  if ((int)v.size() != expected_n) return false;
+  for (int x : v) {
+    if (x != 1) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+CompactDistGraph compact_dist_graph(DistGraph&& g) {
+  CompactDistGraph cg;
+  cg.n = g.n;
+  cg.n_orig = g.n_orig;
+  cg.nnets = g.nnets;
+  cg.rank = g.rank;
+  cg.nranks = g.nranks;
+  cg.comm = g.comm;
+  cg.topo = std::move(g.topo);
+  cg.tau_net = g.tau_net;
+  cg.hub_cap = g.hub_cap;
+  cg.node_size = g.node_size;
+  cg.topo_agg = g.topo_agg;
+  cg.topo_dedup = g.topo_dedup;
+  cg.fanout = g.fanout;
+  cg.ints_sent = g.ints_sent;
+  cg.comm_ints = g.comm_ints;
+  cg.intra_node_ints = g.intra_node_ints;
+  cg.inter_node_ints = g.inter_node_ints;
+  cg.inter_node_bytes = g.inter_node_bytes;
+  cg.intra_node_msgs = g.intra_node_msgs;
+  cg.inter_node_msgs = g.inter_node_msgs;
+  cg.alltoall_rounds = g.alltoall_rounds;
+  cg.ghost_msgs = g.ghost_msgs;
+  cg.peak_bytes = g.peak_bytes;
+
+  cg.v0 = std::move(g.v0);
+  if (all_unit_ints(g.vw, g.n)) {
+    cg.unit_vw = true;
+    std::vector<int>().swap(g.vw);
+  } else {
+    cg.vw = std::move(g.vw);
+  }
+  if (all_unit_ints(g.net_w, g.nnets)) {
+    cg.unit_net_w = true;
+    std::vector<int>().swap(g.net_w);
+  } else {
+    cg.net_w = std::move(g.net_w);
+  }
+
+  cg.net_size_sharded.resize(g.net_size.size());
+  for (size_t e = 0; e < g.net_size.size(); ++e) {
+    uint32_t sz = (uint32_t)std::max(0, g.net_size[e]) & 0x7fffffffu;
+    uint32_t sh = (e < g.sharded.size() && g.sharded[e]) ? 0x80000000u : 0u;
+    cg.net_size_sharded[e] = sz | sh;
+  }
+  std::vector<int>().swap(g.net_size);
+  std::vector<char>().swap(g.sharded);
+
+  if (g.nranks <= 65535) {
+    cg.net_owner16.resize(g.net_owner.size());
+    for (size_t e = 0; e < g.net_owner.size(); ++e) {
+      cg.net_owner16[e] = (uint16_t)std::max(0, g.net_owner[e]);
+    }
+    std::vector<int>().swap(g.net_owner);
+  } else {
+    cg.net_owner32 = std::move(g.net_owner);
+  }
+
+  cg.owned_ids = std::move(g.owned_ids);
+  flatten_jagged_pins(g.owned_pins, cg.owned_off, cg.owned_data);
+  cg.hub_ids = std::move(g.hub_ids);
+  flatten_jagged_pins(g.hub_pins, cg.hub_off, cg.hub_data);
+
+  // Release rebuildable host incidence, ghost, community, and partition caches.
+  g.slot_idx.reset();
+  std::vector<std::vector<int>>().swap(g.inc);
+  std::vector<std::vector<uint8_t>>().swap(g.g0);
+  std::vector<std::vector<uint8_t>>().swap(g.g1);
+  std::vector<int>().swap(g.sig0);
+  std::vector<int>().swap(g.sig1);
+  std::vector<int>().swap(g.comm_id);
+  std::vector<int>().swap(g.part);
+  return cg;
+}
+
+DistGraph restore_dist_graph(CompactDistGraph&& cg) {
+  DistGraph g;
+  g.n = cg.n;
+  g.n_orig = cg.n_orig;
+  g.nnets = cg.nnets;
+  g.rank = cg.rank;
+  g.nranks = cg.nranks;
+  g.comm = cg.comm;
+  g.topo = std::move(cg.topo);
+  g.tau_net = cg.tau_net;
+  g.hub_cap = cg.hub_cap;
+  g.node_size = cg.node_size;
+  g.topo_agg = cg.topo_agg;
+  g.topo_dedup = cg.topo_dedup;
+  g.fanout = cg.fanout;
+  g.v0 = std::move(cg.v0);
+
+  if (cg.unit_vw) g.vw.assign(g.n, 1);
+  else g.vw = std::move(cg.vw);
+
+  if (cg.unit_net_w) g.net_w.assign(g.nnets, 1);
+  else g.net_w = std::move(cg.net_w);
+
+  g.net_size.resize(cg.net_size_sharded.size());
+  g.sharded.resize(cg.net_size_sharded.size());
+  for (size_t e = 0; e < cg.net_size_sharded.size(); ++e) {
+    uint32_t packed = cg.net_size_sharded[e];
+    g.net_size[e] = (int)(packed & 0x7fffffffu);
+    g.sharded[e] = (packed & 0x80000000u) ? 1 : 0;
+  }
+  std::vector<uint32_t>().swap(cg.net_size_sharded);
+
+  if (!cg.net_owner16.empty() || cg.net_owner32.empty()) {
+    g.net_owner.resize(cg.net_owner16.size());
+    for (size_t e = 0; e < cg.net_owner16.size(); ++e) g.net_owner[e] = (int)cg.net_owner16[e];
+    std::vector<uint16_t>().swap(cg.net_owner16);
+  } else {
+    g.net_owner = std::move(cg.net_owner32);
+  }
+
+  g.owned_ids = std::move(cg.owned_ids);
+  expand_jagged_pins(cg.owned_off, cg.owned_data, g.owned_pins);
+  g.hub_ids = std::move(cg.hub_ids);
+  expand_jagged_pins(cg.hub_off, cg.hub_data, g.hub_pins);
+
+  rebuild_incidence_from_nets(g);
+  // Preserve prior coarsening communication counters cleanly across stack thaw.
+  g.ints_sent = cg.ints_sent;
+  g.comm_ints = cg.comm_ints;
+  g.intra_node_ints = cg.intra_node_ints;
+  g.inter_node_ints = cg.inter_node_ints;
+  g.inter_node_bytes = cg.inter_node_bytes;
+  g.intra_node_msgs = cg.intra_node_msgs;
+  g.inter_node_msgs = cg.inter_node_msgs;
+  g.alltoall_rounds = cg.alltoall_rounds;
+  g.ghost_msgs = cg.ghost_msgs;
+  g.peak_bytes = cg.peak_bytes;
+  return g;
+}
