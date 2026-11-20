@@ -2701,7 +2701,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
         for (int r : roots) {
           if (is_sink(r)) continue;
           if (r != a0) emit_pair_score(r, a0, w_add);
-          if (a1 >= 0 && r != a1) emit_pair_score(r, a1, std::max<int64_t>(1, w_add / 2));
+          else if (a1 >= 0) emit_pair_score(r, a1, w_add);
         }
       }
     }
@@ -2782,7 +2782,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
           int r = parent[u];
           if (is_sink(r)) continue;
           if (r != a0) emit_pair_score(r, a0, w_add);
-          if (a1 >= 0 && r != a1) emit_pair_score(r, a1, std::max<int64_t>(1, w_add / 2));
+          else if (a1 >= 0) emit_pair_score(r, a1, w_add);
         }
       }
     }

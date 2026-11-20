@@ -1389,7 +1389,8 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
     double inv_n = 1.0 / std::sqrt(std::max(1e-18, norm2));
     for (int v = 0; v < n; ++v) x[v] *= inv_n;
 
-    for (int it = 0; it < 24; ++it) {
+    const int n_diff_iters = (n <= 4096) ? 48 : 24;
+    for (int it = 0; it < n_diff_iters; ++it) {
       std::fill(dx.begin(), dx.end(), 0.0);
       for (size_t i = 0; i < g.owned_ids.size(); ++i) {
         int e = g.owned_ids[i];
@@ -1532,8 +1533,9 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     for (int lvl = 0; lvl < 20; ++lvl) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
+      const int lvl_cap = (use_diff && ref.n <= 8192) ? c_max_of(tot_w) : c_max;
       CoarsenInfo info;
-      DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
+      DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, lvl_cap, info, lvl);
       if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
       ml_up.push_back(std::move(info.coarse_of));
       if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
