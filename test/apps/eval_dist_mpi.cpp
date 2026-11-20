@@ -161,6 +161,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--band-polish-max-v", &opt.band_polish_max_v},
       {"--gpu-hub-sample", &opt.gpu_hub_sample},
       {"--dist-fold-min-n", &opt.dist_fold_min_n},
+      {"--dist-fold-exact", &opt.dist_fold_exact},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},

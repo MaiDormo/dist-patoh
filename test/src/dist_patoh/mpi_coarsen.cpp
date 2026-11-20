@@ -2629,6 +2629,39 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     int64_t w = 0;
   };
 
+  // Exact 2-hop heavy-edge rating (same rule as serial phg_cluster_level):
+  // every owned net with |e| <= tau_net is shipped once per level to the ranks
+  // owning its pins (transient flat arena, freed with this function). Each
+  // vertex then sums w(e)/(|e|-1) over all pins of all its small nets, so
+  // multi-net overlap is seen exactly. Larger (sharded hub) nets keep the
+  // anchor emission below.
+  const bool exact = opt.dist_fold_exact != 0 &&
+                     (int)g.inc.size() == v_end - v_beg;
+  SmallPins pins;
+  if (exact) pins = collect_small_pins_for_level(g);
+  auto is_exact_net = [&](int e) -> bool {
+    return exact && e >= 0 && e < g.nnets && g.net_size[e] >= 2 &&
+           g.net_size[e] <= g.tau_net && g.net_size[e] <= max_net_sz && pins.has(e);
+  };
+  TouchAcc acc(exact ? n : 0);
+  // Adds the exact contributions of local vertex v (member of root r) to acc.
+  auto rate_member = [&](int v, int r) {
+    for (int e : g.inc[v - v_beg]) {
+      if (!is_exact_net(e)) continue;
+      const int* pb = nullptr;
+      const int* pe = nullptr;
+      pins.span(g, e, pb, pe);
+      int64_t w_add = std::max<int64_t>(
+          1, (1024LL * (int64_t)std::max(1, g.net_w[e])) / std::max(1, g.net_size[e] - 1));
+      for (const int* p = pb; p != pe; ++p) {
+        int u = *p;
+        if (u < 0 || u >= n) continue;
+        int t = parent[u];
+        if (t != r) acc.add(t, w_add);
+      }
+    }
+  };
+
   for (int pass = 0; pass < 3; ++pass) {
     const int round_id = pass_seed * 17 + pass;
     auto is_sink = [&](int v) -> bool {
@@ -2666,6 +2699,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+      if (is_exact_net(e)) continue;
       roots.clear();
       for (int u : g.owned_pins[i]) {
         if (u >= 0 && u < n) roots.push_back(parent[u]);
@@ -2787,6 +2821,19 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
       }
     }
 
+    // Members whose root lives on another rank ship their exact partial
+    // ratings to the root owner (only clusters spanning ranks pay traffic).
+    if (exact) {
+      for (int v = v_beg; v < v_end; ++v) {
+        int r = parent[v];
+        if (r >= v_beg && r < v_end) continue;
+        if (is_sink(r)) continue;
+        acc.begin();
+        rate_member(v, r);
+        for (int t : acc.touched) emit_pair_score(r, t, acc.acc[(size_t)t]);
+      }
+    }
+
     std::vector<std::vector<int>> recv_scores;
     alltoallv_ints(g, ship_scores, recv_scores);
     for (int q = 0; q < nr; ++q) {
@@ -2802,6 +2849,60 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     });
 
     std::vector<Proposal> mine;
+    if (exact) {
+      // Bucket local members by their (local, non-sink) root.
+      const int nloc = v_end - v_beg;
+      std::vector<int> mstart((size_t)nloc + 1, 0), mlist;
+      for (int v = v_beg; v < v_end; ++v) {
+        int r = parent[v];
+        if (r >= v_beg && r < v_end && parent[r] == r && !is_sink(r)) mstart[r - v_beg + 1]++;
+      }
+      for (int k = 0; k < nloc; ++k) mstart[k + 1] += mstart[k];
+      mlist.resize((size_t)mstart[nloc]);
+      {
+        std::vector<int> fill(mstart.begin(), mstart.end() - 1);
+        for (int v = v_beg; v < v_end; ++v) {
+          int r = parent[v];
+          if (r >= v_beg && r < v_end && parent[r] == r && !is_sink(r))
+            mlist[(size_t)fill[r - v_beg]++] = v;
+        }
+      }
+      size_t i = 0;
+      for (int r = v_beg; r < v_end; ++r) {
+        while (i < local_scores.size() && local_scores[i].src < r) i++;
+        const int k = r - v_beg;
+        if (mstart[k + 1] == mstart[k]) {
+          while (i < local_scores.size() && local_scores[i].src == r) i++;
+          continue;
+        }
+        acc.begin();
+        for (int q = mstart[k]; q < mstart[k + 1]; ++q) rate_member(mlist[(size_t)q], r);
+        while (i < local_scores.size() && local_scores[i].src == r) {
+          if (local_scores[i].target != r) acc.add(local_scores[i].target, local_scores[i].w);
+          i++;
+        }
+        int best_t = -1;
+        int64_t best_s = -1;
+        bool best_sink = false;
+        uint64_t best_h = ~0ull;
+        for (int t : acc.touched) {
+          if (t == r || parent[t] != t) continue;
+          if ((int64_t)weight[r] + weight[t] > c_max) continue;
+          int64_t s = acc.acc[(size_t)t];
+          bool sk = is_sink(t);
+          uint64_t h = mix_net(t, opt.seed + (uint64_t)round_id);
+          bool better = best_t < 0 || s > best_s ||
+                        (s == best_s && (sk > best_sink || (sk == best_sink && h < best_h)));
+          if (better) {
+            best_t = t;
+            best_s = s;
+            best_sink = sk;
+            best_h = h;
+          }
+        }
+        if (best_t >= 0) mine.push_back({r, best_t, best_s});
+      }
+    } else {
     for (size_t i = 0; i < local_scores.size();) {
       int r = local_scores[i].src;
       int best_t = -1;
@@ -2822,6 +2923,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
         }
       }
       if (best_t >= 0) mine.push_back({r, best_t, best_s});
+    }
     }
 
     int mv = 0, jn = 0;

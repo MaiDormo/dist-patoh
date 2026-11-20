@@ -121,6 +121,7 @@ struct RunOpts {
   bool dist_fold = false;           // distributed coarsest bisection across ranks/GPUs instead of Rank-0 gather_graph
   int dist_fold_min_n = 32768;      // use distributed coarsest bisection above this vertex count
   std::string dist_fold_mode = "ml";    // ml | wave | gggp (distributed coarsest strategy)
+  int dist_fold_exact = 1;          // dist-fold coarsening: exact 2-hop heavy-edge rating over owned nets <= tau_net
   bool star_sink_role = false;      // Option A: deterministic alternating sink role for star_absorb
 };
 
