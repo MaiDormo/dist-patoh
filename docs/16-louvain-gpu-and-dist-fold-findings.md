@@ -243,5 +243,17 @@ With all `M9`/`M10`/`M12` fixes active (`Rank-0 MPI_Bcast init_ctrl`, `W/320` ca
 2. **`star_sink_role = false` / `spoke_contract = false` (Default OFF):** Rejected as default (`uk-2002` `+81.0%` cut regression, `arabic-2005` `>600s` timeout, still dumps `3M+` vertices on Rank 0).
 3. **`dist_fold_mode = "ml"` (Default mode when `--dist-fold 1`), `dist_fold = false` (Quality-first default):** Whenever distributed coarsest partitioning (`--dist-fold 1`) is enabled, `"ml"` is now the default strategy (replacing `"wave"` so callers never hit `wave`'s `8×–72×` cut collapse). `dist_fold = false` stays the quality-first default because Rank-0 serial `PHG_LV` still retains a `-27%` (`31,090` vs `42,566`) cut edge on `uk-2002`, while `--dist-fold 1` is the recommended high-scale mode when memory (`~50%` RAM savings), `np=4 -> 8+` scaling, or speed on `arabic-2005`/`aff-orkut`/`nlpkkt240` are needed.
 
+### M13. `ml` v4 Negative Result (`O(k²)` Owned-Net Shipping + Tentative GPU Hub Step, Job `1543063`, Reverted)
+- **Hypothesis tested (`7e04100`):** Tried to improve `uk-2002` cut (`42,566 -> ~31K`) by: (a) emitting `O(k²)` all-pairs (`!is_sink(r) && is_sink(u)`) scores on `2 <= |roots| <= 32` `owned_pins` inside `dist_linear_phg_coarsen_once`, (b) tentatively calling `coarsen_once(gpu_hub_sample=64)` before fallback unless shrink `>= 15%`, and (c) adding intermediate `band_fm_polish`. Locally on `rmat14`/`rmat16`, cut improved (`rmat14` `99 -> 89` in `497ms`, `rmat16` `cut=0` in `1,027ms`), **proving why synthetic `rmat14` alone can mislead for `aff-orkut`/`uk-2002`!**
+- **Verified Failure on `baldo` (`1543063`, `edu01`, `2× A30`):**
+  - `uk-2002 np=4`: cut degraded **`42,566 -> 55,791`** (`+31.1%` worse!) and stalled early at **`coarse_n = 8,664`** (failing to reach `4,096` serial core).
+  - `uk-2002 np=8`: **timed out (`rc=124` at `500s`)** vs. `137.3s` in `ml` v3.
+  - `arabic-2005 np=4`: cut worsened (`9,470 -> 9,597`), stalled early at `coarse_n = 5,438` (vs. `320`), and slowed **`224.2s -> 333.9s`** (`+49%` slower!).
+  - `aff-orkut np=4`: **timed out (`rc=124` at `600s`)** vs. `340.1s` in `ml` v3 (job cancelled during `nlpkkt240` once all 4 prior tests regressed).
+- **Root Causes Diagnosed:**
+  1. **Dense `O(k²)` triplet explosion on `owned_pins`:** On graphs with millions of size `10..32` nets (`aff-orkut`, reduced `uk-2002`), emitting `(k/2)²` `ship_scores` triplets per net multiplies `alltoallv` + sort volume by up to `~256×`, blowing the `500s–600s` budgets. Furthermore, skipping `!is_sink(u)` sinks during pairwise emission slowed contraction enough that `uk-2002` (`8,664`) and `arabic-2005` (`5,438`) hit the `<2%` stop above `small_thresh=4,096` and fell back to `run_dist_gggp_init`.
+  2. **Tentative `coarsen_once` rejection tax:** Running `collect_sampled_hub_pins` + `cluster_rounds` and discarding results below `15%` shrink burnt redundant setup/communication time on `arabic-2005` and `uk-2002 np=8`.
+- **Conclusion:** Reverted back to proven `ml` v3 (`29d25cb`). Future quality upgrades for `ml` must stay strictly **`O(pins)` per rank** — e.g., **global GPU Weighted MinHash coarsening** (sorting vertices by `K` MinHash buckets so `O(n log n)` replaces `O(k²)`) and **GPU 2-hop colored boundary FM** — rather than shipping `O(k²)` score pairs over MPI or retrying rejected coarsen passes.
+
 
 
