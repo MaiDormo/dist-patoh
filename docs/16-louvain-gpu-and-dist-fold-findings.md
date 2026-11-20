@@ -217,7 +217,7 @@ Executed on `edu01` (`2× NVIDIA A30 24GB`, `8` CPUs, commit `283622d`) comparin
    - **`dense` (`2K` V, `avg=24`):** Bit-exact `cut=1,969` (`hash=448082817943510504`), `201ms` (`base=200ms`).
    - **`rmat14` (`16K` V):** `base=100` (`1,975ms`), `ml_v2=111` (`2,189ms`, shrank `3,776 -> 850 <= 2,048` in `1` level).
    - **`rmat16` (`65K` V):** `cut=0` (both), `ml_v2` cut `ms_local` **`1,738ms -> 1,296ms` (`-25.4%`)**, `ms_total` `8,896 -> 8,477ms`, `peak_rss` `256.4 -> 232.1 MB` (`12,603 -> 694` in `2` distributed levels).
-   - **`hub16` (`16K` V, single `16K`-pin star):** **`cut=1` (`ms_total=26ms` vs `4,167ms` base -> `160×` faster!; `ms_local=9ms`, `peak_rss=26.6 -> 43.3 MB`, `-38.5%`)**.
+   - **`hub16` (`16K` V, single `16K`-pin star):** **`cut=1` (`ms_total=26ms` vs `4,167ms` base -> `160×` faster!; `ms_local=9ms`, `peak_rss=26.6 MB` vs `43.3 MB`, `-38.5%`)**.
    - **Upgrade Policy:** Keep `--compact-stack 1` enabled by default (`100%` bit-exact parity, `-36.7%` to `-60%` host RSS). Keep `--star-sink-role 0` / `--spoke-contract 0` off by default. Keep `--dist-fold 0` as default until `ml` v2 is benchmarked on `baldo` (`uk-2002`, `arabic-2005`, `aff-orkut`, `nlpkkt240`) to confirm `ml` v2 matches baseline cut quality on crawls before default promotion.
 
 
