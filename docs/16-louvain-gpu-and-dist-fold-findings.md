@@ -304,6 +304,44 @@ Keeping the fast star-contraction `dist_linear_phg_coarsen_once` engine, `8bcdf9
    - Zoltan (`np=4`), Parkway (`np=4`), and Mt-KaHyPar (`8t`) have **direct measurements on the 28-pair `comp-scale-1542936` benchmark** (up to `50.9M`-V `europe_osm`, `16.8M` `delaunay_n24`, `4.8M` `soc-LiveJournal1`) plus `aff-orkut` (both Mt-KaHyPar presets timed out at `240.1s`), **not** yet on `uk-2002`, `arabic-2005`, or `nlpkkt240` (where `comp-scale-1542936` hit its time limit).
    - Where `louvain_fast` already stalls above `dist_fold_min_n = 65,536`, `ml` v3 / `ml_diff` apply cleanly without changing medium-graph behavior (`0.687×` cut / `3.12×` speed vs Parkway; `0.983×` cut / `1.25×` speed vs Zoltan; `aff-orkut` completes where Mt-KaHyPar times out).
 
+---
+
+## 11. Held-Out `50.9M`-V `europe_osm`, FEM Shrink Fix, & Giant Competitor Run (`30fc682`, Job `1543071`)
+
+To address the `nlpkkt240` `ml_diff` slowdown/cut gap (`1543069`) without dataset-specific tuning and to test generalization on an unseen graph family, `30fc682`:
+1. Reverted `(a0, a1)` dual-anchor emission for `|roots| > 6` back to single anchor `a0` (keeping exact `<= 6` net scoring and `is_sink` send-pruning),
+2. Applied Rank-0's `c_max_of(tot_w)` cap only below `ref.n <= 8,192` inside `ml_diff` so weight variance does not stall coarsening at `~3,800` V, and
+3. Increased Laplacian diffusion sweeps from `24` to `48` on compact cores (`n <= 4,096`).
+
+### Local 6-Topology Verification (`ctest 5/5` passed in `11.95s`, `np=4`, `COMMON_FAST`)
+- **`grid2d_64k`** (unseen `256×256` planar grid): Default `--min-shrink-pct 0.04`: exact tie `330` (`157ms` vs `174ms`); forced into `dist_fold` (`0.20`): shrank `4,802 -> 373`, `cut=339` vs `317` (`168ms`).
+- **`mesh3d_32`**: **`2,066`** (beats Rank-0 `base=2,190`, `cn=305`, `985ms` vs `3,541ms`).
+- **`bipart_8k`**: **`53,928`** (beats `base=53,930`, `cn=152`, `63.9MB` vs `106.4MB` `-40%` RAM).
+- **`web_32k`**: **`2,459`** (beats `base=2,466`, `39ms` local vs `206ms`).
+- **`rmat16`**: `0` (`175ms` local vs `1,369ms`, `-27%` RAM).
+- **`crawl_100k`**: `ml=5,904` (exact tie with `base`), `ml_diff=6,002` (`cn=311`, `618ms`).
+
+### Cluster Job `1543071` Results (`edu01`, `2× A30`)
+
+#### Part 1: Direct Competitors at `np=4` / `8t` (`180s–210s` Caps from `eval_competitors_and_scaling.sbatch`)
+- **`aff-orkut-user2groups` (`2.32M` V, `15.3M` nets):** Zoltan (`np=4`, `211.1s`), Parkway (`np=4`, `196.5s`), Mt-KaHyPar `default` (`8t`, `210.1s`), Mt-KaHyPar `quality` (`8t`, `210.1s`) **all timed out (`rc=124`)**.
+- **`uk-2002` (`18.5M` V) & `arabic-2005` (`22.7M` V):** All four timed out (`rc=124` at `210s–244s`).
+- **`nlpkkt240` (`27.99M` V):** **Mt-KaHyPar `default` (`8t`) finished in `191.3s` (`part_ms=172.3s`) with `cut=292,194` (`imb=0.00661`)**; Zoltan (`np=4`), Parkway (`np=4`), and Mt-KaHyPar `quality` (`8t`) timed out at `210s–238s`.
+*(Note: `np=4 / 210s` caps reflect equal-rank CPU comparison on an `8`-CPU slice; `eval_comp_scale32.sbatch` / Job `1543085` runs `np=8, 16` Zoltan, `np=16` Parkway, and `16t` Mt-KaHyPar at `300s–450s` caps.)*
+
+#### Part 2 & 3: Held-Out `50.9M`-V `europe_osm` + Fixed `ml_diff` & `ml` (`rc=0` on all 8 runs)
+| Matrix (`k=2`, `np`) | Config (`30fc682`, `1543071`) | `coarse_n` | Cut | `ms_total` | `ms_local` | Host RSS / rank | Key Comparison |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`europe_osm`** (`50.9M` V, `np=4`) | **`ml_diff`** (Zero Rank-0) | `305` | **`503`** | **`95.7s`** | **`1.57s`** | `9.66 GiB` | **Beats Mt-KaHyPar `588` (`-14.5%`) & `1.54×` faster than Zoltan (`147.3s`, `429`)** |
+| **`europe_osm`** (`50.9M` V, `np=4`) | **`ml`** (Rank-0 at `320`) | `320` | **`434`** | `144.8s` | `2.16s` | `9.66 GiB` | Within `+1.2%` of Zoltan (`429`), `-26.2%` vs Mt-KaHyPar (`588`) |
+| **`uk-2002`** (`np=4`) | `ml_diff` (`c_max_of` `<8192`) | `1,466` | `48,322` | `166.4s` | `49.7s` | `4.82 GiB` | Regressed vs `1543069` `ml_diff` (`43,213` / `136.4s`) — `0.02*W` bloated coarse web hubs |
+| **`uk-2002`** (`np=8`) | **`ml_diff`** | `1,400` | **`42,835`** | **`133.4s`** | **`40.2s`** | **`3.46 GiB`** | `-2,287` better cut than `ml` v3 (`45,122`), fastest `uk-2002` wall time |
+| **`arabic-2005`** (`np=4`) | **`ml_diff`** | `1,303` | **`8,094`** | `315.3s` | `84.9s` | **`8.45 GiB`** | **`-10.8%` cut vs Baseline `9,071`**, **`-46.5%` RAM** |
+| **`aff-orkut`** (`np=4`) | **`ml_diff`** | `443` | **`80,072`** | **`276.6s`** | `151.2s` | **`4.05 GiB`** | Best `ml` cut (`80,072` vs `81,982`), **`-57.5%` RAM**, zero Rank-0 |
+| **`nlpkkt240`** (`np=4`) | **`ml_diff`** | `213` | **`446,319`** | **`700.2s`** | **`61.9s`** | **`17.74 GiB`** | **`dist_fold` cut dropped `105.8s -> 61.9s`**, `fold_cut` **`613,895 -> 518,986`**, `final 446,319 < ml` (`468,462`) |
+| **`nlpkkt240`** (`np=4`) | `ml` | `320` | `468,462` | `685.7s` | `62.1s` | `17.75 GiB` | Regressed vs `ml` v3 (`430,234` in `1543060`) due to `exact <= 6` / `is_sink` changes on coarse levels |
+
+
 
 
 
