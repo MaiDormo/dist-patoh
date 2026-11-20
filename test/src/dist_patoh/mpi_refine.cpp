@@ -1351,6 +1351,13 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
   std::vector<int> best_part(n, 0);
   const int64_t tot_w = total_weight(g);
 
+  DistFoldCtx ctx(g);
+  uint64_t gsd = opt.seed + 7919ull;
+  int r0 = (int)(df_mix64(gsd ^ 0xbf58476d1ce4e5b9ull) % (uint64_t)std::max(1, n));
+  int s0 = ctx.farthest_vertex(r0, gsd);
+  int s1 = ctx.farthest_vertex(s0, gsd + 17ull);
+  if (s1 == s0) s1 = (s0 + std::max(1, n / 2)) % std::max(1, n);
+
   std::vector<double> x(n), dx(n), hub_sums(std::max(1, n_sharded) * 2, 0.0);
   std::vector<int> order(n);
   for (int v = 0; v < n; ++v) order[v] = v;
@@ -1358,11 +1365,20 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
   for (int s = 0; s < nseeds; ++s) {
     const uint64_t sd = opt.seed + (uint64_t)s * 1009ull;
     double wsum = 0.0;
-    for (int v = 0; v < n; ++v) {
-      int64_t vw = std::max(1, g.vw[v]);
-      double r = ((double)((df_mix64(sd ^ (uint64_t)v) >> 11) + 1ULL)) / 9007199254740994.0 - 0.5;
-      x[v] = r;
-      wsum += (double)vw * r;
+    if (s == 2) {
+      // Seed 2: harmonic electrical dipole diffused between geodesic extrema s0 and s1.
+      for (int v = 0; v < n; ++v) {
+        double r = (v == s0) ? -1.0 : ((v == s1) ? 1.0 : 0.0);
+        x[v] = r;
+        wsum += (double)std::max(1, g.vw[v]) * r;
+      }
+    } else {
+      for (int v = 0; v < n; ++v) {
+        int64_t vw = std::max(1, g.vw[v]);
+        double r = ((double)((df_mix64(sd ^ (uint64_t)v) >> 11) + 1ULL)) / 9007199254740994.0 - 0.5;
+        x[v] = r;
+        wsum += (double)vw * r;
+      }
     }
     double shift = wsum / (double)std::max<int64_t>(1, tot_w);
     double norm2 = 0.0;
@@ -1463,14 +1479,8 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
   }
   // Include 1 fast distributed 2-source GGGP seed so disconnected/component cuts compete with diffusion.
   {
-    DistFoldCtx ctx(g);
-    uint64_t sd = opt.seed + 7919ull;
-    int r0 = (int)(df_mix64(sd ^ 0xbf58476d1ce4e5b9ull) % (uint64_t)std::max(1, n));
-    int s0 = ctx.farthest_vertex(r0, sd);
-    int s1 = ctx.farthest_vertex(s0, sd + 17ull);
-    if (s1 == s0) s1 = (s0 + std::max(1, n / 2)) % std::max(1, n);
     std::vector<int> loc_part;
-    ctx.grow_2src_balanced(s0, s1, sd, opt, true, loc_part);
+    ctx.grow_2src_balanced(s0, s1, gsd, opt, true, loc_part);
     std::vector<int> full_part;
     allgatherv_ints(g, loc_part, full_part, false);
     if ((int)full_part.size() == n) {
@@ -1505,12 +1515,11 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
 
   const std::string& mode = opt.dist_fold_mode;
-  const bool is_ml = (mode == "ml" || mode == "ml_mh" || mode == "ml_diff" || mode == "ml_mh_diff");
+  const bool is_ml = (mode == "ml" || mode == "ml_diff");
   if (is_ml) {
-    const bool use_mh = (mode == "ml_mh" || mode == "ml_mh_diff");
-    const bool use_diff = (mode == "ml_diff" || mode == "ml_mh_diff");
-    const int small_thresh = (use_diff || use_mh) ? std::max(opt.core * 2, 512)
-                                                  : std::max(opt.core * 8, 4096);
+    const bool use_diff = (mode == "ml_diff");
+    const int small_thresh = use_diff ? std::max(opt.core * 2, 512)
+                                    : std::max(opt.core * 8, 4096);
     const int64_t tot_w = total_weight(g);
     const int c_max =
         std::max(2, (int)std::min<int64_t>(tot_w / std::max(opt.core, 320),
@@ -1524,8 +1533,7 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
       CoarsenInfo info;
-      DistGraph nxt = use_mh ? dist_minhash_coarsen_once(ref, opt, c_max, info, lvl)
-                             : dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
+      DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
       if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
       ml_up.push_back(std::move(info.coarse_of));
       if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
