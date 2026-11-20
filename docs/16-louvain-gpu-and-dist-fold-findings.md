@@ -1,0 +1,148 @@
+# 16. Louvain, GPU-Deep, Stack Compaction, and Distributed Fold Findings
+
+This document records the verified experimental findings, root-cause diagnoses, and past engineering mistakes from the `feat/louvain-and-2src-init` optimization phase (`Jobs 1542905, 1542909, 1542936, 1542941, 1542958, 1542959, 1542990, 1542996`, and active `1543049`) so future work builds strictly on measured evidence.
+
+---
+
+## 1. Current Baseline Standing (`feat/louvain-and-2src-init` / `aadaa5d`)
+
+### Competitor Summary (`edu02`, `2× L40S`, `np=4` vs. Zoltan `np=4`, Parkway `np=4`, Mt-KaHyPar `8t`)
+| Config Pair | Shared Pairs | Competitor Fails / Timeouts | Cut Geomean (`ours / comp`) | Win/Tie | Time Geomean (`ours / comp`) |
+|---|---:|---:|---:|---:|---:|
+| `louvain_fast` vs. **Parkway** | `12` | `11` (`webbase-1M+` crashes/timeouts) | **`0.687×`** | `11/12` | **`0.321×`** (`3.12×` faster) |
+| `louvain_fast` vs. **Zoltan PHG** | `28` | `1` (`europe_osm k=8`) | **`0.983×`** (`0.863×` excl. `tech-ip`) | `19/28` | **`0.803×`** (`1.25×` faster) |
+| `louvain_fast` vs. **Mt-KaHyPar `default`** | `27` | `2` (`soc-Pokec k=8`, `aff-orkut k=2`) | `1.540×` (`1.178×` excl. `tech-ip`) | `4/27` | `1.530×` |
+| `louvain_fast` vs. **Mt-KaHyPar `quality`** | `23` | `5` (several large graphs + `aff-orkut k=2`) | `1.801×` (`1.312×` excl. `tech-ip`) | `2/23` | `0.902×` |
+| `louvain_qual` (`k=2`) vs. **Zoltan PHG** | `11` | `0` | **`0.635×`** | `11/11` | `1.788×` |
+| `louvain_qual` (`k=2`) vs. **Mt-KaHyPar `default`** | `11` | `0` | **`0.903×`** | `5/11` | `3.607×` |
+| `louvain_qual` (`k=2`) vs. **Mt-KaHyPar `quality`** | `11` | `0` | **`0.973×`** | `4/11` | `2.129×` |
+
+**Where `louvain_fast` stands today:** Wins cleanly against distributed baselines (Parkway/Zoltan) and handles massive irregular graphs where Mt-KaHyPar times out (`aff-orkut k=2`: `louvain_fast` finishes with `cut=71,645` in `404.5s`; both Mt-KaHyPar presets time out at `240.1s`). However, on medium/regular graphs `louvain_fast` trails Mt-KaHyPar on cut (`+17.8%` excl. `tech-ip`), while `louvain_qual` matches/edges Mt-KaHyPar on `k=2` cut quality at `2.1×–3.6×` higher runtime.
+
+---
+
+## 2. Host vs. GPU Memory & Rank-0 Serialization Diagnosis
+
+Comparing per-rank GPU memory (`peak_device_bytes`) against host CPU RSS (`peak_rss_bytes`) across giant matrices (`edu02` L40S & `edu01` A30, `np=4`):
+
+| Graph (`np=4`, `k=2`) | `n` (`nnets`) | GPU VRAM / rank | Host CPU RSS / rank | Host / GPU Ratio | Rank-0 `ms_local` Share |
+|---|---:|---:|---:|---:|---:|
+| `uk-2002` (`louvain_fast`) | `18.52M` | `937.7 MiB` | `8.04 GiB` | **~8.8×** | `188.3s / 264.0s` (**71%**) |
+| `arabic-2005` (`louvain_fast`) | `22.74M` | `1.75 GiB` | `15.80 GiB` | **~9.0×** | `288.1s / 374.3s` (**77%**) |
+| `aff-orkut` (`louvain_fast`) | `2.32M` (`15.30M`) | `462.7 MiB` | `9.55 GiB` | **~21.1×** | `303.4s / 404.5s` (**75%**) |
+| `nlpkkt240` (`louvain_fast`) | `27.99M` | `2.04 GiB` | `38.70–40.04 GiB` | **~19–20×** | `82.7s / 685.5s` |
+
+### Why Host RSS Reaches `40 GiB/rank`
+1. **Replicated `O(|V| + |E|)` metadata per rank:** `DistGraph` replicates `vw`, `comm_id`, `part` (size `n`) and `net_w`, `net_size`, `net_owner`, `sharded`, `sig0`, `sig1`, `slot_idx->net_ptr` (size `nnets`) across all MPI ranks.
+2. **Jagged `std::vector<std::vector<int>>` heap tax across ~25 stack levels:** `owned_pins`, `hub_pins`, `inc`, `g0`, `g1` remain live on every frame of the coarsening stack (`~28M`+ small heap allocations per level on `nlpkkt240`), plus `vcycles >= 2` kept duplicate `base` and `chk` copies alive simultaneously.
+3. **Rank-0 `gather_graph(g)` spike:** At the bottom of coarsening, Rank 0 materializes `std::vector<std::vector<int>> pins(g.nnets)` + full `Hypergraph h` + `[PHG_LV]` hierarchy (`hier`) on top of the active coarsening stack (`174.2M` pins on `nlpkkt240`; `121M–308M` pins on web crawls).
+
+### Why `np=4 -> np=8` Does Not Speed Up Giant Crawls
+On `uk-2002` (`1542990`, `--gpu-deep`): doubling GPUs/ranks from `np=4` to `np=8` halved per-rank VRAM (`983 MB -> 519 MB`) and cut `ms_coarsen` (`134.1s -> 92.2s`), **but `ms_local` did not budge (`172.3s` vs `171.6s`)** because Rank 0 still gathers the stalled `5.16M`-vertex graph onto 1 CPU core (`[PHG_LV] g=0`).
+
+---
+
+## 3. Verified Engineering Mistakes & Negative Results (Do Not Repeat)
+
+### M1. Incidence-Sum Counting (`work_pins`) vs. Deduplicated `unique_pins`
+- **Symptom:** On `nlpkkt240`, `coarsen` took `423.4s` (`main_fast` timed out at `902s`) because Round 0–1 GPU setup silently fell back to CPU (`22.9s` proposal pass).
+- **Root Cause:** `try_setup_gpu_cluster_level` (`mpi_coarsen.cpp`) summed net lengths across `(li, e)` incidences (`~5.3B > INT_MAX`) rather than deduplicating `touched_nets` first.
+- **Fix & Verified Gain (`59d9be6`, Job `1542990`):** Deduplicating touched nets before counting `unique_pins` restored GPU execution on Round 0 (`22,900 ms -> 1,414.9 ms`, **16× speedup**).
+
+### M2. MAWI Single-Net Degeneracy (`mawi_201512020330`)
+- **Symptom:** Timed out (`900s`) at `[PHG_LV] g=11..19` with `~27–35s` per pass.
+- **Root Cause:** `mawi_201512020330` (`226.2M` V) collapses to **`1` active hyperedge with `210,370,037` pins**, trapped between `has_ge2 = 1` and `lp_hi = 0.25*n` inside `phg_cluster_level`. It does **not** exercise balanced multi-net coarsest partitioning; keep `uk-2002`, `arabic-2005`, `aff-orkut`, `nlpkkt240`, `soc-Pokec`, and `com-Friendster` as the primary extreme testbed.
+
+### M3. `--skip-jet-on-polish 1` Silently Disables `--det-jet` Evaluation
+- **Symptom:** In Job `1542990` (`soc-Pokec__qual_gpu_detjet_k2`), `cut` degraded to `702,528` (`ms_refine=4,254 ms`) vs. `521,794` (`1542909`).
+- **Root Cause:** `eval_gpu_deep.sbatch` copied `--skip-jet-on-polish 1` into `COMMON_QUAL`. Because `band_fm_polish` (`--band-polish-max-v 10000`) returned `bres >= 0`, `mpi_fold.cpp:308` skipped `jet_par_refine` completely.
+- **Verification (`1542996`, `--skip-jet-on-polish 0`):**
+  - `web-BerkStan` (`k=2`): GPU `--det-jet` (`cut=214`, `24.24s`, `ms_refine=11.22s`) and CPU `--det-jet` (`cut=214`, `21.90s`, `ms_refine=9.70s`) matched **bit-for-bit** (`hash=7896584354841752878`), showing small-graph GPU kernel transfer overhead (`685K` V) outweighs compute unless state stays GPU-resident across waves.
+  - `soc-Pokec` (`k=2`): `--cuda 1` finished in `486.15s` with **`cut=520,616`** (`ms_refine=261.6s`), while `--cuda 0` timed out at `600s` (`rc=124`).
+
+### M4. Forcing Aggressive Coarsening via Strided Hub Sampling + `16× c_max` (`--gpu-deep 1`)
+- **Hypothesis tested (`1542990`):** Sampling `64` pins/hub net + `16× c_max` + `star_absorb` when small-net coarsening stalls (`>65K` vertices).
+- **Verified Results (`edu01`, `2× A30`, `np=4`):**
+  - **Dense 3D FEM (`nlpkkt240`):** Positive runtime tradeoff — pushed coarsest handoff from `1,896,971` (`174.2M` pins) down to `1,047,132` (`55.98M` pins), cutting `phg` `24.6s -> 4.20s` and `ms_local` `82.7s (edu02) -> 23.98s`, finishing in `684.5s` (`cut=476,137`, `+15.2%` vs `413,321` on `edu02`, `40.04 GiB` RSS).
+  - **Bipartite (`aff-orkut`):** `ms_local` dropped `303.4s -> 130.9s`, net runtime improved `404.5s -> 367.3s` (`-9.2%`), cut `71,645 -> 72,354` (`+1.0%`).
+  - **Power-Law Web Crawls (`uk-2002`, `arabic-2005`):** **Negative on both quality and time** — `uk-2002` cut degraded `31,090 -> 38,349` (**+23.3%**, `np=8`: `40,489`), runtime slowed `244.1s -> 337.9s`; `arabic-2005` cut degraded `9,071 -> 12,687` (**+39.9%**), runtime slowed `374.3s -> 457.1s`. Moreover, `uk-2002` still stalled at `5.16M` because `my_target[d] >= 0` (`mpi_coarsen.cpp:742`) rejected star absorption whenever target `d` also made a proposal.
+  - **Lesson:** Do **not** force coarse collapse to `320` on power-law graphs via random hub sampling or bloated `c_max`; random cross-hub merges lock irreversible bad boundaries into coarse supernodes.
+
+### M5. MPI Collectives Must Never Sit Under `if (g.rank == 0)`
+- During early local testing of `dist_fold_bisect`, calling `distributed_connectivity(g, 2)` inside `if (prof && g.rank == 0)` caused `MPI_Allreduce` `MPI_ERR_TRUNCATE` on non-zero ranks. Keep all reductions unconditional across all ranks in the communicator.
+
+### M6. `baldo` Slurm Execution Notes
+- `edu02` reservation blocks allocation cleanly unless `--nodelist` omits reserved nodes (`edu01` has `2× A30`, `8` CPUs with `--cpus-per-task=8`, `170G` RAM).
+- `CUDA/12.5.0` requires prepending `/opt/shares/easybuild/software/Python/3.12.3-GCCcore-13.3.0/lib` alongside `GCCcore/13.3.0` and `OpenMPI/4.1.5` in `LD_LIBRARY_PATH` to avoid OpenMPI MCA symbol mismatches.
+
+### M7. `O(n²)` `total_weight(g)` Loop in `spoke_contract_level` (`mpi_coarsen.cpp:1868, 1878`)
+- **Symptom (`1543049` `uk-2002__optA_star_np4_k2`):** Ran Level 0–1 in `19.4s` while `comm_id` suppressed spoke merges, then froze for `480s` (`timeout rc=124`) the instant `comm_id` cleared at `n=12,721,420`.
+- **Root Cause:** `spoke_contract_level` called `c_max_of(total_weight(g))` inside both its per-vertex scan (`3.18M` iterations/rank) and `allp` commit loop — scanning `12.72M` weights on every spoke candidate (`O(n²)`). Fixed by hoisting `const int c_max = c_max_of(total_weight(g));` once at function entry.
+
+### M8. First Verified `1543049` Result on `uk-2002` (`edu01`, `2× A30`, `np=4`)
+- **`uk-2002__compact_base_np4_k2` (`--compact-stack 1`):** Reproduced **100% bit-exact parity** vs. `1542990` baseline (`cut=31,090`, `hash=1967955390865500082`, `ints_sent=300613661`), while cutting per-rank host RSS by **`36.7%`** (`8,684,814,336` -> **`5,498,343,424`** bytes; `8.09 GiB` -> **`5.12 GiB/rank`**).
+
+---
+
+## 4. Candidate Approaches Under Methodical Evaluation (`2f5e078`, Job `1543049`)
+
+Three orthogonal fixes are under active A/B test (`eval_both_options.sbatch` / Job `1543049`, plus local multi-structure synthetic matrix):
+1. **Option B2 (`--compact-stack 1`, default on):** Compact inactive V-cycle frames (`flat CSR` + packed net meta + drop `inc/g0/g1/sig0/sig1/slot_idx/comm_id/part/unit weights`), plus compact validation copy during `vcycles >= 2`. Locally verified **bit-exact parity** (`cut=5891`, `hash=5240588569229786327`) with lower `peak_rss`.
+2. **Option B1 (`--dist-fold 1 --dist-fold-min-n 65536`):** Skip Rank-0 `gather_graph` when coarsening stalls above threshold; run 3 seeds of distributed 2-sweep BFS + multi-tier balanced 2-source growing + `parallel_64bucket_rebalance` + GPU/MPI `jet_par_refine` + bounded (`<=10K`) seam FM polish across all ranks.
+3. **Option A (`--star-absorb 1 --star-sink-role 1 --spoke-contract 1`):** Alternating deterministic sink parity in `owner_pair_round` so 50% of active roots act as conflict-free star sinks per pass while keeping `c_max` strict and zero random hub sampling.
+
+---
+
+## 5. Local Multi-Structure Benchmark (`2f5e078`, `np=4`, CPU)
+
+Tested all configurations across 3 distinct structural families (`random`: uniform hyperedges; `rmat`: power-law skewed hubs; `hub`: single giant 4096-pin star):
+
+| Graph (`k=2`, `np=4`) | Mode | `coarse_n` | Cut | Time (`ms_total` / `ms_coarsen` / `ms_local` / `ms_refine`) | Host RSS (`peak_rss_bytes`) | Balanced |
+|---|---|---:|---:|---|---:|---:|
+| `random` (`n=16K, avg=8`) | `base_cs0` (`--compact-stack 0`) | `320` | `11,864` | `1,307` / `77` / `387` / `789` | `94.05 MB` | `1` |
+| `random` (`n=16K, avg=8`) | `base_cs1` (`--compact-stack 1`) | `320` | `11,864` | `1,338` / `86` / `399` / `785` | **`85.00 MB`** (`-9.6%`) | `1` |
+| `random` (`n=16K, avg=8`) | `optA` (`star-sink-role`) | `320` | **`11,852`** | **`1,204`** / `72` / `359` / `719` | `84.19 MB` | `1` |
+| `random` (`n=16K, avg=8`) | `optB` (`--dist-fold-min-n 500`) | `320` | `11,864` | `1,340` / `85` / `400` / `788` | `86.45 MB` | `1` |
+| `random` (`n=16K, avg=8`) | `optAB` | `320` | **`11,852`** | **`1,166`** / `60` / `332` / `719` | `83.40 MB` | `1` |
+| `rmat` (`n=16,384`, power-law) | `base_cs0` | `320` | **`85`** | `753` / `115` / `405` / `218` | `71.94 MB` | `1` |
+| `rmat` (`n=16,384`, power-law) | `base_cs1` | `320` | **`85`** | `746` / `117` / `388` / `218` | `70.74 MB` | `1` |
+| `rmat` (`n=16,384`, power-law) | `optA` | `320` | `98` (`+15.3%`) | `664` / `115` / `323` / `204` | `66.64 MB` | `1` |
+| `rmat` (`n=16,384`, power-law) | `optB` (`dist_fold`) | `4,964` | `243` (`+185.9%`) | **`496`** / `109` / **`98`** / `265` | **`35.15 MB`** (`-51.1%`) | `1` |
+| `rmat` (`n=16,384`, power-law) | `optAB` | `3,482` | `255` (`+200.0%`) | **`409`** / `94` / **`66`** / `228` | **`35.39 MB`** | `1` |
+| `hub` (`n=4,096`, `d=4`) | `base_cs0` | `320` | `1` | `76` / `1` / `71` / `1` | `25.76 MB` | `1` |
+| `hub` (`n=4,096`, `d=4`) | `base_cs1` | `320` | `1` | `59` / `1` / `53` / `1` | `25.79 MB` | `1` |
+| `hub` (`n=4,096`, `d=4`) | `optA` | `320` | `1` | `44` / `1` / `37` / `3` | `26.01 MB` | `1` |
+| `hub` (`n=4,096`, `d=4`) | `optB` (`dist_fold`) | `4,092` | `1` | **`14`** / `1` / **`6`** / `3` | `24.90 MB` | `1` |
+| `hub` (`n=4,096`, `d=4`) | `optAB` | `3,696` | `1` | **`19`** / `7` / **`4`** / `4` | `24.99 MB` | `1` |
+
+### Key Analytical Findings from Local Multi-Structure Tests
+1. **`--compact-stack 1` (Option B2):** Proven **bit-exact** across all 3 structures (`hash=7745176580056236939` on `random`, `909864774402276400` on `rmat`, `12037115204048445567` on `hub`), `0` quality regression, `-9.6%` to `-11%` RSS even on `8K–16K` graphs, and `-51.1%` RSS when combined with `dist_fold`. Safe unconditional upgrade.
+2. **Why `optB` (`dist_fold` v1) regressed `rmat` cut (`85 -> 243`) despite `4.1×` faster `ms_local` (`405ms -> 98ms`) and `2×` less RAM:**
+   - When power-law `rmat` stops at `4,964`, `grow_2src_balanced` hits huge hub-wave expansions (`glob_cand_w > take_lim`) and truncates frontier arrivals using **random hash priority (`df_mix64`)** rather than connectivity gain to the growing side.
+   - Without multi-level coarsening below `4,964` across hubs (`net_size` up to `0.25*n`), 1-level `jet_par_refine` gets trapped in local minima across multi-pin hubs.
+3. **`optA` (`star-sink-role` + `spoke-contract`)**: Slightly improved `random` (`11,864 -> 11,852`, faster `1338 -> 1204ms`), preserved `hub` (`cut=1`, `44ms`), but regressed `rmat` cut (`85 -> 98`, `+15.3%`). Waiting on `1543049` (`baldo`) to measure behavior on giant crawls/FEMs before deciding on default promotion.
+
+---
+
+## 6. Distributed Coarsest Strategy Comparison: `wave` vs. `gggp` vs. `ml` (Local Multi-Structure, `np=4`)
+
+To understand why `dist_fold v1` (`wave`) regressed `rmat` (`85 -> 243`), we tested two additional distributed strategies across `rmat`, `random`, and `hub`:
+- **`wave`:** 2-sweep BFS + random-hash wave overflow truncation + 1-level `jet_par_refine`.
+- **`gggp`:** 2-sweep BFS + **connectivity-scored** (`w(e)/(|e|-1)`) wave overflow sorting + 1-level `jet_par_refine`.
+- **`ml` (`dist_linear_phg_coarsen_once`):** `O(pins)` linear distributed net-anchor PHG absorption (`2 <= |e| <= max(64, n/4)`) down to `<= max(core*4, 2048)` + small-core init + distributed multilevel `jet_par_refine` uncoarsening.
+
+| Graph (`k=2`, `np=4`) | Mode | `coarse_n` | Cut | Time (`ms_total` / `ms_local`) | Host RSS | Balanced |
+|---|---|---:|---:|---|---:|---:|
+| `rmat` (`n=16,384`) | `base` (Rank-0 `[PHG_LV]`) | `320` | **`85`** | `772` / `410` | `70.92 MB` | `1` |
+| `rmat` (`n=16,384`) | `wave` | `4,964` | `243` (`+185.9%`) | **`495`** / **`98`** | **`35.56 MB`** | `1` |
+| `rmat` (`n=16,384`) | `gggp` | `4,964` | `243` (`+185.9%`) | `516` / `100` | `35.71 MB` | `1` |
+| `rmat` (`n=16,384`) | **`ml`** | `320` | **`98`** (`4964->1723->630->320`) | `828` / `429` | `71.88 MB` | `1` |
+| `random` (`n=16,000`) | `base` / `wave` / `gggp` / `ml` | `320` | `11,864` (`hash` identical) | `1,344` / `1,370` / `1,414` / `1,358` | `83.1–84.4 MB` | `1` |
+| `hub` (`n=4,096`) | `base` / `wave` / `gggp` / `ml` | `320` / `4,092` | `1` | `71` / `13` / `182` / `268` (`ms_local=65/5/13/33`) | `24.6–25.9 MB` | `1` |
+
+### Findings from Comparing 3 Coarsest Strategies
+1. **Why `gggp` equaled `wave` on `rmat` (`cut=243`, identical `hash=14317597005590284806`):** Connectivity sorting during BFS truncation alone did not change the `rmat` cut — proving the `85` vs `243` gap comes **from missing multilevel hub contraction (`4964 -> 320`) + multilevel refinement**, NOT from BFS tie-breaking.
+2. **Why `ml` closed nearly the whole gap (`243 -> 98`):** Running `O(pins)` linear distributed net-anchor PHG (`4964 -> 1723 -> 630 -> 320`) and running distributed `jet_par_refine` at every uncoarsening level dropped `rmat` cut from `243` to **`98`** while preserving `1` on single-hub (`hub`) and `11,864` on `random`.
+3. **Next test target on `baldo`:** Measure `ml` vs `wave` vs Rank-0 `[PHG_LV]` on `uk-2002` (`18.5M`), `arabic-2005` (`22.7M`), and `nlpkkt240` (`28M`) once Job `1543049` (`wave` + `compact_stack` + `optA`) completes at `~10:31`.
+
+

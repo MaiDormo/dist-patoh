@@ -21,6 +21,10 @@ struct CoarsenInfo {
 // so a 1-rank run and a P-rank run take the same merges on small nets.
 DistGraph coarsen_once(const DistGraph& g, const RunOpts& opt, CoarsenInfo& info);
 
+// Linear O(pins) distributed net-anchor absorption coarsening across nets up to max(64, n/4).
+DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
+                                       CoarsenInfo& info, int pass_seed = 0);
+
 // Serial twin of the small-net rule, used by the parity check.
 std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallback,
                                      bool isolates, int tau_net = 4096);

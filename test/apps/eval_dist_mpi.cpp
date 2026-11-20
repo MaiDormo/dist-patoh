@@ -182,6 +182,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--cmax-mode", &opt.cmax_mode},
       {"--refine", &opt.refine},
       {"--seam", &opt.seam},
+      {"--dist-fold-mode", &opt.dist_fold_mode},
       {"--name", &cfg.name},
       {"--part-out", &cfg.part_out},
   };

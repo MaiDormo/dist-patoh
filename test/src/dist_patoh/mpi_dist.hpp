@@ -120,6 +120,7 @@ struct RunOpts {
   bool compact_stack = true;        // compact inactive V-cycle stack frames (flat CSR + drop inc/g0/g1/slot_idx)
   bool dist_fold = false;           // distributed coarsest bisection across ranks/GPUs instead of Rank-0 gather_graph
   int dist_fold_min_n = 32768;      // use distributed coarsest bisection above this vertex count
+  std::string dist_fold_mode = "wave";  // wave | gggp | ml (distributed coarsest strategy)
   bool star_sink_role = false;      // Option A: deterministic alternating sink role for star_absorb
 };
 

@@ -3,6 +3,7 @@
 #include "comm.hpp"
 #include "init_partition.hpp"
 #include "lsh_cluster.hpp"
+#include "mpi_coarsen.hpp"
 #include "mpi_jet_par.hpp"
 #include "refine_flow.hpp"
 
@@ -808,8 +809,10 @@ struct DistFoldCtx {
                    std::vector<uint8_t>& owned_done,
                    std::unordered_set<int>& hub_coord_done,
                    std::vector<uint8_t>& hub_done,
-                   std::vector<int>& out_cands) const {
+                   std::vector<int>& out_cands,
+                   std::vector<int64_t>* out_scores = nullptr) const {
     out_cands.clear();
+    if (out_scores) out_scores->clear();
     std::vector<int> touched_owned, touched_hub;
     for (int v : front) {
       if (v < v_beg || v >= v_end) continue;
@@ -836,15 +839,29 @@ struct DistFoldCtx {
     alltoallv_ints(g, ship_net, recv_net);
 
     std::vector<std::vector<int>> ship_v(nr);
+    std::vector<std::pair<int, int64_t>> scored_arr;
+    auto push_cand = [&](int u, int64_t sc) {
+      if (out_scores) scored_arr.push_back({u, sc});
+      else out_cands.push_back(u);
+    };
+
     for (int r = 0; r < nr; ++r) {
       for (int e : recv_net[r]) {
         int idx = lut_find(owned_lut, e);
         if (idx < 0 || owned_done[idx]) continue;
         owned_done[idx] = 1;
+        int esz = std::max(2, g.net_size[e]);
+        int sc = out_scores ? (int)std::min<int64_t>(
+                                  INT_MAX, std::max<int64_t>(1, (1024LL * std::max(1, g.net_w[e])) /
+                                                                    (esz - 1)))
+                            : 0;
         for (int u : g.owned_pins[idx]) {
           if (u < 0 || u >= n) continue;
           int d = block_owner(g, u);
-          if (d >= 0 && d < nr) ship_v[d].push_back(u);
+          if (d >= 0 && d < nr) {
+            ship_v[d].push_back(u);
+            if (out_scores) ship_v[d].push_back(sc);
+          }
         }
       }
     }
@@ -871,8 +888,11 @@ struct DistFoldCtx {
         int hix = lut_find(hub_lut, e);
         if (hix < 0 || hub_done[hix]) continue;
         hub_done[hix] = 1;
+        int esz = std::max(2, g.net_size[e]);
+        int64_t sc = out_scores ? std::max<int64_t>(1, (1024LL * std::max(1, g.net_w[e])) / (esz - 1))
+                                : 0;
         for (int u : g.hub_pins[hix]) {
-          if (u >= v_beg && u < v_end) out_cands.push_back(u);
+          if (u >= v_beg && u < v_end) push_cand(u, sc);
         }
       }
     }
@@ -880,12 +900,35 @@ struct DistFoldCtx {
     std::vector<std::vector<int>> recv_v;
     alltoallv_ints(g, ship_v, recv_v);
     for (int r = 0; r < nr; ++r) {
-      for (int u : recv_v[r]) {
-        if (u >= v_beg && u < v_end) out_cands.push_back(u);
+      const auto& buf = recv_v[r];
+      if (out_scores) {
+        for (size_t i = 0; i + 1 < buf.size(); i += 2) {
+          int u = buf[i];
+          if (u >= v_beg && u < v_end) push_cand(u, (int64_t)buf[i + 1]);
+        }
+      } else {
+        for (int u : buf) {
+          if (u >= v_beg && u < v_end) out_cands.push_back(u);
+        }
       }
     }
-    std::sort(out_cands.begin(), out_cands.end());
-    out_cands.erase(std::unique(out_cands.begin(), out_cands.end()), out_cands.end());
+    if (out_scores) {
+      std::sort(scored_arr.begin(), scored_arr.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (size_t i = 0; i < scored_arr.size();) {
+        int u = scored_arr[i].first;
+        int64_t sum = 0;
+        while (i < scored_arr.size() && scored_arr[i].first == u) {
+          sum += scored_arr[i].second;
+          i++;
+        }
+        out_cands.push_back(u);
+        out_scores->push_back(sum);
+      }
+    } else {
+      std::sort(out_cands.begin(), out_cands.end());
+      out_cands.erase(std::unique(out_cands.begin(), out_cands.end()), out_cands.end());
+    }
   }
 
   /// Distributed synchronous BFS returning a globally farthest vertex from `start_v`.
@@ -966,7 +1009,7 @@ struct DistFoldCtx {
   }
 
   /// Balanced 2-source multi-tier wave growing across MPI ranks without Rank-0 gather.
-  void grow_2src_balanced(int s0, int s1, uint64_t seed, const RunOpts& opt,
+  void grow_2src_balanced(int s0, int s1, uint64_t seed, const RunOpts& opt, bool use_gggp,
                           std::vector<int>& out_loc_part) const {
     out_loc_part.assign(nloc, -1);
     std::vector<int> front[2];
@@ -997,6 +1040,7 @@ struct DistFoldCtx {
                                         std::vector<uint8_t>(g.hub_ids.size(), 0)};
     std::unordered_set<int> hub_coord_done[2];
     std::vector<int> cands;
+    std::vector<int64_t> cscores;
     int disc_rounds = 0;
 
     while (true) {
@@ -1024,7 +1068,6 @@ struct DistFoldCtx {
           }
           continue;
         }
-        // Disconnected leftovers: count unassigned global min vertex & remaining weight.
         int loc_min_u = n;
         int64_t loc_rem_w = 0;
         for (int li = 0; li < nloc; ++li) {
@@ -1041,7 +1084,6 @@ struct DistFoldCtx {
         if (glob_min_u >= n || glob_rem_w == 0) break;
 
         if (disc_rounds >= 8) {
-          // Batch assign remaining disconnected isolates proportionally in 1 pass.
           int64_t target0 = std::max<int64_t>(0, (tot_w + 1) / 2 - gw[0]);
           double frac0 = (glob_rem_w > 0) ? std::min(1.0, std::max(0.0, (double)target0 / glob_rem_w))
                                           : 0.5;
@@ -1082,15 +1124,17 @@ struct DistFoldCtx {
       if (gf[0] > 0 && gf[1] > 0) s = (gw[0] <= gw[1]) ? 0 : 1;
       else s = (gf[0] > 0) ? 0 : 1;
 
-      expand_wave(front[s], tiers[tier], owned_done[s], hub_coord_done[s], hub_done[s], cands);
+      expand_wave(front[s], tiers[tier], owned_done[s], hub_coord_done[s], hub_done[s], cands,
+                  use_gggp ? &cscores : nullptr);
       front[s].clear();
 
-      std::vector<int> avail;
+      std::vector<std::pair<int, int64_t>> avail;
       avail.reserve(cands.size());
       int64_t loc_cand_w = 0;
-      for (int u : cands) {
+      for (size_t i = 0; i < cands.size(); ++i) {
+        int u = cands[i];
         if (u >= v_beg && u < v_end && out_loc_part[u - v_beg] < 0) {
-          avail.push_back(u);
+          avail.push_back({u, use_gggp ? cscores[i] : 0});
           loc_cand_w += std::max(1, g.vw[u]);
         }
       }
@@ -1099,35 +1143,36 @@ struct DistFoldCtx {
       if (glob_cand_w <= 0) continue;
 
       int64_t budget = std::max<int64_t>(0, max_side_w - gw[s]);
-      // When both sides still grow, keep single waves well shy of swallowing >60% of tot_w.
       int64_t soft_cap = (gf[s ^ 1] > 0) ? std::max<int64_t>(256, max_side_w - gw[s]) : max_side_w;
       int64_t take_lim = std::min(budget, soft_cap);
       bool stop_side = false;
       if (take_lim <= 0) {
-        // Already at cap: retire this side's frontier so the other side grows cleanly.
         front[s].clear();
         continue;
       }
       if (glob_cand_w > take_lim) {
-        std::sort(avail.begin(), avail.end(), [&](int a, int b) {
-          uint64_t ha = df_mix64(seed ^ ((uint64_t)a * 0x9e3779b97f4a7c15ull));
-          uint64_t hb = df_mix64(seed ^ ((uint64_t)b * 0x9e3779b97f4a7c15ull));
+        std::sort(avail.begin(), avail.end(), [&](const auto& a, const auto& b) {
+          if (use_gggp && a.second != b.second) return a.second > b.second;
+          if (use_gggp && g.vw[a.first] != g.vw[b.first]) return g.vw[a.first] < g.vw[b.first];
+          uint64_t ha = df_mix64(seed ^ ((uint64_t)a.first * 0x9e3779b97f4a7c15ull));
+          uint64_t hb = df_mix64(seed ^ ((uint64_t)b.first * 0x9e3779b97f4a7c15ull));
           if (ha != hb) return ha < hb;
-          return a < b;
+          return a.first < b.first;
         });
         int64_t loc_take = std::max<int64_t>(
             1, (int64_t)std::llround((double)take_lim * ((double)loc_cand_w / (double)glob_cand_w)));
         int64_t kept_w = 0;
         size_t keep_n = 0;
         for (; keep_n < avail.size() && kept_w < loc_take; ++keep_n) {
-          kept_w += std::max(1, g.vw[avail[keep_n]]);
+          kept_w += std::max(1, g.vw[avail[keep_n].first]);
         }
         avail.resize(keep_n);
         stop_side = true;
       }
 
       int64_t my_add_w = 0;
-      for (int u : avail) {
+      for (const auto& pr : avail) {
+        int u = pr.first;
         out_loc_part[u - v_beg] = s;
         my_add_w += std::max(1, g.vw[u]);
         if (!stop_side) front[s].push_back(u);
@@ -1139,57 +1184,7 @@ struct DistFoldCtx {
   }
 };
 
-void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
-  auto t0 = std::chrono::steady_clock::now();
-  const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
-  DistFoldCtx ctx(g);
-  const int nseeds = 3;
-  int best_cut = INT_MAX;
-  bool best_bal = false;
-  std::vector<int> best_part(g.n, 0);
-
-  for (int s = 0; s < nseeds; ++s) {
-    uint64_t sd = opt.seed + (uint64_t)s * 1009ull;
-    int r0 = (int)(df_mix64(sd ^ 0xbf58476d1ce4e5b9ull) % (uint64_t)std::max(1, g.n));
-    int s0 = ctx.farthest_vertex(r0, sd);
-    int s1 = ctx.farthest_vertex(s0, sd + 17ull);
-    if (s1 == s0) s1 = (s0 + std::max(1, g.n / 2)) % std::max(1, g.n);
-
-    std::vector<int> loc_part;
-    ctx.grow_2src_balanced(s0, s1, sd, opt, loc_part);
-    std::vector<int> full_part;
-    allgatherv_ints(g, loc_part, full_part, false);
-    if ((int)full_part.size() != g.n) full_part.assign(g.n, 0);
-    g.part = std::move(full_part);
-
-    for (int rp = 0; rp < 4; ++rp) {
-      std::vector<int64_t> pw;
-      part_weight_vec(g, pw, 2);
-      if (weights_balanced(pw, total_weight(g), 2, opt.eps)) break;
-      if (parallel_64bucket_rebalance(g, opt) == 0) break;
-    }
-    refresh_ghosts(g, opt.bins, opt.slack_filter);
-    std::vector<int64_t> pw;
-    part_weight_vec(g, pw, 2);
-    bool bal = weights_balanced(pw, total_weight(g), 2, opt.eps);
-    int cut = distributed_connectivity(g, 2);
-    if (s == 0 || (bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
-      best_bal = bal;
-      best_cut = cut;
-      best_part = g.part;
-    }
-  }
-  g.part = std::move(best_part);
-  refresh_ghosts(g, opt.bins, opt.slack_filter);
-
-  auto tr0 = std::chrono::steady_clock::now();
-  RunOpts ropt = opt;
-  ropt.jet_fine_rounds = std::max(12, opt.jet_fine_rounds);
-  ropt.jet_patience = std::max(3, opt.jet_patience);
-  jet_par_refine(g, ropt);
-  if (opt.band_polish_max_v > 0) {
-    band_fm_polish(g, opt, std::min(opt.band_polish_max_v, 10000));
-  }
+void rebalance_and_refresh(DistGraph& g, const RunOpts& opt) {
   for (int rp = 0; rp < 4; ++rp) {
     std::vector<int64_t> pw;
     part_weight_vec(g, pw, 2);
@@ -1197,27 +1192,9 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     if (parallel_64bucket_rebalance(g, opt) == 0) break;
   }
   refresh_ghosts(g, opt.bins, opt.slack_filter);
-  coarse_n = g.n;
-  int fcut = prof ? distributed_connectivity(g, 2) : 0;
-  if (prof && g.rank == 0) {
-    double tot_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    double ref_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
-    std::fprintf(stderr,
-                 "[DIST_FOLD_PROF] g_n=%d cut=%d total=%.1fms refine=%.1fms seeds=%d\n",
-                 g.n, fcut, tot_ms, ref_ms, nseeds);
-  }
 }
 
-}  // namespace
-
-void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
-  coarse_n = g.n;
-  if (opt.dist_fold && g.nranks > 1 && g.n > std::max(opt.core * 4, opt.dist_fold_min_n)) {
-    dist_fold_bisect(g, opt, coarse_n);
-    return;
-  }
+void fold_solve_serial(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
   auto clk = []() { return std::chrono::steady_clock::now(); };
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
@@ -1267,4 +1244,148 @@ void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
   MPI_Bcast(&coarse_n, 1, MPI_INT, 0, g.comm);
   g.part = std::move(part);
   refresh_ghosts(g, opt.bins, opt.slack_filter);
+}
+
+void run_dist_gggp_init(DistGraph& g, const RunOpts& opt, bool use_gggp) {
+  DistFoldCtx ctx(g);
+  const int nseeds = 3;
+  int best_cut = INT_MAX;
+  bool best_bal = false;
+  std::vector<int> best_part(g.n, 0);
+
+  for (int s = 0; s < nseeds; ++s) {
+    uint64_t sd = opt.seed + (uint64_t)s * 1009ull;
+    int r0 = (int)(df_mix64(sd ^ 0xbf58476d1ce4e5b9ull) % (uint64_t)std::max(1, g.n));
+    int s0 = ctx.farthest_vertex(r0, sd);
+    int s1 = ctx.farthest_vertex(s0, sd + 17ull);
+    if (s1 == s0) s1 = (s0 + std::max(1, g.n / 2)) % std::max(1, g.n);
+
+    std::vector<int> loc_part;
+    ctx.grow_2src_balanced(s0, s1, sd, opt, use_gggp, loc_part);
+    std::vector<int> full_part;
+    allgatherv_ints(g, loc_part, full_part, false);
+    if ((int)full_part.size() != g.n) full_part.assign(g.n, 0);
+    g.part = std::move(full_part);
+
+    rebalance_and_refresh(g, opt);
+    std::vector<int64_t> pw;
+    part_weight_vec(g, pw, 2);
+    bool bal = weights_balanced(pw, total_weight(g), 2, opt.eps);
+    int cut = distributed_connectivity(g, 2);
+    if (s == 0 || (bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
+      best_bal = bal;
+      best_cut = cut;
+      best_part = g.part;
+    }
+  }
+  g.part = std::move(best_part);
+  refresh_ghosts(g, opt.bins, opt.slack_filter);
+
+  RunOpts ropt = opt;
+  ropt.jet_fine_rounds = std::max(12, opt.jet_fine_rounds);
+  ropt.jet_patience = std::max(3, opt.jet_patience);
+  jet_par_refine(g, ropt);
+  if (opt.band_polish_max_v > 0) {
+    band_fm_polish(g, opt, std::min(opt.band_polish_max_v, 10000));
+  }
+  rebalance_and_refresh(g, opt);
+}
+
+void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
+  auto t0 = std::chrono::steady_clock::now();
+  const bool prof = std::getenv("DIST_PATOH_PROFILE_FOLD") != nullptr;
+
+  if (opt.dist_fold_mode == "ml") {
+    const int small_thresh = std::max(opt.core * 4, 2048);
+    const int c_max = std::max(2, (int)std::min<int64_t>(total_weight(g) / 320,
+                                                         (int64_t)(0.02 * (double)total_weight(g))));
+    std::vector<CompactDistGraph> ml_cg;
+    std::vector<std::vector<int>> ml_up;
+    DistGraph cur;
+    bool cur_is_g = true;
+
+    for (int lvl = 0; lvl < 12; ++lvl) {
+      const DistGraph& ref = cur_is_g ? g : cur;
+      if (ref.n <= small_thresh) break;
+      CoarsenInfo info;
+      DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, c_max, info, lvl);
+      if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
+      ml_up.push_back(std::move(info.coarse_of));
+      if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
+      cur = std::move(nxt);
+      cur_is_g = false;
+    }
+
+    auto tr0 = std::chrono::steady_clock::now();
+    RunOpts ropt = opt;
+    ropt.jet_fine_rounds = std::max(8, opt.jet_fine_rounds);
+    ropt.jet_patience = std::max(3, opt.jet_patience);
+    if (cur_is_g) {
+      run_dist_gggp_init(g, opt, true);
+      coarse_n = g.n;
+    } else {
+      if (cur.n <= small_thresh) {
+        fold_solve_serial(cur, opt, coarse_n);
+      } else {
+        run_dist_gggp_init(cur, opt, true);
+        coarse_n = cur.n;
+      }
+      for (int l = (int)ml_up.size() - 1; l >= 0; --l) {
+        DistGraph fine_buf;
+        DistGraph& fine = (l == 0) ? g : fine_buf;
+        if (l > 0) {
+          fine_buf = restore_dist_graph(std::move(ml_cg[(size_t)l - 1]));
+        }
+        fine.part.assign(fine.n, 0);
+        for (int v = 0; v < fine.n && v < (int)ml_up[(size_t)l].size(); ++v) {
+          int c = ml_up[(size_t)l][v];
+          if (c >= 0 && c < (int)cur.part.size()) fine.part[v] = cur.part[c];
+        }
+        refresh_ghosts(fine, opt.bins, opt.slack_filter);
+        jet_par_refine(fine, ropt);
+        if (l == 0 && opt.band_polish_max_v > 0) {
+          band_fm_polish(fine, opt, std::min(opt.band_polish_max_v, 10000));
+        }
+        rebalance_and_refresh(fine, opt);
+        if (l > 0) cur = std::move(fine_buf);
+      }
+    }
+    int fcut = prof ? distributed_connectivity(g, 2) : 0;
+    if (prof && g.rank == 0) {
+      double tot_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      double ref_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+      std::fprintf(stderr,
+                   "[DIST_FOLD_PROF] mode=ml g_n=%d levels=%zu coarse_n=%d cut=%d total=%.1fms uncoarsen=%.1fms\n",
+                   g.n, ml_up.size(), coarse_n, fcut, tot_ms, ref_ms);
+    }
+    return;
+  }
+
+  auto tr0 = std::chrono::steady_clock::now();
+  const bool use_gggp = (opt.dist_fold_mode == "gggp");
+  run_dist_gggp_init(g, opt, use_gggp);
+  coarse_n = g.n;
+  int fcut = prof ? distributed_connectivity(g, 2) : 0;
+  if (prof && g.rank == 0) {
+    double tot_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double ref_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+    std::fprintf(stderr,
+                 "[DIST_FOLD_PROF] mode=%s g_n=%d cut=%d total=%.1fms refine=%.1fms\n",
+                 opt.dist_fold_mode.c_str(), g.n, fcut, tot_ms, ref_ms);
+  }
+}
+
+}  // namespace
+
+void fold_solve(DistGraph& g, const RunOpts& opt, int& coarse_n) {
+  coarse_n = g.n;
+  if (opt.dist_fold && g.nranks > 1 && g.n > std::max(opt.core * 4, opt.dist_fold_min_n)) {
+    dist_fold_bisect(g, opt, coarse_n);
+    return;
+  }
+  fold_solve_serial(g, opt, coarse_n);
 }

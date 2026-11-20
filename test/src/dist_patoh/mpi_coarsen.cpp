@@ -1843,6 +1843,7 @@ DistGraph owner_match_level(DistGraph g, const RunOpts& opt, CoarsenInfo& info,
 DistGraph spoke_contract_level(DistGraph g, const RunOpts& opt, CoarsenInfo& info) {
   const int rank = g.rank;
   const int n = g.n;
+  const int c_max = c_max_of(total_weight(g));
   std::vector<int> parent(n), weight(n);
   for (int v = 0; v < n; ++v) {
     parent[v] = v;
@@ -1865,7 +1866,7 @@ DistGraph spoke_contract_level(DistGraph g, const RunOpts& opt, CoarsenInfo& inf
     }
     int a = it->second;
     if (a < 0 || a >= n || a == v || !same_part(g, opt, v, a)) continue;
-    if ((int64_t)tmp_w[a] + weight[v] > c_max_of(total_weight(g))) continue;
+    if ((int64_t)tmp_w[a] + weight[v] > c_max) continue;
     local_pairs.push_back({v, a});
     tmp_w[a] += weight[v];
   }
@@ -1875,7 +1876,7 @@ DistGraph spoke_contract_level(DistGraph g, const RunOpts& opt, CoarsenInfo& inf
     int v = pr.first, a = pr.second;
     if (v < 0 || v >= n || a < 0 || a >= n || v == a) continue;
     if (parent[v] != v || parent[a] != a) continue;
-    if ((int64_t)weight[a] + weight[v] > c_max_of(total_weight(g))) continue;
+    if ((int64_t)weight[a] + weight[v] > c_max) continue;
     parent[v] = a;
     weight[a] += weight[v];
   }
@@ -2534,5 +2535,229 @@ DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& in
                  std::chrono::duration<double, std::milli>(t1 - t0).count(),
                  std::chrono::duration<double, std::milli>(t2 - t1).count());
   }
+  return out;
+}
+
+DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
+                                       CoarsenInfo& info, int pass_seed) {
+  DistGraph g = src;
+  info = CoarsenInfo();
+  info.coarse_of.assign(g.n, 0);
+  if (g.n <= 2) {
+    info.ncoarse = g.n;
+    return g;
+  }
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int n = g.n;
+  const int v_beg = g.v0[rank], v_end = g.v0[rank + 1];
+  const int max_net_sz = std::max(64, n / 4);
+
+  std::vector<int> parent(n), weight(n);
+  for (int v = 0; v < n; ++v) {
+    parent[v] = v;
+    weight[v] = std::max(1, g.vw[v]);
+  }
+
+  RunOpts round_opt = opt;
+  round_opt.star_absorb = true;
+  round_opt.star_sink_role = true;
+  round_opt.schema = "owner";
+
+  struct AnchorScore {
+    int src = -1;
+    int target = -1;
+    int64_t w = 0;
+  };
+
+  for (int pass = 0; pass < 3; ++pass) {
+    const int round_id = pass_seed * 17 + pass;
+    auto is_sink = [&](int v) -> bool {
+      return ((mix_net(v, opt.seed + (uint64_t)round_id * 0x9e3779b97f4a7c15ull) ^
+               (uint64_t)round_id) &
+              1ull) == 0;
+    };
+    auto better_anchor = [&](int a, int b) -> bool {
+      bool sa = is_sink(a), sb = is_sink(b);
+      if (sa != sb) return sa;
+      if (weight[a] != weight[b]) return weight[a] < weight[b];
+      uint64_t ha = mix_net(a, opt.seed + (uint64_t)round_id);
+      uint64_t hb = mix_net(b, opt.seed + (uint64_t)round_id);
+      if (ha != hb) return ha < hb;
+      return a < b;
+    };
+
+    std::vector<std::vector<int>> ship_scores(nr);
+    std::vector<AnchorScore> local_scores;
+
+    auto emit_pair_score = [&](int r, int a, int64_t w_add) {
+      if (r < 0 || a < 0 || r == a) return;
+      if ((int64_t)weight[r] + weight[a] > c_max) return;
+      int own = block_owner(g, r);
+      if (own == rank) {
+        local_scores.push_back({r, a, w_add});
+      } else if (own >= 0 && own < nr) {
+        ship_scores[own].push_back(r);
+        ship_scores[own].push_back(a);
+        ship_scores[own].push_back((int)std::min<int64_t>(INT_MAX, w_add));
+      }
+    };
+
+    std::vector<int> roots;
+    for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+      int e = g.owned_ids[i];
+      if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+      roots.clear();
+      for (int u : g.owned_pins[i]) {
+        if (u >= 0 && u < n) roots.push_back(parent[u]);
+      }
+      std::sort(roots.begin(), roots.end());
+      roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+      if (roots.size() < 2) continue;
+
+      int a0 = -1, a1 = -1;
+      for (int r : roots) {
+        if (a0 < 0 || better_anchor(r, a0)) {
+          a1 = a0;
+          a0 = r;
+        } else if (a1 < 0 || better_anchor(r, a1)) {
+          a1 = r;
+        }
+      }
+      int64_t w_net = (int64_t)std::max(1, g.net_w[e]);
+      int64_t w_add = std::max<int64_t>(1, (1024LL * w_net) / std::max(1, (int)roots.size() - 1));
+      for (int r : roots) {
+        if (r != a0) emit_pair_score(r, a0, w_add);
+        else if (a1 >= 0) emit_pair_score(r, a1, w_add);
+      }
+    }
+
+    if (!g.hub_ids.empty()) {
+      std::vector<std::vector<int>> ship_hub(nr);
+      for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+        int e = g.hub_ids[i];
+        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+        int la0 = -1, la1 = -1;
+        for (int u : g.hub_pins[i]) {
+          if (u < 0 || u >= n) continue;
+          int r = parent[u];
+          if (r == la0 || r == la1) continue;
+          if (la0 < 0 || better_anchor(r, la0)) {
+            la1 = la0;
+            la0 = r;
+          } else if (la1 < 0 || better_anchor(r, la1)) {
+            la1 = r;
+          }
+        }
+        int own = g.net_owner[e];
+        if (own >= 0 && own < nr && la0 >= 0) {
+          ship_hub[own].push_back(e);
+          ship_hub[own].push_back(la0);
+          ship_hub[own].push_back(la1);
+        }
+      }
+      std::vector<std::vector<int>> recv_hub;
+      alltoallv_ints(g, ship_hub, recv_hub);
+      std::vector<std::tuple<int, int, int>> owned_hub_anchors;
+      for (int q = 0; q < nr; ++q) {
+        const auto& buf = recv_hub[q];
+        for (size_t k = 0; k + 2 < buf.size(); k += 3) {
+          owned_hub_anchors.push_back({buf[k], buf[k + 1], buf[k + 2]});
+        }
+      }
+      std::sort(owned_hub_anchors.begin(), owned_hub_anchors.end());
+      std::vector<int> loc_anchors;
+      for (size_t p = 0; p < owned_hub_anchors.size();) {
+        int e = std::get<0>(owned_hub_anchors[p]);
+        int a0 = -1, a1 = -1;
+        while (p < owned_hub_anchors.size() && std::get<0>(owned_hub_anchors[p]) == e) {
+          int cands[2] = {std::get<1>(owned_hub_anchors[p]), std::get<2>(owned_hub_anchors[p])};
+          for (int c : cands) {
+            if (c < 0 || c == a0 || c == a1) continue;
+            if (a0 < 0 || better_anchor(c, a0)) {
+              a1 = a0;
+              a0 = c;
+            } else if (a1 < 0 || better_anchor(c, a1)) {
+              a1 = c;
+            }
+          }
+          p++;
+        }
+        if (a0 >= 0 && a1 >= 0 && a0 != a1) {
+          loc_anchors.push_back(e);
+          loc_anchors.push_back(a0);
+          loc_anchors.push_back(a1);
+        }
+      }
+      std::vector<int> all_anchors;
+      allgatherv_ints(g, loc_anchors, all_anchors);
+      std::unordered_map<int, std::pair<int, int>> hmap;
+      hmap.reserve(all_anchors.size() / 3 + 1);
+      for (size_t k = 0; k + 2 < all_anchors.size(); k += 3) {
+        hmap[all_anchors[k]] = {all_anchors[k + 1], all_anchors[k + 2]};
+      }
+      for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+        int e = g.hub_ids[i];
+        auto it = hmap.find(e);
+        if (it == hmap.end()) continue;
+        int a0 = it->second.first, a1 = it->second.second;
+        int64_t w_net = (int64_t)std::max(1, g.net_w[e]);
+        int64_t w_add = std::max<int64_t>(1, (1024LL * w_net) / std::max(1, g.net_size[e] - 1));
+        for (int u : g.hub_pins[i]) {
+          if (u < 0 || u >= n) continue;
+          int r = parent[u];
+          if (r != a0) emit_pair_score(r, a0, w_add);
+          else if (a1 >= 0) emit_pair_score(r, a1, w_add);
+        }
+      }
+    }
+
+    std::vector<std::vector<int>> recv_scores;
+    alltoallv_ints(g, ship_scores, recv_scores);
+    for (int q = 0; q < nr; ++q) {
+      const auto& buf = recv_scores[q];
+      for (size_t i = 0; i + 2 < buf.size(); i += 3) {
+        local_scores.push_back({buf[i], buf[i + 1], (int64_t)buf[i + 2]});
+      }
+    }
+
+    std::sort(local_scores.begin(), local_scores.end(), [](const AnchorScore& a, const AnchorScore& b) {
+      if (a.src != b.src) return a.src < b.src;
+      return a.target < b.target;
+    });
+
+    std::vector<Proposal> mine;
+    for (size_t i = 0; i < local_scores.size();) {
+      int r = local_scores[i].src;
+      int best_t = -1;
+      int64_t best_s = -1;
+      while (i < local_scores.size() && local_scores[i].src == r) {
+        int t = local_scores[i].target;
+        int64_t sum_w = 0;
+        while (i < local_scores.size() && local_scores[i].src == r && local_scores[i].target == t) {
+          sum_w += local_scores[i].w;
+          i++;
+        }
+        if (r >= v_beg && r < v_end && parent[r] == r && parent[t] == t &&
+            (int64_t)weight[r] + weight[t] <= c_max) {
+          if (sum_w > best_s || (sum_w == best_s && (best_t < 0 || t < best_t))) {
+            best_s = sum_w;
+            best_t = t;
+          }
+        }
+      }
+      if (best_t >= 0) mine.push_back({r, best_t, best_s});
+    }
+
+    int mv = 0, jn = 0;
+    int got = owner_pair_round(g, round_opt, mine, parent, weight, c_max, false, LLONG_MIN,
+                               LLONG_MAX, mv, jn, round_id);
+    info.rated_merges += got;
+    if (got == 0) break;
+  }
+
+  DistGraph out = contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info,
+                                   true);
+  if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
   return out;
 }
