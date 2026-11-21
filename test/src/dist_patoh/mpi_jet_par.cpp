@@ -851,6 +851,20 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), g.inc_data.data(), nw_ptr))
       gpu_jet_ptr = &gpu_jet;
   }
+  if (std::getenv("DIST_PATOH_TRACE_HASH") != nullptr && g.n >= 15000 && g.n <= 25000) {
+    uint64_t hvw = 0, hnw = 0;
+    for (int i = 0; i < (int)g.vw.size(); ++i) hvw += (uint64_t)g.vw[i] * ((uint64_t)i * 2654435761ull + 1);
+    for (int e : g.inc_data) hnw += (uint64_t)g.net_wt(e) * ((uint64_t)e * 1315423911ull + 1);
+    uint64_t gh[2] = {hvw, hnw}, gho[2] = {};
+    MPI_Allreduce(gh, gho, 2, MPI_UINT64_T, MPI_SUM, g.comm);
+    if (g.rank == 0) {
+      std::fprintf(stderr,
+                   "[TRACE_JET] n=%d m=%d loc=%d gpu=%d unit=%d dir=%d dir_u=%d init_cut=%d bal=%d rounds=%d hvw=%016llx hnw=%016llx\n",
+                   g.n, g.nnets, loc, gpu_jet_ptr ? 1 : 0, (int)g.unit_net_w, (int)g.net_dir.active,
+                   (int)g.net_dir.unit_w, init_cut, (int)best_bal, rounds,
+                   (unsigned long long)gho[0], (unsigned long long)gho[1]);
+    }
+  }
 
   for (int r = 0; r < rounds; ++r) {
     // Alternate unconstrained Jet wave + rebalancing + afterburner + optional ejection chains
@@ -860,17 +874,23 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
                              opt.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
                              gpu_jet_ptr);
     round_moved += moved;
+    int rebm = 0;
     if (moved > 0 || !best_bal) {
-      round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
+      rebm = parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
+      round_moved += rebm;
     }
     // Positive-gain afterburner rounds after rebalancing
+    int abm = 0;
     for (int ab = 0; ab < 2; ++ab) {
       int am = run_jet_wave(g, opt, 1,
                             opt.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull),
                             gpu_jet_ptr);
       round_moved += am;
+      abm += am;
       if (am == 0) break;
-      round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
+      int rm = parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
+      round_moved += rm;
+      abm += rm;
     }
     if (opt.eject_chain) {
       round_moved += ejection_chain_step(g, opt);
@@ -882,6 +902,11 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     part_weight_vec(g, pw, 2);
     bool bal = weights_balanced(pw, tot, 2, opt.eps);
     int cut = distributed_connectivity(g, 2);
+    if (std::getenv("DIST_PATOH_TRACE_HASH") != nullptr && g.n >= 15000 && g.n <= 25000 && g.rank == 0) {
+      std::fprintf(stderr,
+                   "  [JET_R] r=%d exp=%d mv=%d reb=%d ab=%d cut=%d bal=%d best=%d stale=%d\n",
+                   r, (int)explore, moved, rebm, abm, cut, (int)bal, best_cut, stale);
+    }
     if ((bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
       best_bal = bal;
       best_cut = cut;
