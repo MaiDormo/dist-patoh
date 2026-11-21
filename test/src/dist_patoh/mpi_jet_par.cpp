@@ -1015,7 +1015,8 @@ void topo_map_parts(DistGraph& g, int k, int node_size) {
     MPI_Allreduce(MPI_IN_PLACE, sh_mask.data(), S * words, MPI_UNSIGNED_LONG_LONG, MPI_BOR, g.comm);
     for (int si = 0; si < S; ++si) {
       int e = shard_nets[si];
-      if (g.net_own(e) == g.rank) {
+      bool is_rep = g.net_dir.active ? ((e % std::max(1, g.nranks)) == g.rank) : (g.net_own(e) == g.rank);
+      if (is_rep) {
         record_net(&sh_mask[(size_t)si * words], std::max(1, g.net_wt(e)));
       }
     }

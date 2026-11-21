@@ -118,6 +118,13 @@ void enable_dist_net_meta(DistGraph& g) {
     if (!dir.unit_w) dir.c_w[(size_t)idx] = g.net_w[(size_t)e];
   }
   std::vector<int>().swap(touched);
+  if (std::getenv("DIST_PATOH_CHECK_NET_DIR") != nullptr) {
+    dir.dbg_active = true;
+    dir.dbg_sz_sh = g.net_size_sharded;
+    dir.dbg_own16 = g.net_owner16;
+    dir.dbg_own32 = g.net_owner32;
+    dir.dbg_w = g.net_w;
+  }
   g.net_dir = std::move(dir);
   std::vector<uint32_t>().swap(g.net_size_sharded);
   std::vector<uint16_t>().swap(g.net_owner16);
@@ -2194,6 +2201,11 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
     o.net_owner16 = g.net_owner16;
     o.net_owner32 = g.net_owner32;
   } else {
+    int nr_g = std::max(1, g.nranks);
+    for (int e = g.rank; e < g.nnets && e < o.nnets; e += nr_g) {
+      o.set_net_own(e, g.net_dir.owner(e));
+      o.set_net_wt(e, g.net_dir.weight(e));
+    }
     for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
       if (e >= 0 && e < o.nnets) {

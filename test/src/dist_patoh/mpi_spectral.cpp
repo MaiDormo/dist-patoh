@@ -367,7 +367,9 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
     if (g.net_dir.active) {
       std::vector<int> loc_buf;
       loc_buf.reserve(loc_de.size());
-      for (int e = rank; e < m; e += nr) loc_buf.push_back(std::max(1, g.net_wt(e)));
+      for (int e = rank; e < m; e += nr)
+        loc_buf.push_back((!g.net_dir.sharded(e) && g.net_dir.size(e) >= 2) ? std::max(1, g.net_wt(e))
+                                                                           : 0);
       std::vector<int> all_buf;
       allgatherv_ints_comm(g.comm, loc_buf, all_buf);
       size_t off = 0;
