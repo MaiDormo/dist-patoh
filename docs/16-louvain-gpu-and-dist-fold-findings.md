@@ -387,6 +387,30 @@ To test whether exact multi-net 2-hop heavy-edge rating (`sum w(e)/(|e|-1)` over
 3. **Why `nlpkkt240` (`ml_diff`, `ex1`) stalled at `coarse_n = 14,065` (`fold_cut = 555,449` vs `213` / `518,986` in `ex0`):**
    - In `22f117c`, the exact scorer's tie-breaker (`sk > best_sink` in `mpi_coarsen.cpp:2895`) only preferred sink targets on *exact ties* (`s == best_s`), whereas `ex0` (`mpi_coarsen.cpp:2688, 2703`) **only emitted proposals toward sink anchors (`a0` chosen with `is_sink` priority)**. On regular 3D FEM (`nlpkkt240`), where adjacent cluster weights vary slightly, `ex1` proposed to non-sink neighbors (`my_target[d] >= 0`), which `owner_pair_round` (`mpi_coarsen.cpp:749`) restricted to 1-to-1 matching instead of star absorption, slowing per-level shrink so `ref.n` stopped at `14,065` (never reaching the `<= 8,192` `c_max_of` relief threshold!).
 
+---
+
+## 13. Iterations v2–v4: Hub Sampling Rejected, Multi-Level `band_fm_polish`, & Conditional Sink-First (`d5bd1a2`, `99ff381`, `5370378`, Jobs `1543116` / `1543119` / `1543120`)
+
+### 13a. Rejected Experiment: `SampledHubPins` + Unconditional Sink-First (`d5bd1a2`, Job `1543116`, Cancelled After Diagnostics)
+- **`SampledHubPins` inside `dist_linear_phg_coarsen_once` (`hub_k <= 128`):** Replicated sampled >64-pin hub lists across ranks, **adding `+2.9 GiB` host RSS on `aff-orkut` (`4.75 -> 7.55 GiB`)** while `aff-orkut` cut did not improve (`80,468` `ml` / `80,355` `ml_diff`, `fold_cut = 111,241–111,292`). That proved `aff-orkut`'s `~8K` gap vs Rank-0 (`71,645`) / Mt-KaHyPar (`72,283`) comes from sequential FM + max-flow refinement (`serial_fm_refine` + `flow_refine`) across `320 -> 605K` rather than hub pin sampling.
+- **Unconditional sink-first (`if (sk != best_sink) better = sk;`):** Fixed `nlpkkt240` shrinkage (`coarse_n = 503`, `cut = 481,288` in `680.6s`, `dist_fold = 56.2s`), **but** forced `uk-2002` `ml` to pick low-score sink neighbors over tight multi-net community edges (`35,814 -> 58,240`, `coarse_n = 5,406`). Job `1543116` was cancelled early and `shubs` + `whfc_corridor_flow_refine` inside `dist_fold_bisect` (which caused an `8×` local slowdown `70ms -> 563ms` on `web_32k`) were removed.
+
+### 13b. Multi-Level `band_fm_polish` (`last_band_n * 2.0`) & Pass-2 Sink-First Ablation (`99ff381` Job `1543119` vs `5370378` Job `1543120`)
+- Commit `99ff381` dropped `shubs`, kept bounded `band_fm_polish` at every `2×` uncoarsening step + `l == 0`, and enabled `sink-first` on `pass >= 2` (Job `1543119`).
+- Commit `5370378` refined `sink-first` to trigger on `pass >= 2` **only when Passes `0..1` stalled (`lvl_merges * 20 < n`)** (Job `1543120`, all 8 runs `rc=0`; local `ctest 5/5` passed in `10.07s` + 6-topology suite passed).
+
+| Matrix (`k=2`, `np`) | `99ff381` (`1543119`, Pass-2 `sink-first`) Cut \| Time \| `coarse_n` \| RSS | `5370378` (`1543120`, Conditional `sink-first`) Cut \| Time \| `coarse_n` \| RSS | Key Takeaway |
+|---|---|---|---|
+| **`uk-2002`** (`ml`, `np=4`) | `46,257` \| `184.5s` \| `320` \| `4.73 GiB` | **`35,174` (`fold=38,557`)** \| `200.0s` \| `320` \| **`4.73 GiB`** | **Best `uk-2002` distributed cut yet: beats Mt-KaHyPar `8t` (`40,518`) by `-13.2%` (`-5,344` cut) & `ex0` (`46,211`) by `-23.9%`!** |
+| **`uk-2002`** (`ml_diff`, `np=4`) | `45,594` \| `165.2s` \| `1,462` \| `4.72 GiB` | **`43,639` (`fold=48,347`)** \| `175.1s` \| `1,379` \| **`4.74 GiB`** | Best Zero-Rank-0 `np=4` `uk-2002` cut (`48,322` in `1543071` -> `43,639`) |
+| **`uk-2002`** (`ml_diff`, `np=8`) | `44,209` \| **`131.3s`** \| `1,295` \| `3.46 GiB` | **`41,570` (`fold=45,564`)** \| **`137.1s`** \| `1,387` \| **`3.46 GiB`** | **Within `+2.6%` of Mt-KaHyPar `8t` (`40,518` in `151.7s`), faster (`137.1s`), Zero Rank-0, `3.46 GiB`/rank** |
+| **`arabic-2005`** (`ml_diff`, `np=4`) | **`7,760` (`fold=8,779`)** \| **`207.8s`** \| `1,183` \| **`8.45 GiB`** | `8,418` \| `325.9s` \| `1,352` \| `8.45 GiB` | **Both beat Rank-0 baseline (`9,071`, `15.80 GiB`) by `-7.2%` to `-14.5%` cut & `-46.5%` RAM** (competitors all timeout/fail) |
+| **`europe_osm`** (`ml`, `np=4`) | **`421`** (`imb=0.00094`) \| `140.9s` \| `320` \| `9.66 GiB` | `480` \| `148.5s` \| `320` \| `9.66 GiB` | **`421` beats Zoltan (`429`), Rank-0 baseline (`428`), and Mt-KaHyPar (`588`, `-28.4%`)** |
+| **`europe_osm`** (`ml_diff`, `np=4`) | `562` \| **`97.2s`** \| `368` \| `9.66 GiB` | **`559`** \| `142.3s` \| `451` \| `9.66 GiB` | Both Zero-Rank-0 runs beat Mt-KaHyPar (`588`) on held-out 50.9M road network |
+| **`aff-orkut`** (`ml_diff`, `np=4`) | **`80,288`** \| **`272.4s`** \| `466` \| **`4.34 GiB`** | `80,324` \| `296.2s` \| `467` \| **`4.27 GiB`** | **`-55.3%` RAM vs baseline (`9.55 GiB`)**, `1.11×` faster than Mt-KaHyPar (`302.8s`), `+11%` cut gap vs Rank-0 (`71,645`) / Mt-KaHyPar (`72,283`) |
+| **`nlpkkt240`** (`ml_diff`, `np=4`) | `timeout` (`951s`, `fold=546,683` at **`362`** V) | `552,427` \| `690.5s` (`67.8s` loc) \| `14,056` \| `18.29 GiB` | `5370378` finished `rc=0` in `690.5s`, though cluster-weight saturation above `8,192` under `ex1` still leaves `coarse_n=14,056` (`552,427` vs `ex0`'s `213` / `446,319`) |
+
+
 
 
 
