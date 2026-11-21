@@ -1560,6 +1560,7 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
         run_dist_gggp_init(cur, opt, true);
         coarse_n = cur.n;
       }
+      int last_band_n = -1;
       for (int l = (int)ml_up.size() - 1; l >= 0; --l) {
         DistGraph fine_buf;
         DistGraph& fine = (l == 0) ? g : fine_buf;
@@ -1579,8 +1580,10 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
                      : (opt.jet_fine_rounds > 0 ? std::min(opt.jet_fine_rounds, dense_cap)
                                                 : dense_cap);
         jet_par_refine(fine, lvl_opt);
-        if (l == 0 && opt.band_polish_max_v > 0) {
+        if (opt.band_polish_max_v > 0 &&
+            (l == 0 || last_band_n < 0 || fine.n >= (int)(last_band_n * 2.0))) {
           band_fm_polish(fine, opt, std::min(opt.band_polish_max_v, 10000));
+          last_band_n = fine.n;
         }
         rebalance_and_refresh(fine, opt);
         if (l > 0) cur = std::move(fine_buf);
