@@ -210,6 +210,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--det-jet", &opt.det_jet, true},
       {"--eject-chain", &opt.eject_chain, true},
       {"--topo-dedup", &opt.topo_dedup, true},
+      {"--gpu-persist", &opt.gpu_persist, true},
+      {"--cuda-mpi", &opt.cuda_mpi, true},
       {"--topo-map", &opt.topo_map, true},
       {"--twin-contract", &opt.twin_contract, true},
       {"--parallel-fold-seeds", &opt.parallel_fold_seeds, true},

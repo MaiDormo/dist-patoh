@@ -37,7 +37,12 @@ struct GpuClusterGraph {
                std::vector<int>& out_target,
                std::vector<int64_t>& out_score,
                std::vector<uint8_t>& out_overflow,
-               int comm_pen_q10 = 0);
+               int comm_pen_q10 = 0,
+               bool skip_pw_upload = false,
+               bool use_pinned = false);
+
+  bool apply_merges(int n_total, int n_pairs, const int* mv_ids,
+                    const int* jn_ids);
 };
 
 // Persistent per-level GPU CSR cache for exact saturated ghost_gain scoring
@@ -56,7 +61,8 @@ struct GpuJetGraph {
   bool eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
                   const uint8_t* flat_g1, const uint8_t* part_loc,
                   std::vector<int>& out_gains,
-                  std::vector<uint8_t>& out_boundary);
+                  std::vector<uint8_t>& out_boundary,
+                  bool use_pinned = true);
 };
 
 // Persistent per-wave GPU simulator for deterministic prefix-exact --det-jet passes.
@@ -74,3 +80,8 @@ struct GpuDetJetSim {
 
   bool eval_pass(const uint8_t* alive, std::vector<int>& out_real_gain);
 };
+
+// Reusable GPU staging buffers for CUDA-aware MPI_Alltoallv (Track 3B).
+bool dist_cuda_stage_alltoallv_prep(int st, const int* h_sb, int rt,
+                                    int** out_d_sb, int** out_d_rb);
+bool dist_cuda_stage_alltoallv_finish(int rt, int* h_rb);

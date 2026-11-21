@@ -112,6 +112,8 @@ struct RunOpts {
   int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
+  bool gpu_persist = true;          // keep GPU parent/weight & pinned staging across coarsening passes
+  bool cuda_mpi = false;            // route MPI_Alltoallv through GPU buffers via CUDA-aware MPI (UCX)
   bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
   bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
   double louvain_penalty = 0.0;     // 0.0: hard same-community wall; >0: cross-community score multiplier (e.g. 0.25)
@@ -208,6 +210,7 @@ struct DistGraph {
   int node_size = 4;
   bool topo_agg = false;
   bool topo_dedup = false;
+  bool cuda_mpi = false;
   bool fanout = true;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
@@ -324,6 +327,7 @@ struct CompactDistGraph {
   int node_size = 4;
   bool topo_agg = false;
   bool topo_dedup = false;
+  bool cuda_mpi = false;
   bool fanout = true;
   bool unit_vw = false;
   bool unit_net_w = false;

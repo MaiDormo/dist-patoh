@@ -639,6 +639,7 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
   if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg ||
                        g.topo_dedup != opt.topo_dedup))
     init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
+  g.cuda_mpi = opt.cuda_mpi;
   auto wall = std::chrono::steady_clock::now();
   if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
   RunOpts use = opt;

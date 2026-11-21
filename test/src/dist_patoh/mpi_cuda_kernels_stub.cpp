@@ -11,7 +11,11 @@ bool GpuClusterGraph::upload(int, int, int, uint64_t, const int*, const int*,
 
 bool GpuClusterGraph::propose(int, int, int, int, const int*, const int*,
                               std::vector<int>&, std::vector<int64_t>&,
-                              std::vector<uint8_t>&, int) {
+                              std::vector<uint8_t>&, int, bool, bool) {
+  return false;
+}
+
+bool GpuClusterGraph::apply_merges(int, int, const int*, const int*) {
   return false;
 }
 
@@ -23,7 +27,7 @@ bool GpuJetGraph::upload(int, int, const int*, const int*, const int*) {
 
 bool GpuJetGraph::eval_gains(int, int, const uint8_t*, const uint8_t*,
                              const uint8_t*, std::vector<int>&,
-                             std::vector<uint8_t>&) {
+                             std::vector<uint8_t>&, bool) {
   return false;
 }
 
@@ -35,5 +39,13 @@ bool GpuDetJetSim::upload(int, int, const int*, const int*, const int*,
 }
 
 bool GpuDetJetSim::eval_pass(const uint8_t*, std::vector<int>&) {
+  return false;
+}
+
+bool dist_cuda_stage_alltoallv_prep(int, const int*, int, int**, int**) {
+  return false;
+}
+
+bool dist_cuda_stage_alltoallv_finish(int, int*) {
   return false;
 }

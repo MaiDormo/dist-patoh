@@ -658,7 +658,9 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
                      const std::vector<Proposal>& mine, std::vector<int>& parent,
                      std::vector<int>& weight, int c_max, bool node_local,
                      int64_t score_lo, int64_t score_hi,
-                     int& moved_w, int& joins, int pass_id = 0) {
+                     int& moved_w, int& joins, int pass_id = 0,
+                     std::vector<int>* applied_mv = nullptr,
+                     std::vector<int>* applied_jn = nullptr) {
   const int rank = g.rank;
   const int nr = g.nranks;
   const int n = g.n;
@@ -816,6 +818,10 @@ int owner_pair_round(DistGraph& g, const RunOpts& opt,
     weight[keep] += wm;
     moved_w += wm;
     joins++;
+    if (applied_mv && applied_jn) {
+      applied_mv->push_back(move);
+      applied_jn->push_back(keep);
+    }
   }
   flatten_parent(parent);
   return joins;
@@ -1536,6 +1542,7 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   SampledHubPins shubs = collect_sampled_hub_pins(g, opt.gpu_hub_sample, lp_hi);
   GpuClusterGraph gpu_cg;
   bool gpu_cg_ok = try_setup_gpu_cluster_level(g, opt, pins, shubs, label_prop, gpu_cg);
+  bool gpu_pw_synced = false;
 
   for (int pass = 0; pass < 6 && moved < limit; ++pass) {
     const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
@@ -1551,7 +1558,8 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
             : std::max(1, std::min(1024, (int)std::llround(opt.louvain_penalty * 1024.0)));
     bool pass_gpu = gpu_cg_ok &&
                     gpu_cg.propose(n, loc, g.v0[rank], c_max, parent.data(),
-                                   weight.data(), gpu_target, gpu_score, gpu_ovf, comm_pen_q10);
+                                   weight.data(), gpu_target, gpu_score, gpu_ovf, comm_pen_q10,
+                                   opt.gpu_persist && gpu_pw_synced, opt.gpu_persist);
     for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
       int my = parent[v];
       if (!label_prop && weight[my] >= c_max) continue;
@@ -1578,6 +1586,8 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
     int got_vertices = 0;
     int got_joins = 0;
     bool used_owner = false;
+    std::vector<int> pass_mv, pass_jn;
+    bool did_owner_pair = false;
     if ((opt.schema == "owner" || opt.schema == "twostage" ||
          opt.schema == "buckets" || opt.schema == "star") &&
         !label_prop && (opt.central_below <= 0 || n > opt.central_below)) {
@@ -1589,9 +1599,13 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
       else if (opt.score_buckets > 1)
         owner_bucket_round(g, opt, mine, parent, weight, c_max, node_local,
                            opt.score_buckets, got_vertices, got_joins, pass);
-      else
+      else {
+        did_owner_pair = true;
         owner_pair_round(g, opt, mine, parent, weight, c_max, node_local, LLONG_MIN,
-                         LLONG_MAX, got_vertices, got_joins, pass);
+                         LLONG_MAX, got_vertices, got_joins, pass,
+                         (opt.gpu_persist && gpu_cg_ok) ? &pass_mv : nullptr,
+                         (opt.gpu_persist && gpu_cg_ok) ? &pass_jn : nullptr);
+      }
     } else {
       std::vector<Proposal> props = gather_proposals(g, mine);
       if (rank == 0) {
@@ -1611,6 +1625,12 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
     moved += pack[0];
     rated += pack[1];
     last_joins = pack[1];
+    if (opt.gpu_persist && gpu_cg_ok && did_owner_pair && pass_gpu) {
+      gpu_pw_synced =
+          gpu_cg.apply_merges(n, (int)pass_mv.size(), pass_mv.data(), pass_jn.data());
+    } else {
+      gpu_pw_synced = false;
+    }
     if (cprof) {
       auto tp2 = std::chrono::steady_clock::now();
       double pms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();

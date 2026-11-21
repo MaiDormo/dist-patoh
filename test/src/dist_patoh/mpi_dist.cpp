@@ -1,5 +1,7 @@
 #include "mpi_dist.hpp"
 
+#include "mpi_cuda_kernels.hpp"
+
 #include "csr.hpp"
 #include "generators.hpp"
 
@@ -498,8 +500,16 @@ void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
     std::vector<int> sb((size_t)st), rb((size_t)rt);
     for (int r = 0; r < nr; ++r)
       std::copy(send[r].begin(), send[r].end(), sb.begin() + sd[r]);
-    MPI_Alltoallv(sb.data(), sc.data(), sd.data(), MPI_INT, rb.data(), rc.data(), rd.data(),
-                  MPI_INT, comm);
+    int *d_sb = nullptr, *d_rb = nullptr;
+    if (g.cuda_mpi && st + rt >= 4096 &&
+        dist_cuda_stage_alltoallv_prep(st, sb.data(), rt, &d_sb, &d_rb)) {
+      MPI_Alltoallv(d_sb, sc.data(), sd.data(), MPI_INT, d_rb, rc.data(), rd.data(), MPI_INT,
+                    comm);
+      dist_cuda_stage_alltoallv_finish(rt, rb.data());
+    } else {
+      MPI_Alltoallv(sb.data(), sc.data(), sd.data(), MPI_INT, rb.data(), rc.data(), rd.data(),
+                    MPI_INT, comm);
+    }
     std::vector<int>().swap(sb);
     recv.assign(nr, {});
     for (int r = 0; r < nr; ++r)
@@ -1988,6 +1998,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.topo = g.topo;
   o.topo_agg = g.topo_agg;
   o.topo_dedup = g.topo_dedup;
+  o.cuda_mpi = g.cuda_mpi;
   o.rank = g.rank;
   o.nranks = g.nranks;
   o.tau_net = g.tau_net;
@@ -2750,6 +2761,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   o.topo = g.topo;
   o.topo_agg = g.topo_agg;
   o.topo_dedup = g.topo_dedup;
+  o.cuda_mpi = g.cuda_mpi;
   o.ints_sent = tmp.ints_sent;
   o.comm_ints = tmp.comm_ints;
   o.ghost_msgs = tmp.ghost_msgs;
@@ -2869,6 +2881,7 @@ CompactDistGraph compact_dist_graph(DistGraph&& g) {
   cg.node_size = g.node_size;
   cg.topo_agg = g.topo_agg;
   cg.topo_dedup = g.topo_dedup;
+  cg.cuda_mpi = g.cuda_mpi;
   cg.fanout = g.fanout;
   cg.ints_sent = g.ints_sent;
   cg.comm_ints = g.comm_ints;
@@ -2945,6 +2958,7 @@ DistGraph restore_dist_graph(CompactDistGraph&& cg) {
   g.node_size = cg.node_size;
   g.topo_agg = cg.topo_agg;
   g.topo_dedup = cg.topo_dedup;
+  g.cuda_mpi = cg.cuda_mpi;
   g.fanout = cg.fanout;
   g.v0 = std::move(cg.v0);
 

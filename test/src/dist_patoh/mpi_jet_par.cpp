@@ -140,7 +140,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     std::vector<uint8_t> fg0, fg1, ploc;
     fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
     pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
-                                   ploc.data(), gpu_gains, gpu_bnd);
+                                   ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist);
   }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
@@ -711,7 +711,7 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     std::vector<uint8_t> fg0, fg1, ploc;
     fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
     pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
-                                   ploc.data(), gpu_gains, gpu_bnd);
+                                   ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist);
   }
 
   for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
