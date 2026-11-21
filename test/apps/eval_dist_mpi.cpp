@@ -232,8 +232,66 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
     return std::string(argv[++i]);
   };
 
+  auto apply_preset = [&](const std::string& p) -> bool {
+    if (p == "cluster-gpu") {
+      opt.schema = "owner";
+      opt.coarsen = "agg";
+      opt.cmax_mode = "level";
+      opt.merge_frac = 0.6;
+      opt.tau_net = 64;
+      opt.hub_cap = 64;
+      opt.hub_fallback = false;
+      opt.node_size = 4;
+      opt.node_local_rounds = 2;
+      opt.refine = "jet_par";
+      opt.twohop_dist = true;
+      opt.hub_chunk = true;
+      opt.deep_mgp = true;
+      opt.net_dedup = true;
+      opt.topo_dedup = true;
+      opt.flow_corridor = true;
+      opt.flow_corr_max_n = 8000;
+      opt.polish_max_n = 25000;
+      opt.jet_patience = 2;
+      opt.jet_fine_rounds = 6;
+      opt.parallel_fold_seeds = true;
+      opt.fold_flow_max_pins = 25000;
+      opt.min_shrink_pct = 0.04;
+      opt.band_polish_max_v = 10000;
+      opt.skip_jet_on_polish = true;
+      opt.louvain_comm = true;
+      opt.init_sssp = true;
+      opt.jet_oracle = true;
+      opt.vcycles = 1;
+      opt.det_jet = false;
+      opt.isolates = true;
+      opt.flow = true;
+      opt.rounds = 20;
+      opt.compact_stack = true;
+      opt.dist_fold = true;
+      opt.dist_fold_min_n = 65536;
+      opt.dist_fold_mode = "ml";
+      opt.dist_fold_exact = 1;
+      opt.use_cuda = 1;
+      return true;
+    }
+    if (p == "default" || p == "cpu-base") {
+      opt = RunOpts();
+      return true;
+    }
+    return false;
+  };
+
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
+    if (a == "--preset") {
+      std::string pv = find_val("--preset", i);
+      if (!apply_preset(pv) && rank == 0) {
+        std::fprintf(stderr, "unknown preset %s (expected cluster-gpu|cpu-base|default)\n",
+                     pv.c_str());
+      }
+      continue;
+    }
     if (a == "--self-check") {
       cfg.self_check = true;
       continue;
@@ -272,6 +330,24 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
   }
 
   normalize_run_opts(opt, cfg);
+  if (rank == 0 && opt.use_cuda == 1) {
+    if (opt.coarsen != "agg" && opt.coarsen != "lp") {
+      std::fprintf(stderr,
+                   "[warn] --cuda 1 accelerates coarsen=agg/lp and refine=jet_par; "
+                   "coarsen=%s runs on CPU\n",
+                   opt.coarsen.c_str());
+    }
+    if (opt.schema == "central") {
+      std::fprintf(stderr,
+                   "[warn] --cuda 1 paired with --schema central serializes matching on Rank 0; "
+                   "consider --schema owner or --preset cluster-gpu\n");
+    }
+    if (!opt.dist_fold && !cfg.self_check) {
+      std::fprintf(stderr,
+                   "[warn] --cuda 1 without --dist-fold 1 falls back to Rank-0 gather in "
+                   "fold_solve for large graphs\n");
+    }
+  }
   if (opt.k > 2 && (opt.k & (opt.k - 1))) {
     if (rank == 0) std::fprintf(stderr, "k must be a power of two\n");
     return false;
