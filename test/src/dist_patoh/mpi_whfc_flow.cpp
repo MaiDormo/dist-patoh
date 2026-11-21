@@ -163,8 +163,9 @@ std::vector<int> collect_corridor_vertices(DistGraph& g, int max_corr_v, int tau
   for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
     int li = v - g.v0[g.rank];
     bool bd = false;
-    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-      int e = g.inc[li][j];
+    auto sp = g.inc_span(li);
+    for (int j = 0; j < (int)sp.size(); ++j) {
+      int e = sp[j];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > tau) continue;
       if (g.has_ghost_slot(li, j) && g.ghost0(li, j) > 0 && g.ghost1(li, j) > 0) {
         bd = true;
@@ -198,8 +199,9 @@ void gather_corridor_small_nets(const DistGraph& g, int tau, const std::vector<i
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > tau) continue;
+    auto op = g.owned_span(i);
     bool hits_corr = false;
-    for (int v : g.owned_pins[i]) {
+    for (int v : op) {
       if (v >= 0 && v < g.n && v_to_c[v] >= 0) {
         hits_corr = true;
         break;
@@ -207,8 +209,8 @@ void gather_corridor_small_nets(const DistGraph& g, int tau, const std::vector<i
     }
     if (!hits_corr) continue;
     flat_nets.push_back(g.net_w[e]);
-    flat_nets.push_back((int)g.owned_pins[i].size());
-    flat_nets.insert(flat_nets.end(), g.owned_pins[i].begin(), g.owned_pins[i].end());
+    flat_nets.push_back(op.size());
+    flat_nets.insert(flat_nets.end(), op.begin(), op.end());
   }
   gatherv_ints_root(g.comm, flat_nets, all_nets);
 }

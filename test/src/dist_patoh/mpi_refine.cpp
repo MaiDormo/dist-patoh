@@ -48,22 +48,26 @@ void simulate_net(int A, int B, int w, const std::vector<std::pair<int, int>>& e
 
 Hypergraph gather_graph(DistGraph& g) {
   std::vector<std::vector<int>> ship(g.nranks);
-  auto pack = [&](int e, const std::vector<int>& pins) {
+  auto pack = [&](int e, IntSpan pins) {
     if (g.rank == 0) return;
     ship[0].push_back(e);
-    ship[0].push_back((int)pins.size());
+    ship[0].push_back(pins.size());
     ship[0].insert(ship[0].end(), pins.begin(), pins.end());
   };
   if (g.rank != 0) {
-    for (int i = 0; i < (int)g.owned_ids.size(); ++i) pack(g.owned_ids[i], g.owned_pins[i]);
-    for (int i = 0; i < (int)g.hub_ids.size(); ++i) pack(g.hub_ids[i], g.hub_pins[i]);
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) pack(g.owned_ids[i], g.owned_span(i));
+    for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+      pack(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
   }
   std::vector<std::vector<int>> recv;
   alltoallv_ints(g, ship, recv);
   Hypergraph h;
   if (g.rank != 0) return h;
   std::vector<std::vector<int>> pins(g.nnets);
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) pins[g.owned_ids[i]] = g.owned_pins[i];
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+    auto sp = g.owned_span(i);
+    pins[g.owned_ids[i]].assign(sp.begin(), sp.end());
+  }
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
     auto& d = pins[g.hub_ids[i]];
     d.insert(d.end(), g.hub_pins[i].begin(), g.hub_pins[i].end());
@@ -106,7 +110,7 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
     int e = g.owned_ids[i];
     if (g.net_size[e] <= 1) continue;
     std::vector<std::pair<int, int>> ev;
-    for (int v : g.owned_pins[i]) {
+    for (int v : g.owned_span(i)) {
       if (v < 0 || v >= g.n || pos[v] < 0) continue;
       ev.push_back({pos[v] + 1, g.part[v] ? 1 : 0});
     }
@@ -163,7 +167,8 @@ int impulse_refine(DistGraph& g, const RunOpts& opt) {
       if (gain <= 0) continue;
       bool boundary = false;
       int li = v - g.v0[g.rank];
-      for (int j = 0; j < (int)g.inc[li].size(); ++j) {
+      int deg = g.inc_span(li).size();
+      for (int j = 0; j < deg; ++j) {
         if (!g.has_ghost_slot(li, j)) continue;
         int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
         if (s0 > 0 && s1 > 0) {
@@ -286,11 +291,12 @@ int collect_band_vertices(DistGraph& g, int max_band_v, std::vector<int>& band_i
     bool on = false;
     int gg = 0, ncrit = 0;
     int my = g.part[v] ? 1 : 0;
-    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
+    auto sp = g.inc_span(li);
+    for (int j = 0; j < (int)sp.size(); ++j) {
       if (!g.has_ghost_slot(li, j)) continue;
       uint8_t c0 = g.ghost0(li, j), c1 = g.ghost1(li, j);
       if (c0 == 255 || c1 == 255) continue;
-      int e = g.inc[li][j];
+      int e = sp[j];
       int w = (e >= 0 && e < (int)g.net_w.size()) ? g.net_w[e] : 1;
       int sm = my == 0 ? c0 : c1;
       int so = my == 0 ? c1 : c0;
@@ -338,14 +344,15 @@ int collect_band_vertices(DistGraph& g, int max_band_v, std::vector<int>& band_i
     for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > 24) continue;
+      auto op = g.owned_span(i);
       bool touches = false;
-      for (int v : g.owned_pins[i])
+      for (int v : op)
         if (v >= 0 && v < g.n && is_band[v]) {
           touches = true;
           break;
         }
       if (!touches) continue;
-      for (int v : g.owned_pins[i])
+      for (int v : op)
         if (v >= 0 && v < g.n && !is_band[v]) extra_loc.push_back(v);
     }
     std::sort(extra_loc.begin(), extra_loc.end());
@@ -442,7 +449,10 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
     }
   };
 
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) emit_owned(g.owned_ids[i], g.owned_pins[i]);
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+    auto sp = g.owned_span(i);
+    emit_owned(g.owned_ids[i], std::vector<int>(sp.begin(), sp.end()));
+  }
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) emit_hub(i, g.hub_ids[i], g.hub_pins[i]);
 
   std::vector<std::vector<int>> recv;
@@ -819,7 +829,7 @@ struct DistFoldCtx {
     for (int v : front) {
       if (v < v_beg || v >= v_end) continue;
       int li = v - v_beg;
-      for (int e : g.inc[li]) {
+      for (int e : g.inc_span(li)) {
         if (e < 0 || e >= g.nnets) continue;
         int esz = g.net_size[e];
         if (esz < 2 || esz > net_cap) continue;
@@ -857,7 +867,7 @@ struct DistFoldCtx {
                                   INT_MAX, std::max<int64_t>(1, (1024LL * std::max(1, g.net_w[e])) /
                                                                     (esz - 1)))
                             : 0;
-        for (int u : g.owned_pins[idx]) {
+        for (int u : g.owned_span(idx)) {
           if (u < 0 || u >= n) continue;
           int d = block_owner(g, u);
           if (d >= 0 && d < nr) {
@@ -1059,7 +1069,7 @@ struct DistFoldCtx {
             int p = out_loc_part[li];
             if (p < 0 || gw[p] >= max_side_w) continue;
             bool has_new_edge = false;
-            for (int e : g.inc[li]) {
+            for (int e : g.inc_span(li)) {
               int esz = g.net_size[e];
               if (esz > prev_cap && esz <= cap) {
                 has_new_edge = true;
@@ -1329,10 +1339,11 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
-    int esz = (int)g.owned_pins[i].size();
+    auto op = g.owned_span(i);
+    int esz = op.size();
     if (esz < 2) continue;
     double w = (double)std::max(1, g.net_w[e]) / (double)(esz - 1);
-    for (int u : g.owned_pins[i]) {
+    for (int u : op) {
       if (u >= 0 && u < n) deg_w[u] += w * (double)(esz - 1);
     }
   }
@@ -1397,8 +1408,8 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
       for (size_t i = 0; i < g.owned_ids.size(); ++i) {
         int e = g.owned_ids[i];
         if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
-        const auto& pins = g.owned_pins[i];
-        int esz = (int)pins.size();
+        auto pins = g.owned_span(i);
+        int esz = pins.size();
         if (esz < 2) continue;
         double nsum = 0.0;
         for (int u : pins)

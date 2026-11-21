@@ -18,6 +18,9 @@
 #include <unordered_map>
 #include <utility>
 #include <unistd.h>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 
 TopoComms::~TopoComms() {
   int fin = 0;
@@ -53,6 +56,12 @@ int64_t mix64(uint64_t x) {
 
 }  // namespace
 
+void trim_host_heap() {
+#ifdef __linux__
+  malloc_trim(0);
+#endif
+}
+
 int block_owner(const DistGraph& g, int v) {
   if (v < 0 || g.v0.empty()) return 0;
   int r = (int)(std::upper_bound(g.v0.begin(), g.v0.end(), v) - g.v0.begin()) - 1;
@@ -63,9 +72,9 @@ int block_owner(const DistGraph& g, int v) {
 
 int64_t pin_bytes(const DistGraph& g) {
   int64_t b = 0;
-  for (auto& p : g.owned_pins) b += (int64_t)p.size() * 4;
+  b += (int64_t)g.owned_data.size() * 4 + (int64_t)g.owned_ptr.size() * 8;
   for (auto& p : g.hub_pins) b += (int64_t)p.size() * 4;
-  for (auto& p : g.inc) b += (int64_t)p.size() * 4;
+  b += (int64_t)g.inc_data.size() * 4 + (int64_t)g.inc_ptr.size() * 8;
   b += (int64_t)g.vw.size() * 4;
   b += (int64_t)g.net_size.size() * 16;
   return b;
@@ -73,9 +82,9 @@ int64_t pin_bytes(const DistGraph& g) {
 
 int64_t device_level_bytes(const DistGraph& g) {
   int64_t b = 0;
-  for (auto& p : g.owned_pins) b += (int64_t)p.size() * 4;
+  b += (int64_t)g.owned_data.size() * 4 + (int64_t)g.owned_ptr.size() * 8;
   for (auto& p : g.hub_pins) b += (int64_t)p.size() * 4;
-  for (auto& p : g.inc) b += (int64_t)p.size() * 4;
+  b += (int64_t)g.inc_data.size() * 4 + (int64_t)g.inc_ptr.size() * 8;
   int loc = (!g.v0.empty() && g.rank + 1 < (int)g.v0.size()) ? (g.v0[g.rank + 1] - g.v0[g.rank]) : 0;
   b += (int64_t)std::max(0, loc) * 16;  // local vw, part, inc_ptr, deg
   b += (int64_t)g.g0_flat.size() * 2 + (int64_t)g.g_ptr.size() * 4;
@@ -105,13 +114,11 @@ void print_dist_mem_audit(const DistGraph& g, const char* tag) {
                    (int64_t)g.sharded.size();
   int64_t sig_b = ((int64_t)g.owned_sig0.size() + (int64_t)g.owned_sig1.size() +
                    (int64_t)g.hub_sig0.size() + (int64_t)g.hub_sig1.size()) * 4;
-  int64_t pins_pay = 0;
-  for (const auto& p : g.owned_pins) pins_pay += (int64_t)p.capacity() * 4;
+  int64_t pins_pay = (int64_t)g.owned_data.capacity() * 4 + (int64_t)g.owned_ptr.capacity() * 8;
   for (const auto& p : g.hub_pins) pins_pay += (int64_t)p.capacity() * 4;
-  int64_t pins_ovh = ((int64_t)g.owned_pins.size() + (int64_t)g.hub_pins.size()) * 40;
-  int64_t inc_pay = 0;
-  for (const auto& p : g.inc) inc_pay += (int64_t)p.capacity() * 4;
-  int64_t inc_ovh = (int64_t)g.inc.size() * 40;
+  int64_t pins_ovh = (int64_t)g.hub_pins.size() * 40;
+  int64_t inc_pay = (int64_t)g.inc_data.capacity() * 4 + (int64_t)g.inc_ptr.capacity() * 8;
+  int64_t inc_ovh = 0;
   int64_t ghost_b = (int64_t)g.g_ptr.size() * 4 + (int64_t)g.g0_flat.size() + (int64_t)g.g1_flat.size();
   int64_t touched_cnt = 0;
   if (g.nnets > 0) {
@@ -120,9 +127,8 @@ void print_dist_mem_audit(const DistGraph& g, const char* tag) {
       if (e >= 0 && e < g.nnets) mark[(size_t)e] = 1;
     for (int e : g.hub_ids)
       if (e >= 0 && e < g.nnets) mark[(size_t)e] = 1;
-    for (const auto& lst : g.inc)
-      for (int e : lst)
-        if (e >= 0 && e < g.nnets) mark[(size_t)e] = 1;
+    for (int e : g.inc_data)
+      if (e >= 0 && e < g.nnets) mark[(size_t)e] = 1;
     for (uint8_t m : mark)
       if (m) touched_cnt++;
   }
@@ -841,8 +847,7 @@ namespace {
 void adopt_small(DistGraph& g, int e, std::vector<int> pins) {
   std::sort(pins.begin(), pins.end());
   pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
-  g.owned_ids.push_back(e);
-  g.owned_pins.push_back(std::move(pins));
+  g.append_owned_net(e, pins.data(), (int)pins.size());
 }
 
 void adopt_hub(DistGraph& g, int e, std::vector<int> pins) {
@@ -1176,8 +1181,7 @@ void adopt_root_csc_local(DistGraph& g, const std::vector<int64_t>& e_ptr,
     if (esz <= 1) continue;
     if (!g.sharded[e]) {
       if (all_local || g.net_owner[e] == 0) {
-        g.owned_ids.push_back(e);
-        g.owned_pins.emplace_back(e_pins.begin() + (ptrdiff_t)beg, e_pins.begin() + (ptrdiff_t)end);
+        g.append_owned_net(e, e_pins.data() + (ptrdiff_t)beg, (int)esz);
       }
       continue;
     }
@@ -1206,16 +1210,14 @@ void unpack_rank_slice(DistGraph& g, const std::vector<int>& recv_buf) {
   while (i + 1 < recv_buf.size()) {
     int tag = recv_buf[i++];
     int len = recv_buf[i++];
-    std::vector<int> pins(recv_buf.begin() + (std::ptrdiff_t)i,
-                          recv_buf.begin() + (std::ptrdiff_t)(i + (size_t)len));
-    i += (size_t)len;
     if (tag >= 0) {
-      g.owned_ids.push_back(tag);
-      g.owned_pins.push_back(std::move(pins));
+      g.append_owned_net(tag, recv_buf.data() + i, len);
     } else {
       g.hub_ids.push_back(~tag);
-      g.hub_pins.push_back(std::move(pins));
+      g.hub_pins.emplace_back(recv_buf.begin() + (std::ptrdiff_t)i,
+                              recv_buf.begin() + (std::ptrdiff_t)(i + (size_t)len));
     }
+    i += (size_t)len;
   }
 }
 
@@ -1800,10 +1802,9 @@ void unique_sorted(std::vector<int>& p) {
   p.erase(std::unique(p.begin(), p.end()), p.end());
 }
 
-std::vector<int> rewrite_pin_list(const std::vector<int>& pins, const std::vector<int>& map,
-                                  int n_new) {
+std::vector<int> rewrite_pin_list(IntSpan pins, const std::vector<int>& map, int n_new) {
   std::vector<int> out;
-  out.reserve(pins.size());
+  out.reserve((size_t)pins.size());
   for (int v : pins) {
     if (v < 0 || v >= (int)map.size()) continue;
     int m = map[v];
@@ -1850,8 +1851,7 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
     local_size[e] = sz;
     if (!shard && sz > 1) {
       // Assemble on the coordinator and drop the per-rank fragments.
-      o.owned_ids.push_back(e);
-      o.owned_pins.push_back(std::move(kv.second));
+      o.append_owned_net(e, kv.second.data(), sz);
     }
   }
 }
@@ -1872,19 +1872,26 @@ void prune_inactive_nets(DistGraph& o) {
   }
   {
     std::vector<int> ids;
-    std::vector<std::vector<int>> pins;
+    std::vector<int64_t> ptr{0};
+    std::vector<int> data;
+    ids.reserve(o.owned_ids.size());
+    data.reserve(o.owned_data.size());
     for (int i = 0; i < (int)o.owned_ids.size(); ++i) {
       int e = o.owned_ids[i];
       if (e < 0 || e >= o.nnets || o.net_size[e] <= 1 || o.sharded[e]) continue;
+      auto op = o.owned_span(i);
       ids.push_back(e);
-      pins.push_back(std::move(o.owned_pins[i]));
+      data.insert(data.end(), op.begin(), op.end());
+      ptr.push_back((int64_t)data.size());
     }
+    data.shrink_to_fit();
     o.owned_ids.swap(ids);
-    o.owned_pins.swap(pins);
+    o.owned_ptr.swap(ptr);
+    o.owned_data.swap(data);
   }
 }
 
-uint64_t hash_sorted_pins(const std::vector<int>& pins) {
+uint64_t hash_sorted_pins(IntSpan pins) {
   uint64_t h = 0x9e3779b97f4a7c15ull ^ (uint64_t)pins.size();
   for (int v : pins) {
     uint64_t x = (uint64_t)(uint32_t)v * 0xbf58476d1ce4e5b9ull;
@@ -1911,16 +1918,21 @@ DedupMerged bucket_and_merge_owned_nets(DistGraph& g) {
   std::vector<std::vector<int>> ship(nr);
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.owned_pins[i].size() <= 1) continue;
-    uint64_t h = hash_sorted_pins(g.owned_pins[i]);
+    auto op = g.owned_span((int)i);
+    if (e < 0 || e >= g.nnets || op.size() <= 1) continue;
+    uint64_t h = hash_sorted_pins(op);
     int dest = (int)(h % (uint64_t)nr);
     int w = (e < (int)g.net_w.size()) ? g.net_w[e] : 1;
     ship[dest].push_back((int)(h & 0xffffffffu));
     ship[dest].push_back((int)(h >> 32));
     ship[dest].push_back(w);
-    ship[dest].push_back((int)g.owned_pins[i].size());
-    ship[dest].insert(ship[dest].end(), g.owned_pins[i].begin(), g.owned_pins[i].end());
+    ship[dest].push_back(op.size());
+    ship[dest].insert(ship[dest].end(), op.begin(), op.end());
   }
+  // Free pre-dedup owned nets and incidence caches before alltoallv allocates recv/merged arenas.
+  g.clear_owned_nets();
+  g.clear_inc_and_ghosts();
+  trim_host_heap();
   std::vector<std::vector<int>> recv;
   alltoallv_ints(g, ship, recv);
   std::vector<std::vector<int>>().swap(ship);
@@ -1981,22 +1993,23 @@ void rebuild_incidence_from_nets(DistGraph& g) {
   int rank = g.rank;
   int loc = std::max(0, g.v0[rank + 1] - g.v0[rank]);
   int v_lo = g.v0[rank], v_hi = g.v0[rank + 1];
-  std::vector<int> deg(loc, 0);
+  std::vector<int> deg((size_t)loc, 0);
   std::vector<std::vector<int>> ship(g.nranks);
-  auto count_or_ship = [&](int e, const std::vector<int>& pins) {
+  auto count_or_ship = [&](int e, IntSpan pins) {
     for (int v : pins) {
       if (v < 0 || v >= g.n) continue;
       int dest = block_owner(g, v);
       if (dest == rank) {
-        if (v >= v_lo && v < v_hi) deg[v - v_lo]++;
+        if (v >= v_lo && v < v_hi) deg[(size_t)(v - v_lo)]++;
       } else {
         ship[dest].push_back(v);
         ship[dest].push_back(e);
       }
     }
   };
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) count_or_ship(g.owned_ids[i], g.owned_pins[i]);
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) count_or_ship(g.hub_ids[i], g.hub_pins[i]);
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) count_or_ship(g.owned_ids[i], g.owned_span(i));
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+    count_or_ship(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
   std::vector<std::vector<int>> recv;
   alltoallv_ints(g, ship, recv);
   std::vector<std::vector<int>>().swap(ship);
@@ -2005,33 +2018,54 @@ void rebuild_incidence_from_nets(DistGraph& g) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 1 < buf.size(); i += 2) {
       int v = buf[i];
-      if (v >= v_lo && v < v_hi) deg[v - v_lo]++;
+      if (v >= v_lo && v < v_hi) deg[(size_t)(v - v_lo)]++;
     }
   }
-  g.inc.assign(loc, {});
-  for (int lv = 0; lv < loc; ++lv) {
-    if (deg[lv] > 0) g.inc[lv].reserve((size_t)deg[lv]);
-  }
+  g.inc_ptr.assign((size_t)loc + 1, 0);
+  for (int lv = 0; lv < loc; ++lv) g.inc_ptr[(size_t)lv + 1] = g.inc_ptr[(size_t)lv] + deg[(size_t)lv];
   std::vector<int>().swap(deg);
+  std::vector<int64_t> cur = g.inc_ptr;
+  g.inc_data.resize((size_t)g.inc_ptr[(size_t)loc]);
 
-  auto fill_local = [&](int e, const std::vector<int>& pins) {
+  auto fill_local = [&](int e, IntSpan pins) {
     for (int v : pins) {
-      if (v >= v_lo && v < v_hi) g.inc[v - v_lo].push_back(e);
+      if (v >= v_lo && v < v_hi) g.inc_data[(size_t)cur[(size_t)(v - v_lo)]++] = e;
     }
   };
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) fill_local(g.owned_ids[i], g.owned_pins[i]);
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) fill_local(g.hub_ids[i], g.hub_pins[i]);
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) fill_local(g.owned_ids[i], g.owned_span(i));
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+    fill_local(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
   for (int r = 0; r < g.nranks; ++r) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 1 < buf.size(); i += 2) {
       int v = buf[i], e = buf[i + 1];
-      if (v >= v_lo && v < v_hi) g.inc[v - v_lo].push_back(e);
+      if (v >= v_lo && v < v_hi) g.inc_data[(size_t)cur[(size_t)(v - v_lo)]++] = e;
     }
     std::vector<int>().swap(recv[r]);
   }
   std::vector<std::vector<int>>().swap(recv);
+  std::vector<int64_t>().swap(cur);
 
-  for (auto& nets : g.inc) unique_sorted(nets);
+  int64_t wpos = 0;
+  int64_t prev_end = g.inc_ptr[0];
+  g.inc_ptr[0] = 0;
+  for (int lv = 0; lv < loc; ++lv) {
+    int64_t b = prev_end;
+    int64_t e = g.inc_ptr[(size_t)lv + 1];
+    prev_end = e;
+    if (e > b) {
+      auto it_b = g.inc_data.begin() + (ptrdiff_t)b;
+      auto it_e = g.inc_data.begin() + (ptrdiff_t)e;
+      std::sort(it_b, it_e);
+      auto it_u = std::unique(it_b, it_e);
+      int64_t len = (int64_t)(it_u - it_b);
+      if (wpos != b && len > 0) std::move(it_b, it_u, g.inc_data.begin() + (ptrdiff_t)wpos);
+      wpos += len;
+    }
+    g.inc_ptr[(size_t)lv + 1] = wpos;
+  }
+  g.inc_data.resize((size_t)wpos);
+  g.inc_data.shrink_to_fit();
 }
 
 DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new,
@@ -2072,17 +2106,17 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   std::vector<int> local_size(g.nnets, 0);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    auto pins = rewrite_pin_list(g.owned_pins[i], map, n_new);
+    auto pins = rewrite_pin_list(g.owned_span(i), map, n_new);
     if ((int)pins.size() <= 1) continue;
     local_size[e] = (int)pins.size();
     o.sharded[e] = 0;
-    o.owned_ids.push_back(e);
-    o.owned_pins.push_back(std::move(pins));
+    o.append_owned_net(e, pins.data(), (int)pins.size());
   }
 
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
     int e = g.hub_ids[i];
-    auto pins = rewrite_pin_list(g.hub_pins[i], map, n_new);
+    auto pins = rewrite_pin_list(
+        IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()}, map, n_new);
     o.hub_ids.push_back(e);
     o.hub_pins.push_back(std::move(pins));
   }
@@ -2107,7 +2141,10 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
 void dedup_compact_nets(DistGraph& g) {
   if (g.nnets <= 0 || g.n <= 0) {
     int loc = g.v0.empty() ? 0 : std::max(0, g.v0[g.rank + 1] - g.v0[g.rank]);
-    if ((int)g.inc.size() != loc) g.inc.assign(loc, {});
+    if (g.inc_verts() != loc) {
+      g.inc_ptr.assign((size_t)loc + 1, 0);
+      g.inc_data.clear();
+    }
     g.g_ptr.clear();
     g.g0_flat.clear();
     g.g1_flat.clear();
@@ -2139,18 +2176,30 @@ void dedup_compact_nets(DistGraph& g) {
 
   std::vector<int> new_w(nnets_new, 0), new_sz(nnets_new, 0), new_owner(nnets_new, 0);
   std::vector<char> new_sharded(nnets_new, 0);
+  size_t owned_tot_pins = 0;
+  for (int j = 0; j < local_owned; ++j) owned_tot_pins += (size_t)merged.spans[(size_t)j].len;
   g.owned_ids.resize((size_t)local_owned);
-  g.owned_pins.resize((size_t)local_owned);
+  g.owned_ptr.resize((size_t)local_owned + 1);
+  g.owned_data.resize(owned_tot_pins);
   std::vector<int> loc_meta((size_t)local_owned * 2);
+  int64_t opos = 0;
+  g.owned_ptr[0] = 0;
   for (int j = 0; j < local_owned; ++j) {
     int ne = owned_base + j;
     const DedupSpan& sp = merged.spans[(size_t)j];
-    g.owned_ids[j] = ne;
-    g.owned_pins[j].assign(merged.arena.data() + sp.off,
-                           merged.arena.data() + sp.off + sp.len);
+    g.owned_ids[(size_t)j] = ne;
+    if (sp.len > 0) {
+      std::copy(merged.arena.data() + sp.off, merged.arena.data() + sp.off + sp.len,
+                g.owned_data.data() + opos);
+    }
+    opos += sp.len;
+    g.owned_ptr[(size_t)j + 1] = opos;
     loc_meta[(size_t)j * 2] = (int)sp.w;
     loc_meta[(size_t)j * 2 + 1] = sp.len;
   }
+  std::vector<DedupSpan>().swap(merged.spans);
+  std::vector<int>().swap(merged.arena);
+  trim_host_heap();
 
   // Sync owned-net weights/sizes via 1 compact Allgatherv (owner/sharded=0 are implicit by rank range).
   if (total_owned > 0) {
@@ -2234,7 +2283,7 @@ LocalNetSlotIndex build_local_net_slot_index(const DistGraph& g, int loc) {
   LocalNetSlotIndex idx;
   idx.net_ptr.assign((size_t)g.nnets + 1, 0);
   for (int li = 0; li < loc; ++li) {
-    for (int e : g.inc[li]) {
+    for (int e : g.inc_span(li)) {
       if (e >= 0 && e < g.nnets) idx.net_ptr[(size_t)e + 1]++;
     }
   }
@@ -2244,8 +2293,9 @@ LocalNetSlotIndex build_local_net_slot_index(const DistGraph& g, int loc) {
   idx.slot_j.resize((size_t)total_slots);
   std::vector<int> cursor(idx.net_ptr.begin(), idx.net_ptr.end() - 1);
   for (int li = 0; li < loc; ++li) {
-    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-      int e = g.inc[li][j];
+    auto sp = g.inc_span(li);
+    for (int j = 0; j < (int)sp.size(); ++j) {
+      int e = sp[j];
       if (e < 0 || e >= g.nnets) continue;
       int p = cursor[(size_t)e]++;
       idx.slot_li[(size_t)p] = li;
@@ -2321,8 +2371,9 @@ void pack_owned_ghost_updates(DistGraph& g, int cap, bool slack_filter,
   auto sat = [&](int c) { return (uint8_t)std::min(cap, std::max(0, c)); };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
+    auto op = g.owned_span(i);
     int s0 = 0, s1 = 0;
-    for (int v : g.owned_pins[i]) {
+    for (int v : op) {
       if (v < 0 || v >= (int)g.part.size()) continue;
       if (g.part[v] == 0) s0++;
       else s1++;
@@ -2343,7 +2394,7 @@ void pack_owned_ghost_updates(DistGraph& g, int cap, bool slack_filter,
       NetMsg msg;
       msg.key = e;
       msg.payload = {e, (int)n0, (int)n1};
-      for (int v : g.owned_pins[i]) {
+      for (int v : op) {
         int d = block_owner(g, v);
         if (d < 0 || d >= g.nranks || seen[d]) continue;
         seen[d] = 1;
@@ -2352,7 +2403,7 @@ void pack_owned_ghost_updates(DistGraph& g, int cap, bool slack_filter,
       }
       if (!msg.dest_ranks.empty()) mcasts.push_back(std::move(msg));
     } else {
-      for (int v : g.owned_pins[i]) {
+      for (int v : op) {
         int d = block_owner(g, v);
         if (d < 0 || d >= g.nranks || seen[d]) continue;
         seen[d] = 1;
@@ -2370,11 +2421,14 @@ void pack_owned_ghost_updates(DistGraph& g, int cap, bool slack_filter,
 void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
   int cap = std::max(2, bins);
   int loc = g.v0.empty() ? 0 : g.v0[g.rank + 1] - g.v0[g.rank];
-  if ((int)g.inc.size() != loc) g.inc.assign(loc, {});
+  if (g.inc_verts() != loc) {
+    g.inc_ptr.assign((size_t)loc + 1, 0);
+    g.inc_data.clear();
+  }
   bool need_ghost_alloc = ((int)g.g_ptr.size() != loc + 1);
   if (!need_ghost_alloc) {
     for (int i = 0; i < loc; ++i) {
-      if ((g.g_ptr[i + 1] - g.g_ptr[i]) != (int)g.inc[i].size()) {
+      if ((g.g_ptr[i + 1] - g.g_ptr[i]) != (int)g.inc_span(i).size()) {
         need_ghost_alloc = true;
         break;
       }
@@ -2382,7 +2436,7 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
   }
   if (need_ghost_alloc || (int)g.g0_flat.size() != (g.g_ptr.empty() ? 0 : g.g_ptr.back())) {
     g.g_ptr.assign((size_t)loc + 1, 0);
-    for (int i = 0; i < loc; ++i) g.g_ptr[i + 1] = g.g_ptr[i] + (int)g.inc[i].size();
+    for (int i = 0; i < loc; ++i) g.g_ptr[i + 1] = g.g_ptr[i] + (int)g.inc_span(i).size();
     g.g0_flat.assign((size_t)g.g_ptr[loc], 255);
     g.g1_flat.assign((size_t)g.g_ptr[loc], 255);
   }
@@ -2445,8 +2499,9 @@ int ghost_gain(const DistGraph& g, int v) {
   int li = v - g.v0[g.rank];
   int p = (v < (int)g.part.size() && g.part[v]) ? 1 : 0;
   int gain = 0;
-  for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-    int e = g.inc[li][j];
+  auto sp = g.inc_span(li);
+  for (int j = 0; j < (int)sp.size(); ++j) {
+    int e = sp[j];
     if (!g.has_ghost_slot(li, j)) continue;
     int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
     if (s0 == 255 || s1 == 255) continue;
@@ -2472,7 +2527,7 @@ int64_t global_pins(const DistGraph& g) {
 void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& band_bytes) {
   int local_cut = 0;
   int64_t local_pins = 0;
-  auto acc = [&](int e, const std::vector<int>& pins, int sig0_e, int sig1_e, bool has_sig) {
+  auto acc = [&](int e, IntSpan pins, int sig0_e, int sig1_e, bool has_sig) {
     if (e < 0 || e >= g.nnets || g.net_size[e] <= 1) return;
     int s0 = 0, s1 = 0;
     if (has_sig) {
@@ -2492,14 +2547,15 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
   };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     bool has = i < (int)g.owned_sig0.size();
-    acc(g.owned_ids[i], g.owned_pins[i], has ? g.owned_sig0[i] : 0, has ? g.owned_sig1[i] : 0, has);
+    acc(g.owned_ids[i], g.owned_span(i), has ? g.owned_sig0[i] : 0, has ? g.owned_sig1[i] : 0, has);
   }
   // Sharded cut nets: hub_sig is global. Count the net once, on the coordinator.
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
     int e = g.hub_ids[i];
     if (g.net_owner[e] != g.rank) continue;
     bool has = i < (int)g.hub_sig0.size();
-    acc(e, g.hub_pins[i], has ? g.hub_sig0[i] : 0, has ? g.hub_sig1[i] : 0, has);
+    acc(e, IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()},
+        has ? g.hub_sig0[i] : 0, has ? g.hub_sig1[i] : 0, has);
   }
   int cut = 0;
   int64_t pins = 0;
@@ -2509,7 +2565,8 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
   for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
     int li = v - g.v0[g.rank];
     bool on = false;
-    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
+    int deg = g.inc_span(li).size();
+    for (int j = 0; j < deg; ++j) {
       if (!g.has_ghost_slot(li, j)) continue;
       if (g.ghost0(li, j) != 255 && g.ghost0(li, j) > 0 && g.ghost1(li, j) > 0) {
         on = true;
@@ -2533,7 +2590,7 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
   std::vector<char> hit(eff_k > 64 ? eff_k : 0, 0);
   std::vector<int> touched;
   if (eff_k > 64) touched.reserve(64);
-  auto cost = [&](int e, const std::vector<int>& pins, int sig0_e, int sig1_e, bool has_sig) {
+  auto cost = [&](int e, IntSpan pins, int sig0_e, int sig1_e, bool has_sig) {
     if (e < 0 || g.net_size[e] <= 1) return;
     int parts = 0;
     if (k == 2 && label_div == 1 && has_sig && (sig0_e + sig1_e) == g.net_size[e]) {
@@ -2566,7 +2623,7 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
   };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     bool has = i < (int)g.owned_sig0.size();
-    cost(g.owned_ids[i], g.owned_pins[i], has ? g.owned_sig0[i] : 0, has ? g.owned_sig1[i] : 0, has);
+    cost(g.owned_ids[i], g.owned_span(i), has ? g.owned_sig0[i] : 0, has ? g.owned_sig1[i] : 0, has);
   }
   if (k == 2 && label_div == 1) {
     for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
@@ -2640,18 +2697,15 @@ void bipartite_bin_stats(const DistGraph& g, int64_t& bins_thread, int64_t& bins
                          int64_t& bins_cta, int64_t& max_cta_pins) {
   long long loc[3] = {0, 0, 0};
   long long loc_max = 0;
-  auto count_list = [&](const std::vector<std::vector<int>>& lists) {
-    for (const auto& pins : lists) {
-      long long sz = (long long)pins.size();
-      if (sz <= 1) continue;
-      if (sz <= 8) loc[0]++;
-      else if (sz <= 32) loc[1]++;
-      else loc[2]++;
-      if (sz > loc_max) loc_max = sz;
-    }
+  auto acc_sz = [&](long long sz) {
+    if (sz <= 1) return;
+    if (sz <= 8) loc[0]++;
+    else if (sz <= 32) loc[1]++;
+    else loc[2]++;
+    if (sz > loc_max) loc_max = sz;
   };
-  count_list(g.owned_pins);
-  count_list(g.hub_pins);
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) acc_sz((long long)g.owned_span(i).size());
+  for (const auto& pins : g.hub_pins) acc_sz((long long)pins.size());
   long long glob[3] = {0, 0, 0};
   long long glob_max = 0;
   MPI_Allreduce(loc, glob, 3, MPI_LONG_LONG, MPI_SUM, g.comm);
@@ -2699,7 +2753,7 @@ void storage_stats(const DistGraph& g, int64_t& max_pins, int64_t& max_net_store
   int64_t pins = 0, longest = 0;
   int whole = 0;
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
-    int64_t s = (int64_t)g.owned_pins[i].size();
+    int64_t s = (int64_t)g.owned_span(i).size();
     pins += s;
     if (s > longest) longest = s;
     int e = g.owned_ids[i];
@@ -2758,7 +2812,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   std::vector<int> cnt[2];
   cnt[0].assign(g.nnets, 0);
   cnt[1].assign(g.nnets, 0);
-  auto count_pins = [&](int e, const std::vector<int>& pins) {
+  auto count_pins = [&](int e, IntSpan pins) {
     if (e < 0 || e >= g.nnets) return;
     for (int v : pins) {
       if (v < 0 || v >= g.n) continue;
@@ -2766,8 +2820,9 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
       cnt[b][e]++;
     }
   };
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) count_pins(g.owned_ids[i], g.owned_pins[i]);
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) count_pins(g.hub_ids[i], g.hub_pins[i]);
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) count_pins(g.owned_ids[i], g.owned_span(i));
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+    count_pins(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
 
   if (g.nnets > 0) {
     MPI_Allreduce(MPI_IN_PLACE, cnt[0].data(), g.nnets, MPI_INT, MPI_SUM, g.comm);
@@ -2808,7 +2863,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   };
 
   std::vector<std::vector<int>> ship(g.nranks);
-  auto emit_pins = [&](int orig_e, const std::vector<int>& pins) {
+  auto emit_pins = [&](int orig_e, IntSpan pins) {
     if (orig_e < 0 || orig_e >= g.nnets) return;
     for (int v : pins) {
       if (v < 0 || v >= g.n) continue;
@@ -2823,8 +2878,9 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
       ship[dest].push_back(u);
     }
   };
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) emit_pins(g.owned_ids[i], g.owned_pins[i]);
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) emit_pins(g.hub_ids[i], g.hub_pins[i]);
+  for (int i = 0; i < (int)g.owned_ids.size(); ++i) emit_pins(g.owned_ids[i], g.owned_span(i));
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+    emit_pins(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
 
   std::vector<std::vector<int>> recv;
   DistGraph tmp = g;
@@ -2875,6 +2931,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   }
 
   std::unordered_map<int, int> oix, hix;
+  std::vector<std::vector<int>> tmp_owned;
   for (int r = 0; r < g.nranks; ++r) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 1 < buf.size(); i += 2) {
@@ -2894,14 +2951,20 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
         if (it == oix.end()) {
           oix[sub_e] = (int)o.owned_ids.size();
           o.owned_ids.push_back(sub_e);
-          o.owned_pins.push_back({u});
+          tmp_owned.push_back({u});
         } else {
-          o.owned_pins[it->second].push_back(u);
+          tmp_owned[it->second].push_back(u);
         }
       }
     }
   }
-  for (auto& p : o.owned_pins) unique_sorted(p);
+  o.owned_ptr.assign(1, 0);
+  for (auto& p : tmp_owned) {
+    unique_sorted(p);
+    o.owned_data.insert(o.owned_data.end(), p.begin(), p.end());
+    o.owned_ptr.push_back((int64_t)o.owned_data.size());
+  }
+  o.owned_data.shrink_to_fit();
   for (auto& p : o.hub_pins) unique_sorted(p);
   finish_slice(o);
   return o;
@@ -3010,16 +3073,13 @@ CompactDistGraph compact_dist_graph(DistGraph&& g) {
   }
 
   cg.owned_ids = std::move(g.owned_ids);
-  flatten_jagged_pins(g.owned_pins, cg.owned_off, cg.owned_data);
+  cg.owned_off = std::move(g.owned_ptr);
+  cg.owned_data = std::move(g.owned_data);
   cg.hub_ids = std::move(g.hub_ids);
   flatten_jagged_pins(g.hub_pins, cg.hub_off, cg.hub_data);
 
   // Release rebuildable host incidence, ghost, community, and partition caches.
-  g.slot_idx.reset();
-  std::vector<std::vector<int>>().swap(g.inc);
-  std::vector<int>().swap(g.g_ptr);
-  std::vector<uint8_t>().swap(g.g0_flat);
-  std::vector<uint8_t>().swap(g.g1_flat);
+  g.clear_inc_and_ghosts();
   std::vector<int>().swap(g.owned_sig0);
   std::vector<int>().swap(g.owned_sig1);
   std::vector<int>().swap(g.hub_sig0);
@@ -3071,7 +3131,9 @@ DistGraph restore_dist_graph(CompactDistGraph&& cg) {
   }
 
   g.owned_ids = std::move(cg.owned_ids);
-  expand_jagged_pins(cg.owned_off, cg.owned_data, g.owned_pins);
+  g.owned_ptr = std::move(cg.owned_off);
+  g.owned_data = std::move(cg.owned_data);
+  if (g.owned_ptr.empty()) g.owned_ptr.push_back(0);
   g.hub_ids = std::move(cg.hub_ids);
   expand_jagged_pins(cg.hub_off, cg.hub_data, g.hub_pins);
 

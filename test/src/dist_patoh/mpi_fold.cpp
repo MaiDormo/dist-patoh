@@ -217,6 +217,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
       stack.back().cg = compact_dist_graph(std::move(stack.back().g));
       stack.back().compacted = true;
     }
+    trim_host_heap();
     stack.push_back(Frame{std::move(nxt), {}, false, {}});
     if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
     level++;
@@ -300,6 +301,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     }
     std::vector<int>().swap(stack[l].up);
     stack.pop_back();  // coarse frame l+1 is never needed again during uncoarsening
+    trim_host_heap();
     refresh_ghosts(fine, opt.bins, opt.slack_filter);
 
     const bool use_band_polish =
@@ -1047,8 +1049,9 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     if (ref_g.n != new_g.n || ref_g.nnets != new_g.nnets || ref_g.v0 != new_g.v0 ||
         ref_g.net_size != new_g.net_size || ref_g.net_owner != new_g.net_owner ||
         ref_g.sharded != new_g.sharded || ref_g.owned_ids != new_g.owned_ids ||
-        ref_g.owned_pins != new_g.owned_pins || ref_g.hub_ids != new_g.hub_ids ||
-        ref_g.hub_pins != new_g.hub_pins || ref_g.inc != new_g.inc) {
+        ref_g.owned_ptr != new_g.owned_ptr || ref_g.owned_data != new_g.owned_data ||
+        ref_g.hub_ids != new_g.hub_ids || ref_g.hub_pins != new_g.hub_pins ||
+        ref_g.inc_ptr != new_g.inc_ptr || ref_g.inc_data != new_g.inc_data) {
       mtx_parity = 0;
     }
   }
@@ -1100,8 +1103,9 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     if (ref_g.n != par_g.n || ref_g.nnets != par_g.nnets || ref_g.v0 != par_g.v0 ||
         ref_g.net_size != par_g.net_size || ref_g.net_owner != par_g.net_owner ||
         ref_g.sharded != par_g.sharded || ref_g.owned_ids != par_g.owned_ids ||
-        ref_g.owned_pins != par_g.owned_pins || ref_g.hub_ids != par_g.hub_ids ||
-        ref_g.hub_pins != par_g.hub_pins || ref_g.inc != par_g.inc) {
+        ref_g.owned_ptr != par_g.owned_ptr || ref_g.owned_data != par_g.owned_data ||
+        ref_g.hub_ids != par_g.hub_ids || ref_g.hub_pins != par_g.hub_pins ||
+        ref_g.inc_ptr != par_g.inc_ptr || ref_g.inc_data != par_g.inc_data) {
       mtx_parity = 0;
     }
   }

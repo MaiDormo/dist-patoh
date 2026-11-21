@@ -28,12 +28,12 @@ void eval_boundary_jet_oracle(const DistGraph& g, int v, int64_t& tight_save,
   frag_syn = 0;
   cut_pen = 0;
   int li = v - g.v0[g.rank];
-  if (li < 0 || li >= (int)g.inc.size()) return;
+  if (li < 0 || li >= g.inc_verts()) return;
   int p = (v >= 0 && v < (int)g.part.size() && g.part[v]) ? 1 : 0;
-  const auto& nets = g.inc[li];
-  for (size_t j = 0; j < nets.size(); ++j) {
-    if (!g.has_ghost_slot(li, (int)j)) break;
-    uint8_t s0 = g.ghost0(li, (int)j), s1 = g.ghost1(li, (int)j);
+  auto nets = g.inc_span(li);
+  for (int j = 0; j < (int)nets.size(); ++j) {
+    if (!g.has_ghost_slot(li, j)) break;
+    uint8_t s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
     if (s0 == 255 || s1 == 255) continue;
     int e = nets[j];
     if (e < 0 || e >= g.nnets) continue;
@@ -107,8 +107,10 @@ void fill_gpu_jet_inputs(const DistGraph& g, int loc,
     out_g1 = g.g1_flat.data();
     return;
   }
-  int total_inc = 0;
-  for (int li = 0; li < loc; ++li) total_inc += (int)g.inc[li].size();
+  int total_inc = g.inc_verts() >= loc ? (int)g.inc_ptr[loc] : 0;
+  if (total_inc == 0) {
+    for (int li = 0; li < loc; ++li) total_inc += g.inc_span(li).size();
+  }
   flat_g0_fallback.assign((size_t)total_inc, 255);
   flat_g1_fallback.assign((size_t)total_inc, 255);
   out_total_inc = total_inc;
@@ -155,7 +157,8 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       continue;
     }
     bool boundary = false;
-    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
+    int deg = g.inc_span(li).size();
+    for (int j = 0; j < deg; ++j) {
       if (!g.has_ghost_slot(li, j)) break;
       int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
       if ((s0 > 0 && s1 > 0) || (g.part[v] == 0 && s0 == 1) || (g.part[v] == 1 && s1 == 1)) {
@@ -258,7 +261,8 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       int e = g.owned_ids[i];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
       int best_idx = -1;
-      for (int u : g.owned_pins[i]) {
+      auto op = g.owned_span(i);
+      for (int u : op) {
         int ui = clook.find(u);
         if (ui < 0) continue;
         if (best_idx < 0 || cands[ui].gain > cands[best_idx].gain ||
@@ -270,7 +274,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       }
       if (best_idx < 0) continue;
       int best_v = cands[best_idx].v;
-      for (int u : g.owned_pins[i]) {
+      for (int u : op) {
         if (u != best_v && clook.find(u) >= 0) sup_send.push_back(u);
       }
     }
@@ -325,7 +329,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
     SimNet sn;
     sn.w = std::max(1, g.net_w[e]);
-    for (int u : g.owned_pins[i]) {
+    for (int u : g.owned_span(i)) {
       if (u < 0 || u >= n) continue;
       if (g.part[u] == 0) sn.s0++;
       else sn.s1++;
@@ -485,7 +489,8 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
     for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
       int li = v - g.v0[g.rank];
       bool boundary = false;
-      for (int j = 0; j < (int)g.inc[li].size(); ++j) {
+      int deg = g.inc_span(li).size();
+      for (int j = 0; j < deg; ++j) {
         if (!g.has_ghost_slot(li, j)) break;
         int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
         if ((s0 > 0 && s1 > 0) || (g.part[v] == 0 && s0 == 1) || (g.part[v] == 1 && s1 == 1)) {
@@ -552,7 +557,7 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
       int cs0 = 0, cs1 = 0;
       uint32_t m0 = 0, m1 = 0;
-      for (int u : g.owned_pins[i]) {
+      for (int u : g.owned_span(i)) {
         if (u < 0 || u >= n) continue;
         if (g.part[u] == 0) cs0++;
         else cs1++;
@@ -836,14 +841,11 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
                       : 0;
   GpuJetGraph gpu_jet;
   GpuJetGraph* gpu_jet_ptr = nullptr;
-  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0) {
-    std::vector<int> v_ptr(loc + 1, 0), v_nets;
-    for (int li = 0; li < loc; ++li)
-      v_ptr[li + 1] = v_ptr[li] + (int)g.inc[li].size();
-    v_nets.resize((size_t)v_ptr[loc]);
-    for (int li = 0; li < loc; ++li)
-      std::copy(g.inc[li].begin(), g.inc[li].end(), v_nets.begin() + v_ptr[li]);
-    if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), v_nets.data(), g.net_w.data()))
+  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0 &&
+      (int)g.inc_ptr.size() >= loc + 1) {
+    std::vector<int> v_ptr(loc + 1, 0);
+    for (int li = 0; li <= loc; ++li) v_ptr[li] = (int)g.inc_ptr[li];
+    if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), g.inc_data.data(), g.net_w.data()))
       gpu_jet_ptr = &gpu_jet;
   }
 
@@ -981,7 +983,7 @@ void topo_map_parts(DistGraph& g, int k, int node_size) {
     int e = g.owned_ids[i];
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
     std::fill(tmp_bits.begin(), tmp_bits.end(), 0ULL);
-    for (int v : g.owned_pins[i]) {
+    for (int v : g.owned_span(i)) {
       if (v >= 0 && v < g.n) {
         int p = g.part[v];
         if (p >= 0 && p < k) tmp_bits[p >> 6] |= (1ULL << (p & 63));
@@ -1216,7 +1218,8 @@ void compute_kway_net_bitplanes(DistGraph& g, int k, int W2, int S, int words,
     int e = g.owned_ids[i];
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
     uint64_t* dst = &small_bits[(size_t)e * W2];
-    for (int v : g.owned_pins[i]) {
+    auto op = g.owned_span(i);
+    for (int v : op) {
       if (v < 0 || v >= g.n) continue;
       int p = g.part[v];
       if (p < 0 || p >= k) continue;
@@ -1228,7 +1231,7 @@ void compute_kway_net_bitplanes(DistGraph& g, int k, int W2, int S, int words,
     have_small[e] = 1;
     std::fill(seen.begin(), seen.end(), 0);
     dests.clear();
-    for (int v : g.owned_pins[i]) {
+    for (int v : op) {
       int d = block_owner(g, v);
       if (d != g.rank && d >= 0 && d < g.nranks && !seen[d]) {
         seen[d] = 1;
@@ -1299,7 +1302,7 @@ std::vector<KMove> collect_kway_candidate_moves(
     int from_node = from / ns;
 
     int li = v - g.v0[g.rank];
-    for (int e : g.inc[li]) {
+    for (int e : g.inc_span(li)) {
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
       int ew = std::max(1, g.net_w[e]);
       const uint64_t* bits = nullptr;

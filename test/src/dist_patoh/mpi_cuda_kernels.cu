@@ -854,7 +854,7 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
     size_t bound = (size_t)std::min<int64_t>(max_heavy_pins, n_total) * 2ULL;
     size_t slots = std::min<size_t>(262144ULL, std::max<size_t>(4096ULL, next_pow2_sz(bound)));
     impl->pool_slots = (int)slots;
-    int max_ctas = std::min(128, std::max(32, (int)(8388608ULL / (size_t)impl->pool_slots)));
+    int max_ctas = std::min(128, std::max(32, (int)(16777216ULL / (size_t)impl->pool_slots)));
     impl->pool_ctas = std::min(max_ctas, heavy_total);
   } else {
     impl->pool_slots = 0;

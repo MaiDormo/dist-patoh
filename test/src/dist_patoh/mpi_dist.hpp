@@ -196,6 +196,17 @@ struct LocalNetSlotIndex {
   std::vector<int> net_ptr, slot_li, slot_j;
 };
 
+struct IntSpan {
+  const int* ptr = nullptr;
+  size_t len = 0;
+  size_t size() const { return len; }
+  bool empty() const { return len == 0; }
+  const int* begin() const { return ptr; }
+  const int* end() const { return ptr + len; }
+  const int* data() const { return ptr; }
+  int operator[](size_t i) const { return ptr[i]; }
+};
+
 struct DistGraph {
   int n = 0;
   int n_orig = 0;  // original finest-level vertex count |V_0| for level-normalized scoring
@@ -220,14 +231,51 @@ struct DistGraph {
   std::vector<int> net_owner;
   std::vector<char> sharded;
   std::vector<int> owned_ids;
-  std::vector<std::vector<int>> owned_pins;
+  std::vector<int64_t> owned_ptr;
+  std::vector<int> owned_data;
   std::vector<int> hub_ids;
   std::vector<std::vector<int>> hub_pins;
-  std::vector<std::vector<int>> inc;  // local vertices only, index v - v0[rank]
+  std::vector<int64_t> inc_ptr;  // local vertices only, index v - v0[rank]
+  std::vector<int> inc_data;
   std::vector<int> g_ptr;
   std::vector<uint8_t> g0_flat, g1_flat;
   std::vector<int> owned_sig0, owned_sig1;
   std::vector<int> hub_sig0, hub_sig1;
+
+  int inc_verts() const { return inc_ptr.empty() ? 0 : (int)inc_ptr.size() - 1; }
+  IntSpan inc_span(int li) const {
+    if (li < 0 || li + 1 >= (int)inc_ptr.size()) return {};
+    int64_t b = inc_ptr[(size_t)li], e = inc_ptr[(size_t)li + 1];
+    return {inc_data.data() + b, (size_t)(e - b)};
+  }
+  IntSpan owned_span(int i) const {
+    if (i < 0 || i + 1 >= (int)owned_ptr.size()) return {};
+    int64_t b = owned_ptr[(size_t)i], e = owned_ptr[(size_t)i + 1];
+    return {owned_data.data() + b, (size_t)(e - b)};
+  }
+  void append_owned_net(int e, const int* p, size_t len) {
+    if (owned_ptr.empty()) owned_ptr.push_back(0);
+    owned_ids.push_back(e);
+    owned_data.insert(owned_data.end(), p, p + len);
+    owned_ptr.push_back((int64_t)owned_data.size());
+  }
+  void clear_owned_nets() {
+    std::vector<int>().swap(owned_ids);
+    std::vector<int64_t>().swap(owned_ptr);
+    std::vector<int>().swap(owned_data);
+  }
+  void clear_inc_and_ghosts() {
+    slot_idx.reset();
+    std::vector<int64_t>().swap(inc_ptr);
+    std::vector<int>().swap(inc_data);
+    std::vector<int>().swap(g_ptr);
+    std::vector<uint8_t>().swap(g0_flat);
+    std::vector<uint8_t>().swap(g1_flat);
+    std::vector<int>().swap(owned_sig0);
+    std::vector<int>().swap(owned_sig1);
+    std::vector<int>().swap(hub_sig0);
+    std::vector<int>().swap(hub_sig1);
+  }
 
   bool has_ghost_slot(int li, int j) const {
     return li >= 0 && li + 1 < (int)g_ptr.size() && j >= 0 &&
@@ -256,6 +304,7 @@ int64_t pin_bytes(const DistGraph& g);
 int64_t device_level_bytes(const DistGraph& g);
 int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
+void trim_host_heap();
 void print_dist_mem_audit(const DistGraph& g, const char* tag);
 struct NetMsg {
   int key = 0;

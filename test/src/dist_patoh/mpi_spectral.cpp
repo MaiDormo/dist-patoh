@@ -43,7 +43,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
   std::vector<double> deg((size_t)nloc, 0.0);
   for (int li = 0; li < nloc; ++li) {
     double s = 0.0;
-    for (int e : g.inc[li]) {
+    for (int e : g.inc_span(li)) {
       if (e >= 0 && e < g.nnets && g.net_size[e] >= 2)
         s += (double)std::max(1, g.net_w[e]);
     }
@@ -93,9 +93,10 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+      auto op = g.owned_span(i);
       double avg[D] = {0, 0, 0, 0};
       int cnt = 0;
-      for (int v : g.owned_pins[i]) {
+      for (int v : op) {
         if (v < 0 || v >= g.n) continue;
         cnt++;
         for (int d = 0; d < D; ++d) avg[d] += x[(size_t)v * D + d];
@@ -108,7 +109,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
       small_cnt[e] = cnt;
 
       std::fill(seen.begin(), seen.end(), 0);
-      for (int v : g.owned_pins[i]) {
+      for (int v : op) {
         if (v < 0 || v >= g.n) continue;
         int dest = block_owner(g, v);
         if (dest == rank || dest < 0 || dest >= nr || seen[dest]) continue;
@@ -153,7 +154,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
     for (int li = 0; li < nloc; ++li) {
       int v = v_beg + li;
       double acc[D] = {0, 0, 0, 0};
-      for (int e : g.inc[li]) {
+      for (int e : g.inc_span(li)) {
         if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
         double w = (double)std::max(1, g.net_w[e]);
         double sz = (double)g.net_size[e];
@@ -231,7 +232,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
     double span2 = 0.0;
     for (int d = 0; d < D; ++d) {
       double lo = 1e30, hi = -1e30;
-      for (int v : g.owned_pins[i]) {
+      for (int v : g.owned_span(i)) {
         if (v < 0 || v >= g.n) continue;
         double val = x[(size_t)v * D + d];
         lo = std::min(lo, val);
@@ -296,7 +297,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
   std::vector<double> loc_dv((size_t)nloc, 0.0);
   for (int li = 0; li < nloc; ++li) {
     double s = 0.0;
-    for (int e : g.inc[li]) {
+    for (int e : g.inc_span(li)) {
       if (e >= 0 && e < m) s += w_star[e];
     }
     loc_dv[li] = s;
@@ -404,7 +405,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
       double ws = w_star[e];
       ++stamp;
       touched.clear();
-      for (int u : g.owned_pins[i]) {
+      for (int u : g.owned_span(i)) {
         if (u < 0 || u >= n) continue;
         int c = comm[u];
         if (mark[c] != stamp) {
@@ -445,7 +446,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
       }
       ++stamp;
       touched.clear();
-      for (int e : g.inc[li]) {
+      for (int e : g.inc_span(li)) {
         if (e < 0 || e >= m || w_star[e] <= 0.0) continue;
         int c = net_comm[e];
         if (mark[c] != stamp) {
