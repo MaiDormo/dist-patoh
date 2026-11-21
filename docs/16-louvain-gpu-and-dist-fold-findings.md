@@ -350,6 +350,44 @@ To address the `nlpkkt240` `ml_diff` slowdown/cut gap (`1543069`) without datase
 | **`nlpkkt240`** (`np=4`) | **`ml_diff`** | `213` | **`446,319`** | **`700.2s`** | **`61.9s`** | **`17.74 GiB`** | **`dist_fold` cut dropped `105.8s -> 61.9s`**, `fold_cut` **`613,895 -> 518,986`**, `final 446,319 < ml` (`468,462`) |
 | **`nlpkkt240`** (`np=4`) | `ml` | `320` | `468,462` | `685.7s` | `62.1s` | `17.75 GiB` | Regressed vs `ml` v3 (`430,234` in `1543060`) due to `exact <= 6` / `is_sink` changes on coarse levels |
 
+---
+
+## 12. Transient Flat Incident-Net CSR (`--dist-fold-exact 1`, Commit `22f117c`, Job `1543108`)
+
+To test whether exact multi-net 2-hop heavy-edge rating (`sum w(e)/(|e|-1)` over owned nets `|e| <= tau_net` via transient `collect_small_pins_for_level(g)` + `TouchAcc` per active `dist_fold` level) closes the `uk-2002` and `aff-orkut` cut gap without extra peak RSS, commit `22f117c` added `--dist-fold-exact` (`1` vs `0`) in `dist_linear_phg_coarsen_once` (`mpi_coarsen.cpp:2626-2905`).
+
+### Local 7-Structure Multi-Seed Verification (`np=4`, `ctest 5/5` passed in `13.86s`)
+- **`crawl_100k`** (3 seeds): `ml` `ex1` improved all 3 seeds (`5,908 -> 5,903`, `5,960 -> 5,937`, `5,990 -> 5,910`) and `ml_diff` `ex1` improved all 3 seeds (`6,110 -> 5,946`, `6,096 -> 6,060`, `6,041 -> 6,014`) with faster `ms_local`.
+- **`mesh3d_32`** (3 seeds): `ml` `ex1` beat `ex0` on 2 of 3 seeds (`2,126 -> 2,118`, `2,336 -> 2,112`) and `ml_diff` `ex1` cut seed 1 `3,310 -> 2,600` and seed 3 `2,816 -> 2,170`.
+- **`bipart_8k`, `web_32k`, `grid2d_64k`, `rmat16`, `hub16`**: All balanced (`rmat16 cut=0`, `bipart_8k ~53,900`, `web_32k ~2,440`, `grid2d_64k ~329–352`), with peak RSS unchanged or lower (`-8%` on `bipart_8k` `ml`).
+
+### Cluster Job `1543108` Results (`edu01`, `2× A30`)
+
+| Matrix (`k=2`, `np`) | Mode | `--dist-fold-exact` | `levels` / `coarse_n` | Intermediate `fold_cut` | Final Cut | `ms_total` | `ms_local` | Host RSS / rank | Finding |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`uk-2002`** (`np=4`) | **`ml`** | **`1` (Exact CSR)** | `9` / `320` | **`39,433`** | **`35,814`** | **`130.8s`** | `42.4s` | **`4.73 GiB`** | **`-22.5%` cut (`-10,397`) vs `ex0` (`46,211`)! Beats Mt-KaHyPar `8t` (`40,518` in `151.7s`) by `-11.6%` cut & `-13.8%` time!** |
+| **`uk-2002`** (`np=4`) | `ml` | `0` (1-anchor) | `8` / `320` | `50,214` | `46,211` | `129.4s` | `39.8s` | `4.83 GiB` | Same-job `ex0` baseline (`+100 MiB` higher RSS than `ex1`) |
+| **`uk-2002`** (`np=4`) | `ml_diff` | `1` (Exact CSR) | `12` / `1,379` | `50,215` | **`44,345`** | **`134.0s`** | `42.6s` | **`4.73 GiB`** | **`-3,977` cut (`-8.2%`) & `-32.4s` faster** vs `1543071` `ml_diff` (`48,322` / `166.4s`) |
+| **`uk-2002`** (`np=8`) | `ml_diff` | `1` (Exact CSR) | `13` / `1,390` | `58,401` | `54,074` | `134.2s` | `39.7s` | `3.46 GiB` | Regressed vs `ex0` (`42,835`): `c_max_of` cap relief (`<8192`) + exact sink preference created imbalanced coarse hubs at `np=8` |
+| **`aff-orkut`** (`np=4`) | `ml_diff` | `1` (Exact CSR) | `11` / `467` | `111,289` | `80,313` | `327.9s` | `181.3s` | `4.34 GiB` | Unchanged vs `ex0` (`80,072`) — see root-cause diagnosis below |
+| **`aff-orkut`** (`np=4`) | `ml` | `1` (Exact CSR) | `8` / `320` | `111,287` | `80,313` | `345.5s` | `203.1s` | `4.79 GiB` | Added 2 extra levels (`8` vs `6`, `+69s`) with identical cut |
+| **`aff-orkut`** (`np=4`) | **`ml`** | **`0` (1-anchor)** | `6` / `320` | `111,121` | **`80,068`** | **`237.0s`** | **`134.0s`** | `4.75 GiB` | Fastest `aff-orkut` `dist-patoh` run (`237.0s`, matching Zoltan `np=8` `240.7s` and `1.28×` faster than Mt-KaHyPar `302.8s`) |
+| **`arabic-2005`** (`np=4`) | `ml_diff` | `1` (Exact CSR) | `12` / `1,354` | `10,754` | **`9,058`** | `315.1s` | `88.1s` | **`8.45 GiB`** | Beats Rank-0 baseline (`9,071`, `15.80 GiB`), though higher than `ex0` (`8,094` / `7,207`) |
+| **`europe_osm`** (`np=4`) | **`ml`** | **`1` (Exact CSR)** | `5` / `320` | `539` | **`480`** | **`102.9s`** | **`1.56s`** | `9.66 GiB` | **`1.41×` faster than `ex0` `ml` (`144.8s`)**, beats Mt-KaHyPar (`588`) by **`-18.4%`** |
+| **`europe_osm`** (`np=4`) | `ml_diff` | `1` (Exact CSR) | `7` / `451` | `763` | `649` | `143.0s` | `2.43s` | `9.66 GiB` | Stopped at `coarse_n=451` (vs `305` / `cut=503` in `ex0`) |
+| **`nlpkkt240`** (`np=4`) | `ml_diff` | `1` (Exact CSR) | `9` / `14,065` | `555,449` | timeout (`951s`) | `>950s` | `101.5s` | — | Stalled at `coarse_n=14,065` (above `8,192` `c_max_of` threshold) vs `coarse_n=213` / `cut=446,319` in `ex0` |
+
+### Root-Cause Diagnosis of Job `1543108`
+1. **Why `--dist-fold-exact 1` (`ml`) achieved a massive breakthrough on `uk-2002` (`46,211 -> 35,814`, `-22.5%` cut, `130.8s`, `4.73 GiB`, beating Mt-KaHyPar `8t`'s `40,518` / `151.7s`):**
+   - At the end of outer coarsening on `uk-2002` (`g_n = 7,299,217`), most web-hyperlink nets have `< 64` pins (`<= tau_net`), so exact 2-hop rating across shared small/medium nets immediately merged true web communities into `fold_cut = 39,433` (vs `50,214` with 1-anchor voting) at **zero extra peak memory (`4.73 GiB` vs `4.83 GiB`)**.
+2. **Why `aff-orkut` (`80,313`) did not improve under `--dist-fold-exact 1`:**
+   - Outer coarsening on `aff-orkut` (`cluster_rounds`, `mpi_coarsen.cpp:1500-1639`) **already uses exact 2-hop `SmallPins` (`|e| <= 64`) + `SampledHubPins` (`64 < |e| <= n/4`)** and only stops at `g_n = 605,693` when two consecutive outer levels shrink `< 4%` (`--min-shrink-pct 0.04`).
+   - Why did outer coarsening stall at `605,693` on `aff-orkut`? Because in `cluster_rounds`, **`c_max = level_cap_of(g, opt.core)` (`2 * W / (n/2) = 4 * avg_w`)**, whereas at `g_n = 605,693` virtually every remaining active net on `aff-orkut` is a **sharded hub net (`|e| > hub_cap = 64`)** (`g.sharded[e] == 1`, stored in `g.hub_ids` rather than `g.owned_ids`)!
+   - Since `collect_small_pins_for_level(g)` only collects non-sharded `g.owned_ids` with `net_size[e] <= tau_net (64)`, `SmallPins` has almost **zero** multi-vertex nets left at `g_n = 605,693` on `aff-orkut` — nearly all remaining nets are in `g.hub_ids` (`|e| > 64`) and still went through the 1-anchor hub path (`mpi_coarsen.cpp:2743-2822`)!
+3. **Why `nlpkkt240` (`ml_diff`, `ex1`) stalled at `coarse_n = 14,065` (`fold_cut = 555,449` vs `213` / `518,986` in `ex0`):**
+   - In `22f117c`, the exact scorer's tie-breaker (`sk > best_sink` in `mpi_coarsen.cpp:2895`) only preferred sink targets on *exact ties* (`s == best_s`), whereas `ex0` (`mpi_coarsen.cpp:2688, 2703`) **only emitted proposals toward sink anchors (`a0` chosen with `is_sink` priority)**. On regular 3D FEM (`nlpkkt240`), where adjacent cluster weights vary slightly, `ex1` proposed to non-sink neighbors (`my_target[d] >= 0`), which `owner_pair_round` (`mpi_coarsen.cpp:749`) restricted to 1-to-1 matching instead of star absorption, slowing per-level shrink so `ref.n` stopped at `14,065` (never reaching the `<= 8,192` `c_max_of` relief threshold!).
+
+
 
 
 
