@@ -51,7 +51,8 @@ Hypergraph gather_graph(DistGraph& g) {
   auto pack = [&](int e, IntSpan pins) {
     if (g.rank == 0) return;
     ship[0].push_back(e);
-    ship[0].push_back(pins.size());
+    ship[0].push_back(g.net_wt(e));
+    ship[0].push_back((int)pins.size());
     ship[0].insert(ship[0].end(), pins.begin(), pins.end());
   };
   if (g.rank != 0) {
@@ -64,22 +65,29 @@ Hypergraph gather_graph(DistGraph& g) {
   Hypergraph h;
   if (g.rank != 0) return h;
   std::vector<std::vector<int>> pins(g.nnets);
+  std::vector<int> wt(g.nnets, 1);
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+    int e = g.owned_ids[i];
     auto sp = g.owned_span(i);
-    pins[g.owned_ids[i]].assign(sp.begin(), sp.end());
+    pins[e].assign(sp.begin(), sp.end());
+    wt[e] = g.net_wt(e);
   }
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
-    auto& d = pins[g.hub_ids[i]];
+    int e = g.hub_ids[i];
+    auto& d = pins[e];
     d.insert(d.end(), g.hub_pins[i].begin(), g.hub_pins[i].end());
+    wt[e] = g.net_wt(e);
   }
   for (int r = 1; r < g.nranks; ++r) {
     const auto& buf = recv[r];
-    for (size_t i = 0; i < buf.size();) {
+    for (size_t i = 0; i + 2 < buf.size();) {
       int e = buf[i++];
+      int w = buf[i++];
       int len = buf[i++];
       if (e < 0 || e >= g.nnets || i + (size_t)len > buf.size()) break;
       pins[e].insert(pins[e].end(), buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + len);
-      i += len;
+      wt[e] = w;
+      i += (size_t)len;
     }
   }
   std::vector<std::vector<int>> keep;
@@ -90,7 +98,7 @@ Hypergraph gather_graph(DistGraph& g) {
     p.erase(std::unique(p.begin(), p.end()), p.end());
     if ((int)p.size() <= 1) continue;
     keep.push_back(std::move(p));
-    kw.push_back(g.net_w[e]);
+    kw.push_back(wt[e]);
   }
   std::vector<std::vector<int>>().swap(pins);
   return build_hypergraph_csr(g.n, g.vw, keep, kw);
@@ -108,7 +116,7 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
 
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (g.net_size[e] <= 1) continue;
+    if (g.net_sz(e) <= 1) continue;
     std::vector<std::pair<int, int>> ev;
     for (int v : g.owned_span(i)) {
       if (v < 0 || v >= g.n || pos[v] < 0) continue;
@@ -117,13 +125,13 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
     std::sort(ev.begin(), ev.end());
     int A = i < (int)g.owned_sig0.size() ? g.owned_sig0[i] : 0;
     int B = i < (int)g.owned_sig1.size() ? g.owned_sig1[i] : 0;
-    simulate_net(A, B, g.net_w[e], ev, D);
+    simulate_net(A, B, g.net_wt(e), ev, D);
   }
 
   std::vector<std::vector<int>> ship(g.nranks);
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
     int e = g.hub_ids[i];
-    int dest = g.net_owner[e];
+    int dest = g.net_own(e);
     for (int v : g.hub_pins[i]) {
       if (v < 0 || v >= g.n || pos[v] < 0) continue;
       ship[dest].push_back(e);
@@ -140,12 +148,12 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
   }
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
     int e = g.hub_ids[i];
-    if (g.net_owner[e] != g.rank) continue;
+    if (g.net_own(e) != g.rank) continue;
     auto& ev = hev[e];
     std::sort(ev.begin(), ev.end());
     int hs0 = i < (int)g.hub_sig0.size() ? g.hub_sig0[i] : 0;
     int hs1 = i < (int)g.hub_sig1.size() ? g.hub_sig1[i] : 0;
-    simulate_net(hs0, hs1, g.net_w[e], ev, D);
+    simulate_net(hs0, hs1, g.net_wt(e), ev, D);
   }
   std::vector<int> allD(q + 1, 0);
   MPI_Allreduce(D.data(), allD.data(), q + 1, MPI_INT, MPI_SUM, g.comm);
@@ -297,7 +305,7 @@ int collect_band_vertices(DistGraph& g, int max_band_v, std::vector<int>& band_i
       uint8_t c0 = g.ghost0(li, j), c1 = g.ghost1(li, j);
       if (c0 == 255 || c1 == 255) continue;
       int e = sp[j];
-      int w = (e >= 0 && e < (int)g.net_w.size()) ? g.net_w[e] : 1;
+      int w = g.net_wt(e);
       int sm = my == 0 ? c0 : c1;
       int so = my == 0 ? c1 : c0;
       if (sm == 1 && so > 0) {
@@ -343,7 +351,7 @@ int collect_band_vertices(DistGraph& g, int max_band_v, std::vector<int>& band_i
     std::vector<int> extra_loc;
     for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > 24) continue;
+      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > 24) continue;
       auto op = g.owned_span(i);
       bool touches = false;
       for (int v : op)
@@ -390,9 +398,10 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
   std::vector<std::vector<int>> r0_owned;
   std::vector<int> r0_owned_w;
   std::unordered_map<int, std::pair<std::vector<int>, std::pair<int, int>>> hub_map;
+  std::unordered_map<int, int> hub_w;
 
   auto emit_owned = [&](int e, const std::vector<int>& pins) {
-    if (e < 0 || e >= g.nnets || g.net_size[e] <= 1) return;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) <= 1) return;
     bool any_b = false;
     for (int v : pins)
       if (v >= 0 && v < g.n && is_band[v]) {
@@ -416,18 +425,19 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
       if (a0) bp.push_back(0);
       if (a1) bp.push_back(1);
       r0_owned.push_back(std::move(bp));
-      r0_owned_w.push_back(g.net_w[e]);
+      r0_owned_w.push_back(g.net_wt(e));
     } else {
       auto& out = ship[0];
       out.push_back(e);
       out.push_back(flags);
+      out.push_back(g.net_wt(e));
       out.push_back((int)bp.size());
       out.insert(out.end(), bp.begin(), bp.end());
     }
   };
 
   auto emit_hub = [&](int hi, int e, const std::vector<int>& pins) {
-    if (e < 0 || e >= g.nnets || g.net_size[e] <= 1) return;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) <= 1) return;
     std::vector<int> bp;
     for (int v : pins)
       if (v >= 0 && v < g.n && is_band[v]) bp.push_back(v_to_band[v]);
@@ -438,10 +448,12 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
       auto& entry = hub_map[e];
       entry.second = {s0, s1};
       entry.first.insert(entry.first.end(), bp.begin(), bp.end());
+      hub_w[e] = g.net_wt(e);
     } else {
       auto& out = ship[0];
       out.push_back(e);
       out.push_back(-1);
+      out.push_back(g.net_wt(e));
       out.push_back(s0);
       out.push_back(s1);
       out.push_back((int)bp.size());
@@ -461,9 +473,10 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
 
   for (int r = 1; r < nr; ++r) {
     const auto& buf = recv[r];
-    for (size_t i = 0; i + 2 < buf.size();) {
+    for (size_t i = 0; i + 3 < buf.size();) {
       int e = buf[i++];
       int flags = buf[i++];
+      int w = buf[i++];
       if (flags >= 0) {
         int len = buf[i++];
         if (i + (size_t)len > buf.size()) break;
@@ -473,7 +486,7 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
         if (flags & 2) bp.push_back(1);
         if (bp.size() >= 2 && e >= 0 && e < g.nnets) {
           r0_owned.push_back(std::move(bp));
-          r0_owned_w.push_back(g.net_w[e]);
+          r0_owned_w.push_back(w);
         }
       } else {
         if (i + 3 > buf.size()) break;
@@ -486,6 +499,7 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
           entry.second = {s0, s1};
           entry.first.insert(entry.first.end(), buf.begin() + (ptrdiff_t)i,
                              buf.begin() + (ptrdiff_t)i + len);
+          hub_w[e] = w;
         }
         i += (size_t)len;
       }
@@ -508,7 +522,7 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
     if (s1 > nb1) bp.push_back(1);
     if (bp.size() >= 2) {
       r0_owned.push_back(std::move(bp));
-      r0_owned_w.push_back(g.net_w[e]);
+      r0_owned_w.push_back(hub_w.count(e) ? hub_w[e] : g.net_wt(e));
     }
   }
   if (r0_owned.empty()) return false;
@@ -831,9 +845,9 @@ struct DistFoldCtx {
       int li = v - v_beg;
       for (int e : g.inc_span(li)) {
         if (e < 0 || e >= g.nnets) continue;
-        int esz = g.net_size[e];
+        int esz = g.net_sz(e);
         if (esz < 2 || esz > net_cap) continue;
-        if (g.sharded[e]) touched_hub.push_back(e);
+        if (g.is_sharded(e)) touched_hub.push_back(e);
         else touched_owned.push_back(e);
       }
     }
@@ -844,7 +858,7 @@ struct DistFoldCtx {
 
     std::vector<std::vector<int>> ship_net(nr);
     for (int e : touched_owned) {
-      int own = g.net_owner[e];
+      int own = g.net_own(e);
       if (own >= 0 && own < nr) ship_net[own].push_back(e);
     }
     std::vector<std::vector<int>> recv_net;
@@ -862,9 +876,9 @@ struct DistFoldCtx {
         int idx = lut_find(owned_lut, e);
         if (idx < 0 || owned_done[idx]) continue;
         owned_done[idx] = 1;
-        int esz = std::max(2, g.net_size[e]);
+        int esz = std::max(2, g.net_sz(e));
         int sc = out_scores ? (int)std::min<int64_t>(
-                                  INT_MAX, std::max<int64_t>(1, (1024LL * std::max(1, g.net_w[e])) /
+                                  INT_MAX, std::max<int64_t>(1, (1024LL * std::max(1, g.net_wt(e))) /
                                                                     (esz - 1)))
                             : 0;
         for (int u : g.owned_span(idx)) {
@@ -883,7 +897,7 @@ struct DistFoldCtx {
     if (glob_hub) {
       std::vector<std::vector<int>> ship_h(nr);
       for (int e : touched_hub) {
-        int own = g.net_owner[e];
+        int own = g.net_own(e);
         if (own >= 0 && own < nr) ship_h[own].push_back(e);
       }
       std::vector<std::vector<int>> recv_h;
@@ -900,8 +914,8 @@ struct DistFoldCtx {
         int hix = lut_find(hub_lut, e);
         if (hix < 0 || hub_done[hix]) continue;
         hub_done[hix] = 1;
-        int esz = std::max(2, g.net_size[e]);
-        int64_t sc = out_scores ? std::max<int64_t>(1, (1024LL * std::max(1, g.net_w[e])) / (esz - 1))
+        int esz = std::max(2, g.net_sz(e));
+        int64_t sc = out_scores ? std::max<int64_t>(1, (1024LL * std::max(1, g.net_wt(e))) / (esz - 1))
                                 : 0;
         for (int u : g.hub_pins[hix]) {
           if (u >= v_beg && u < v_end) push_cand(u, sc);
@@ -1070,7 +1084,7 @@ struct DistFoldCtx {
             if (p < 0 || gw[p] >= max_side_w) continue;
             bool has_new_edge = false;
             for (int e : g.inc_span(li)) {
-              int esz = g.net_size[e];
+              int esz = g.net_sz(e);
               if (esz > prev_cap && esz <= cap) {
                 has_new_edge = true;
                 break;
@@ -1326,11 +1340,17 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
 
   std::vector<int> hub_idx(g.nnets, -1);
   std::vector<int> hub_glob;
-  for (int e = 0; e < g.nnets; ++e) {
-    if (g.sharded[e] && g.net_size[e] >= 2 && g.net_size[e] <= max_net_sz) {
-      hub_idx[e] = (int)hub_glob.size();
-      hub_glob.push_back(e);
+  {
+    std::vector<int> all_sh, net_to_sh;
+    collect_global_sharded_hubs(g, all_sh, net_to_sh);
+    std::vector<int> loc_keep;
+    for (int e : all_sh) {
+      if ((e % std::max(1, nr)) == g.rank && g.net_sz(e) >= 2 && g.net_sz(e) <= max_net_sz)
+        loc_keep.push_back(e);
     }
+    allgatherv_ints_comm(g.comm, loc_keep, hub_glob);
+    std::sort(hub_glob.begin(), hub_glob.end());
+    for (int i = 0; i < (int)hub_glob.size(); ++i) hub_idx[(size_t)hub_glob[(size_t)i]] = i;
   }
   const int n_sharded = (int)hub_glob.size();
 
@@ -1338,11 +1358,11 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
   std::vector<double> deg_w(n, 0.0);
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > max_net_sz) continue;
     auto op = g.owned_span(i);
     int esz = op.size();
     if (esz < 2) continue;
-    double w = (double)std::max(1, g.net_w[e]) / (double)(esz - 1);
+    double w = (double)std::max(1, g.net_wt(e)) / (double)(esz - 1);
     for (int u : op) {
       if (u >= 0 && u < n) deg_w[u] += w * (double)(esz - 1);
     }
@@ -1350,8 +1370,8 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
   for (size_t i = 0; i < g.hub_ids.size(); ++i) {
     int e = g.hub_ids[i];
     if (e < 0 || e >= g.nnets || hub_idx[e] < 0) continue;
-    int esz = g.net_size[e];
-    double w = (double)std::max(1, g.net_w[e]) / (double)std::max(1, esz - 1);
+    int esz = g.net_sz(e);
+    double w = (double)std::max(1, g.net_wt(e)) / (double)std::max(1, esz - 1);
     for (int u : g.hub_pins[i]) {
       if (u >= 0 && u < n) deg_w[u] += w * (double)(esz - 1);
     }
@@ -1407,7 +1427,7 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
       std::fill(dx.begin(), dx.end(), 0.0);
       for (size_t i = 0; i < g.owned_ids.size(); ++i) {
         int e = g.owned_ids[i];
-        if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+        if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > max_net_sz) continue;
         auto pins = g.owned_span(i);
         int esz = pins.size();
         if (esz < 2) continue;
@@ -1415,7 +1435,7 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
         for (int u : pins)
           if (u >= 0 && u < n) nsum += x[u];
         double mean = nsum / (double)esz;
-        double w = (double)std::max(1, g.net_w[e]) / (double)(esz - 1);
+        double w = (double)std::max(1, g.net_wt(e)) / (double)(esz - 1);
         for (int u : pins) {
           if (u >= 0 && u < n) dx[u] += w * ((double)esz * mean - x[u]);
         }
@@ -1441,7 +1461,7 @@ void run_dist_diffusion_init(DistGraph& g, const RunOpts& opt) {
           if (hi < 0) continue;
           double cnt = std::max(2.0, hub_sums[(size_t)hi * 2 + 1]);
           double nsum = hub_sums[(size_t)hi * 2];
-          double w = (double)std::max(1, g.net_w[e]) / (cnt - 1.0);
+          double w = (double)std::max(1, g.net_wt(e)) / (cnt - 1.0);
           for (int u : g.hub_pins[i]) {
             if (u >= 0 && u < n) dx[u] += w * (nsum - x[u]);
           }

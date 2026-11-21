@@ -127,6 +127,7 @@ struct RunOpts {
   std::string dist_fold_mode = "ml";    // ml | wave | gggp (distributed coarsest strategy)
   int dist_fold_exact = 1;          // dist-fold coarsening: exact 2-hop heavy-edge rating over owned nets <= tau_net
   bool star_sink_role = false;      // Option A: deterministic alternating sink role for star_absorb
+  bool dist_net_meta = false;       // sharded net directory (home shard + sparse open-addressed cache)
 };
 
 struct DistLevelRow {
@@ -207,6 +208,93 @@ struct IntSpan {
   int operator[](size_t i) const { return ptr[i]; }
 };
 
+struct DistNetDir {
+  bool active = false;
+  bool unit_w = true;
+  int nnets = 0;
+  int rank = 0;
+  int nranks = 1;
+  std::vector<uint32_t> home_sz_sh;
+  std::vector<uint16_t> home_own16;
+  std::vector<int> home_own32;
+  std::vector<int> home_w;
+  uint32_t cap = 0;
+  std::vector<int> c_key;
+  std::vector<uint32_t> c_sz_sh;
+  std::vector<uint16_t> c_own16;
+  std::vector<int> c_own32;
+  std::vector<int> c_w;
+
+  static inline uint32_t mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+  }
+  inline uint32_t slot_of(int e) const {
+    if ((uint32_t)e >= (uint32_t)nnets || cap == 0) return UINT32_MAX;
+    uint32_t idx = (uint32_t)(((uint64_t)mix32((uint32_t)e) * (uint64_t)cap) >> 32);
+    for (uint32_t step = 0; step < cap; ++step) {
+      int k = c_key[(size_t)idx];
+      if (k == e) return idx;
+      if (k < 0) return UINT32_MAX;
+      if (++idx == cap) idx = 0;
+    }
+    return UINT32_MAX;
+  }
+  inline int size(int e) const {
+    if ((uint32_t)e >= (uint32_t)nnets) return 0;
+    if ((e % nranks) == rank) return (int)(home_sz_sh[(size_t)(e / nranks)] & 0x7fffffffu);
+    uint32_t s = slot_of(e);
+    return s != UINT32_MAX ? (int)(c_sz_sh[(size_t)s] & 0x7fffffffu) : 0;
+  }
+  inline bool sharded(int e) const {
+    if ((uint32_t)e >= (uint32_t)nnets) return false;
+    if ((e % nranks) == rank) return (home_sz_sh[(size_t)(e / nranks)] & 0x80000000u) != 0;
+    uint32_t s = slot_of(e);
+    return s != UINT32_MAX ? ((c_sz_sh[(size_t)s] & 0x80000000u) != 0) : false;
+  }
+  inline int owner(int e) const {
+    if ((uint32_t)e >= (uint32_t)nnets) return 0;
+    if ((e % nranks) == rank) {
+      size_t hi = (size_t)(e / nranks);
+      return !home_own16.empty() ? (int)home_own16[hi] : home_own32[hi];
+    }
+    uint32_t s = slot_of(e);
+    if (s == UINT32_MAX) return 0;
+    return !c_own16.empty() ? (int)c_own16[(size_t)s] : c_own32[(size_t)s];
+  }
+  inline int weight(int e) const {
+    if (unit_w || (uint32_t)e >= (uint32_t)nnets) return 1;
+    if ((e % nranks) == rank) return home_w[(size_t)(e / nranks)];
+    uint32_t s = slot_of(e);
+    return s != UINT32_MAX ? c_w[(size_t)s] : 1;
+  }
+  int64_t bytes() const {
+    int64_t b = (int64_t)(home_sz_sh.capacity() + c_sz_sh.capacity() + c_key.capacity()) * 4;
+    b += (int64_t)(home_own16.capacity() + c_own16.capacity()) * 2;
+    b += (int64_t)(home_own32.capacity() + c_own32.capacity() + home_w.capacity() + c_w.capacity()) * 4;
+    return b;
+  }
+  void clear() {
+    active = false;
+    unit_w = true;
+    nnets = 0;
+    cap = 0;
+    std::vector<uint32_t>().swap(home_sz_sh);
+    std::vector<uint16_t>().swap(home_own16);
+    std::vector<int>().swap(home_own32);
+    std::vector<int>().swap(home_w);
+    std::vector<int>().swap(c_key);
+    std::vector<uint32_t>().swap(c_sz_sh);
+    std::vector<uint16_t>().swap(c_own16);
+    std::vector<int>().swap(c_own32);
+    std::vector<int>().swap(c_w);
+  }
+};
+
 struct DistGraph {
   int n = 0;
   int n_orig = 0;  // original finest-level vertex count |V_0| for level-normalized scoring
@@ -223,13 +311,16 @@ struct DistGraph {
   bool topo_dedup = false;
   bool cuda_mpi = false;
   bool fanout = true;
+  bool dist_net_meta = false;
+  bool unit_net_w = false;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
   std::vector<int> comm_id;  // optional Louvain community labels for community-restricted coarsening
   std::vector<int> net_w;
-  std::vector<int> net_size;
-  std::vector<int> net_owner;
-  std::vector<char> sharded;
+  std::vector<uint32_t> net_size_sharded;  // bit 31 = sharded, bits 0..30 = net_size
+  std::vector<uint16_t> net_owner16;
+  std::vector<int> net_owner32;
+  DistNetDir net_dir;
   std::vector<int> owned_ids;
   std::vector<int64_t> owned_ptr;
   std::vector<int> owned_data;
@@ -241,6 +332,75 @@ struct DistGraph {
   std::vector<uint8_t> g0_flat, g1_flat;
   std::vector<int> owned_sig0, owned_sig1;
   std::vector<int> hub_sig0, hub_sig1;
+
+  inline int net_wt(int e) const {
+    if (net_dir.active) return net_dir.weight(e);
+    if (unit_net_w) return 1;
+    return (e >= 0 && e < (int)net_w.size()) ? net_w[e] : 1;
+  }
+  inline int net_sz(int e) const {
+    if (net_dir.active) return net_dir.size(e);
+    return (e >= 0 && e < (int)net_size_sharded.size())
+               ? (int)(net_size_sharded[e] & 0x7fffffffu)
+               : 0;
+  }
+  inline bool is_sharded(int e) const {
+    if (net_dir.active) return net_dir.sharded(e);
+    return (e >= 0 && e < (int)net_size_sharded.size())
+               ? ((net_size_sharded[e] & 0x80000000u) != 0)
+               : false;
+  }
+  inline int net_own(int e) const {
+    if (net_dir.active) return net_dir.owner(e);
+    if (!net_owner16.empty())
+      return (e >= 0 && e < (int)net_owner16.size()) ? (int)net_owner16[e] : 0;
+    return (e >= 0 && e < (int)net_owner32.size()) ? net_owner32[e] : 0;
+  }
+  void alloc_net_meta(int m, int nr, bool all_unit_w = false) {
+    net_dir.clear();
+    net_size_sharded.assign((size_t)std::max(0, m), 0u);
+    if (nr <= 65535) {
+      net_owner16.assign((size_t)std::max(0, m), 0u);
+      std::vector<int>().swap(net_owner32);
+    } else {
+      std::vector<uint16_t>().swap(net_owner16);
+      net_owner32.assign((size_t)std::max(0, m), 0);
+    }
+    if (all_unit_w) {
+      unit_net_w = true;
+      std::vector<int>().swap(net_w);
+    } else {
+      unit_net_w = false;
+      net_w.assign((size_t)std::max(0, m), 1);
+    }
+  }
+  inline void set_net_sz(int e, int sz) {
+    uint32_t s = (uint32_t)std::max(0, sz) & 0x7fffffffu;
+    net_size_sharded[(size_t)e] = (net_size_sharded[(size_t)e] & 0x80000000u) | s;
+  }
+  inline void set_net_sharded(int e, bool sh) {
+    if (sh) net_size_sharded[(size_t)e] |= 0x80000000u;
+    else net_size_sharded[(size_t)e] &= 0x7fffffffu;
+  }
+  inline void set_net_sz_sharded(int e, int sz, bool sh) {
+    uint32_t s = (uint32_t)std::max(0, sz) & 0x7fffffffu;
+    net_size_sharded[(size_t)e] = s | (sh ? 0x80000000u : 0u);
+  }
+  inline void set_net_own(int e, int own) {
+    if (!net_owner16.empty()) net_owner16[(size_t)e] = (uint16_t)std::max(0, own);
+    else net_owner32[(size_t)e] = own;
+  }
+  inline void set_net_wt(int e, int w) {
+    if (!unit_net_w && e >= 0 && e < (int)net_w.size()) net_w[(size_t)e] = w;
+  }
+  void compress_net_w() {
+    if (unit_net_w) return;
+    for (int w : net_w) {
+      if (w != 1) return;
+    }
+    unit_net_w = true;
+    std::vector<int>().swap(net_w);
+  }
 
   int inc_verts() const { return inc_ptr.empty() ? 0 : (int)inc_ptr.size() - 1; }
   IntSpan inc_span(int li) const {
@@ -305,6 +465,9 @@ int64_t device_level_bytes(const DistGraph& g);
 int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
 void trim_host_heap();
+void enable_dist_net_meta(DistGraph& g);
+void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
+                                 std::vector<int>& net_to_sh);
 void print_dist_mem_audit(const DistGraph& g, const char* tag);
 struct NetMsg {
   int key = 0;
@@ -390,6 +553,7 @@ struct CompactDistGraph {
   bool topo_dedup = false;
   bool cuda_mpi = false;
   bool fanout = true;
+  bool dist_net_meta = false;
   bool unit_vw = false;
   bool unit_net_w = false;
   int64_t ints_sent = 0;
@@ -408,6 +572,7 @@ struct CompactDistGraph {
   std::vector<uint32_t> net_size_sharded;
   std::vector<uint16_t> net_owner16;
   std::vector<int> net_owner32;
+  DistNetDir net_dir;
   std::vector<int> owned_ids;
   std::vector<int64_t> owned_off;
   std::vector<int> owned_data;

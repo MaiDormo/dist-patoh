@@ -62,6 +62,94 @@ void trim_host_heap() {
 #endif
 }
 
+void enable_dist_net_meta(DistGraph& g) {
+  g.dist_net_meta = true;
+  g.compress_net_w();
+  if (g.net_dir.active || g.nranks <= 1 || g.nnets <= 0) return;
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int m = g.nnets;
+  DistNetDir dir;
+  dir.active = true;
+  dir.unit_w = g.unit_net_w;
+  dir.nnets = m;
+  dir.rank = rank;
+  dir.nranks = nr;
+  size_t h_cnt = (m > rank) ? (size_t)((m - rank + nr - 1) / nr) : 0;
+  dir.home_sz_sh.resize(h_cnt);
+  if (nr <= 65535) dir.home_own16.resize(h_cnt);
+  else dir.home_own32.resize(h_cnt);
+  if (!dir.unit_w) dir.home_w.resize(h_cnt);
+  for (size_t hi = 0; hi < h_cnt; ++hi) {
+    int e = rank + (int)hi * nr;
+    dir.home_sz_sh[hi] = g.net_size_sharded[(size_t)e];
+    if (!dir.home_own16.empty()) dir.home_own16[hi] = g.net_owner16[(size_t)e];
+    else dir.home_own32[hi] = g.net_owner32[(size_t)e];
+    if (!dir.unit_w) dir.home_w[hi] = g.net_w[(size_t)e];
+  }
+  std::vector<int> touched;
+  touched.reserve(g.owned_ids.size() + g.hub_ids.size() + g.inc_data.size());
+  auto push_non_home = [&](int e) {
+    if (e >= 0 && e < m && (e % nr) != rank) touched.push_back(e);
+  };
+  for (int e : g.owned_ids) push_non_home(e);
+  for (int e : g.hub_ids) push_non_home(e);
+  for (int e : g.inc_data) push_non_home(e);
+  std::sort(touched.begin(), touched.end());
+  touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+
+  uint32_t cap = (uint32_t)std::max<size_t>(16ULL, (touched.size() * 10ULL) / 7ULL + 8ULL);
+  dir.cap = cap;
+  dir.c_key.assign((size_t)cap, -1);
+  dir.c_sz_sh.assign((size_t)cap, 0u);
+  if (nr <= 65535) dir.c_own16.assign((size_t)cap, 0u);
+  else dir.c_own32.assign((size_t)cap, 0);
+  if (!dir.unit_w) dir.c_w.assign((size_t)cap, 1);
+
+  for (int e : touched) {
+    uint32_t idx = (uint32_t)(((uint64_t)DistNetDir::mix32((uint32_t)e) * (uint64_t)cap) >> 32);
+    while (dir.c_key[(size_t)idx] >= 0) {
+      if (++idx == cap) idx = 0;
+    }
+    dir.c_key[(size_t)idx] = e;
+    dir.c_sz_sh[(size_t)idx] = g.net_size_sharded[(size_t)e];
+    if (!dir.c_own16.empty()) dir.c_own16[(size_t)idx] = g.net_owner16[(size_t)e];
+    else dir.c_own32[(size_t)idx] = g.net_owner32[(size_t)e];
+    if (!dir.unit_w) dir.c_w[(size_t)idx] = g.net_w[(size_t)e];
+  }
+  std::vector<int>().swap(touched);
+  g.net_dir = std::move(dir);
+  std::vector<uint32_t>().swap(g.net_size_sharded);
+  std::vector<uint16_t>().swap(g.net_owner16);
+  std::vector<int>().swap(g.net_owner32);
+  std::vector<int>().swap(g.net_w);
+  trim_host_heap();
+}
+
+void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
+                                 std::vector<int>& net_to_sh) {
+  shard_nets.clear();
+  net_to_sh.assign((size_t)std::max(0, g.nnets), -1);
+  if (g.nnets <= 0) return;
+  if (!g.net_dir.active) {
+    for (int e = 0; e < g.nnets; ++e) {
+      if (g.is_sharded(e)) {
+        net_to_sh[(size_t)e] = (int)shard_nets.size();
+        shard_nets.push_back(e);
+      }
+    }
+    return;
+  }
+  std::vector<int> loc;
+  int nr = std::max(1, g.nranks);
+  for (int e = g.rank; e < g.nnets; e += nr) {
+    if (g.net_dir.sharded(e)) loc.push_back(e);
+  }
+  allgatherv_ints_comm(g.comm, loc, shard_nets);
+  std::sort(shard_nets.begin(), shard_nets.end());
+  for (int si = 0; si < (int)shard_nets.size(); ++si) net_to_sh[(size_t)shard_nets[(size_t)si]] = si;
+}
+
 int block_owner(const DistGraph& g, int v) {
   if (v < 0 || g.v0.empty()) return 0;
   int r = (int)(std::upper_bound(g.v0.begin(), g.v0.end(), v) - g.v0.begin()) - 1;
@@ -76,7 +164,10 @@ int64_t pin_bytes(const DistGraph& g) {
   for (auto& p : g.hub_pins) b += (int64_t)p.size() * 4;
   b += (int64_t)g.inc_data.size() * 4 + (int64_t)g.inc_ptr.size() * 8;
   b += (int64_t)g.vw.size() * 4;
-  b += (int64_t)g.net_size.size() * 16;
+  b += g.net_dir.active
+           ? g.net_dir.bytes()
+           : ((int64_t)g.net_size_sharded.size() * 4 + (int64_t)g.net_owner16.size() * 2 +
+              (int64_t)g.net_owner32.size() * 4 + (int64_t)g.net_w.size() * 4);
   return b;
 }
 
@@ -110,8 +201,10 @@ int64_t current_vmhwm_bytes() {
 
 void print_dist_mem_audit(const DistGraph& g, const char* tag) {
   int64_t v_meta = ((int64_t)g.vw.size() + (int64_t)g.comm_id.size() + (int64_t)g.part.size()) * 4;
-  int64_t e_meta = ((int64_t)g.net_w.size() + (int64_t)g.net_size.size() + (int64_t)g.net_owner.size()) * 4 +
-                   (int64_t)g.sharded.size();
+  int64_t e_meta = g.net_dir.active
+                       ? g.net_dir.bytes()
+                       : ((int64_t)g.net_w.size() * 4 + (int64_t)g.net_size_sharded.size() * 4 +
+                          (int64_t)g.net_owner16.size() * 2 + (int64_t)g.net_owner32.size() * 4);
   int64_t sig_b = ((int64_t)g.owned_sig0.size() + (int64_t)g.owned_sig1.size() +
                    (int64_t)g.hub_sig0.size() + (int64_t)g.hub_sig1.size()) * 4;
   int64_t pins_pay = (int64_t)g.owned_data.capacity() * 4 + (int64_t)g.owned_ptr.capacity() * 8;
@@ -859,7 +952,9 @@ void adopt_hub(DistGraph& g, int e, std::vector<int> pins) {
 }
 
 void finish_slice(DistGraph& g) {
+  g.compress_net_w();
   rebuild_incidence_from_nets(g);
+  if (g.dist_net_meta) enable_dist_net_meta(g);
   note_peak(g);
 }
 
@@ -880,15 +975,11 @@ DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanou
   g.v0 = block_starts(g.n, nranks);
   g.vw.assign(g.n, 1);
   for (int v = 0; v < g.n && v < (int)h.v_w.size(); ++v) g.vw[v] = std::max(1, h.v_w[v]);
-  g.net_w.assign(g.nnets, 1);
-  for (int e = 0; e < g.nnets && e < (int)h.e_w.size(); ++e) g.net_w[e] = std::max(1, h.e_w[e]);
-  g.net_size.assign(g.nnets, 0);
-  g.net_owner.assign(g.nnets, 0);
-  g.sharded.assign(g.nnets, 0);
+  g.alloc_net_meta(g.nnets, nranks, false);
+  for (int e = 0; e < g.nnets && e < (int)h.e_w.size(); ++e) g.set_net_wt(e, std::max(1, h.e_w[e]));
   std::vector<int> cnt(nranks, 0);
   for (int e = 0; e < g.nnets; ++e) {
     int esz = h.net_size(e);
-    g.net_size[e] = esz;
     std::fill(cnt.begin(), cnt.end(), 0);
     for (int t = h.e_ptr[e]; t < h.e_ptr[e + 1]; ++t) {
       int v = h.e_pins[t];
@@ -900,9 +991,9 @@ DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanou
         bestc = cnt[r];
         best = r;
       }
-    g.net_owner[e] = best;
+    g.set_net_own(e, best);
     bool shard = fanout && esz > hub_cap;
-    g.sharded[e] = shard ? 1 : 0;
+    g.set_net_sz_sharded(e, esz, shard);
     if (esz <= 1) continue;
     if (!shard) {
       if (best != rank) continue;
@@ -1123,8 +1214,8 @@ void count_root_csc_packets(const DistGraph& g, int nranks, const std::vector<in
     int64_t beg = e_ptr[e], end = e_ptr[e + 1];
     int64_t esz = end - beg;
     if (esz <= 1) continue;
-    if (!g.sharded[e]) {
-      send_cnts[g.net_owner[e]] += 2 + esz;
+    if (!g.is_sharded(e)) {
+      send_cnts[g.net_own(e)] += 2 + esz;
       continue;
     }
     for (int64_t t = beg; t < end;) {
@@ -1148,8 +1239,8 @@ void pack_root_csc_for_rank(const DistGraph& g, int target_r, const std::vector<
     int64_t beg = e_ptr[e], end = e_ptr[e + 1];
     int64_t esz = end - beg;
     if (esz <= 1) continue;
-    if (!g.sharded[e]) {
-      if (g.net_owner[e] == target_r) {
+    if (!g.is_sharded(e)) {
+      if (g.net_own(e) == target_r) {
         out_buf.push_back(e);
         out_buf.push_back((int)esz);
         out_buf.insert(out_buf.end(), e_pins.begin() + (ptrdiff_t)beg,
@@ -1179,8 +1270,8 @@ void adopt_root_csc_local(DistGraph& g, const std::vector<int64_t>& e_ptr,
     int64_t beg = e_ptr[e], end = e_ptr[e + 1];
     int64_t esz = end - beg;
     if (esz <= 1) continue;
-    if (!g.sharded[e]) {
-      if (all_local || g.net_owner[e] == 0) {
+    if (!g.is_sharded(e)) {
+      if (all_local || g.net_own(e) == 0) {
         g.append_owned_net(e, e_pins.data() + (ptrdiff_t)beg, (int)esz);
       }
       continue;
@@ -1252,17 +1343,13 @@ DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool
   g.fanout = fanout;
   g.v0 = block_starts(g.n, nranks);
   g.vw.assign(g.n, 1);
-  g.net_w.assign(g.nnets, 1);
-  g.net_size.assign(g.nnets, 0);
-  g.net_owner.assign(g.nnets, 0);
-  g.sharded.assign(g.nnets, 0);
+  g.alloc_net_meta(g.nnets, nranks, true);
 
   if (rank == 0) {
     std::vector<int> cnt(nranks, 0);
     for (int e = 0; e < g.nnets; ++e) {
       int64_t beg = e_ptr[e], end = e_ptr[e + 1];
       int64_t esz = end - beg;
-      g.net_size[e] = (int)std::min<int64_t>(esz, INT_MAX);
       std::fill(cnt.begin(), cnt.end(), 0);
       for (int64_t t = beg; t < end; ++t) {
         int v = e_pins[(size_t)t];
@@ -1275,15 +1362,22 @@ DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool
           best = r;
         }
       }
-      g.net_owner[e] = best;
-      g.sharded[e] = (fanout && esz > hub_cap) ? 1 : 0;
+      g.set_net_own(e, best);
+      g.set_net_sz_sharded(e, (int)std::min<int64_t>(esz, INT_MAX), fanout && esz > hub_cap);
     }
   }
 
   if (nranks > 1 && g.nnets > 0) {
-    bcast_ints_chunked(c, 0, g.net_size.data(), (int64_t)g.nnets);
-    bcast_ints_chunked(c, 0, g.net_owner.data(), (int64_t)g.nnets);
-    MPI_Bcast(g.sharded.data(), g.nnets, MPI_CHAR, 0, c);
+    bcast_ints_chunked(c, 0, reinterpret_cast<int*>(g.net_size_sharded.data()), (int64_t)g.nnets);
+    if (!g.net_owner16.empty()) {
+      constexpr int64_t kChunk = 128LL * 1024LL * 1024LL;
+      for (int64_t off = 0; off < (int64_t)g.nnets; off += kChunk) {
+        int cnt = (int)std::min<int64_t>(kChunk, (int64_t)g.nnets - off);
+        MPI_Bcast(g.net_owner16.data() + off, cnt, MPI_UINT16_T, 0, c);
+      }
+    } else {
+      bcast_ints_chunked(c, 0, g.net_owner32.data(), (int64_t)g.nnets);
+    }
   }
 
   if (nranks <= 1) {
@@ -1341,12 +1435,12 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
 
   dedup_csc_columns(loc_c, loc_e_ptr, loc_e_pins);
 
-  std::vector<int> loc_sz((size_t)loc_c, 0), loc_own((size_t)loc_c, 0), loc_sh((size_t)loc_c, 0);
+  g.alloc_net_meta(g.nnets, nranks, true);
+  std::vector<int> loc_packed((size_t)loc_c, 0), loc_own((size_t)loc_c, 0);
   std::vector<int> cnt(nranks, 0);
   for (int le = 0; le < loc_c; ++le) {
     int64_t beg = loc_e_ptr[le], end = loc_e_ptr[le + 1];
     int64_t esz = end - beg;
-    loc_sz[(size_t)le] = (int)std::min<int64_t>(esz, INT_MAX);
     std::fill(cnt.begin(), cnt.end(), 0);
     for (int64_t t = beg; t < end; ++t) {
       int v = loc_e_pins[(size_t)t];
@@ -1359,22 +1453,27 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
         best = r;
       }
     }
+    uint32_t pk = ((uint32_t)std::min<int64_t>(esz, INT_MAX) & 0x7fffffffu) |
+                  ((g.fanout && esz > g.hub_cap) ? 0x80000000u : 0u);
+    loc_packed[(size_t)le] = (int)pk;
     loc_own[(size_t)le] = best;
-    loc_sh[(size_t)le] = (g.fanout && esz > g.hub_cap) ? 1 : 0;
   }
 
-  allgatherv_ints_comm(c, loc_sz, g.net_size);
-  allgatherv_ints_comm(c, loc_own, g.net_owner);
-  std::vector<int> all_sh;
-  allgatherv_ints_comm(c, loc_sh, all_sh);
-  g.sharded.assign((size_t)g.nnets, 0);
-  for (int e = 0; e < g.nnets && e < (int)all_sh.size(); ++e) {
-    g.sharded[(size_t)e] = (char)all_sh[(size_t)e];
+  std::vector<int> all_packed;
+  allgatherv_ints_comm(c, loc_packed, all_packed);
+  std::vector<int>().swap(loc_packed);
+  for (int e = 0; e < g.nnets && e < (int)all_packed.size(); ++e) {
+    g.net_size_sharded[(size_t)e] = (uint32_t)all_packed[(size_t)e];
   }
-  std::vector<int>().swap(loc_sz);
+  std::vector<int>().swap(all_packed);
+
+  std::vector<int> all_own;
+  allgatherv_ints_comm(c, loc_own, all_own);
   std::vector<int>().swap(loc_own);
-  std::vector<int>().swap(loc_sh);
-  std::vector<int>().swap(all_sh);
+  for (int e = 0; e < g.nnets && e < (int)all_own.size(); ++e) {
+    g.set_net_own(e, all_own[(size_t)e]);
+  }
+  std::vector<int>().swap(all_own);
 
   // Route owned nets and sharded hub fragments to their target ranks.
   std::vector<std::vector<int>> ship(nranks);
@@ -1383,8 +1482,8 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
     int64_t beg = loc_e_ptr[le], end = loc_e_ptr[le + 1];
     int64_t esz = end - beg;
     if (esz <= 1) continue;
-    if (!g.sharded[(size_t)e]) {
-      int dest = g.net_owner[(size_t)e];
+    if (!g.is_sharded(e)) {
+      int dest = g.net_own(e);
       auto& out = ship[dest];
       out.push_back(e);
       out.push_back((int)esz);
@@ -1490,7 +1589,7 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
   g.fanout = fanout;
   g.v0 = block_starts(g.n, nranks);
   g.vw.assign(g.n, 1);
-  g.net_w.assign(g.nnets, 1);
+  g.alloc_net_meta(g.nnets, nranks, true);
 
   const std::vector<int> c0 = block_starts(ncols, nranks);
   const int c_beg = c0[rank], c_end = c0[rank + 1];
@@ -1681,7 +1780,7 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   g.nnets = n;
   g.v0 = block_starts(n, nranks);
   g.vw.assign(n, 1);
-  g.net_w.assign(n, 1);
+  g.alloc_net_meta(n, nranks, true);
 
   const std::vector<int>& c0 = g.v0;
   const int c_beg = c0[rank], c_end = c0[rank + 1];
@@ -1818,7 +1917,7 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
   std::vector<std::vector<int>> ship(o.nranks);
   for (int i = 0; i < (int)o.hub_ids.size(); ++i) {
     int e = o.hub_ids[i];
-    int dest = o.net_owner[e];
+    int dest = o.net_own(e);
     if (dest == o.rank) continue;
     ship[dest].push_back(e);
     ship[dest].push_back((int)o.hub_pins[i].size());
@@ -1829,7 +1928,7 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
 
   std::unordered_map<int, std::vector<int>> acc;
   for (int i = 0; i < (int)o.hub_ids.size(); ++i) {
-    if (o.net_owner[o.hub_ids[i]] == o.rank) acc[o.hub_ids[i]] = o.hub_pins[i];
+    if (o.net_own(o.hub_ids[i]) == o.rank) acc[o.hub_ids[i]] = o.hub_pins[i];
   }
   for (int r = 0; r < o.nranks; ++r) {
     const auto& buf = recv[r];
@@ -1847,7 +1946,7 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
     unique_sorted(kv.second);
     int sz = (int)kv.second.size();
     bool shard = o.fanout && sz > o.hub_cap;
-    o.sharded[e] = shard ? 1 : 0;
+    o.set_net_sharded(e, shard);
     local_size[e] = sz;
     if (!shard && sz > 1) {
       // Assemble on the coordinator and drop the per-rank fragments.
@@ -1862,7 +1961,7 @@ void prune_inactive_nets(DistGraph& o) {
     std::vector<std::vector<int>> pins;
     for (int i = 0; i < (int)o.hub_ids.size(); ++i) {
       int e = o.hub_ids[i];
-      if (e < 0 || e >= o.nnets || o.net_size[e] <= 1 || !o.sharded[e] || o.hub_pins[i].empty())
+      if (e < 0 || e >= o.nnets || o.net_sz(e) <= 1 || !o.is_sharded(e) || o.hub_pins[i].empty())
         continue;
       ids.push_back(e);
       pins.push_back(std::move(o.hub_pins[i]));
@@ -1878,7 +1977,7 @@ void prune_inactive_nets(DistGraph& o) {
     data.reserve(o.owned_data.size());
     for (int i = 0; i < (int)o.owned_ids.size(); ++i) {
       int e = o.owned_ids[i];
-      if (e < 0 || e >= o.nnets || o.net_size[e] <= 1 || o.sharded[e]) continue;
+      if (e < 0 || e >= o.nnets || o.net_sz(e) <= 1 || o.is_sharded(e)) continue;
       auto op = o.owned_span(i);
       ids.push_back(e);
       data.insert(data.end(), op.begin(), op.end());
@@ -1922,7 +2021,7 @@ DedupMerged bucket_and_merge_owned_nets(DistGraph& g) {
     if (e < 0 || e >= g.nnets || op.size() <= 1) continue;
     uint64_t h = hash_sorted_pins(op);
     int dest = (int)(h % (uint64_t)nr);
-    int w = (e < (int)g.net_w.size()) ? g.net_w[e] : 1;
+    int w = g.net_wt(e);
     ship[dest].push_back((int)(h & 0xffffffffu));
     ship[dest].push_back((int)(h >> 32));
     ship[dest].push_back(w);
@@ -2085,12 +2184,31 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.hub_cap = g.hub_cap;
   o.node_size = g.node_size;
   o.fanout = g.fanout;
+  o.dist_net_meta = g.dist_net_meta;
   o.v0 = v0_new;
   o.vw = vw_new;
-  o.net_w = g.net_w;
-  o.net_size.assign(g.nnets, 0);
-  o.net_owner = g.net_owner;
-  o.sharded.assign(g.nnets, 0);
+  const bool unit_w = g.unit_net_w || (g.net_dir.active && g.net_dir.unit_w);
+  o.alloc_net_meta(g.nnets, o.nranks, unit_w);
+  if (!g.net_dir.active) {
+    if (!unit_w) o.net_w = g.net_w;
+    o.net_owner16 = g.net_owner16;
+    o.net_owner32 = g.net_owner32;
+  } else {
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+      int e = g.owned_ids[i];
+      if (e >= 0 && e < o.nnets) {
+        o.set_net_own(e, g.net_own(e));
+        o.set_net_wt(e, g.net_wt(e));
+      }
+    }
+    for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
+      int e = g.hub_ids[i];
+      if (e >= 0 && e < o.nnets) {
+        o.set_net_own(e, g.net_own(e));
+        o.set_net_wt(e, g.net_wt(e));
+      }
+    }
+  }
   o.ints_sent = g.ints_sent;
   o.comm_ints = g.comm_ints;
   o.ghost_msgs = g.ghost_msgs;
@@ -2109,7 +2227,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
     auto pins = rewrite_pin_list(g.owned_span(i), map, n_new);
     if ((int)pins.size() <= 1) continue;
     local_size[e] = (int)pins.size();
-    o.sharded[e] = 0;
+    o.set_net_sharded(e, false);
     o.append_owned_net(e, pins.data(), (int)pins.size());
   }
 
@@ -2125,15 +2243,21 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
 
   if (o.nnets > 0)
     MPI_Allreduce(MPI_IN_PLACE, local_size.data(), o.nnets, MPI_INT, MPI_SUM, o.comm);
-  o.net_size.swap(local_size);
 
   std::vector<int> sh_in(std::max(1, o.nnets), 0), sh_out(std::max(1, o.nnets), 0);
-  for (int e = 0; e < o.nnets; ++e) sh_in[e] = o.sharded[e] ? 1 : 0;
+  for (int e = 0; e < o.nnets; ++e) sh_in[e] = o.is_sharded(e) ? 1 : 0;
   MPI_Allreduce(sh_in.data(), sh_out.data(), std::max(1, o.nnets), MPI_INT, MPI_MAX, o.comm);
-  for (int e = 0; e < o.nnets; ++e) o.sharded[e] = (char)sh_out[e];
+  for (int e = 0; e < o.nnets; ++e) o.set_net_sz_sharded(e, local_size[e], sh_out[e] != 0);
+  std::vector<int>().swap(local_size);
+  std::vector<int>().swap(sh_in);
+  std::vector<int>().swap(sh_out);
 
   prune_inactive_nets(o);
-  if (build_inc) rebuild_incidence_from_nets(o);
+  o.compress_net_w();
+  if (build_inc) {
+    rebuild_incidence_from_nets(o);
+    if (o.dist_net_meta) enable_dist_net_meta(o);
+  }
   note_peak(o);
   return o;
 }
@@ -2167,15 +2291,35 @@ void dedup_compact_nets(DistGraph& g) {
   // Compact surviving sharded hub nets consistently across all ranks.
   std::vector<int> hub_old_to_new(g.nnets, -1);
   int total_hubs = 0;
-  for (int e = 0; e < g.nnets; ++e) {
-    if (e < (int)g.sharded.size() && g.sharded[e] && g.net_size[e] > 1) {
-      hub_old_to_new[e] = total_owned + total_hubs++;
+  std::vector<int> glob_hub_list;
+  if (!g.net_dir.active) {
+    for (int e = 0; e < g.nnets; ++e) {
+      if (g.is_sharded(e) && g.net_sz(e) > 1) {
+        hub_old_to_new[e] = total_owned + total_hubs++;
+        glob_hub_list.push_back(e);
+      }
+    }
+  } else {
+    std::vector<int> loc_hubs;
+    for (int e = rank; e < g.nnets; e += nr) {
+      if (g.net_dir.sharded(e) && g.net_dir.size(e) > 1) loc_hubs.push_back(e);
+    }
+    allgatherv_ints_comm(g.comm, loc_hubs, glob_hub_list);
+    std::sort(glob_hub_list.begin(), glob_hub_list.end());
+    for (int e : glob_hub_list) {
+      if (e >= 0 && e < g.nnets && hub_old_to_new[e] < 0) hub_old_to_new[e] = total_owned + total_hubs++;
     }
   }
   const int nnets_new = total_owned + total_hubs;
 
-  std::vector<int> new_w(nnets_new, 0), new_sz(nnets_new, 0), new_owner(nnets_new, 0);
-  std::vector<char> new_sharded(nnets_new, 0);
+  std::vector<int> new_w(nnets_new, 1);
+  std::vector<uint32_t> new_sz_sh(nnets_new, 0u);
+  std::vector<uint16_t> new_own16(nr <= 65535 ? nnets_new : 0, 0u);
+  std::vector<int> new_own32(nr > 65535 ? nnets_new : 0, 0);
+  auto set_new_own = [&](int ne, int own) {
+    if (!new_own16.empty()) new_own16[(size_t)ne] = (uint16_t)std::max(0, own);
+    else new_own32[(size_t)ne] = own;
+  };
   size_t owned_tot_pins = 0;
   for (int j = 0; j < local_owned; ++j) owned_tot_pins += (size_t)merged.spans[(size_t)j].len;
   g.owned_ids.resize((size_t)local_owned);
@@ -2206,8 +2350,8 @@ void dedup_compact_nets(DistGraph& g) {
     if (nr <= 1) {
       for (int j = 0; j < local_owned; ++j) {
         new_w[j] = loc_meta[(size_t)j * 2];
-        new_sz[j] = loc_meta[(size_t)j * 2 + 1];
-        new_owner[j] = 0;
+        new_sz_sh[j] = (uint32_t)std::max(0, loc_meta[(size_t)j * 2 + 1]) & 0x7fffffffu;
+        set_new_own(j, 0);
       }
     } else {
       std::vector<int> all_meta;
@@ -2218,8 +2362,52 @@ void dedup_compact_nets(DistGraph& g) {
         for (int j = 0; j < rank_cnts[r]; ++j) {
           int ne = pos++;
           new_w[ne] = all_meta[(size_t)ne * 2];
-          new_sz[ne] = all_meta[(size_t)ne * 2 + 1];
-          new_owner[ne] = r;
+          new_sz_sh[ne] = (uint32_t)std::max(0, all_meta[(size_t)ne * 2 + 1]) & 0x7fffffffu;
+          set_new_own(ne, r);
+        }
+      }
+    }
+  }
+
+  if (total_hubs > 0) {
+    if (!g.dist_net_meta && !g.net_dir.active) {
+      std::vector<int> hub_meta((size_t)total_hubs * 3);
+      if (rank == 0) {
+        int k = 0;
+        for (int oe : glob_hub_list) {
+          if (oe < 0 || oe >= g.nnets || hub_old_to_new[oe] < 0) continue;
+          hub_meta[(size_t)k * 3] = g.net_wt(oe);
+          hub_meta[(size_t)k * 3 + 1] = g.net_sz(oe);
+          hub_meta[(size_t)k * 3 + 2] = g.net_own(oe);
+          k++;
+        }
+      }
+      if (nr > 1) MPI_Bcast(hub_meta.data(), total_hubs * 3, MPI_INT, 0, g.comm);
+      for (int k = 0; k < total_hubs; ++k) {
+        int ne = total_owned + k;
+        new_w[ne] = hub_meta[(size_t)k * 3];
+        new_sz_sh[ne] = ((uint32_t)std::max(0, hub_meta[(size_t)k * 3 + 1]) & 0x7fffffffu) | 0x80000000u;
+        set_new_own(ne, hub_meta[(size_t)k * 3 + 2]);
+      }
+    } else {
+      std::vector<int> loc_hmeta;
+      for (int oe : g.hub_ids) {
+        if (oe >= 0 && oe < g.nnets && hub_old_to_new[oe] >= 0) {
+          loc_hmeta.push_back(hub_old_to_new[oe]);
+          loc_hmeta.push_back(g.net_wt(oe));
+          loc_hmeta.push_back(g.net_sz(oe));
+          loc_hmeta.push_back(g.net_own(oe));
+        }
+      }
+      std::vector<int> all_hmeta;
+      if (nr > 1) allgatherv_ints_comm(g.comm, loc_hmeta, all_hmeta);
+      else all_hmeta.swap(loc_hmeta);
+      for (size_t i = 0; i + 3 < all_hmeta.size(); i += 4) {
+        int ne = all_hmeta[i];
+        if (ne >= total_owned && ne < nnets_new) {
+          new_w[ne] = all_hmeta[i + 1];
+          new_sz_sh[ne] = ((uint32_t)std::max(0, all_hmeta[i + 2]) & 0x7fffffffu) | 0x80000000u;
+          set_new_own(ne, all_hmeta[i + 3]);
         }
       }
     }
@@ -2238,35 +2426,17 @@ void dedup_compact_nets(DistGraph& g) {
   g.hub_ids.swap(nh_ids);
   g.hub_pins.swap(nh_pins);
 
-  if (total_hubs > 0) {
-    std::vector<int> hub_meta((size_t)total_hubs * 3);
-    if (rank == 0) {
-      int k = 0;
-      for (int oe = 0; oe < g.nnets; ++oe) {
-        if (hub_old_to_new[oe] < 0) continue;
-        hub_meta[(size_t)k * 3] = (oe < (int)g.net_w.size()) ? g.net_w[oe] : 1;
-        hub_meta[(size_t)k * 3 + 1] = (oe < (int)g.net_size.size()) ? g.net_size[oe] : 0;
-        hub_meta[(size_t)k * 3 + 2] = (oe < (int)g.net_owner.size()) ? g.net_owner[oe] : 0;
-        k++;
-      }
-    }
-    if (nr > 1) MPI_Bcast(hub_meta.data(), total_hubs * 3, MPI_INT, 0, g.comm);
-    for (int k = 0; k < total_hubs; ++k) {
-      int ne = total_owned + k;
-      new_w[ne] = hub_meta[(size_t)k * 3];
-      new_sz[ne] = hub_meta[(size_t)k * 3 + 1];
-      new_owner[ne] = hub_meta[(size_t)k * 3 + 2];
-      new_sharded[ne] = 1;
-    }
-  }
-
+  g.net_dir.clear();
   g.nnets = nnets_new;
+  g.unit_net_w = false;
   g.net_w.swap(new_w);
-  g.net_size.swap(new_sz);
-  g.net_owner.swap(new_owner);
-  g.sharded.swap(new_sharded);
+  g.net_size_sharded.swap(new_sz_sh);
+  g.net_owner16.swap(new_own16);
+  g.net_owner32.swap(new_own32);
+  g.compress_net_w();
 
   rebuild_incidence_from_nets(g);
+  if (g.dist_net_meta) enable_dist_net_meta(g);
   g.g_ptr.clear();
   g.g0_flat.clear();
   g.g1_flat.clear();
@@ -2505,7 +2675,7 @@ int ghost_gain(const DistGraph& g, int v) {
     if (!g.has_ghost_slot(li, j)) continue;
     int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
     if (s0 == 255 || s1 == 255) continue;
-    int w = (e >= 0 && e < (int)g.net_w.size()) ? g.net_w[e] : 1;
+    int w = g.net_wt(e);
     if (p == 0) {
       if (s0 == 1) gain += w;
       if (s1 == 0) gain -= w;
@@ -2519,8 +2689,20 @@ int ghost_gain(const DistGraph& g, int v) {
 
 int64_t global_pins(const DistGraph& g) {
   int64_t s = 0;
-  for (int z : g.net_size)
+  if (g.net_dir.active) {
+    for (uint32_t pk : g.net_dir.home_sz_sh) {
+      int z = (int)(pk & 0x7fffffffu);
+      if (z > 1) s += z;
+    }
+    long long loc = (long long)s, tot = 0;
+    if (g.nranks > 1) MPI_Allreduce(&loc, &tot, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+    else tot = loc;
+    return (int64_t)tot;
+  }
+  for (uint32_t pk : g.net_size_sharded) {
+    int z = (int)(pk & 0x7fffffffu);
     if (z > 1) s += z;
+  }
   return s;
 }
 
@@ -2528,7 +2710,7 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
   int local_cut = 0;
   int64_t local_pins = 0;
   auto acc = [&](int e, IntSpan pins, int sig0_e, int sig1_e, bool has_sig) {
-    if (e < 0 || e >= g.nnets || g.net_size[e] <= 1) return;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) <= 1) return;
     int s0 = 0, s1 = 0;
     if (has_sig) {
       s0 = sig0_e;
@@ -2542,7 +2724,7 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
     }
     if (s0 > 0 && s1 > 0) {
       local_cut++;
-      local_pins += g.net_size[e];
+      local_pins += g.net_sz(e);
     }
   };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
@@ -2552,7 +2734,7 @@ void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& ban
   // Sharded cut nets: hub_sig is global. Count the net once, on the coordinator.
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
     int e = g.hub_ids[i];
-    if (g.net_owner[e] != g.rank) continue;
+    if (g.net_own(e) != g.rank) continue;
     bool has = i < (int)g.hub_sig0.size();
     acc(e, IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()},
         has ? g.hub_sig0[i] : 0, has ? g.hub_sig1[i] : 0, has);
@@ -2591,9 +2773,9 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
   std::vector<int> touched;
   if (eff_k > 64) touched.reserve(64);
   auto cost = [&](int e, IntSpan pins, int sig0_e, int sig1_e, bool has_sig) {
-    if (e < 0 || g.net_size[e] <= 1) return;
+    if (e < 0 || g.net_sz(e) <= 1) return;
     int parts = 0;
-    if (k == 2 && label_div == 1 && has_sig && (sig0_e + sig1_e) == g.net_size[e]) {
+    if (k == 2 && label_div == 1 && has_sig && (sig0_e + sig1_e) == g.net_sz(e)) {
       if (sig0_e > 0) parts++;
       if (sig1_e > 0) parts++;
     } else if (eff_k <= 64) {
@@ -2618,7 +2800,7 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
       for (int p : touched) hit[p] = 0;
       touched.clear();
     }
-    int w = (e < (int)g.net_w.size()) ? g.net_w[e] : 1;
+    int w = g.net_wt(e);
     if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * w;
   };
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
@@ -2628,11 +2810,11 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
   if (k == 2 && label_div == 1) {
     for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
       int e = g.hub_ids[i];
-      if (g.net_owner[e] != g.rank) continue;
+      if (g.net_own(e) != g.rank) continue;
       int s0 = i < (int)g.hub_sig0.size() ? g.hub_sig0[i] : 0;
       int s1 = i < (int)g.hub_sig1.size() ? g.hub_sig1[i] : 0;
       int parts = (s0 > 0) + (s1 > 0);
-      int w = g.net_w[e];
+      int w = g.net_wt(e);
       if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * w;
     }
   } else {
@@ -2660,7 +2842,7 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
                     MPI_BOR, g.comm);
       for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
         int e = g.hub_ids[i];
-        if (g.net_owner[e] != g.rank) continue;
+        if (g.net_own(e) != g.rank) continue;
         auto it = std::lower_bound(uniq_hubs.begin(), uniq_hubs.end(), e);
         if (it == uniq_hubs.end() || *it != e) continue;
         int si = (int)(it - uniq_hubs.begin());
@@ -2668,7 +2850,7 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
         for (int w = 0; w < words; ++w) {
           parts += __builtin_popcountll(all_mask[(size_t)si * words + w]);
         }
-        if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * g.net_w[e];
+        if (parts > 1) local += (int64_t)(soed ? parts : (parts - 1)) * g.net_wt(e);
       }
     }
   }
@@ -2757,8 +2939,8 @@ void storage_stats(const DistGraph& g, int64_t& max_pins, int64_t& max_net_store
     pins += s;
     if (s > longest) longest = s;
     int e = g.owned_ids[i];
-    if (g.nranks > 1 && e >= 0 && e < g.nnets && g.net_size[e] > g.hub_cap &&
-        s == g.net_size[e])
+    if (g.nranks > 1 && e >= 0 && e < g.nnets && g.net_sz(e) > g.hub_cap &&
+        s == g.net_sz(e))
       whole = 1;
   }
   for (int i = 0; i < (int)g.hub_ids.size() && i < (int)g.hub_pins.size(); ++i) {
@@ -2766,8 +2948,8 @@ void storage_stats(const DistGraph& g, int64_t& max_pins, int64_t& max_net_store
     pins += s;
     if (s > longest) longest = s;
     int e = g.hub_ids[i];
-    if (g.nranks > 1 && e >= 0 && e < g.nnets && g.net_size[e] > g.hub_cap &&
-        s == g.net_size[e])
+    if (g.nranks > 1 && e >= 0 && e < g.nnets && g.net_sz(e) > g.hub_cap &&
+        s == g.net_sz(e))
       whole = 1;
   }
   int64_t gp = 0, gl = 0;
@@ -2855,9 +3037,35 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
     return std::max(0, std::min(nr - 1, it));
   };
 
+  std::vector<int> orig_w_vec, orig_own_vec;
+  if (g.net_dir.active) {
+    orig_w_vec.assign((size_t)g.nnets, 1);
+    orig_own_vec.assign((size_t)g.nnets, 0);
+    std::vector<int> loc_meta;
+    int nr_g = std::max(1, g.nranks);
+    for (int e = g.rank; e < g.nnets; e += nr_g) {
+      if (cnt[0][(size_t)e] >= 2 || cnt[1][(size_t)e] >= 2) {
+        loc_meta.push_back(e);
+        loc_meta.push_back(g.net_dir.weight(e));
+        loc_meta.push_back(g.net_dir.owner(e));
+      }
+    }
+    std::vector<int> all_meta;
+    allgatherv_ints_comm(g.comm, loc_meta, all_meta);
+    for (size_t i = 0; i + 2 < all_meta.size(); i += 3) {
+      int oe = all_meta[i];
+      if (oe >= 0 && oe < g.nnets) {
+        orig_w_vec[(size_t)oe] = all_meta[i + 1];
+        orig_own_vec[(size_t)oe] = all_meta[i + 2];
+      }
+    }
+  }
+
   auto net_coord_world = [&](int b, int orig_e, int sub_e) -> int {
     if (grp[b].empty()) return 0;
-    int old_o = (orig_e >= 0 && orig_e < (int)g.net_owner.size()) ? g.net_owner[orig_e] : 0;
+    int old_o = g.net_dir.active
+                    ? ((orig_e >= 0 && orig_e < (int)orig_own_vec.size()) ? orig_own_vec[(size_t)orig_e] : 0)
+                    : g.net_own(orig_e);
     if (old_o >= 0 && old_o < g.nranks && (rank_bit[old_o] ? 1 : 0) == b) return old_o;
     return grp[b][sub_e % (int)grp[b].size()];
   };
@@ -2896,6 +3104,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   o.hub_cap = g.hub_cap;
   o.node_size = g.node_size;
   o.fanout = g.fanout;
+  o.dist_net_meta = g.dist_net_meta;
   o.topo = g.topo;
   o.topo_agg = g.topo_agg;
   o.topo_dedup = g.topo_dedup;
@@ -2917,19 +3126,24 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   for (int u = 0; u < o.n; ++u) o.vw[u] = g.vw[sub_to_orig[my_b][u]];
   o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
 
-  o.net_w.resize(o.nnets);
-  o.net_size.resize(o.nnets);
-  o.net_owner.resize(o.nnets);
-  o.sharded.resize(o.nnets);
+  o.alloc_net_meta(o.nnets, o.nranks, g.unit_net_w || (g.net_dir.active && g.net_dir.unit_w));
   for (int sub_e = 0; sub_e < o.nnets; ++sub_e) {
     int orig_e = rev_net[my_b][sub_e];
-    o.net_w[sub_e] = g.net_w[orig_e];
-    o.net_size[sub_e] = cnt[my_b][orig_e];
+    int ow = g.net_dir.active
+                 ? ((orig_e >= 0 && orig_e < (int)orig_w_vec.size()) ? orig_w_vec[(size_t)orig_e] : 1)
+                 : g.net_wt(orig_e);
+    int osz = cnt[my_b][orig_e];
     int wc = net_coord_world(my_b, orig_e, sub_e);
-    o.net_owner[sub_e] = rank_to_sub[wc];
-    o.sharded[sub_e] = (o.fanout && o.net_size[sub_e] > o.hub_cap) ? 1 : 0;
+    o.set_net_wt(sub_e, ow);
+    o.set_net_own(sub_e, rank_to_sub[wc]);
+    o.set_net_sz_sharded(sub_e, osz, o.fanout && osz > o.hub_cap);
   }
+  o.compress_net_w();
+  std::vector<int>().swap(orig_w_vec);
+  std::vector<int>().swap(orig_own_vec);
 
+  std::vector<std::unordered_map<int, int>> oix_unused;
+  (void)oix_unused;
   std::unordered_map<int, int> oix, hix;
   std::vector<std::vector<int>> tmp_owned;
   for (int r = 0; r < g.nranks; ++r) {
@@ -2937,7 +3151,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
     for (size_t i = 0; i + 1 < buf.size(); i += 2) {
       int sub_e = buf[i], u = buf[i + 1];
       if (sub_e < 0 || sub_e >= o.nnets || u < 0 || u >= o.n) continue;
-      if (o.sharded[sub_e]) {
+      if (o.is_sharded(sub_e)) {
         auto it = hix.find(sub_e);
         if (it == hix.end()) {
           hix[sub_e] = (int)o.hub_ids.size();
@@ -3028,6 +3242,7 @@ CompactDistGraph compact_dist_graph(DistGraph&& g) {
   cg.topo_dedup = g.topo_dedup;
   cg.cuda_mpi = g.cuda_mpi;
   cg.fanout = g.fanout;
+  cg.dist_net_meta = g.dist_net_meta;
   cg.ints_sent = g.ints_sent;
   cg.comm_ints = g.comm_ints;
   cg.intra_node_ints = g.intra_node_ints;
@@ -3046,31 +3261,13 @@ CompactDistGraph compact_dist_graph(DistGraph&& g) {
   } else {
     cg.vw = std::move(g.vw);
   }
-  if (all_unit_ints(g.net_w, g.nnets)) {
-    cg.unit_net_w = true;
-    std::vector<int>().swap(g.net_w);
-  } else {
-    cg.net_w = std::move(g.net_w);
-  }
-
-  cg.net_size_sharded.resize(g.net_size.size());
-  for (size_t e = 0; e < g.net_size.size(); ++e) {
-    uint32_t sz = (uint32_t)std::max(0, g.net_size[e]) & 0x7fffffffu;
-    uint32_t sh = (e < g.sharded.size() && g.sharded[e]) ? 0x80000000u : 0u;
-    cg.net_size_sharded[e] = sz | sh;
-  }
-  std::vector<int>().swap(g.net_size);
-  std::vector<char>().swap(g.sharded);
-
-  if (g.nranks <= 65535) {
-    cg.net_owner16.resize(g.net_owner.size());
-    for (size_t e = 0; e < g.net_owner.size(); ++e) {
-      cg.net_owner16[e] = (uint16_t)std::max(0, g.net_owner[e]);
-    }
-    std::vector<int>().swap(g.net_owner);
-  } else {
-    cg.net_owner32 = std::move(g.net_owner);
-  }
+  g.compress_net_w();
+  cg.unit_net_w = g.unit_net_w;
+  cg.net_w = std::move(g.net_w);
+  cg.net_size_sharded = std::move(g.net_size_sharded);
+  cg.net_owner16 = std::move(g.net_owner16);
+  cg.net_owner32 = std::move(g.net_owner32);
+  cg.net_dir = std::move(g.net_dir);
 
   cg.owned_ids = std::move(g.owned_ids);
   cg.owned_off = std::move(g.owned_ptr);
@@ -3105,30 +3302,18 @@ DistGraph restore_dist_graph(CompactDistGraph&& cg) {
   g.topo_dedup = cg.topo_dedup;
   g.cuda_mpi = cg.cuda_mpi;
   g.fanout = cg.fanout;
+  g.dist_net_meta = cg.dist_net_meta;
   g.v0 = std::move(cg.v0);
 
   if (cg.unit_vw) g.vw.assign(g.n, 1);
   else g.vw = std::move(cg.vw);
 
-  if (cg.unit_net_w) g.net_w.assign(g.nnets, 1);
-  else g.net_w = std::move(cg.net_w);
-
-  g.net_size.resize(cg.net_size_sharded.size());
-  g.sharded.resize(cg.net_size_sharded.size());
-  for (size_t e = 0; e < cg.net_size_sharded.size(); ++e) {
-    uint32_t packed = cg.net_size_sharded[e];
-    g.net_size[e] = (int)(packed & 0x7fffffffu);
-    g.sharded[e] = (packed & 0x80000000u) ? 1 : 0;
-  }
-  std::vector<uint32_t>().swap(cg.net_size_sharded);
-
-  if (!cg.net_owner16.empty() || cg.net_owner32.empty()) {
-    g.net_owner.resize(cg.net_owner16.size());
-    for (size_t e = 0; e < cg.net_owner16.size(); ++e) g.net_owner[e] = (int)cg.net_owner16[e];
-    std::vector<uint16_t>().swap(cg.net_owner16);
-  } else {
-    g.net_owner = std::move(cg.net_owner32);
-  }
+  g.unit_net_w = cg.unit_net_w;
+  g.net_w = std::move(cg.net_w);
+  g.net_size_sharded = std::move(cg.net_size_sharded);
+  g.net_owner16 = std::move(cg.net_owner16);
+  g.net_owner32 = std::move(cg.net_owner32);
+  g.net_dir = std::move(cg.net_dir);
 
   g.owned_ids = std::move(cg.owned_ids);
   g.owned_ptr = std::move(cg.owned_off);

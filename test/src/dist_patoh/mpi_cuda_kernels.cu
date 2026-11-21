@@ -608,7 +608,7 @@ __global__ void k_jet_eval_gains(
       bnd = 1;
     if (s0 == 255 || s1 == 255) continue;
     int e = v_nets[j];
-    int w = (e >= 0 && e < nnets) ? net_w[e] : 1;
+    int w = (net_w && e >= 0 && e < nnets) ? net_w[e] : 1;
     if (p == 0) {
       if (s0 == 1) gain += w;
       if (s1 == 0) gain -= w;
@@ -748,6 +748,7 @@ struct GpuClusterContext {
 struct GpuJetContext {
   int loc = 0;
   int nnets = 0;
+  bool has_net_w = false;
   cudaStream_t stream = nullptr;
   GpuBuf<int> d_vptr, d_vnets, d_net_w;
   GpuBuf<uint8_t> d_g0, d_g1, d_part;
@@ -1074,9 +1075,10 @@ bool GpuJetGraph::upload(int loc, int nnets, const int* v_ptr, const int* v_nets
   impl->nnets = nnets;
 
   int total_inc = v_ptr[loc];
+  bool has_w = (net_w != nullptr);
   if (!impl->d_vptr.ensure((size_t)loc + 1) ||
       !impl->d_vnets.ensure((size_t)std::max(1, total_inc)) ||
-      !impl->d_net_w.ensure((size_t)nnets) ||
+      (has_w && !impl->d_net_w.ensure((size_t)nnets)) ||
       !impl->d_g0.ensure((size_t)std::max(1, total_inc)) ||
       !impl->d_g1.ensure((size_t)std::max(1, total_inc)) ||
       !impl->d_part.ensure((size_t)loc) ||
@@ -1091,9 +1093,11 @@ bool GpuJetGraph::upload(int loc, int nnets, const int* v_ptr, const int* v_nets
       cudaMemcpy(impl->d_vnets.ptr, v_nets, (size_t)total_inc * sizeof(int),
                  cudaMemcpyHostToDevice) != cudaSuccess)
     return false;
-  if (cudaMemcpy(impl->d_net_w.ptr, net_w, (size_t)nnets * sizeof(int),
+  if (has_w &&
+      cudaMemcpy(impl->d_net_w.ptr, net_w, (size_t)nnets * sizeof(int),
                  cudaMemcpyHostToDevice) != cudaSuccess)
     return false;
+  impl->has_net_w = has_w;
   return true;
 }
 
@@ -1137,7 +1141,8 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
 
   int blocks = (loc + 255) / 256;
   k_jet_eval_gains<<<blocks, 256, 0, st>>>(
-      loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_net_w.ptr,
+      loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr,
+      impl->has_net_w ? impl->d_net_w.ptr : nullptr,
       impl->d_g0.ptr, impl->d_g1.ptr, impl->d_part.ptr, impl->d_gains.ptr,
       impl->d_boundary.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;

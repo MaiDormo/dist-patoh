@@ -651,6 +651,7 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
                        g.topo_dedup != opt.topo_dedup))
     init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
   g.cuda_mpi = opt.cuda_mpi;
+  if (opt.dist_net_meta) enable_dist_net_meta(g);
   auto wall = std::chrono::steady_clock::now();
   if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
   if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
@@ -1047,8 +1048,11 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     DistGraph ref_g = slice_hypergraph(legacy_h, rank, nr, true, 4);
     DistGraph new_g = load_and_slice_mtx(tmp_mtx, rank, nr, true, 4);
     if (ref_g.n != new_g.n || ref_g.nnets != new_g.nnets || ref_g.v0 != new_g.v0 ||
-        ref_g.net_size != new_g.net_size || ref_g.net_owner != new_g.net_owner ||
-        ref_g.sharded != new_g.sharded || ref_g.owned_ids != new_g.owned_ids ||
+        ref_g.net_size_sharded != new_g.net_size_sharded ||
+        ref_g.net_owner16 != new_g.net_owner16 ||
+        ref_g.net_owner32 != new_g.net_owner32 ||
+        ref_g.unit_net_w != new_g.unit_net_w || ref_g.net_w != new_g.net_w ||
+        ref_g.owned_ids != new_g.owned_ids ||
         ref_g.owned_ptr != new_g.owned_ptr || ref_g.owned_data != new_g.owned_data ||
         ref_g.hub_ids != new_g.hub_ids || ref_g.hub_pins != new_g.hub_pins ||
         ref_g.inc_ptr != new_g.inc_ptr || ref_g.inc_data != new_g.inc_data) {
@@ -1101,8 +1105,11 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     DistGraph ref_g = slice_hypergraph(legacy_h, rank, nr, true, 4);
     DistGraph par_g = load_and_slice_mtx_parallel(tmp_rect, rank, nr, true, 4);
     if (ref_g.n != par_g.n || ref_g.nnets != par_g.nnets || ref_g.v0 != par_g.v0 ||
-        ref_g.net_size != par_g.net_size || ref_g.net_owner != par_g.net_owner ||
-        ref_g.sharded != par_g.sharded || ref_g.owned_ids != par_g.owned_ids ||
+        ref_g.net_size_sharded != par_g.net_size_sharded ||
+        ref_g.net_owner16 != par_g.net_owner16 ||
+        ref_g.net_owner32 != par_g.net_owner32 ||
+        ref_g.unit_net_w != par_g.unit_net_w || ref_g.net_w != par_g.net_w ||
+        ref_g.owned_ids != par_g.owned_ids ||
         ref_g.owned_ptr != par_g.owned_ptr || ref_g.owned_data != par_g.owned_data ||
         ref_g.hub_ids != par_g.hub_ids || ref_g.hub_pins != par_g.hub_pins ||
         ref_g.inc_ptr != par_g.inc_ptr || ref_g.inc_data != par_g.inc_data) {
@@ -1113,7 +1120,32 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
   if (shm_rank == 0) std::remove(tmp_rect);
   MPI_Comm_free(&shm_comm);
 
-  return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d && mtx_parity);
+  // 5g) Sharded net metadata directory parity (--dist-net-meta 1 vs 0) across coarsening, dedup, deep-mgp, k>2.
+  int dir_parity = 1;
+  {
+    DistGraph gm = make_rmat(10, 6, 42, rank, nr, true, 16, nullptr, MPI_COMM_WORLD);
+    RunOpts o0;
+    o0.k = 4;
+    o0.coarsen = "agg";
+    o0.schema = "owner";
+    o0.refine = "jet_par";
+    o0.net_dedup = true;
+    o0.deep_mgp = true;
+    o0.louvain_comm = true;
+    o0.kway_vol_polish = true;
+    o0.compact_stack = true;
+    o0.dist_net_meta = false;
+    RunOpts o1 = o0;
+    o1.dist_net_meta = true;
+    RunResult R0 = run_partition(gm, o0);
+    RunResult R1 = run_partition(gm, o1);
+    if (!R0.ok || !R1.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
+        R0.comm_vol != R1.comm_vol) {
+      dir_parity = 0;
+    }
+  }
+
+  return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d && mtx_parity && dir_parity);
 }
 
 }  // namespace

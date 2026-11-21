@@ -45,7 +45,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld peak_rss_bytes=%lld peak_device_bytes=%lld offload_bytes=%lld "
       "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld intra_node_ints=%lld inter_node_ints=%lld total_inter_node_ints=%lld inter_node_bytes=%lld intra_node_msgs=%lld inter_node_msgs=%lld total_inter_node_msgs=%lld alltoall_rounds=%lld "
       "bins_thread=%lld bins_warp=%lld bins_cta=%lld max_cta_pins=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
-      "cuda=%d fit=%d hash=%llu ok=%d\n",
+      "cuda=%d dist_net_meta=%d fit=%d hash=%llu ok=%d\n",
       name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, (long long)R.comm_vol,
       (long long)R.inter_node_soed, R.imb, R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
       opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below,
@@ -73,7 +73,8 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       (long long)R.total_inter_node_msgs, (long long)R.alltoall_rounds,
       (long long)R.bins_thread, (long long)R.bins_warp, (long long)R.bins_cta,
       (long long)R.max_cta_pins, (long long)R.migrate, R.seam_frac,
-      R.hub_whole, (opt.use_cuda != 0 && dist_cuda_available()) ? 1 : 0, R.fit,
+      R.hub_whole, (opt.use_cuda != 0 && dist_cuda_available()) ? 1 : 0,
+      opt.dist_net_meta ? 1 : 0, R.fit,
       (unsigned long long)R.hash, R.ok);
   for (const auto& row : R.levels) {
     std::printf(
@@ -224,6 +225,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--compact-stack", &opt.compact_stack, false},
       {"--dist-fold", &opt.dist_fold, true},
       {"--star-sink-role", &opt.star_sink_role, true},
+      {"--dist-net-meta", &opt.dist_net_meta, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {
