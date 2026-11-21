@@ -463,6 +463,55 @@ Eliminated `O(|E|)` replicated `sig0`/`sig1` (`owned_sig0/1` + `hub_sig0/1`), re
   2. **`vec_ovh` (`262–541 MB/rank`, `~40–48%` of `pins+inc`)** shows flattening `inc` & active `owned_pins` into CSR during coarsening is high ROI.
   3. **The `+14.0 GiB/rank` RSS jump on `nlpkkt240` (`3.37 GiB -> 17.73 GiB`) happens inside main coarsening (`coarsest_pre_fold` still retains `24.90M` of `27.99M` nets across ~18 stack levels!)**, alongside Louvain's bipartite peak (`+0.9–1.7 GiB` on `uk-2002`/`arabic-2005`) — not static `E_meta` (`347 MB`).
 
+---
+
+## 15. Workstreams 1–3: CSR Flattening, Compact/Sharded `E_meta`, & Coarsening Speedup (`e1c0f73`, `a7a5570`, `1a4c912`, `bd115ac`, Jobs `1543136`, `1543142`, `1543145`)
+
+### What Was Implemented
+1. **Workstream 1 (`e1c0f73`, Memory Overhead & Heap Fragmentation):**
+   - Flattened jagged per-vertex/per-net vectors into CSR spans (`IntSpan`): `g.inc` (`inc_ptr/inc_data`) and `g.owned_pins` (`owned_ptr/owned_data`) with a reusable scratch buffer during construction.
+   - Added early buffer release before `remap_graph` / `alltoallv` and `O(1)` `std::move` inside `compact_dist_graph` / `restore_dist_graph`, plus `trim_host_heap()` (`malloc_trim(0)` on glibc).
+2. **Workstream 2 (`a7a5570`, `1a4c912`, `bd115ac`, `E_meta` Compaction & Sharded Net Directory):**
+   - Replaced replicated 16B+/net metadata with compact `6B/net` (`uint32_t net_size_sharded` + `uint16_t net_owner16`) and `0B` weights when `unit_net_w == true`, behind `DistGraph` accessors (`net_wt`, `net_sz`, `is_sharded`, `net_own`).
+   - Added opt-in `--dist-net-meta 0|1` (`DistNetDir`: `e % nranks` home shard + Lemire `fastrange32` open-addressed hash cache populated for `owned_ids ∪ hub_ids ∪ inc_data`).
+3. **Workstream 3 (`e1c0f73`, Coarsening Speedup):**
+   - Converted `owner_pair_round` local index lookups from `std::unordered_map` to dense `[0, loc)` arrays with prehashed `SortPair` keys, switched `rebuild_incidence_from_nets` to 2-pass flat CSR writing, and added a 64-CTA multi-CTA GPU hub pool (`mpi_cuda_kernels.cu`).
+
+### Bug Diagnosis & Fix for `--dist-net-meta 1` (`dnm1`)
+- **Symptom (`1543136`):** While `dnm0` matched Track 4 hashes **bit-for-bit**, `dnm1` degraded cut quality (`uk-2002 np=8`: `36,073 -> 46,339`; `arabic-2005 np=4`: `7,894 -> 10,723`).
+- **Root Cause (`1543139` -> `1543142` -> `bd115ac`):**
+  1. Initial fixes (`1a4c912`) resolved missing home-shard metadata copies in `remap_graph`, inactive-net weights in `mpi_spectral.cpp`, and sharded ownership checks in `topo_map_parts`, passing `DIST_PATOH_CHECK_NET_DIR=1` with zero mismatches—yet divergence persisted.
+  2. `TRACE_HASH` + `TRACE_JET` (`1543142`) pinpointed exact divergence at the first `GpuJetGraph` uncoarsening level (`n=19,961`): `enable_dist_net_meta` freed `g.net_w` while keeping `g.unit_net_w == false` and `net_dir.unit_w == false`; then `compact_dist_graph` called `g.compress_net_w()` on the **empty** `g.net_w`, flipping `g.unit_net_w = true`. Consequently `jet_par_refine` passed `nw_ptr = nullptr` to `GpuJetGraph::upload` (treating all nets as weight `1`), while CPU oracle/gain code read weights `> 1` from `net_dir.weight(e)`.
+  3. **Fix (`bd115ac`):** Guarded `DistGraph::compress_net_w()` (`if (unit_net_w || net_dir.active) return;`) and unified `unit_w` checks (`g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w`) across `mpi_dist.cpp`, `mpi_spectral.cpp`, and `mpi_jet_par.cpp`. Local `ctest 5/5` passed (`17.27s`), and cluster Job `1543145` passed `--self-check` (`np=4`, `np=8`) and restored **100% bit-exact cut and hash parity** on both `uk-2002` and `arabic-2005`.
+
+### Verified Cluster Results (`edu01`, `2× A30`, `k=2`, `--preset cluster-gpu --dist-fold-exact 1`)
+
+| Matrix (`np`, mode) | Config (`Job`) | Cut (Bit-Exact?) | Total / Coarsen / Refine (`s`) | Peak Host RSS / Rank | `E` / `vec_ovh` (`MB`) |
+|---|---|---|---|---|---|
+| **`aff-orkut`** (`4`, `ml_diff`) | Track 4 (`1543135`) | `80,215` | `206.7s` / `61.6s` / `4.4s` | `4,217.1 MiB` | `189.7` / `262.4` |
+| **`aff-orkut`** (`4`, `ml_diff`) | **`ws0`** (`1543136`) | **`80,215`** (`Yes`) | `209.7s` / `63.5s` / `3.8s` | **`3,816.0 MiB` (`-401.1`)** | **`87.6`** / **`5.3`** |
+| **`uk-2002`** (`4`, `ml`) | Track 4 (`1543135`) | `37,319` | `191.0s` / `98.7s` / `4.9s` | `4,637.6 MiB` | `229.6` / `292.4` |
+| **`uk-2002`** (`4`, `ml`) | **`ws0`** (`1543136`) | **`37,319`** (`Yes`) | **`188.3s`** / `98.0s` / `4.7s` | **`4,097.4 MiB` (`-540.2`)** | **`106.0`** / **`8.8`** |
+| **`uk-2002`** (`8`, `ml`) | Track 4 (`1543135`) | `36,073` | **`130.2s`** / `66.3s` / `2.7s` | `3,387.6 MiB` | `229.6` / `147.6` |
+| **`uk-2002`** (`8`, `ml`) | **`ws0`** (`1543136`) | **`36,073`** (`Yes`) | `132.9s` / `67.2s` / `2.9s` | `2,961.1 MiB` (`-426.5`) | `106.0` / `5.7` |
+| **`uk-2002`** (`8`, `ml`) | `dnm1` (`1543145`, `bd115ac`) | **`36,073`** (`Yes`) | `166.6s` / `93.1s` (`+38.6%`) / `3.9s` | **`2,752.0 MiB` (`-635.6`)** | **`34.0`** / `5.7` |
+| **`arabic-2005`** (`4`, `ml_diff`) | Track 4 (`1543135`) | `7,894` | `224.9s` / `121.2s` / `5.1s` | `8,614.2 MiB` | `282.0` / `370.1` |
+| **`arabic-2005`** (`4`, `ml_diff`) | **`ws0`** (`1543136`) | **`7,894`** (`Yes`) | **`211.3s`** / **`109.5s`** / `5.1s` | **`7,537.0 MiB` (`-1,077.2`)** | `130.1` / `11.6` |
+| **`arabic-2005`** (`4`, `ml_diff`) | `dnm1` (`1543145`, `bd115ac`) | **`7,894`** (`Yes`) | `366.7s` / `236.2s` (`2.16×`) / `7.7s` | `7,572.3 MiB` (`-1,041.9`) | **`75.9`** / `11.6` |
+| **`nlpkkt240`** (`4`, `ml_diff`) | Track 4 (`1543135`) | `493,361` | `723.5s` (`758.1s` wall) / `400.9s` / `18.7s` | `18,237.2 MiB` | `347` / `540.6` |
+| **`nlpkkt240`** (`4`, `ml_diff`) | **`ws0`** (`1543145`, `bd115ac`) | **`493,361`** (`Yes`) | **`685.9s` (`705.6s` wall)** / `387.3s` / `18.4s` | **`17,408.1 MiB` (`-829.1`)** | **`160.2`** / **`0.0`** |
+
+### Evaluation: Keep vs. Stop vs. Work On More
+- **KEEP (`ws0` default: WS1 + Compact `6B` `E_meta` + WS3 CSR rebuild/hub CTAs):**
+  - Slashed peak host RSS across every large benchmark by **`-401 MiB` to `-1,077 MiB` (`-1.05 GiB`) per rank** (`vec_ovh` virtually wiped out: `262–541 MiB -> 0–11.6 MiB`, and `E` halved via `6B/net` + `0B` unit weights) with **100% bit-exact cuts/hashes** and faster wall times on the largest meshes (`nlpkkt240`: `758.1s -> 705.6s`, `-52.6s`; `arabic-2005`: `224.9s -> 211.3s`).
+- **KEEP OPT-IN ONLY / STOP AS DEFAULT (`--dist-net-meta 1`):**
+  - Bug is fixed (bit-exact `cut=36,073` & `7,894`), and on sparse high-rank web crawls (`uk-2002 np=8`, `touch=9.4%`) it trims another `-209 MiB` (`E`: `106.0 -> 34.0 MB`).
+  - **Why not default:** Every `inc_data` / pin access probes a non-cache-resident open-addressed hash table (`c_key`), slowing coarsening by **`+38.6%` (`uk-2002 np=8`) to `2.16×` (`arabic-2005 np=4`)** and yielding zero net peak-RSS gain on `arabic-2005` (`7,572 vs 7,537 MiB`). Hash-cached sharded metadata only pays off if `inc_data`/pins are remapped to contiguous local net indices once per level so inner loops index dense arrays instead of hashing global IDs.
+- **WORK ON MORE (If Targeting Speedup on `nlpkkt240` & Sub-15 GiB Out-of-Core RAM):**
+  1. **Distributed Arbitration & `dedup_compact_nets` (`nlpkkt240` `1543136` `[COARSEN_PROF]`):** At `n=6.99M`, GPU `prop` took **`212.7 ms`**, whereas CPU/MPI `arb` took **`5,759.4 ms` (`27×` larger)** and `dedup` took **`8,827.1 ms`**. Making `owner_pair_round` fully distributed (sharded `E` owner arbitration without `allgatherv_pairs` / global `SortPair`) and sorting/deduping locally or on GPU is the real path to cutting coarsening time by `2–3×`.
+  2. **Compress/Drop Inactive Coarsening Stack Frames (`nlpkkt240` `coarsest_pre_fold` HWM = `16.58 GiB`):** `E` (`237.5 MB`) is now tiny; almost all of `nlpkkt240`'s `17.00 GiB` RSS comes from keeping `~20` coarsening levels' `owned_pins` + `inc_data` live simultaneously on the recursion stack. Storing only the active graph plus a compact `(parent, part_proj)` delta per level (or rebuilding/staging only needed levels) would unlock true multi-billion-edge out-of-shared-memory headroom.
+
+
 
 
 
