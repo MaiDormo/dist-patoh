@@ -2631,26 +2631,40 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
 
   // Exact 2-hop heavy-edge rating (same rule as serial phg_cluster_level):
   // every owned net with |e| <= tau_net is shipped once per level to the ranks
-  // owning its pins (transient flat arena, freed with this function). Each
-  // vertex then sums w(e)/(|e|-1) over all pins of all its small nets, so
-  // multi-net overlap is seen exactly. Larger (sharded hub) nets keep the
-  // anchor emission below.
+  // owning its pins (transient flat arena, freed with this function), and
+  // sharded hub nets (tau_net < |e| <= max_net_sz) are sampled once per level
+  // via collect_sampled_hub_pins. Each vertex then sums w(e)/(|e|-1) over all
+  // pins of its small and sampled hub nets, so multi-net overlap is seen.
   const bool exact = opt.dist_fold_exact != 0 &&
                      (int)g.inc.size() == v_end - v_beg;
   SmallPins pins;
-  if (exact) pins = collect_small_pins_for_level(g);
+  SampledHubPins shubs;
+  if (exact) {
+    pins = collect_small_pins_for_level(g);
+    const int hub_k = std::min(128, std::max(64, opt.gpu_hub_sample > 0 ? opt.gpu_hub_sample / 2 : 64));
+    shubs = collect_sampled_hub_pins(g, hub_k, max_net_sz);
+  }
   auto is_exact_net = [&](int e) -> bool {
     return exact && e >= 0 && e < g.nnets && g.net_size[e] >= 2 &&
            g.net_size[e] <= g.tau_net && g.net_size[e] <= max_net_sz && pins.has(e);
   };
+  auto is_shub_net = [&](int e) -> bool {
+    return exact && e >= 0 && e < g.nnets && g.net_size[e] > g.tau_net &&
+           g.net_size[e] <= max_net_sz && shubs.has(e);
+  };
   TouchAcc acc(exact ? n : 0);
-  // Adds the exact contributions of local vertex v (member of root r) to acc.
+  // Adds the exact/sampled contributions of local vertex v (member of root r) to acc.
   auto rate_member = [&](int v, int r) {
     for (int e : g.inc[v - v_beg]) {
-      if (!is_exact_net(e)) continue;
       const int* pb = nullptr;
       const int* pe = nullptr;
-      pins.span(g, e, pb, pe);
+      if (is_exact_net(e)) {
+        pins.span(g, e, pb, pe);
+      } else if (is_shub_net(e)) {
+        shubs.span(e, pb, pe);
+      } else {
+        continue;
+      }
       int64_t w_add = std::max<int64_t>(
           1, (1024LL * (int64_t)std::max(1, g.net_w[e])) / std::max(1, g.net_size[e] - 1));
       for (const int* p = pb; p != pe; ++p) {
@@ -2745,6 +2759,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
       for (size_t i = 0; i < g.hub_ids.size(); ++i) {
         int e = g.hub_ids[i];
         if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > max_net_sz) continue;
+        if (is_shub_net(e)) continue;
         int la0 = -1, la1 = -1;
         for (int u : g.hub_pins[i]) {
           if (u < 0 || u >= n) continue;
@@ -2806,6 +2821,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
       }
       for (size_t i = 0; i < g.hub_ids.size(); ++i) {
         int e = g.hub_ids[i];
+        if (is_shub_net(e)) continue;
         auto it = hmap.find(e);
         if (it == hmap.end()) continue;
         int a0 = it->second.first, a1 = it->second.second;
@@ -2891,8 +2907,13 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
           int64_t s = acc.acc[(size_t)t];
           bool sk = is_sink(t);
           uint64_t h = mix_net(t, opt.seed + (uint64_t)round_id);
-          bool better = best_t < 0 || s > best_s ||
-                        (s == best_s && (sk > best_sink || (sk == best_sink && h < best_h)));
+          // Prefer sink targets first so owner_pair_round achieves star absorption
+          // instead of 1-to-1 stalls; among sinks (or fallback non-sinks), rank by exact 2-hop score.
+          bool better = best_t < 0;
+          if (!better) {
+            if (sk != best_sink) better = sk;
+            else better = (s > best_s || (s == best_s && h < best_h));
+          }
           if (better) {
             best_t = t;
             best_s = s;
