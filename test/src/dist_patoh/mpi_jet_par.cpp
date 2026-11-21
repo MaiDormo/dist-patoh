@@ -919,6 +919,7 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     }
   }
   refresh_ghosts(g, opt.bins, opt.slack_filter);
+  trace_dist_graph_hash(g, "post_jet_par");
   return total_moved;
 }
 

@@ -524,6 +524,7 @@ void enable_dist_net_meta(DistGraph& g);
 void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
                                  std::vector<int>& net_to_sh);
 void print_dist_mem_audit(const DistGraph& g, const char* tag);
+void trace_dist_graph_hash(const DistGraph& g, const char* tag);
 struct NetMsg {
   int key = 0;
   std::vector<int> dest_ranks;
