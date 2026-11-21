@@ -112,7 +112,7 @@ struct RunOpts {
   int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
-  bool gpu_persist = true;          // keep GPU parent/weight & pinned staging across coarsening passes
+  bool gpu_persist = false;         // keep GPU parent/weight & pinned staging across coarsening passes
   bool cuda_mpi = false;            // route MPI_Alltoallv through GPU buffers via CUDA-aware MPI (UCX)
   bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
   bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
@@ -224,8 +224,19 @@ struct DistGraph {
   std::vector<int> hub_ids;
   std::vector<std::vector<int>> hub_pins;
   std::vector<std::vector<int>> inc;  // local vertices only, index v - v0[rank]
-  std::vector<std::vector<uint8_t>> g0, g1;
-  std::vector<int> sig0, sig1;
+  std::vector<int> g_ptr;
+  std::vector<uint8_t> g0_flat, g1_flat;
+  std::vector<int> owned_sig0, owned_sig1;
+  std::vector<int> hub_sig0, hub_sig1;
+
+  bool has_ghost_slot(int li, int j) const {
+    return li >= 0 && li + 1 < (int)g_ptr.size() && j >= 0 &&
+           (g_ptr[li] + j) < g_ptr[li + 1] &&
+           (size_t)(g_ptr[li] + j) < g0_flat.size() &&
+           (size_t)(g_ptr[li] + j) < g1_flat.size();
+  }
+  uint8_t ghost0(int li, int j) const { return g0_flat[(size_t)g_ptr[li] + j]; }
+  uint8_t ghost1(int li, int j) const { return g1_flat[(size_t)g_ptr[li] + j]; }
   std::vector<int> part;
   int64_t ints_sent = 0;
   int64_t comm_ints = 0;
@@ -245,6 +256,7 @@ int64_t pin_bytes(const DistGraph& g);
 int64_t device_level_bytes(const DistGraph& g);
 int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
+void print_dist_mem_audit(const DistGraph& g, const char* tag);
 struct NetMsg {
   int key = 0;
   std::vector<int> dest_ranks;

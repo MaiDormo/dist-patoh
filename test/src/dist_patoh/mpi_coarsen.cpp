@@ -179,39 +179,40 @@ Accepted accept_all(const DistGraph& g, const RunOpts& opt, int n, const std::ve
 }
 
 struct SmallPins {
-  std::vector<int> owned_idx;
-  std::vector<int> recv_off;
-  std::vector<int> recv_len;
+  // Single O(nnets) index table: >=0 owned_pins index, -1 absent, <=-2 -(off+2) in recv_arena.
+  std::vector<int> slot;
   std::vector<int> recv_arena;
 
   void init(const DistGraph& g) {
-    owned_idx.assign(g.nnets, -1);
-    recv_off.assign(g.nnets, -1);
-    recv_len.assign(g.nnets, 0);
+    slot.assign(g.nnets, -1);
     recv_arena.clear();
     for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
-      owned_idx[e] = i;
+      slot[e] = i;
     }
   }
   bool has(int e) const {
-    return e >= 0 && e < (int)owned_idx.size() && (owned_idx[e] >= 0 || recv_off[e] >= 0);
+    return e >= 0 && e < (int)slot.size() && slot[e] != -1;
   }
   void add_recv(int e, const int* p, int len) {
-    if (e < 0 || e >= (int)owned_idx.size() || owned_idx[e] >= 0 || recv_off[e] >= 0) return;
-    recv_off[e] = (int)recv_arena.size();
-    recv_len[e] = len;
+    if (e < 0 || e >= (int)slot.size() || slot[e] != -1) return;
+    int off = (int)recv_arena.size();
+    slot[e] = -(off + 2);
+    recv_arena.push_back(len);
     recv_arena.insert(recv_arena.end(), p, p + len);
   }
   void span(const DistGraph& g, int e, const int*& b, const int*& ed) const {
-    if (owned_idx[e] >= 0) {
-      const auto& v = g.owned_pins[owned_idx[e]];
+    int s = slot[e];
+    if (s >= 0) {
+      const auto& v = g.owned_pins[s];
       b = v.data();
       ed = b + v.size();
     } else {
-      b = recv_arena.data() + recv_off[e];
-      ed = b + recv_len[e];
+      int off = -(s + 2);
+      int len = recv_arena[off];
+      b = recv_arena.data() + off + 1;
+      ed = b + len;
     }
   }
 };
@@ -2087,8 +2088,8 @@ std::vector<uint64_t> compute_lsh_min_hashes(const DistGraph& g, uint64_t seed) 
 }
 
 std::vector<char> mark_seam_nets_for_level(const DistGraph& g, const std::string& seam_mode) {
+  if (seam_mode == "full") return {};
   std::vector<char> seam_net(std::max(1, g.nnets), 0);
-  if (seam_mode == "full") return seam_net;
   std::vector<int> local_cols(g.nnets, 0);
   auto mark = [&](int e, const std::vector<int>& pins) {
     int cols = 0;

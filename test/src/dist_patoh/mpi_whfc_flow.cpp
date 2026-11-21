@@ -166,7 +166,7 @@ std::vector<int> collect_corridor_vertices(DistGraph& g, int max_corr_v, int tau
     for (int j = 0; j < (int)g.inc[li].size(); ++j) {
       int e = g.inc[li][j];
       if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > tau) continue;
-      if (j < (int)g.g0[li].size() && g.g0[li][j] > 0 && g.g1[li][j] > 0) {
+      if (g.has_ghost_slot(li, j) && g.ghost0(li, j) > 0 && g.ghost1(li, j) > 0) {
         bd = true;
         break;
       }

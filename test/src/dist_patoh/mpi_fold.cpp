@@ -117,6 +117,9 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     auto tl = std::chrono::steady_clock::now();
     g.comm_id = compute_louvain_communities(g, opt.seed, 8);
     R.ms_coarsen += (int64_t)ms_now(tl);
+    if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+      print_dist_mem_audit(g, "post_louvain");
+    }
   }
   stack.push_back(Frame{std::move(g), {}, false, {}});
   if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
@@ -247,6 +250,9 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     saved_coarsest_bal = weights_balanced(cw, total_weight(stack.back().g), 2, opt.eps);
     saved_coarsest_part = stack.back().g.part;
   }
+  if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+    print_dist_mem_audit(stack.back().g, "coarsest_pre_fold");
+  }
   fold_solve(stack.back().g, opt, coarse_n);
   if (!saved_coarsest_part.empty()) {
     refresh_ghosts(stack.back().g, opt.bins, opt.slack_filter);
@@ -358,6 +364,9 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     }
   }
   part = stack.front().g.part;
+  if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+    print_dist_mem_audit(stack.front().g, "post_uncoarsen");
+  }
   if ((int)part.size() != stack.front().g.n) part.assign(stack.front().g.n, 0);
   if (out_finest) *out_finest = std::move(stack.front().g);
 }
@@ -642,6 +651,9 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
   g.cuda_mpi = opt.cuda_mpi;
   auto wall = std::chrono::steady_clock::now();
   if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
+  if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+    print_dist_mem_audit(g, "level0_pre_louvain");
+  }
   RunOpts use = opt;
   if (use.k > 2) {
     int depth = 0;

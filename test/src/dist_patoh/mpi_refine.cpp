@@ -111,8 +111,8 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
       ev.push_back({pos[v] + 1, g.part[v] ? 1 : 0});
     }
     std::sort(ev.begin(), ev.end());
-    int A = e < (int)g.sig0.size() ? g.sig0[e] : 0;
-    int B = e < (int)g.sig1.size() ? g.sig1[e] : 0;
+    int A = i < (int)g.owned_sig0.size() ? g.owned_sig0[i] : 0;
+    int B = i < (int)g.owned_sig1.size() ? g.owned_sig1[i] : 0;
     simulate_net(A, B, g.net_w[e], ev, D);
   }
 
@@ -139,7 +139,9 @@ std::vector<int> impulse_prefix(DistGraph& g, const std::vector<int>& order) {
     if (g.net_owner[e] != g.rank) continue;
     auto& ev = hev[e];
     std::sort(ev.begin(), ev.end());
-    simulate_net(g.sig0[e], g.sig1[e], g.net_w[e], ev, D);
+    int hs0 = i < (int)g.hub_sig0.size() ? g.hub_sig0[i] : 0;
+    int hs1 = i < (int)g.hub_sig1.size() ? g.hub_sig1[i] : 0;
+    simulate_net(hs0, hs1, g.net_w[e], ev, D);
   }
   std::vector<int> allD(q + 1, 0);
   MPI_Allreduce(D.data(), allD.data(), q + 1, MPI_INT, MPI_SUM, g.comm);
@@ -162,8 +164,8 @@ int impulse_refine(DistGraph& g, const RunOpts& opt) {
       bool boundary = false;
       int li = v - g.v0[g.rank];
       for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-        if (j >= (int)g.g0[li].size()) continue;
-        int s0 = g.g0[li][j], s1 = g.g1[li][j];
+        if (!g.has_ghost_slot(li, j)) continue;
+        int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
         if (s0 > 0 && s1 > 0) {
           boundary = true;
           break;
@@ -285,8 +287,8 @@ int collect_band_vertices(DistGraph& g, int max_band_v, std::vector<int>& band_i
     int gg = 0, ncrit = 0;
     int my = g.part[v] ? 1 : 0;
     for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-      if (li >= (int)g.g0.size() || j >= (int)g.g0[li].size()) continue;
-      uint8_t c0 = g.g0[li][j], c1 = g.g1[li][j];
+      if (!g.has_ghost_slot(li, j)) continue;
+      uint8_t c0 = g.ghost0(li, j), c1 = g.ghost1(li, j);
       if (c0 == 255 || c1 == 255) continue;
       int e = g.inc[li][j];
       int w = (e >= 0 && e < (int)g.net_w.size()) ? g.net_w[e] : 1;
@@ -417,14 +419,14 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
     }
   };
 
-  auto emit_hub = [&](int e, const std::vector<int>& pins) {
+  auto emit_hub = [&](int hi, int e, const std::vector<int>& pins) {
     if (e < 0 || e >= g.nnets || g.net_size[e] <= 1) return;
     std::vector<int> bp;
     for (int v : pins)
       if (v >= 0 && v < g.n && is_band[v]) bp.push_back(v_to_band[v]);
     if (bp.empty()) return;
-    int s0 = e < (int)g.sig0.size() ? g.sig0[e] : 0;
-    int s1 = e < (int)g.sig1.size() ? g.sig1[e] : 0;
+    int s0 = hi < (int)g.hub_sig0.size() ? g.hub_sig0[hi] : 0;
+    int s1 = hi < (int)g.hub_sig1.size() ? g.hub_sig1[hi] : 0;
     if (rank == 0) {
       auto& entry = hub_map[e];
       entry.second = {s0, s1};
@@ -441,7 +443,7 @@ bool gather_band_subhypergraph_to_root(DistGraph& g, const std::vector<int>& ban
   };
 
   for (int i = 0; i < (int)g.owned_ids.size(); ++i) emit_owned(g.owned_ids[i], g.owned_pins[i]);
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) emit_hub(g.hub_ids[i], g.hub_pins[i]);
+  for (int i = 0; i < (int)g.hub_ids.size(); ++i) emit_hub(i, g.hub_ids[i], g.hub_pins[i]);
 
   std::vector<std::vector<int>> recv;
   alltoallv_ints(g, ship, recv);

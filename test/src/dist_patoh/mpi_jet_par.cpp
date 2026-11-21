@@ -31,11 +31,9 @@ void eval_boundary_jet_oracle(const DistGraph& g, int v, int64_t& tight_save,
   if (li < 0 || li >= (int)g.inc.size()) return;
   int p = (v >= 0 && v < (int)g.part.size() && g.part[v]) ? 1 : 0;
   const auto& nets = g.inc[li];
-  const auto& g0 = g.g0[li];
-  const auto& g1 = g.g1[li];
-  size_t lim = std::min(nets.size(), std::min(g0.size(), g1.size()));
-  for (size_t j = 0; j < lim; ++j) {
-    uint8_t s0 = g0[j], s1 = g1[j];
+  for (size_t j = 0; j < nets.size(); ++j) {
+    if (!g.has_ghost_slot(li, (int)j)) break;
+    uint8_t s0 = g.ghost0(li, (int)j), s1 = g.ghost1(li, (int)j);
     if (s0 == 255 || s1 == 255) continue;
     int e = nets[j];
     if (e < 0 || e >= g.nnets) continue;
@@ -91,28 +89,31 @@ int bucket_for_loss(int loss) {
 }
 
 void fill_gpu_jet_inputs(const DistGraph& g, int loc,
-                         std::vector<uint8_t>& flat_g0,
-                         std::vector<uint8_t>& flat_g1,
+                         const uint8_t*& out_g0,
+                         const uint8_t*& out_g1,
+                         int& out_total_inc,
+                         std::vector<uint8_t>& flat_g0_fallback,
+                         std::vector<uint8_t>& flat_g1_fallback,
                          std::vector<uint8_t>& part_loc) {
+  part_loc.resize((size_t)loc);
+  int v0 = g.v0[g.rank];
+  for (int li = 0; li < loc; ++li)
+    part_loc[li] = ((v0 + li) < (int)g.part.size() && g.part[v0 + li]) ? 1 : 0;
+  if ((int)g.g_ptr.size() == loc + 1 &&
+      (int)g.g0_flat.size() == g.g_ptr[loc] &&
+      (int)g.g1_flat.size() == g.g_ptr[loc]) {
+    out_total_inc = g.g_ptr[loc];
+    out_g0 = g.g0_flat.data();
+    out_g1 = g.g1_flat.data();
+    return;
+  }
   int total_inc = 0;
   for (int li = 0; li < loc; ++li) total_inc += (int)g.inc[li].size();
-  flat_g0.assign((size_t)total_inc, 255);
-  flat_g1.assign((size_t)total_inc, 255);
-  part_loc.resize((size_t)loc);
-  size_t pos = 0;
-  int v0 = g.v0[g.rank];
-  for (int li = 0; li < loc; ++li) {
-    part_loc[li] = ((v0 + li) < (int)g.part.size() && g.part[v0 + li]) ? 1 : 0;
-    size_t sz = g.inc[li].size();
-    size_t gsz = std::min(sz, std::min(g.g0[li].size(), g.g1[li].size()));
-    if (gsz > 0) {
-      std::copy(g.g0[li].begin(), g.g0[li].begin() + (ptrdiff_t)gsz,
-                flat_g0.begin() + (ptrdiff_t)pos);
-      std::copy(g.g1[li].begin(), g.g1[li].begin() + (ptrdiff_t)gsz,
-                flat_g1.begin() + (ptrdiff_t)pos);
-    }
-    pos += sz;
-  }
+  flat_g0_fallback.assign((size_t)total_inc, 255);
+  flat_g1_fallback.assign((size_t)total_inc, 255);
+  out_total_inc = total_inc;
+  out_g0 = flat_g0_fallback.data();
+  out_g1 = flat_g1_fallback.data();
 }
 
 // Compute priority-suppressed or deterministic prefix-exact parallel move mask
@@ -137,9 +138,11 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
   std::vector<uint8_t> gpu_bnd;
   bool pass_gpu = false;
   if (gpu_jet && opt.use_cuda != 0) {
-    std::vector<uint8_t> fg0, fg1, ploc;
-    fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
-    pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
+    const uint8_t *fg0_ptr = nullptr, *fg1_ptr = nullptr;
+    int total_inc = 0;
+    std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
+    fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
+    pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
                                    ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist);
   }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
@@ -153,8 +156,8 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     }
     bool boundary = false;
     for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-      if (j >= (int)g.g0[li].size()) break;
-      int s0 = g.g0[li][j], s1 = g.g1[li][j];
+      if (!g.has_ghost_slot(li, j)) break;
+      int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
       if ((s0 > 0 && s1 > 0) || (g.part[v] == 0 && s0 == 1) || (g.part[v] == 1 && s1 == 1)) {
         boundary = true;
         break;
@@ -483,8 +486,8 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
       int li = v - g.v0[g.rank];
       bool boundary = false;
       for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-        if (j >= (int)g.g0[li].size()) break;
-        int s0 = g.g0[li][j], s1 = g.g1[li][j];
+        if (!g.has_ghost_slot(li, j)) break;
+        int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
         if ((s0 > 0 && s1 > 0) || (g.part[v] == 0 && s0 == 1) || (g.part[v] == 1 && s1 == 1)) {
           boundary = true;
           break;
@@ -708,9 +711,11 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
   std::vector<uint8_t> gpu_bnd;
   bool pass_gpu = false;
   if (gpu_jet && opt.use_cuda != 0) {
-    std::vector<uint8_t> fg0, fg1, ploc;
-    fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
-    pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
+    const uint8_t *fg0_ptr = nullptr, *fg1_ptr = nullptr;
+    int total_inc = 0;
+    std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
+    fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
+    pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
                                    ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist);
   }
 
