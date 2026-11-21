@@ -33,7 +33,7 @@ int64_t eff_net_add(int e, int esz, int w, const std::vector<double>& eff_mult) 
 
 bool same_part(const DistGraph& g, const RunOpts& opt, int u, int v) {
   const bool check_part = opt.preserve_part && (int)g.part.size() == g.n;
-  const bool check_comm = opt.louvain_comm && (int)g.comm_id.size() == g.n;
+  const bool check_comm = opt.louvain_comm && opt.louvain_penalty <= 0.0 && (int)g.comm_id.size() == g.n;
   if (!check_part && !check_comm) return true;
   if (u < 0 || u >= g.n || v < 0 || v >= g.n) return false;
   if (check_part && g.part[u] != g.part[v]) return false;
@@ -1038,7 +1038,8 @@ int pack_remaining_roots(DistGraph& g, const RunOpts& opt, std::vector<int>& par
       return g.part[x.first] < g.part[y.first];
     });
   }
-  const bool comm_active = opt.louvain_comm && (int)g.comm_id.size() == g.n;
+  const bool comm_active =
+      opt.louvain_comm && opt.louvain_penalty <= 0.0 && (int)g.comm_id.size() == g.n;
   std::vector<int> accw(roots.size(), 0);
   for (size_t i = 0; i < roots.size(); ++i) accw[i] = roots[i].second;
   std::vector<std::pair<int, int>> pairs;
@@ -1363,6 +1364,19 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
   const int li = v - g.v0[g.rank];
   const bool check_comm = opt.louvain_comm && (int)g.comm_id.size() == n;
   const int my_comm = check_comm ? g.comm_id[my] : 0;
+  const int pen_q10 =
+      !check_comm ? 1024
+                  : (opt.louvain_penalty <= 0.0
+                         ? 0
+                         : std::max(1, std::min(1024, (int)std::llround(opt.louvain_penalty * 1024.0))));
+  auto comm_scaled_add = [&](int c, int64_t base_add) {
+    if (check_comm && g.comm_id[c] != my_comm) {
+      if (pen_q10 <= 0) return;
+      acc.add(c, std::max<int64_t>(1, (base_add * (int64_t)pen_q10) >> 10));
+    } else {
+      acc.add(c, base_add);
+    }
+  };
   acc.begin();
   for (int e : g.inc[li]) {
     if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
@@ -1376,7 +1390,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = *it_p;
       if (u == v || u < 0 || u >= n) continue;
       int c = parent[u];
-      if (c != my && (!check_comm || g.comm_id[c] == my_comm)) acc.add(c, add);
+      if (c != my) comm_scaled_add(c, add);
     }
   }
   if (opt.scale_hubs) {
@@ -1386,8 +1400,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = seeded_best[e];
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c != my && (!check_comm || g.comm_id[c] == my_comm))
-        acc.add(c, net_add(g.net_size[e], g.net_w[e]));
+      if (c != my) comm_scaled_add(c, net_add(g.net_size[e], g.net_w[e]));
     }
   }
   if (opt.hub_vote > 0) {
@@ -1397,9 +1410,9 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
       int u = (e < (int)hub_anchor.size()) ? hub_anchor[e] : -1;
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c == my || (check_comm && g.comm_id[c] != my_comm)) continue;
+      if (c == my) continue;
       int esz = std::min(g.net_size[e], sample);
-      acc.add(c, net_add(esz, g.net_w[e]));
+      comm_scaled_add(c, net_add(esz, g.net_w[e]));
     }
   }
   if (opt.hub_anchor_k > 0 && !hub_anchors.empty()) {
@@ -1416,7 +1429,7 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
         int u = hub_anchors[(size_t)idx];
         if (u < 0 || u >= n || u == v) continue;
         int c = parent[u];
-        if (c != my && (!check_comm || g.comm_id[c] == my_comm)) acc.add(c, add);
+        if (c != my) comm_scaled_add(c, add);
       }
     }
   }
@@ -1532,9 +1545,13 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
     std::vector<int> gpu_target;
     std::vector<int64_t> gpu_score;
     std::vector<uint8_t> gpu_ovf;
+    const int comm_pen_q10 =
+        (opt.louvain_penalty <= 0.0)
+            ? 0
+            : std::max(1, std::min(1024, (int)std::llround(opt.louvain_penalty * 1024.0)));
     bool pass_gpu = gpu_cg_ok &&
                     gpu_cg.propose(n, loc, g.v0[rank], c_max, parent.data(),
-                                   weight.data(), gpu_target, gpu_score, gpu_ovf);
+                                   weight.data(), gpu_target, gpu_score, gpu_ovf, comm_pen_q10);
     for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
       int my = parent[v];
       if (!label_prop && weight[my] >= c_max) continue;
@@ -1618,7 +1635,8 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   MPI_Allreduce(&local_roots, &roots, 1, MPI_INT, MPI_SUM, g.comm);
   const bool stalled = last_joins == 0 || (int64_t)roots * 100 > (int64_t)n * 95;
   const int pack_limit = std::max(1, opt.core) * 4;
-  const bool comm_active = opt.louvain_comm && (int)g.comm_id.size() == n;
+  const bool comm_active =
+      opt.louvain_comm && opt.louvain_penalty <= 0.0 && (int)g.comm_id.size() == n;
   if (!comm_active && opt.stall_fallback && n > opt.core && stalled && roots <= pack_limit) {
     std::vector<char> all_roots((size_t)n, 1);
     info.fallback_merges = pack_remaining_roots(g, opt, parent, weight, c_max,
@@ -2664,7 +2682,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
   int lvl_merges = 0;
   for (int pass = 0; pass < 3; ++pass) {
     const int round_id = pass_seed * 17 + pass;
-    const bool sink_first = (pass >= 2 && lvl_merges * 20 < n);
+    const bool sink_first = (pass >= 1 && lvl_merges * 4 < n);
     auto is_sink = [&](int v) -> bool {
       return ((mix_net(v, opt.seed + (uint64_t)round_id * 0x9e3779b97f4a7c15ull) ^
                (uint64_t)round_id) &
@@ -2893,8 +2911,8 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
           bool sk = is_sink(t);
           uint64_t h = mix_net(t, opt.seed + (uint64_t)round_id);
           // Rank by exact 2-hop heavy-edge score (breaking ties by sink) so tight
-          // community merges are preserved; only switch to sink-first on pass 2 if
-          // passes 0..1 stalled (<5% merged), breaking symmetric grid stalls.
+          // community merges are preserved; switch to sink-first on later passes only
+          // if earlier passes shrank <25%, breaking symmetric grid stalls (e.g. 3D FEM).
           bool better = best_t < 0;
           if (!better) {
             if (sink_first && sk != best_sink) better = sk;
@@ -2938,7 +2956,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
                                LLONG_MAX, mv, jn, round_id);
     info.rated_merges += got;
     lvl_merges += got;
-    if (got == 0 && (pass >= 2 || lvl_merges * 20 >= n)) break;
+    if (got == 0 && (pass >= 2 || lvl_merges * 4 >= n)) break;
   }
 
   pack_isolated_roots_dist(g, parent, weight, c_max);

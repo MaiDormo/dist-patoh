@@ -114,6 +114,8 @@ struct RunOpts {
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
   bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
   bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
+  double louvain_penalty = 0.0;     // 0.0: hard same-community wall; >0: cross-community score multiplier (e.g. 0.25)
+  int louvain_delay = 0;            // >=0: compute Louvain communities at this coarsening level (0 = finest)
   bool init_sssp = false;           // include 2-source farthest-pair weighted SSSP seeds in fold initial partitioning
   int gpu_hub_sample = 0;           // >0: sample up to K pins per sharded hub net (<= n/4) for distributed GPU coarsening
   bool gpu_deep = false;            // continue distributed coarsening on GPUs via hub sampling when small nets stall

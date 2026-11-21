@@ -11,7 +11,7 @@ bool GpuClusterGraph::upload(int, int, int, uint64_t, const int*, const int*,
 
 bool GpuClusterGraph::propose(int, int, int, int, const int*, const int*,
                               std::vector<int>&, std::vector<int64_t>&,
-                              std::vector<uint8_t>&) {
+                              std::vector<uint8_t>&, int) {
   return false;
 }
 

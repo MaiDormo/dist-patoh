@@ -162,6 +162,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--gpu-hub-sample", &opt.gpu_hub_sample},
       {"--dist-fold-min-n", &opt.dist_fold_min_n},
       {"--dist-fold-exact", &opt.dist_fold_exact},
+      {"--louvain-delay", &opt.louvain_delay},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
@@ -174,6 +175,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--eff-res-alpha", &opt.eff_res_alpha},
       {"--topo-alpha", &opt.topo_alpha},
       {"--min-shrink-pct", &opt.min_shrink_pct},
+      {"--louvain-penalty", &opt.louvain_penalty},
   };
   const StrFlag str_flags[] = {
       {"--mtx", &cfg.mtx},

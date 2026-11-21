@@ -112,7 +112,8 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   };
   std::vector<Frame> stack;
   if (g.n_orig <= 0) g.n_orig = g.n;
-  if (opt.louvain_comm && !opt.preserve_part && g.comm_id.empty() && g.n > opt.core * 4) {
+  if (opt.louvain_comm && opt.louvain_delay <= 0 && !opt.preserve_part &&
+      g.comm_id.empty() && g.n > opt.core * 4) {
     auto tl = std::chrono::steady_clock::now();
     g.comm_id = compute_louvain_communities(g, opt.seed, 8);
     R.ms_coarsen += (int64_t)ms_now(tl);
@@ -125,6 +126,13 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   int stall_levels = 0;
   RunOpts level_opt = opt;
   while (stack.back().g.n > fold_at && level < 40) {
+    if (opt.louvain_comm && opt.louvain_delay > 0 && level == opt.louvain_delay &&
+        !opt.preserve_part && stack.back().g.comm_id.empty() &&
+        stack.back().g.n > opt.core * 4) {
+      auto tl = std::chrono::steady_clock::now();
+      stack.back().g.comm_id = compute_louvain_communities(stack.back().g, opt.seed, 8);
+      R.ms_coarsen += (int64_t)ms_now(tl);
+    }
     int prev_n = stack.back().g.n;
     auto t0 = std::chrono::steady_clock::now();
     CoarsenInfo info;
