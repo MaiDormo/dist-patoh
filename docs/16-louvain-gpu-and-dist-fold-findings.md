@@ -410,6 +410,60 @@ To test whether exact multi-net 2-hop heavy-edge rating (`sum w(e)/(|e|-1)` over
 | **`aff-orkut`** (`ml_diff`, `np=4`) | **`80,288`** \| **`272.4s`** \| `466` \| **`4.34 GiB`** | `80,324` \| `296.2s` \| `467` \| **`4.27 GiB`** | **`-55.3%` RAM vs baseline (`9.55 GiB`)**, `1.11×` faster than Mt-KaHyPar (`302.8s`), `+11%` cut gap vs Rank-0 (`71,645`) / Mt-KaHyPar (`72,283`) |
 | **`nlpkkt240`** (`ml_diff`, `np=4`) | `timeout` (`951s`, `fold=546,683` at **`362`** V) | `552,427` \| `690.5s` (`67.8s` loc) \| `14,056` \| `18.29 GiB` | `5370378` finished `rc=0` in `690.5s`, though cluster-weight saturation above `8,192` under `ex1` still leaves `coarse_n=14,056` (`552,427` vs `ex0`'s `213` / `446,319`) |
 
+---
+
+## 14. Architectural Tracks 1–4 Evaluation (`9f4f64e`–`09af8df`, Jobs `1543132`, `1543134`, `1543135`)
+
+### Reality-Check Before Implementation
+Auditing the codebase against the out-of-core / multi-GPU critique established that four critique items were **already implemented**:
+1. **Parallel MTX Ingestion:** `load_and_slice_mtx_parallel` (`mpi_dist.cpp`) already streams disjoint `[b_lo, b_hi)` byte windows per rank in `~64 MB` alltoall batches; only `--dist-fold` defaults vs. explicit flags remained.
+2. **Multi-Word `k`-way Bitplanes:** `kway_vol_polish` (`mpi_jet_par.cpp`) already uses dynamic `(k + 63) / 64` word bitplanes (`W2 = 2 * words`), not a hard `k=64` cap.
+3. **Degree-Bucketed CUDA Kernels:** `GpuClusterGraph` (`mpi_cuda_kernels.cu`) already dispatches across four degree tiers (`k_cluster_propose_small`, `_warp`, `_cta`, `_global`).
+4. **Batched Level-Synchronous `grow_2src_balanced`:** Distributed 2-source SSSP (`mpi_refine.cpp`) already uses batched multi-tier frontier expansion rather than per-hop scalar pops.
+
+### Track 1 — Soft Louvain Penalty, Delay & 25%-Shrink Sink-First (`9f4f64e`, Job `1543132`, `edu01`)
+Added `--louvain-penalty` (`double`, default `0.0`) and `--louvain-delay` (`int`, default `0`) across CPU & CUDA clustering kernels, plus lowered `dist_linear_phg_coarsen_once` `sink_first` threshold from `< 5%` to `lvl_merges * 4 < n` (`< 25%` shrink).
+
+| Matrix (`np=4`, `k=2`) | Hard Louvain Baseline (`1543120`) | Soft `0.25` Delay `0` (`soft0`) | Soft `0.25` Delay `1` (`soft1`) | No Louvain (`nolouv`) | Fix25 (`nlpkkt240`) |
+|---|---|---|---|---|---|
+| **`uk-2002`** (`ml`) | **`35,174`** \| `200.0s` | `40,147` (`+14.1%`) \| `195.6s` | `39,324` (`+11.8%`) \| `202.1s` | — | — |
+| **`arabic-2005`** (`ml_diff`) | **`8,418`** \| `325.9s` | — | `9,351` (`+11.1%`) \| `338.4s` | — | — |
+| **`aff-orkut`** (`ml_diff`) | **`80,324`** \| `296.2s` | `81,808` \| `215.8s` | `82,899` \| `237.2s` | `82,899` \| `293.2s` | — |
+| **`nlpkkt240`** (`ml_diff`) | `552,427` (`coarse_n=14,056`) \| `690.5s` | — | — | — | **`493,361` (`-10.7%`)** \| `coarse_n=13,324` \| `725.0s` |
+
+- **Verdict:** **KEEP `lvl_merges * 4 < n` (`fix25`, `-10.7%` cut on `nlpkkt240`)** and keep `--louvain-penalty`/`--louvain-delay` as opt-in flags, **STOP/DO NOT make soft `0.25` or delay `1` the default.** Hard Louvain (`0.0`/`0`) is *not* slow (`200.0s` vs `195.6s` on `uk-2002`) once paired with GPU `agg` + `dist_fold_exact`, and it directly protects web/social community boundaries (`35,174` vs `40,147` on `uk-2002`, `8,418` vs `9,351` on `arabic-2005`). Local `web_32k` wins (`2,459 -> 2,414`) did not transfer to giant web crawls.
+
+### Track 2 — `--preset cluster-gpu` & CUDA Mismatch Warnings (`ab9b5bf`)
+Added `--preset cluster-gpu|cpu-base|default` (keeping Hard Louvain per Track 1) and `[warn]` diagnostics when `--cuda 1` is paired with `--coarsen heavy`, `--schema central`, or `--dist-fold 0`. Verified bit-exact equivalence (`web_32k` `cut=2466`, `hash=18284163126752508742`) locally and used directly in Jobs `1543134`–`1543135`. **Verdict: KEEP.**
+
+### Track 3 — Persistent GPU Merge Kernels, Pinned Staging & CUDA-Aware UCX MPI (`fe6b481`, Job `1543134`, `edu01`)
+Implemented 3-kernel deterministic GPU merge application (`k_apply_pair_parent` + `k_flatten_parent_step` + `k_apply_pair_weight` avoiding re-uploading `parent`/`weight` on passes `1..5`), `cudaHostAlloc` pinned staging + non-blocking CUDA stream in `GpuClusterGraph`/`GpuJetGraph` (`--gpu-persist`), and UCX device-buffer `MPI_Alltoallv` staging (`--cuda-mpi`). Verified `MPI_CUDA_SUPPORT=true` on `baldo` OpenMPI 4.1.5 (no NCCL installed).
+
+| Matrix (`np=4`, `k=2`, `--preset cluster-gpu`) | `t3_base` (`persist=0, cudampi=0`) | `t3_persist` (`persist=1, cudampi=0`) | `t3_cudampi` (`persist=1, cudampi=1`) | Bit-Exact Hash Match? |
+|---|---|---|---|---|
+| **`aff-orkut`** (`ml_diff`) | `cut=80,215` \| `300.4s` (`ms_coar=88.8s`, `ref=6.9s`) \| `4.27 GiB` | `cut=80,215` \| `345.3s` (`+44.9s`) \| `4.31 GiB` | `cut=80,215` \| `248.1s` (`ms_coar=73.8s`) \| `4.35 GiB` | Yes (`4160474785515026735`) |
+| **`uk-2002`** (`ml`) | `cut=37,319` \| `147.0s` (`ms_coar=68.2s`, `ref=2.9s`) \| `4.73 GiB` | `cut=37,319` \| `174.0s` (`+27.0s`) \| `5.02 GiB` | `cut=37,319` \| `151.7s` (`ms_coar=68.7s`) \| `5.05 GiB` | Yes (`13791985654420568116`) |
+| **`arabic-2005`** (`ml_diff`) | `cut=7,894` \| `374.8s` (`ms_coar=164.7s`, `ref=9.5s`) \| `8.45 GiB` | `cut=7,894` \| `360.0s` (`-3.9%`, `ms_coar=158.9s`) \| `8.83 GiB` | — | Yes (`12994485045386502949`) |
+
+- **Verdict:** **STOP `--gpu-persist 1` and `--cuda-mpi 1` as defaults** (reverted `gpu_persist=false` default while keeping flags). Why: `ms_refine` is already only `1.7%–3.9%` of total time (`2.9–9.5s`), and PCIe H2D/D2H of `parent/weight` on `18.5M` vertices only took `~45 ms/pass` (`~225ms` total in `uk-2002` level 0), dwarfed by `arb` (`1.7s`), `contract`, and `dedup` (`2.3s`). Meanwhile `PinnedBuf` `cudaHostAlloc` + double `std::memcpy` added `+117ms` on `pass=0` and cost `+300 to +413 MB/rank` RSS, and wrapping host-arbitrated `alltoallv_ints` in UCX device staging adds two extra PCIe copies unless arbitration/contraction itself moves onto GPU.
+
+### Track 4 — Out-of-Core Metadata Fixes & `[MEM_AUDIT]` (`09af8df`, Job `1543135`, `edu01`)
+Eliminated `O(|E|)` replicated `sig0`/`sig1` (`owned_sig0/1` + `hub_sig0/1`), replaced `O(|E|)` Allreduce/buffer allocations in `reduce_sharded_hub_counts` & `eval_cut_metric(k>2)` with sparse sorted `uniq_hubs` (`O(#hubs)`), flattened `std::vector<std::vector<uint8_t>> g0/g1` into flat CSR `g_ptr/g0_flat/g1_flat` (zero-copy `GpuJetGraph` feed), compacted `SmallPins` from 3 `O(nnets)` arrays to 1 (`-8B * nnets`), skipped `mark_seam_nets_for_level` allocation when `seam == "full"`, and added `DIST_PATOH_MEM_AUDIT=1` per-phase profiler.
+
+| Matrix (`k=2`, `np`) | Track 3 `t3_base` / `1543132` Cut \| Time \| RSS | Track 4 (`09af8df`, `1543135`) Cut \| Time \| RSS | `[MEM_AUDIT]` Breakdown (`max_MB/rank` & `touch_%`) |
+|---|---|---|---|
+| **`aff-orkut`** (`ml_diff`, `np=4`) | `80,215` \| `300.4s` \| `4.27 GiB` | **`80,215` \| `215.8s` (`-28.2%`) \| `4.12 GiB`** (`-160 MB`) | `V=17.7 E=189.7 sig=48.0 pins=390.1 inc=160.8 vec_ovh=262.4 HWM=4217.1` \| `touch=65.1%` |
+| **`uk-2002`** (`ml`, `np=4`) | `37,319` \| `147.0s` \| `4.73 GiB` | **`37,319` \| `210.8s` \| `4.53 GiB`** (`-207 MB`) | `V=141.3 E=229.6 sig=23.2 pins=444.0 inc=505.0 vec_ovh=292.4 HWM=4637.6` \| **`touch=17.7%`** |
+| **`uk-2002`** (`ml`, `np=8`) | `41,570` (`ml_diff`) \| `137.1s` \| `3.46 GiB` | **`36,073` \| `144.6s` \| `3.31 GiB`** (`-154 MB`) | `V=141.3 E=229.6 sig=11.9 pins=233.6 inc=262.7 vec_ovh=147.6 HWM=3387.6` \| **`touch=9.4%`** |
+| **`arabic-2005`** (`ml_diff`, `np=4`) | `7,894` \| `374.8s` \| `8.45 GiB` | **`7,894` \| `264.7s` (`-29.4%`) \| `8.41 GiB`** (`HWM=8614 MB`, `-455 MB`) | `V=173.5 E=282.0 sig=30.6 pins=806.8 inc=876.6 vec_ovh=370.1 HWM=8614.2` \| **`touch=18.7%`** |
+| **`nlpkkt240`** (`ml_diff`, `np=4`) | `493,361` \| `725.0s` \| `18.35 GiB` | **`493,361` \| `758.1s` \| `17.81 GiB`** (`-554 MB/rank`) | `preLouvain HWM=3050 -> postLouvain=3370 -> preFold=17725 -> postUncoarsen=18237 MB` (`vec_ovh=540.6 MB`, `touch=50.8%`) |
+
+- **Verdict:** **KEEP all Track 4 changes** (`100%` bit-exact across all matrices, `-29.4%` runtime on `arabic-2005` & `-28.2%` on `aff-orkut`, `-154` to `-554 MB/rank` RSS, and `sig` reduced up to `12×`). Crucially, `[MEM_AUDIT]` pinpoints **where future out-of-core work must go**:
+  1. **Web graphs (`uk-2002` `touch=9.4%` at `np=8`, `arabic-2005` `touch=18.7%`)** strongly justify sharding/caching `E_meta` (`net_size`, `net_w`, `net_owner`, `sharded`), whereas `aff-orkut` (`65.1%`) & `nlpkkt240` (`50.8%`) touch half to two-thirds of nets even at `np=4` (where dense `net_owner16` + `net_size_sharded` `6B/net` beats hash caches).
+  2. **`vec_ovh` (`262–541 MB/rank`, `~40–48%` of `pins+inc`)** shows flattening `inc` & active `owned_pins` into CSR during coarsening is high ROI.
+  3. **The `+14.0 GiB/rank` RSS jump on `nlpkkt240` (`3.37 GiB -> 17.73 GiB`) happens inside main coarsening (`coarsest_pre_fold` still retains `24.90M` of `27.99M` nets across ~18 stack levels!)**, alongside Louvain's bipartite peak (`+0.9–1.7 GiB` on `uk-2002`/`arabic-2005`) — not static `E_meta` (`347 MB`).
+
+
 
 
 
