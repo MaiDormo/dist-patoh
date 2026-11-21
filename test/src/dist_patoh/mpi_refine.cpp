@@ -1574,20 +1574,16 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
       cur = std::move(nxt);
       cur_is_g = false;
-      trace_dist_graph_hash(cur, "df_coarsen");
     }
 
     auto tr0 = std::chrono::steady_clock::now();
     RunOpts ropt = opt;
     ropt.jet_patience = std::max(3, opt.jet_patience);
     if (cur_is_g) {
-      trace_dist_graph_hash(g, "df_pre_init_g");
       if (use_diff) run_dist_diffusion_init(g, opt);
       else run_dist_gggp_init(g, opt, true);
       coarse_n = g.n;
-      trace_dist_graph_hash(g, "df_post_init_g");
     } else {
-      trace_dist_graph_hash(cur, "df_pre_init_cur");
       if (use_diff) {
         run_dist_diffusion_init(cur, opt);
         coarse_n = cur.n;
@@ -1597,7 +1593,6 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
         run_dist_gggp_init(cur, opt, true);
         coarse_n = cur.n;
       }
-      trace_dist_graph_hash(cur, "df_post_init_cur");
       int last_band_n = -1;
       for (int l = (int)ml_up.size() - 1; l >= 0; --l) {
         DistGraph fine_buf;
@@ -1611,7 +1606,6 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
           if (c >= 0 && c < (int)cur.part.size()) fine.part[v] = cur.part[c];
         }
         refresh_ghosts(fine, opt.bins, opt.slack_filter);
-        trace_dist_graph_hash(fine, "df_proj");
         RunOpts lvl_opt = ropt;
         const int dense_cap = (fine.nnets > 500000) ? 4 : 6;
         lvl_opt.jet_fine_rounds =
@@ -1619,15 +1613,12 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
                      : (opt.jet_fine_rounds > 0 ? std::min(opt.jet_fine_rounds, dense_cap)
                                                 : dense_cap);
         jet_par_refine(fine, lvl_opt);
-        trace_dist_graph_hash(fine, "df_post_jet");
         if (opt.band_polish_max_v > 0 &&
             (l == 0 || last_band_n < 0 || fine.n >= (int)(last_band_n * 2.0))) {
           band_fm_polish(fine, opt, std::min(opt.band_polish_max_v, 10000));
           last_band_n = fine.n;
-          trace_dist_graph_hash(fine, "df_post_band");
         }
         rebalance_and_refresh(fine, opt);
-        trace_dist_graph_hash(fine, "df_post_rebal");
         if (l > 0) cur = std::move(fine_buf);
       }
     }

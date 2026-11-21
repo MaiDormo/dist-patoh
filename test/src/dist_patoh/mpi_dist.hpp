@@ -213,7 +213,6 @@ struct IntSpan {
 struct DistNetDir {
   bool active = false;
   bool unit_w = true;
-  bool dbg_active = false;
   int nnets = 0;
   int rank = 0;
   int nranks = 1;
@@ -227,10 +226,6 @@ struct DistNetDir {
   std::vector<uint16_t> c_own16;
   std::vector<int> c_own32;
   std::vector<int> c_w;
-  std::vector<uint32_t> dbg_sz_sh;
-  std::vector<uint16_t> dbg_own16;
-  std::vector<int> dbg_own32;
-  std::vector<int> dbg_w;
 
   static inline uint32_t mix32(uint32_t x) {
     x ^= x >> 16;
@@ -253,74 +248,31 @@ struct DistNetDir {
   }
   inline int size(int e) const {
     if ((uint32_t)e >= (uint32_t)nnets) return 0;
-    int r = 0;
-    if ((e % nranks) == rank) r = (int)(home_sz_sh[(size_t)(e / nranks)] & 0x7fffffffu);
-    else {
-      uint32_t s = slot_of(e);
-      r = (s != UINT32_MAX) ? (int)(c_sz_sh[(size_t)s] & 0x7fffffffu) : 0;
-    }
-    if (dbg_active) {
-      int exp = (int)(dbg_sz_sh[(size_t)e] & 0x7fffffffu);
-      if (r != exp) {
-        std::fprintf(stderr, "[NET_DIR_MISMATCH] rank=%d fn=size e=%d got=%d exp=%d\n", rank, e, r, exp);
-        std::abort();
-      }
-    }
-    return r;
+    if ((e % nranks) == rank) return (int)(home_sz_sh[(size_t)(e / nranks)] & 0x7fffffffu);
+    uint32_t s = slot_of(e);
+    return s != UINT32_MAX ? (int)(c_sz_sh[(size_t)s] & 0x7fffffffu) : 0;
   }
   inline bool sharded(int e) const {
     if ((uint32_t)e >= (uint32_t)nnets) return false;
-    bool r = false;
-    if ((e % nranks) == rank) r = (home_sz_sh[(size_t)(e / nranks)] & 0x80000000u) != 0;
-    else {
-      uint32_t s = slot_of(e);
-      r = (s != UINT32_MAX) ? ((c_sz_sh[(size_t)s] & 0x80000000u) != 0) : false;
-    }
-    if (dbg_active) {
-      bool exp = (dbg_sz_sh[(size_t)e] & 0x80000000u) != 0;
-      if (r != exp) {
-        std::fprintf(stderr, "[NET_DIR_MISMATCH] rank=%d fn=sharded e=%d got=%d exp=%d\n", rank, e,
-                     (int)r, (int)exp);
-        std::abort();
-      }
-    }
-    return r;
+    if ((e % nranks) == rank) return (home_sz_sh[(size_t)(e / nranks)] & 0x80000000u) != 0;
+    uint32_t s = slot_of(e);
+    return s != UINT32_MAX ? ((c_sz_sh[(size_t)s] & 0x80000000u) != 0) : false;
   }
   inline int owner(int e) const {
     if ((uint32_t)e >= (uint32_t)nnets) return 0;
-    int r = 0;
     if ((e % nranks) == rank) {
       size_t hi = (size_t)(e / nranks);
-      r = !home_own16.empty() ? (int)home_own16[hi] : home_own32[hi];
-    } else {
-      uint32_t s = slot_of(e);
-      if (s != UINT32_MAX) r = !c_own16.empty() ? (int)c_own16[(size_t)s] : c_own32[(size_t)s];
+      return !home_own16.empty() ? (int)home_own16[hi] : home_own32[hi];
     }
-    if (dbg_active) {
-      int exp = !dbg_own16.empty() ? (int)dbg_own16[(size_t)e] : dbg_own32[(size_t)e];
-      if (r != exp) {
-        std::fprintf(stderr, "[NET_DIR_MISMATCH] rank=%d fn=owner e=%d got=%d exp=%d\n", rank, e, r, exp);
-        std::abort();
-      }
-    }
-    return r;
+    uint32_t s = slot_of(e);
+    if (s == UINT32_MAX) return 0;
+    return !c_own16.empty() ? (int)c_own16[(size_t)s] : c_own32[(size_t)s];
   }
   inline int weight(int e) const {
     if (unit_w || (uint32_t)e >= (uint32_t)nnets) return 1;
-    int r = 1;
-    if ((e % nranks) == rank) r = home_w[(size_t)(e / nranks)];
-    else {
-      uint32_t s = slot_of(e);
-      if (s != UINT32_MAX) r = c_w[(size_t)s];
-    }
-    if (dbg_active) {
-      int exp = dbg_w[(size_t)e];
-      if (r != exp) {
-        std::fprintf(stderr, "[NET_DIR_MISMATCH] rank=%d fn=weight e=%d got=%d exp=%d\n", rank, e, r, exp);
-        std::abort();
-      }
-    }
-    return r;
+    if ((e % nranks) == rank) return home_w[(size_t)(e / nranks)];
+    uint32_t s = slot_of(e);
+    return s != UINT32_MAX ? c_w[(size_t)s] : 1;
   }
   int64_t bytes() const {
     int64_t b = (int64_t)(home_sz_sh.capacity() + c_sz_sh.capacity() + c_key.capacity()) * 4;
@@ -331,7 +283,6 @@ struct DistNetDir {
   void clear() {
     active = false;
     unit_w = true;
-    dbg_active = false;
     nnets = 0;
     cap = 0;
     std::vector<uint32_t>().swap(home_sz_sh);
@@ -343,10 +294,6 @@ struct DistNetDir {
     std::vector<uint16_t>().swap(c_own16);
     std::vector<int>().swap(c_own32);
     std::vector<int>().swap(c_w);
-    std::vector<uint32_t>().swap(dbg_sz_sh);
-    std::vector<uint16_t>().swap(dbg_own16);
-    std::vector<int>().swap(dbg_own32);
-    std::vector<int>().swap(dbg_w);
   }
 };
 
@@ -449,7 +396,8 @@ struct DistGraph {
     if (!unit_net_w && e >= 0 && e < (int)net_w.size()) net_w[(size_t)e] = w;
   }
   void compress_net_w() {
-    if (unit_net_w) return;
+    // Do not touch unit_net_w while weights live in net_dir (host net_w is freed).
+    if (unit_net_w || net_dir.active) return;
     for (int w : net_w) {
       if (w != 1) return;
     }
@@ -524,7 +472,6 @@ void enable_dist_net_meta(DistGraph& g);
 void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
                                  std::vector<int>& net_to_sh);
 void print_dist_mem_audit(const DistGraph& g, const char* tag);
-void trace_dist_graph_hash(const DistGraph& g, const char* tag);
 struct NetMsg {
   int key = 0;
   std::vector<int> dest_ranks;

@@ -284,7 +284,7 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
 
   // Star-graph edge weight w*(e) = w(e) / |e| on non-sharded nets (Heuer & Schlag SEA 2017).
   // Giant sharded hubs stay pinned in singleton net communities so they cannot fuse unrelated cores.
-  const bool unit_w = g.unit_net_w || (g.net_dir.active && g.net_dir.unit_w);
+  const bool unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
 
   std::vector<double> loc_dv((size_t)nloc, 0.0);
   for (int li = 0; li < nloc; ++li) {

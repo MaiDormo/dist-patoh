@@ -118,13 +118,6 @@ void enable_dist_net_meta(DistGraph& g) {
     if (!dir.unit_w) dir.c_w[(size_t)idx] = g.net_w[(size_t)e];
   }
   std::vector<int>().swap(touched);
-  if (std::getenv("DIST_PATOH_CHECK_NET_DIR") != nullptr) {
-    dir.dbg_active = true;
-    dir.dbg_sz_sh = g.net_size_sharded;
-    dir.dbg_own16 = g.net_owner16;
-    dir.dbg_own32 = g.net_owner32;
-    dir.dbg_w = g.net_w;
-  }
   g.net_dir = std::move(dir);
   std::vector<uint32_t>().swap(g.net_size_sharded);
   std::vector<uint16_t>().swap(g.net_owner16);
@@ -248,67 +241,6 @@ void print_dist_mem_audit(const DistGraph& g, const char* tag) {
                  "pins=%.1f inc=%.1f ghost=%.1f vec_ovh=%.1f HWM=%.1f) touch=%.1f%%\n",
                  tag ? tag : "-", g.n, g.nnets, g.nranks, mx[0] / mb, mx[1] / mb, mx[2] / mb,
                  mx[3] / mb, mx[4] / mb, mx[5] / mb, mx[7] / mb, mx[6] / mb, touch_pct);
-  }
-  trace_dist_graph_hash(g, tag);
-}
-
-void trace_dist_graph_hash(const DistGraph& g, const char* tag) {
-  static const bool enabled = (std::getenv("DIST_PATOH_TRACE_HASH") != nullptr);
-  if (!enabled) return;
-  auto hm = [](uint64_t x) -> uint64_t {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
-  };
-  uint64_t h_meta = 0, h_own = 0, h_hub = 0, h_inc = 0, h_part = 0, h_ghost = 0, h_sig = 0;
-  int nr = std::max(1, g.nranks);
-  for (int e = g.rank; e < g.nnets; e += nr) {
-    uint64_t v = ((uint64_t)(uint32_t)e * 1315423911ull) ^
-                 ((uint64_t)(uint32_t)g.net_sz(e) << 1) ^ (g.is_sharded(e) ? 1ULL : 0ULL) ^
-                 ((uint64_t)(uint32_t)g.net_own(e) << 21) ^ ((uint64_t)(uint32_t)g.net_wt(e) << 41);
-    h_meta += hm(v);
-  }
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
-    int e = g.owned_ids[i];
-    uint64_t s = hm(((uint64_t)(uint32_t)g.rank << 32) ^ (uint32_t)e);
-    for (int v : g.owned_span(i)) h_own += hm(s ^ (uint32_t)v);
-    if (i < (int)g.owned_sig0.size())
-      h_sig += hm(s ^ ((uint64_t)(uint32_t)g.owned_sig0[i] << 16) ^ (uint32_t)g.owned_sig1[i]);
-  }
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
-    int e = g.hub_ids[i];
-    uint64_t s = hm(((uint64_t)(uint32_t)g.rank << 32) ^ (uint32_t)e ^ 0x55555555ull);
-    for (int v : g.hub_pins[i]) h_hub += hm(s ^ (uint32_t)v);
-    if (i < (int)g.hub_sig0.size())
-      h_sig += hm(s ^ ((uint64_t)(uint32_t)g.hub_sig0[i] << 16) ^ (uint32_t)g.hub_sig1[i]);
-  }
-  int loc = g.v0.empty() ? 0 : std::max(0, g.v0[g.rank + 1] - g.v0[g.rank]);
-  for (int li = 0; li < loc && li < g.inc_verts(); ++li) {
-    uint64_t s = hm(((uint64_t)(uint32_t)g.rank << 32) ^ (uint32_t)li);
-    for (int e : g.inc_span(li)) h_inc += hm(s ^ (uint32_t)e);
-  }
-  for (size_t i = 0; i < g.g0_flat.size(); ++i) {
-    h_ghost += hm(((uint64_t)(uint32_t)g.rank << 40) ^ ((uint64_t)i << 16) ^
-                  ((uint64_t)g.g0_flat[i] << 8) ^ (uint64_t)g.g1_flat[i]);
-  }
-  if (g.rank == 0) {
-    for (size_t v = 0; v < g.part.size(); ++v) h_part += hm(((uint64_t)v << 16) ^ (uint32_t)g.part[v]);
-  }
-  uint64_t loc_arr[7] = {h_meta, h_own, h_hub, h_inc, h_part, h_ghost, h_sig};
-  uint64_t glob_arr[7] = {};
-  if (g.nranks > 1 && g.comm != MPI_COMM_NULL)
-    MPI_Allreduce(loc_arr, glob_arr, 7, MPI_UINT64_T, MPI_SUM, g.comm);
-  else
-    std::copy(loc_arr, loc_arr + 7, glob_arr);
-  if (g.rank == 0) {
-    std::fprintf(stderr,
-                 "[TRACE_HASH] tag=%s n=%d m=%d meta=%016llx own=%016llx hub=%016llx inc=%016llx "
-                 "part=%016llx ghost=%016llx sig=%016llx\n",
-                 tag ? tag : "-", g.n, g.nnets, (unsigned long long)glob_arr[0],
-                 (unsigned long long)glob_arr[1], (unsigned long long)glob_arr[2],
-                 (unsigned long long)glob_arr[3], (unsigned long long)glob_arr[4],
-                 (unsigned long long)glob_arr[5], (unsigned long long)glob_arr[6]);
   }
 }
 
@@ -2255,7 +2187,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.dist_net_meta = g.dist_net_meta;
   o.v0 = v0_new;
   o.vw = vw_new;
-  const bool unit_w = g.unit_net_w || (g.net_dir.active && g.net_dir.unit_w);
+  const bool unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
   o.alloc_net_meta(g.nnets, o.nranks, unit_w);
   if (!g.net_dir.active) {
     if (!unit_w) o.net_w = g.net_w;
@@ -2330,7 +2262,6 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   if (build_inc) {
     rebuild_incidence_from_nets(o);
     if (o.dist_net_meta) enable_dist_net_meta(o);
-    trace_dist_graph_hash(o, "post_remap_inc");
   }
   note_peak(o);
   return o;
@@ -2519,7 +2450,6 @@ void dedup_compact_nets(DistGraph& g) {
   g.hub_sig0.assign(g.hub_ids.size(), 0);
   g.hub_sig1.assign(g.hub_ids.size(), 0);
   note_peak(g);
-  trace_dist_graph_hash(g, "post_dedup");
 }
 
 namespace {
@@ -3201,7 +3131,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   for (int u = 0; u < o.n; ++u) o.vw[u] = g.vw[sub_to_orig[my_b][u]];
   o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
 
-  o.alloc_net_meta(o.nnets, o.nranks, g.unit_net_w || (g.net_dir.active && g.net_dir.unit_w));
+  o.alloc_net_meta(o.nnets, o.nranks, g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w);
   for (int sub_e = 0; sub_e < o.nnets; ++sub_e) {
     int orig_e = rev_net[my_b][sub_e];
     int ow = g.net_dir.active
