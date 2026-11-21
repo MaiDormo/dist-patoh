@@ -2661,8 +2661,10 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     }
   };
 
+  int lvl_merges = 0;
   for (int pass = 0; pass < 3; ++pass) {
     const int round_id = pass_seed * 17 + pass;
+    const bool sink_first = (pass >= 2 && lvl_merges * 20 < n);
     auto is_sink = [&](int v) -> bool {
       return ((mix_net(v, opt.seed + (uint64_t)round_id * 0x9e3779b97f4a7c15ull) ^
                (uint64_t)round_id) &
@@ -2890,12 +2892,12 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
           int64_t s = acc.acc[(size_t)t];
           bool sk = is_sink(t);
           uint64_t h = mix_net(t, opt.seed + (uint64_t)round_id);
-          // Passes 0..1 rank strictly by exact 2-hop heavy-edge score (breaking ties by
-          // sink) so tight community merges are never overridden by low-score sink neighbors;
-          // pass 2 prefers sinks first so symmetric regular meshes achieve star absorption.
+          // Rank by exact 2-hop heavy-edge score (breaking ties by sink) so tight
+          // community merges are preserved; only switch to sink-first on pass 2 if
+          // passes 0..1 stalled (<5% merged), breaking symmetric grid stalls.
           bool better = best_t < 0;
           if (!better) {
-            if (pass >= 2 && sk != best_sink) better = sk;
+            if (sink_first && sk != best_sink) better = sk;
             else better = (s > best_s || (s == best_s && (sk > best_sink || (sk == best_sink && h < best_h))));
           }
           if (better) {
@@ -2935,7 +2937,8 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
     int got = owner_pair_round(g, round_opt, mine, parent, weight, c_max, false, LLONG_MIN,
                                LLONG_MAX, mv, jn, round_id);
     info.rated_merges += got;
-    if (got == 0) break;
+    lvl_merges += got;
+    if (got == 0 && (pass >= 2 || lvl_merges * 20 >= n)) break;
   }
 
   pack_isolated_roots_dist(g, parent, weight, c_max);
