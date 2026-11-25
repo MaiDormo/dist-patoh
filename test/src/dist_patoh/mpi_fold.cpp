@@ -121,11 +121,12 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   int64_t live_dev = (ProfileLevels || hbm_budget > 0) ? device_level_bytes(stack.back().g) : 0;
   int level = 0;
   int stall_levels = 0;
+  RunOpts level_opt = opt;
   while (stack.back().g.n > fold_at && level < 40) {
     int prev_n = stack.back().g.n;
     auto t0 = std::chrono::steady_clock::now();
     CoarsenInfo info;
-    DistGraph nxt = coarsen_once(stack.back().g, opt, info);
+    DistGraph nxt = coarsen_once(stack.back().g, level_opt, info);
     double ms = ms_now(t0);
     R.ms_coarsen += (int64_t)ms;
     if constexpr (ProfileLevels) {
@@ -154,6 +155,13 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
       if (!stack.back().g.comm_id.empty()) {
         // Community-restricted coarsening converged: lift community wall to coarsen quotient graph.
         stack.back().g.comm_id.clear();
+        continue;
+      }
+      if (opt.gpu_deep && level_opt.gpu_hub_sample <= 0 &&
+          stack.back().g.n > std::max(fold_at * 2, 65536)) {
+        level_opt.gpu_hub_sample = (opt.gpu_hub_sample > 0) ? opt.gpu_hub_sample : 64;
+        level_opt.star_absorb = true;
+        stall_levels = 0;
         continue;
       }
       break;
@@ -197,7 +205,17 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     level++;
     if (opt.min_shrink_pct > 0.0 && level >= 4 &&
         (double)stack.back().g.n > (double)prev_n * (1.0 - opt.min_shrink_pct)) {
-      if (++stall_levels >= 2) break;
+      if (++stall_levels >= 2) {
+        if (opt.gpu_deep && level_opt.gpu_hub_sample <= 0 &&
+            stack.back().g.n > std::max(fold_at * 2, 65536)) {
+          stack.back().g.comm_id.clear();
+          level_opt.gpu_hub_sample = (opt.gpu_hub_sample > 0) ? opt.gpu_hub_sample : 64;
+          level_opt.star_absorb = true;
+          stall_levels = 0;
+        } else {
+          break;
+        }
+      }
     } else {
       stall_levels = 0;
     }

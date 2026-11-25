@@ -393,29 +393,54 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     }
   }
 
-  std::vector<char> alive(M, 1);
+  std::vector<uint8_t> alive(M, 1);
   std::vector<int> real_gain(M, 0);
+  GpuDetJetSim gpu_det_sim;
+  bool gpu_det_ok = false;
+  if (opt.use_cuda != 0 && dist_cuda_available() && local_nets.size() >= 1024 && M >= 256) {
+    const int n_sn = (int)local_nets.size();
+    std::vector<int> sn_ptr(n_sn + 1, 0), sn_s0(n_sn), sn_s1(n_sn), sn_w(n_sn), sn_movers;
+    size_t tot_mv = 0;
+    for (int i = 0; i < n_sn; ++i) {
+      sn_s0[i] = local_nets[i].s0;
+      sn_s1[i] = local_nets[i].s1;
+      sn_w[i] = local_nets[i].w;
+      tot_mv += local_nets[i].movers.size();
+      sn_ptr[i + 1] = (int)tot_mv;
+    }
+    if (tot_mv <= (size_t)INT_MAX) {
+      sn_movers.reserve(tot_mv);
+      for (int i = 0; i < n_sn; ++i)
+        sn_movers.insert(sn_movers.end(), local_nets[i].movers.begin(), local_nets[i].movers.end());
+      std::vector<uint8_t> cand_from(M, 0);
+      for (int idx = 0; idx < M; ++idx) cand_from[idx] = g.part[cands[idx].v] ? 1 : 0;
+      gpu_det_ok = gpu_det_sim.upload(n_sn, M, sn_ptr.data(), sn_movers.data(),
+                                      sn_s0.data(), sn_s1.data(), sn_w.data(), cand_from.data());
+    }
+  }
   for (int pass = 0; pass < 2; ++pass) {
-    std::fill(real_gain.begin(), real_gain.end(), 0);
-    for (const auto& sn : local_nets) {
-      int s0 = sn.s0, s1 = sn.s1;
-      for (int idx : sn.movers) {
-        if (!alive[idx]) continue;
-        int v = cands[idx].v;
-        int from = g.part[v];
-        int delta = 0;
-        if (from == 0 && s0 > 0) {
-          if (s0 == 1 && s1 > 0) delta += sn.w;
-          if (s1 == 0 && s0 > 1) delta -= sn.w;
-          s0--;
-          s1++;
-        } else if (from == 1 && s1 > 0) {
-          if (s1 == 1 && s0 > 0) delta += sn.w;
-          if (s0 == 0 && s1 > 1) delta -= sn.w;
-          s1--;
-          s0++;
+    if (!gpu_det_ok || !gpu_det_sim.eval_pass(alive.data(), real_gain)) {
+      std::fill(real_gain.begin(), real_gain.end(), 0);
+      for (const auto& sn : local_nets) {
+        int s0 = sn.s0, s1 = sn.s1;
+        for (int idx : sn.movers) {
+          if (!alive[idx]) continue;
+          int v = cands[idx].v;
+          int from = g.part[v];
+          int delta = 0;
+          if (from == 0 && s0 > 0) {
+            if (s0 == 1 && s1 > 0) delta += sn.w;
+            if (s1 == 0 && s0 > 1) delta -= sn.w;
+            s0--;
+            s1++;
+          } else if (from == 1 && s1 > 0) {
+            if (s1 == 1 && s0 > 0) delta += sn.w;
+            if (s0 == 0 && s1 > 1) delta -= sn.w;
+            s1--;
+            s0++;
+          }
+          real_gain[idx] += delta;
         }
-        real_gain[idx] += delta;
       }
     }
     MPI_Allreduce(MPI_IN_PLACE, real_gain.data(), M, MPI_INT, MPI_SUM, g.comm);

@@ -115,6 +115,8 @@ struct RunOpts {
   bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
   bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
   bool init_sssp = false;           // include 2-source farthest-pair weighted SSSP seeds in fold initial partitioning
+  int gpu_hub_sample = 0;           // >0: sample up to K pins per sharded hub net (<= n/4) for distributed GPU coarsening
+  bool gpu_deep = false;            // continue distributed coarsening on GPUs via hub sampling when small nets stall
 };
 
 struct DistLevelRow {
