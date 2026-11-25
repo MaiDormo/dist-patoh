@@ -246,7 +246,11 @@ int serial_polish(DistGraph& g, const RunOpts& opt) {
     h.part = part;
     recompute_sigma(h);
     int before = cut_size(h);
-    serial_fm_refine(h, opt.eps, 8);
+    int sp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)h.e_pins.size() > 400000) ? 2 : 8;
+    int sp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)h.e_pins.size() > 250000)
+                     ? std::min(1024, std::max(64, h.nverts / 12))
+                     : 0;
+    serial_fm_refine(h, opt.eps, sp_mp, nullptr, sp_pat);
     if (allow_serial_flow(h, opt)) flow_refine(h, opt.eps);
     part = h.part;
     changed = cut_size(h) != before ? 1 : 0;
@@ -584,13 +588,14 @@ void evaluate_fold_seeds_parallel(const DistGraph& g, const RunOpts& opt, bool v
   }
   const Hypergraph& ch = (g.rank == 0) ? hier.back() : local_ch;
   const uint64_t base = 0x1234ull + opt.seed;
+  const int extra_sssp = opt.init_sssp ? g.nranks : 0;
+  const int total_seeds = nseeds + extra_sssp;
   BisectResult my_best;
   bool has_best = false;
-  for (int s = g.rank; s < nseeds; s += g.nranks) {
+  for (int s = g.rank; s < total_seeds; s += g.nranks) {
     uint64_t sd = base + (uint64_t)s * 0x9e3779b9u;
-    BisectResult cand = (opt.init_sssp && (s % 3 == 2))
-                            ? sssp_2src_bisect(ch, sd, opt.eps)
-                            : ghg_seed_bisect(ch, sd, opt.eps);
+    BisectResult cand = (s >= nseeds) ? sssp_2src_bisect(ch, sd, opt.eps)
+                                      : ghg_seed_bisect(ch, sd, opt.eps);
     if (!has_best || (cand.balanced && !my_best.balanced) ||
         (cand.balanced == my_best.balanced && cand.cut < my_best.cut) ||
         (cand.balanced == my_best.balanced && cand.cut == my_best.cut &&
@@ -693,11 +698,11 @@ void uncoarsen_fold_hierarchy(const RunOpts& opt, bool prof, std::vector<Hypergr
     recompute_sigma(hier[l]);
     int mp = (opt.fold_flow_max_pins >= 0 &&
               (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 500000))
-                 ? 3
+                 ? ((int64_t)hier[l].e_pins.size() > 1500000 ? 2 : 4)
                  : 8;
     int fm_pat = (opt.fold_flow_max_pins >= 0 &&
-                  (hier[l].nverts > 16384 || (int64_t)hier[l].e_pins.size() > 1000000))
-                     ? std::max(4096, hier[l].nverts / 16)
+                  (hier[l].nverts > 4096 || (int64_t)hier[l].e_pins.size() > 250000))
+                     ? std::min(4096, std::max(256, hier[l].nverts / 4))
                      : 0;
     serial_fm_refine(hier[l], opt.eps, mp, nullptr, fm_pat);
     if (allow_serial_flow(hier[l], opt)) flow_refine(hier[l], opt.eps);
@@ -713,7 +718,13 @@ void uncoarsen_fold_hierarchy(const RunOpts& opt, bool prof, std::vector<Hypergr
 
 int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
   if (g.n == 0) return 0;
-  if (g.n <= 8192) return serial_polish(g, opt);
+  const int64_t gpins = (opt.fold_flow_max_pins >= 0) ? global_pins(g) : 0;
+  if (g.n <= 8192 && (opt.fold_flow_max_pins < 0 || gpins <= 400000)) {
+    return serial_polish(g, opt);
+  }
+  if (opt.fold_flow_max_pins >= 0 && gpins > 800000) {
+    max_band_v = (max_band_v > 0) ? std::min(max_band_v, 2048) : 2048;
+  }
   if ((int)g.part.size() != g.n) g.part.assign(g.n, 0);
 
   std::vector<int> band_ids, v_to_band;
@@ -727,9 +738,11 @@ int band_fm_polish(DistGraph& g, const RunOpts& opt, int max_band_v) {
     std::vector<char> locked(hb.nverts, 0);
     locked[0] = 1;
     locked[1] = 1;
-    int bp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000) ? 3 : 6;
-    int bp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 200000)
-                     ? std::max(2048, hb.nverts / 8)
+    int bp_mp = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 300000)
+                    ? ((int64_t)hb.e_pins.size() > 1000000 ? 2 : 4)
+                    : 6;
+    int bp_pat = (opt.fold_flow_max_pins >= 0 && (int64_t)hb.e_pins.size() > 300000)
+                     ? std::min(2048, std::max(256, hb.nverts / 4))
                      : 0;
     serial_fm_refine(hb, opt.eps, bp_mp, &locked, bp_pat);
     for (int i = 0; i < nb; ++i) {

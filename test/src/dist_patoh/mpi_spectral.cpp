@@ -323,15 +323,26 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
   double mean_dv = sum_dv / (double)n;
   double var_dv = std::max(0.0, sum_dv2 / (double)n - mean_dv * mean_dv);
   double cv_dv = (mean_dv > 1e-12) ? (std::sqrt(var_dv) / mean_dv) : 0.0;
-  bool any_sharded = false;
+  double sum_nsz = 0.0, sum_nsz2 = 0.0;
+  int active_nets = 0;
   for (int e = 0; e < m; ++e) {
-    if (g.sharded[e]) {
-      any_sharded = true;
-      break;
+    if (g.net_size[e] >= 2) {
+      double z = (double)g.net_size[e];
+      sum_nsz += z;
+      sum_nsz2 += z * z;
+      active_nets++;
     }
   }
-  // Homogeneous meshes/lattices lack community/hub skew; standard heavy-edge agg already excels.
-  if (!any_sharded && cv_dv < 0.60) return {};
+  double mean_nsz = active_nets > 0 ? sum_nsz / (double)active_nets : 0.0;
+  double var_nsz = active_nets > 0 ? std::max(0.0, sum_nsz2 / (double)active_nets - mean_nsz * mean_nsz) : 0.0;
+  double cv_nsz = (mean_nsz > 1e-12) ? (std::sqrt(var_nsz) / mean_nsz) : 0.0;
+  int outlier_hubs = 0;
+  for (int e = 0; e < m; ++e) {
+    if (g.sharded[e] && (double)g.net_size[e] > 6.0 * mean_nsz) outlier_hubs++;
+  }
+  // Homogeneous meshes/lattices and 3D FEM stiffness matrices (e.g. shipsec1) lack outlier hubs
+  // and heavy-tailed net sizes; standard heavy-edge agg already excels.
+  if (outlier_hubs == 0 && (cv_dv < 0.60 || cv_nsz < 0.55)) return {};
 
   double two_m = sum_dv;
   for (int e = 0; e < m; ++e) two_m += de[e];

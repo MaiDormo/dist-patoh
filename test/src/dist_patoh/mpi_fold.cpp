@@ -999,6 +999,59 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
   }
   MPI_Barrier(MPI_COMM_WORLD);
   if (shm_rank == 0) std::remove(tmp_mtx);
+
+  // 5f) Rectangular general MatrixMarket parity for load_and_slice_mtx_parallel (bipartite hypergraph).
+  char tmp_rect[128] = {};
+  if (rank == 0) {
+    std::snprintf(tmp_rect, sizeof(tmp_rect), "/tmp/dist_patoh_rect_test_%d.mtx", (int)getpid());
+  }
+  MPI_Bcast(tmp_rect, (int)sizeof(tmp_rect), MPI_CHAR, 0, MPI_COMM_WORLD);
+  if (shm_rank == 0) {
+    FILE* f = std::fopen(tmp_rect, "w");
+    if (f) {
+      std::fprintf(f,
+                   "%%%%MatrixMarket matrix coordinate pattern general\n"
+                   "%% rectangular bipartite test\n"
+                   "15 9 20\n"
+                   "1 1\n"
+                   "2 1\n"
+                   "3 1\n"
+                   "7 1\n"
+                   "11 1\n"
+                   "15 1\n"  // net 1 has 6 pins (> hub_cap=4)
+                   "2 2\n"
+                   "5 2\n"
+                   "9 2\n"
+                   "4 3\n"
+                   "8 3\n"
+                   "12 3\n"
+                   "14 4\n"
+                   "14 4\n"  // duplicate pin
+                   "6 4\n"
+                   "10 5\n"
+                   "13 5\n"
+                   "1 7\n"
+                   "9 7\n"
+                   "15 9\n");  // net 9 is singleton (size 1)
+      std::fclose(f);
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  {
+    CSR legacy_csr = load_matrix_market(tmp_rect);
+    Hypergraph legacy_h = build_hypergraph(legacy_csr);
+    DistGraph ref_g = slice_hypergraph(legacy_h, rank, nr, true, 4);
+    DistGraph par_g = load_and_slice_mtx_parallel(tmp_rect, rank, nr, true, 4);
+    if (ref_g.n != par_g.n || ref_g.nnets != par_g.nnets || ref_g.v0 != par_g.v0 ||
+        ref_g.net_size != par_g.net_size || ref_g.net_owner != par_g.net_owner ||
+        ref_g.sharded != par_g.sharded || ref_g.owned_ids != par_g.owned_ids ||
+        ref_g.owned_pins != par_g.owned_pins || ref_g.hub_ids != par_g.hub_ids ||
+        ref_g.hub_pins != par_g.hub_pins || ref_g.inc != par_g.inc) {
+      mtx_parity = 0;
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  if (shm_rank == 0) std::remove(tmp_rect);
   MPI_Comm_free(&shm_comm);
 
   return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d && mtx_parity);

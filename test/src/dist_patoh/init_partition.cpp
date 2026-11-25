@@ -855,16 +855,18 @@ BisectResult init_partition_dist(const Hypergraph& hm, double eps, int nseeds,
                                  CommLog* comm, uint64_t seed_offset,
                                  bool use_sssp) {
   if (nseeds < 1) nseeds = 1;
-  std::vector<BisectResult> all(nseeds);
+  const int extra_sssp = use_sssp ? std::min(4, std::max(1, nseeds / 8)) : 0;
+  const int total_seeds = nseeds + extra_sssp;
+  std::vector<BisectResult> all(total_seeds);
   const uint64_t base = 0x1234ull + seed_offset;
 #pragma omp parallel for schedule(static)
-  for (int s = 0; s < nseeds; ++s) {
+  for (int s = 0; s < total_seeds; ++s) {
     uint64_t sd = base + (uint64_t)s * 0x9e3779b9u;
-    all[s] = (use_sssp && (s % 3 == 2)) ? sssp_2src_bisect(hm, sd, eps)
-                                        : ghg_seed_bisect(hm, sd, eps);
+    all[s] = (s >= nseeds) ? sssp_2src_bisect(hm, sd, eps)
+                           : ghg_seed_bisect(hm, sd, eps);
   }
   int best = 0;
-  for (int s = 1; s < nseeds; ++s) {
+  for (int s = 1; s < total_seeds; ++s) {
     // best post-refinement balanced cut; prefer balanced over raw cut
     bool sb = all[s].balanced, bb = all[best].balanced;
     if ((sb && !bb) || (sb == bb && all[s].cut < all[best].cut) ||
