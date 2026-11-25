@@ -1566,14 +1566,34 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     for (int lvl = 0; lvl < 20; ++lvl) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
+      if (opt.gpu_fold_handoff_pins > 0 && ref.n <= 250000 &&
+          global_pins(ref) <= opt.gpu_fold_handoff_pins) {
+        break;
+      }
       const int lvl_cap = (use_diff && ref.n <= 8192) ? c_max_of(tot_w) : c_max;
       CoarsenInfo info;
       DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, lvl_cap, info, lvl);
       if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
-      ml_up.push_back(std::move(info.coarse_of));
-      if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
-      cur = std::move(nxt);
-      cur_is_g = false;
+      bool drop_mid = false;
+      if (!cur_is_g && opt.stack_stride > 1.0 && !ml_up.empty()) {
+        int prev_kept_n = ml_cg.empty() ? g.n : ml_cg.back().n;
+        if ((double)prev_kept_n < (double)cur.n * opt.stack_stride) drop_mid = true;
+      }
+      if (drop_mid) {
+        auto& prev_up = ml_up.back();
+        for (size_t i = 0; i < prev_up.size(); ++i) {
+          int mid = prev_up[i];
+          if (mid >= 0 && mid < (int)info.coarse_of.size())
+            prev_up[i] = info.coarse_of[(size_t)mid];
+        }
+        cur = std::move(nxt);
+        trim_host_heap();
+      } else {
+        ml_up.push_back(std::move(info.coarse_of));
+        if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
+        cur = std::move(nxt);
+        cur_is_g = false;
+      }
     }
 
     auto tr0 = std::chrono::steady_clock::now();
@@ -1585,9 +1605,16 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       coarse_n = g.n;
     } else {
       if (use_diff) {
-        run_dist_diffusion_init(cur, opt);
-        coarse_n = cur.n;
-      } else if (cur.n <= small_thresh) {
+        if (opt.gpu_fold_handoff_pins > 0 && cur.n <= 250000 &&
+            global_pins(cur) <= opt.gpu_fold_handoff_pins) {
+          fold_solve_serial(cur, opt, coarse_n);
+        } else {
+          run_dist_diffusion_init(cur, opt);
+          coarse_n = cur.n;
+        }
+      } else if (cur.n <= small_thresh ||
+                 (opt.gpu_fold_handoff_pins > 0 && cur.n <= 250000 &&
+                  global_pins(cur) <= opt.gpu_fold_handoff_pins)) {
         fold_solve_serial(cur, opt, coarse_n);
       } else {
         run_dist_gggp_init(cur, opt, true);

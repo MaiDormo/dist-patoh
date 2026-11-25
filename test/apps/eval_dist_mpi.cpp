@@ -164,10 +164,12 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--dist-fold-min-n", &opt.dist_fold_min_n},
       {"--dist-fold-exact", &opt.dist_fold_exact},
       {"--louvain-delay", &opt.louvain_delay},
+      {"--rma-a2a", &opt.rma_a2a},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
       {"--fold-flow-max-pins", &opt.fold_flow_max_pins},
+      {"--gpu-fold-handoff-pins", &opt.gpu_fold_handoff_pins},
   };
   const DblFlag dbl_flags[] = {
       {"--eps", &opt.eps},
@@ -177,6 +179,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--topo-alpha", &opt.topo_alpha},
       {"--min-shrink-pct", &opt.min_shrink_pct},
       {"--louvain-penalty", &opt.louvain_penalty},
+      {"--stack-stride", &opt.stack_stride},
   };
   const StrFlag str_flags[] = {
       {"--mtx", &cfg.mtx},
@@ -223,6 +226,12 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--compact-stack", &opt.compact_stack, false},
       {"--dist-fold", &opt.dist_fold, true},
       {"--dist-net-meta", &opt.dist_net_meta, true},
+      {"--dedup-majority", &opt.dedup_majority, true},
+      {"--rebal-exscan", &opt.rebal_exscan, true},
+      {"--pfanout", &opt.pfanout, true},
+      {"--gpu-arb", &opt.gpu_arb, true},
+      {"--gpu-contract", &opt.gpu_contract, true},
+      {"--shp-kway", &opt.shp_kway, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {
@@ -399,6 +408,7 @@ bool build_initial_graph(const CliConfig& cfg, const RunOpts& one, int rank, int
   g.tau_net = one.tau_net;
   g.hub_cap = one.hub_cap;
   g.node_size = one.node_size;
+  g.gpu_contract = one.gpu_contract;
   init_topo_comms(g, one.node_size, one.topo_agg, one.topo_dedup);
   return true;
 }

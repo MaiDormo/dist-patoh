@@ -118,11 +118,68 @@ void fill_gpu_jet_inputs(const DistGraph& g, int loc,
   out_g1 = flat_g1_fallback.data();
 }
 
+void invalidate_ghost_cache(DistGraph& g) {
+  std::fill(g.g0_flat.begin(), g.g0_flat.end(), (uint8_t)255);
+  std::fill(g.g1_flat.begin(), g.g1_flat.end(), (uint8_t)255);
+  std::fill(g.owned_sig0.begin(), g.owned_sig0.end(), 0);
+  std::fill(g.owned_sig1.begin(), g.owned_sig1.end(), 0);
+}
+
+int ghost_gain_pfanout(const DistGraph& g, int v, const int lut[9]) {
+  if (v < g.v0[g.rank] || v >= g.v0[g.rank + 1]) return 0;
+  int li = v - g.v0[g.rank];
+  int p = (v < (int)g.part.size() && g.part[v]) ? 1 : 0;
+  int64_t gain_q10 = 0;
+  auto sp = g.inc_span(li);
+  for (int j = 0; j < (int)sp.size(); ++j) {
+    int e = sp[j];
+    if (!g.has_ghost_slot(li, j)) continue;
+    uint8_t s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
+    if (s0 == 255 || s1 == 255) continue;
+    int64_t w = std::max(1, g.net_wt(e));
+    int smy = (p == 0) ? (int)s0 : (int)s1;
+    int soth = (p == 0) ? (int)s1 : (int)s0;
+    if (smy <= 0) continue;
+    int a = (smy - 1 < 9) ? lut[smy - 1] : 0;
+    int b = (soth < 9) ? lut[soth] : 0;
+    gain_q10 += w * (int64_t)(a - b);
+  }
+  if (gain_q10 > 2000000000LL) gain_q10 = 2000000000LL;
+  if (gain_q10 < -2000000000LL) gain_q10 = -2000000000LL;
+  return (int)gain_q10;
+}
+
 // Compute priority-suppressed or deterministic prefix-exact parallel move mask
 // on boundary vertices.
 int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
-                 uint64_t round_seed, GpuJetGraph* gpu_jet = nullptr) {
-  refresh_ghosts(g, opt.bins, opt.slack_filter);
+                 uint64_t round_seed, GpuJetGraph* gpu_jet = nullptr,
+                 int p_q10 = 1024, int* io_ghost_bins = nullptr) {
+  const bool use_pf = (p_q10 > 0 && p_q10 < 1024 && !opt.det_jet);
+  const int target_bins = use_pf ? std::max(8, opt.bins) : opt.bins;
+  if (io_ghost_bins) {
+    if (*io_ghost_bins != target_bins) {
+      invalidate_ghost_cache(g);
+      *io_ghost_bins = target_bins;
+    }
+  } else if (use_pf) {
+    invalidate_ghost_cache(g);
+  }
+  refresh_ghosts(g, target_bins, opt.slack_filter);
+  int pf_lut[9] = {};
+  if (use_pf) {
+    double p = (double)p_q10 / 1024.0;
+    double q = 1.0 - p;
+    double pw = p;
+    for (int c = 0; c < 9; ++c) {
+      pf_lut[c] = (int)(pw * 1024.0 + 0.5);
+      pw *= q;
+    }
+  }
+  const int eff_floor =
+      use_pf ? (gain_floor > 0 ? 1
+                               : (int)std::max<int64_t>(-2000000000LL,
+                                                        (int64_t)gain_floor * (int64_t)p_q10))
+             : gain_floor;
   const int rank = g.rank;
   const int nr = g.nranks;
   const int n = g.n;
@@ -145,14 +202,15 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
     fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
     pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
-                                   ploc.data(), gpu_gains, gpu_bnd);
+                                   ploc.data(), gpu_gains, gpu_bnd,
+                                   use_pf ? p_q10 : 1024);
   }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
     if (pass_gpu) {
       if (!gpu_bnd[li]) continue;
       int gain = gpu_gains[li];
-      if (gain < gain_floor) continue;
+      if (gain < eff_floor) continue;
       mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
       continue;
     }
@@ -167,10 +225,11 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       }
     }
     if (!boundary) continue;
-    int gain = ghost_gain(g, v);
-    if (gain < gain_floor) continue;
+    int gain = use_pf ? ghost_gain_pfanout(g, v, pf_lut) : ghost_gain(g, v);
+    if (gain < eff_floor) continue;
     mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
   }
+  if (!io_ghost_bins && use_pf) invalidate_ghost_cache(g);
 
   // Exchange active candidates across ranks.
   std::vector<int> flat;
@@ -727,13 +786,79 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
   MPI_Allreduce(loc_bw, glob_bw, 64, MPI_LONG_LONG, MPI_SUM, g.comm);
 
   int64_t pref = 0;
+  int64_t before_w = 0;
   int cutoff_b = 63;
   for (int b = 0; b < 64; ++b) {
-    pref += glob_bw[b];
-    if (pref >= excess) {
+    if (pref + glob_bw[b] >= excess) {
+      before_w = pref;
       cutoff_b = b;
       break;
     }
+    pref += glob_bw[b];
+  }
+
+  if (opt.rebal_exscan) {
+    // Distributed Jet Algorithm 4: zero-allgatherv critical-bucket MPI_Exscan rebalancing.
+    // Every vertex in buckets < cutoff_b moves unconditionally; in cutoff_b, one 8-byte
+    // MPI_Exscan gives each rank its exact weight budget. Only actually moved IDs are synced
+    // (strict-bucket IDs positive, critical-bucket IDs bitwise-inverted).
+    const int64_t crit_need = std::max<int64_t>(0, excess - before_w);
+    long long my_crit_w = loc_bw[cutoff_b];
+    long long crit_off = 0;
+    if (g.nranks > 1) MPI_Exscan(&my_crit_w, &crit_off, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+    if (g.rank == 0) crit_off = 0;
+
+    std::vector<int> local_moved;
+    std::vector<RebCand> crit_cands;
+    for (const auto& c : local_cands) {
+      if (c.bucket < cutoff_b) {
+        local_moved.push_back(c.v);
+      } else if (c.bucket == cutoff_b && crit_off < crit_need) {
+        crit_cands.push_back(c);
+      }
+    }
+    if (!crit_cands.empty()) {
+      if (opt.jet_oracle) {
+        for (auto& c : crit_cands) c.frag = jet_oracle_rebalance_frag(g, opt, c.v);
+      }
+      std::sort(crit_cands.begin(), crit_cands.end(), [](const RebCand& a, const RebCand& b) {
+        if (a.loss != b.loss) return a.loss < b.loss;
+        if (a.frag != b.frag) return a.frag < b.frag;
+        if (a.w != b.w) return a.w < b.w;
+        return a.v < b.v;
+      });
+      const int64_t my_budget = crit_need - crit_off;
+      int64_t picked = 0;
+      for (const auto& c : crit_cands) {
+        if (picked >= my_budget) break;
+        local_moved.push_back(~c.v);
+        picked += c.w;
+      }
+    }
+    std::vector<int> all_moved;
+    allgatherv_ints(g, local_moved, all_moved, true);
+
+    int moved = 0;
+    int64_t cur_over = pw[over_p];
+    int64_t cur_under = pw[1 - over_p];
+    auto try_apply = [&](int v) {
+      if (cur_over <= cap + 1e-6) return;
+      if (v < 0 || v >= g.n) return;
+      int w = std::max(1, g.vw[v]);
+      if ((double)(cur_under + w) > cap + 1e-6 && cur_over - w >= (int64_t)std::floor(cap))
+        return;
+      g.part[v] = 1 - over_p;
+      cur_over -= w;
+      cur_under += w;
+      moved++;
+    };
+    for (int enc : all_moved) {
+      if (enc >= 0) try_apply(enc);
+    }
+    for (int enc : all_moved) {
+      if (enc < 0) try_apply(~enc);
+    }
+    return moved;
   }
 
   if (opt.jet_oracle) {
@@ -853,22 +978,32 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
       gpu_jet_ptr = &gpu_jet;
   }
 
+  int ghost_bins_state = opt.bins;
   for (int r = 0; r < rounds; ++r) {
     // Alternate unconstrained Jet wave + rebalancing + afterburner + optional ejection chains
     bool explore = (r % 2 == 0) && best_bal && r < rounds - 1;
+    int p_q10 = 1024;
+    if (opt.pfanout && !opt.det_jet && r < rounds - 1) {
+      if (r == 0) p_q10 = 512;
+      else if (r == 1 && rounds >= 4) p_q10 = 768;
+    }
     int round_moved = 0;
     int moved = run_jet_wave(g, opt, explore ? neg_floor : 1,
                              opt.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
-                             gpu_jet_ptr);
+                             gpu_jet_ptr, p_q10, &ghost_bins_state);
     round_moved += moved;
     if (moved > 0 || !best_bal) {
+      if (ghost_bins_state != opt.bins) {
+        invalidate_ghost_cache(g);
+        ghost_bins_state = opt.bins;
+      }
       round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
     }
     // Positive-gain afterburner rounds after rebalancing
     for (int ab = 0; ab < 2; ++ab) {
       int am = run_jet_wave(g, opt, 1,
                             opt.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull),
-                            gpu_jet_ptr);
+                            gpu_jet_ptr, 1024, &ghost_bins_state);
       round_moved += am;
       if (am == 0) break;
       round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
@@ -878,6 +1013,10 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     }
     total_moved += round_moved;
 
+    if (ghost_bins_state != opt.bins) {
+      invalidate_ghost_cache(g);
+      ghost_bins_state = opt.bins;
+    }
     refresh_ghosts(g, opt.bins, opt.slack_filter);
     std::vector<int64_t> pw;
     part_weight_vec(g, pw, 2);
@@ -1307,10 +1446,11 @@ std::vector<KMove> collect_kway_candidate_moves(
       int ew = std::max(1, g.net_wt(e));
       const uint64_t* bits = nullptr;
       if (g.is_sharded(e)) {
-        int si = net_to_sh[e];
+        int si = (e >= 0 && e < (int)net_to_sh.size()) ? net_to_sh[e] : -1;
         if (si >= 0) bits = &shard_bits[(size_t)si * W2];
-      } else if (have_small[e]) {
-        bits = &small_bits[(size_t)e * W2];
+      } else {
+        if (e >= 0 && e < (int)have_small.size() && have_small[e])
+          bits = &small_bits[(size_t)e * W2];
       }
       if (!bits) continue;
 
@@ -1391,6 +1531,353 @@ std::vector<KMove> collect_kway_candidate_moves(
   return loc_moves;
 }
 
+constexpr int kShpBuckets = 32;
+
+inline int shp_gain_to_bucket(int g) {
+  if (g > 0) {
+    int p = 0;
+    int thr = 1;
+    while (p < 14 && g > thr) {
+      p++;
+      thr <<= 1;
+    }
+    return 14 - p;
+  }
+  if (g == 0) return 15;
+  int ag = -g;
+  int p = 0;
+  int thr = 1;
+  while (p < 15 && ag > thr) {
+    p++;
+    thr <<= 1;
+  }
+  return 16 + p;
+}
+
+inline int shp_bucket_floor(int b) {
+  if (b == 15) return 0;
+  if (b < 15) return 1 << (14 - b);
+  return -(1 << (b - 16));
+}
+
+struct ShpCand {
+  int v, from, to, w, gain, bucket;
+};
+
+int shp_kway_polish_impl(DistGraph& g, const RunOpts& opt, int k, int ns, int nnodes, int words,
+                         int W2, bool use_alpha, double cap, int64_t tot,
+                         const std::vector<int>& shard_nets, const std::vector<int>& net_to_sh,
+                         const Sat2OpGuard& sat2_guard, const std::vector<uint64_t>& node_masks) {
+  if (k <= 2 || k > 256) return 0;
+  const int S = (int)shard_nets.size();
+  const int loc = std::max(0, g.v0[g.rank + 1] - g.v0[g.rank]);
+  const int v_lo = g.v0[g.rank];
+  const int64_t cap_i64 = (int64_t)std::floor(cap + 1e-6);
+
+  int before_cut = distributed_connectivity(g, k);
+  int64_t before_vol = distributed_comm_volume(g, k);
+  int64_t before_nvol = use_alpha ? distributed_inter_node_volume(g, k, ns) : 0;
+  std::vector<int64_t> before_w;
+  part_weight_vec(g, before_w, k);
+  bool before_bal = weights_balanced(before_w, tot, k, opt.eps);
+  auto eval_obj = [&](int cut, int64_t vol, int64_t nvol) -> double {
+    return (double)vol + (opt.topo_alpha - 1.0) * (double)nvol + 1e-3 * (double)cut;
+  };
+  double before_obj = use_alpha ? eval_obj(before_cut, before_vol, before_nvol) : 0.0;
+
+  int any_moved = 0;
+  const int h_dim = k * k * kShpBuckets;
+  const int min_neg_gain = -64;
+
+  for (int pass = 0; pass < 4; ++pass) {
+    std::vector<int64_t> pw;
+    part_weight_vec(g, pw, k);
+
+    std::vector<uint64_t> shard_bits, small_bits;
+    std::vector<char> have_small;
+    compute_kway_net_bitplanes(g, k, W2, S, words, net_to_sh, sat2_guard,
+                               shard_bits, small_bits, have_small);
+
+    std::vector<ShpCand> cands;
+    cands.reserve((size_t)loc);
+
+    bool used_gpu = false;
+    if (!use_alpha && opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0 &&
+        (int)g.inc_ptr.size() >= loc + 1 && (int64_t)g.nnets * W2 <= 64000000LL) {
+      std::vector<int> v_ptr(loc + 1, 0);
+      for (int li = 0; li <= loc; ++li) v_ptr[(size_t)li] = (int)g.inc_ptr[(size_t)li];
+      std::vector<int> loc_wt;
+      const int* wt_ptr = nullptr;
+      bool is_unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
+      if (!is_unit_w) {
+        if (!g.net_dir.active) {
+          wt_ptr = g.net_w.data();
+        } else {
+          loc_wt.resize((size_t)g.nnets);
+          for (int e = 0; e < g.nnets; ++e) loc_wt[(size_t)e] = std::max(1, g.net_wt(e));
+          wt_ptr = loc_wt.data();
+        }
+      }
+      std::vector<uint64_t> net_bits((size_t)g.nnets * (size_t)W2, 0ULL);
+      for (int e = 0; e < g.nnets; ++e) {
+        if (g.net_sz(e) < 2) continue;
+        const uint64_t* src = nullptr;
+        if (g.is_sharded(e)) {
+          int si = net_to_sh[(size_t)e];
+          if (si >= 0) src = &shard_bits[(size_t)si * (size_t)W2];
+        } else if (have_small[(size_t)e]) {
+          src = &small_bits[(size_t)e * (size_t)W2];
+        }
+        if (src) std::copy_n(src, (size_t)W2, &net_bits[(size_t)e * (size_t)W2]);
+      }
+      std::vector<int> part_loc((size_t)loc), best_to, best_gain;
+      for (int li = 0; li < loc; ++li) part_loc[(size_t)li] = g.part[(size_t)(v_lo + li)];
+      if (dist_cuda_kway_best_moves(loc, k, W2, g.nnets, v_ptr.data(), g.inc_data.data(), wt_ptr,
+                                    net_bits.data(), part_loc.data(), min_neg_gain,
+                                    best_to, best_gain)) {
+        used_gpu = true;
+        for (int li = 0; li < loc; ++li) {
+          int to = best_to[(size_t)li];
+          int v = v_lo + li;
+          int from = g.part[(size_t)v];
+          if (to < 0 || to >= k || to == from) continue;
+          int gn = best_gain[(size_t)li];
+          int b = shp_gain_to_bucket(gn);
+          int vw = std::max(1, g.vw[(size_t)v]);
+          cands.push_back({v, from, to, vw, gn, b});
+        }
+      }
+    }
+
+    if (!used_gpu) {
+      std::vector<double> gains((size_t)k, 0.0);
+      std::vector<char> node_pres((size_t)nnodes, 0);
+      for (int v = v_lo; v < v_lo + loc; ++v) {
+        int from = g.part[(size_t)v];
+        int vw = std::max(1, g.vw[(size_t)v]);
+        if (from < 0 || from >= k) continue;
+        std::fill(gains.begin(), gains.end(), 0.0);
+        int wf = from >> 6;
+        uint64_t mf = 1ULL << (from & 63);
+        int from_node = from / ns;
+        int li = v - v_lo;
+        for (int e : g.inc_span(li)) {
+          if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
+          int ew = std::max(1, g.net_wt(e));
+          const uint64_t* bits = nullptr;
+          if (g.is_sharded(e)) {
+            int si = (e >= 0 && e < (int)net_to_sh.size()) ? net_to_sh[(size_t)e] : -1;
+            if (si >= 0) bits = &shard_bits[(size_t)si * (size_t)W2];
+          } else if (have_small[(size_t)e]) {
+            bits = &small_bits[(size_t)e * (size_t)W2];
+          }
+          if (!bits) continue;
+          bool lose_from = ((bits[2 * wf] & mf) != 0ULL) && ((bits[2 * wf + 1] & mf) == 0ULL);
+          int bp = 0, bn = 0;
+          bool lose_node_from = false;
+          if (use_alpha) {
+            for (int w = 0; w < words; ++w) bp += __builtin_popcountll(bits[2 * w]);
+            for (int q = 0; q < nnodes; ++q) {
+              bool hp = false;
+              for (int w = 0; w < words; ++w) {
+                if (bits[2 * w] & node_masks[(size_t)q * (size_t)words + (size_t)w]) {
+                  hp = true;
+                  break;
+                }
+              }
+              node_pres[(size_t)q] = hp ? 1 : 0;
+              if (hp) bn++;
+            }
+            if (lose_from) {
+              bool other = false;
+              for (int w = 0; w < words; ++w) {
+                uint64_t b1_ex = (w == wf) ? (bits[2 * w] & ~mf) : bits[2 * w];
+                if (b1_ex & node_masks[(size_t)from_node * (size_t)words + (size_t)w]) {
+                  other = true;
+                  break;
+                }
+              }
+              lose_node_from = !other;
+            }
+          }
+          for (int to = 0; to < k; ++to) {
+            if (to == from) continue;
+            int wt = to >> 6;
+            uint64_t mt = 1ULL << (to & 63);
+            bool gain_to = ((bits[2 * wt] & mt) == 0ULL);
+            if (!use_alpha) {
+              int delta = (lose_from ? 1 : 0) - (gain_to ? 1 : 0);
+              gains[(size_t)to] += (double)ew * (double)delta;
+            } else {
+              int ap = bp - (lose_from ? 1 : 0) + (gain_to ? 1 : 0);
+              int delta_ps = (bp > 1 ? bp : 0) - (ap > 1 ? ap : 0);
+              int to_node = to / ns;
+              int an = bn;
+              if (to_node != from_node) {
+                if (lose_node_from) an--;
+                if (!node_pres[(size_t)to_node]) an++;
+              }
+              int delta_ns = (bn > 1 ? bn : 0) - (an > 1 ? an : 0);
+              gains[(size_t)to] +=
+                  (double)ew * ((double)delta_ps + (opt.topo_alpha - 1.0) * (double)delta_ns);
+            }
+          }
+        }
+        int best_to = -1;
+        double best_g = -1e18;
+        for (int to = 0; to < k; ++to) {
+          if (to == from) continue;
+          if (gains[(size_t)to] > best_g + 1e-9) {
+            best_g = gains[(size_t)to];
+            best_to = to;
+          }
+        }
+        int gi = (int)std::llround(best_g);
+        if (best_to >= 0 && gi >= min_neg_gain) {
+          cands.push_back({v, from, best_to, vw, gi, shp_gain_to_bucket(gi)});
+        }
+      }
+    }
+
+    // Build local O(k^2 * B) weight histogram and reduce globally.
+    std::vector<int64_t> h_loc((size_t)h_dim, 0), h_glob((size_t)h_dim, 0);
+    for (const auto& c : cands) {
+      int cell = (c.from * k + c.to) * kShpBuckets + c.bucket;
+      h_loc[(size_t)cell] += (int64_t)c.w;
+    }
+    if (g.nranks > 1) {
+      MPI_Allreduce(h_loc.data(), h_glob.data(), h_dim, MPI_LONG_LONG, MPI_SUM, g.comm);
+    } else {
+      h_glob = h_loc;
+    }
+
+    // Deterministic Phase A (slack-bounded positive) + Phase B (balanced pairwise swaps).
+    std::vector<int64_t> avail = h_glob;
+    std::vector<int64_t> quota((size_t)h_dim, 0);
+    std::vector<int64_t> slack((size_t)k, 0);
+    for (int p = 0; p < k; ++p) slack[(size_t)p] = std::max<int64_t>(0, cap_i64 - pw[(size_t)p]);
+
+    for (int b = 0; b < 15; ++b) {
+      for (int s = 0; s < k; ++s) {
+        for (int t = 0; t < k; ++t) {
+          if (s == t) continue;
+          int cell = (s * k + t) * kShpBuckets + b;
+          int64_t av = avail[(size_t)cell];
+          if (av <= 0 || slack[(size_t)t] <= 0) continue;
+          int64_t take = std::min(av, slack[(size_t)t]);
+          quota[(size_t)cell] += take;
+          avail[(size_t)cell] -= take;
+          slack[(size_t)t] -= take;
+          slack[(size_t)s] += take;
+        }
+      }
+    }
+
+    for (int s = 0; s < k; ++s) {
+      for (int t = s + 1; t < k; ++t) {
+        int b1 = 0, b2 = 0;
+        while (b1 < kShpBuckets && b2 < kShpBuckets) {
+          int c1 = (s * k + t) * kShpBuckets + b1;
+          int c2 = (t * k + s) * kShpBuckets + b2;
+          if (avail[(size_t)c1] <= 0) {
+            b1++;
+            continue;
+          }
+          if (avail[(size_t)c2] <= 0) {
+            b2++;
+            continue;
+          }
+          if (shp_bucket_floor(b1) + shp_bucket_floor(b2) <= 0) break;
+          int64_t take = std::min(avail[(size_t)c1], avail[(size_t)c2]);
+          quota[(size_t)c1] += take;
+          quota[(size_t)c2] += take;
+          avail[(size_t)c1] -= take;
+          avail[(size_t)c2] -= take;
+        }
+      }
+    }
+
+    std::vector<int> cell_map((size_t)h_dim, -1);
+    std::vector<int> act_cells;
+    for (int c = 0; c < h_dim; ++c) {
+      if (quota[(size_t)c] > 0) {
+        cell_map[(size_t)c] = (int)act_cells.size();
+        act_cells.push_back(c);
+      }
+    }
+    if (act_cells.empty()) break;
+
+    const int n_act = (int)act_cells.size();
+    std::vector<int64_t> loc_w_act((size_t)n_act, 0), pref_w_act((size_t)n_act, 0);
+    for (int i = 0; i < n_act; ++i) loc_w_act[(size_t)i] = h_loc[(size_t)act_cells[(size_t)i]];
+    if (g.nranks > 1) {
+      MPI_Exscan(loc_w_act.data(), pref_w_act.data(), n_act, MPI_LONG_LONG, MPI_SUM, g.comm);
+    }
+    if (g.rank == 0) std::fill(pref_w_act.begin(), pref_w_act.end(), 0);
+
+    std::vector<int64_t> rank_budget((size_t)n_act, 0);
+    for (int i = 0; i < n_act; ++i) {
+      int64_t q = quota[(size_t)act_cells[(size_t)i]];
+      int64_t off = pref_w_act[(size_t)i];
+      if (off < q) rank_budget[(size_t)i] = std::min(loc_w_act[(size_t)i], q - off);
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const ShpCand& a, const ShpCand& b) {
+      if (a.gain != b.gain) return a.gain > b.gain;
+      if (a.w != b.w) return a.w < b.w;
+      return a.v < b.v;
+    });
+    std::vector<int> loc_picks;
+    for (const auto& c : cands) {
+      int cell = (c.from * k + c.to) * kShpBuckets + c.bucket;
+      int ai = cell_map[(size_t)cell];
+      if (ai < 0 || rank_budget[(size_t)ai] < (int64_t)c.w) continue;
+      rank_budget[(size_t)ai] -= (int64_t)c.w;
+      loc_picks.push_back(c.v);
+      loc_picks.push_back(c.to);
+    }
+
+    std::vector<int> all_picks;
+    allgatherv_ints(g, loc_picks, all_picks, true);
+    if (all_picks.empty()) break;
+
+    std::vector<int> saved_part = g.part;
+    for (size_t i = 0; i + 1 < all_picks.size(); i += 2) {
+      int v = all_picks[i], to = all_picks[i + 1];
+      if (v >= 0 && v < g.n && to >= 0 && to < k) g.part[(size_t)v] = to;
+    }
+
+    int after_cut = distributed_connectivity(g, k);
+    int64_t after_vol = distributed_comm_volume(g, k);
+    int64_t after_nvol = use_alpha ? distributed_inter_node_volume(g, k, ns) : 0;
+    std::vector<int64_t> after_w;
+    part_weight_vec(g, after_w, k);
+    bool after_bal = weights_balanced(after_w, tot, k, opt.eps);
+    bool better = false;
+    if (use_alpha) {
+      double after_obj = eval_obj(after_cut, after_vol, after_nvol);
+      better = (after_bal && !before_bal) ||
+               (after_bal == before_bal && after_obj < before_obj - 1e-6);
+      if (better) before_obj = after_obj;
+    } else {
+      better = (after_bal && !before_bal) ||
+               (after_bal == before_bal &&
+                (after_cut < before_cut || (after_cut == before_cut && after_vol < before_vol)));
+    }
+    if (better) {
+      before_cut = after_cut;
+      before_vol = after_vol;
+      before_nvol = after_nvol;
+      before_bal = after_bal;
+      any_moved = 1;
+    } else {
+      g.part.swap(saved_part);
+      break;
+    }
+  }
+  return any_moved;
+}
+
 }  // namespace
 
 int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
@@ -1435,6 +1922,18 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
 
   double cap = (1.0 + opt.eps) * (double)tot / (double)k;
   int any_moved = 0;
+
+  if (opt.shp_kway && k <= 256) {
+    any_moved |= shp_kway_polish_impl(g, opt, k, ns, nnodes, words, W2, use_alpha, cap, tot,
+                                      shard_nets, net_to_sh, sat2_guard, node_masks);
+    if (!opt.kway_vol_polish) return any_moved;
+    before_cut = distributed_connectivity(g, k);
+    before_vol = distributed_comm_volume(g, k);
+    before_node_vol = use_alpha ? distributed_inter_node_volume(g, k, ns) : 0;
+    part_weight_vec(g, before_w, k);
+    before_bal = weights_balanced(before_w, tot, k, opt.eps);
+    before_obj = use_alpha ? eval_obj(before_cut, before_vol, before_node_vol) : 0.0;
+  }
 
   for (int pass = 0; pass < 3; ++pass) {
     std::vector<int64_t> pw;

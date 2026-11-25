@@ -127,6 +127,21 @@ struct RunOpts {
   std::string dist_fold_mode = "ml";    // ml | wave | gggp (distributed coarsest strategy)
   int dist_fold_exact = 1;          // dist-fold coarsening: exact 2-hop heavy-edge rating over owned nets <= tau_net
   bool dist_net_meta = false;       // sharded net directory (home shard + sparse open-addressed cache)
+
+  // Coarsening dedup, stack compaction, rebalance & Jet gain tuning
+  bool dedup_majority = false;      // route dedup nets to majority_owner(pins) + sparse hub remap sync
+  double stack_stride = 1.0;        // geometric milestone stack retention stride (>1.0 drops intermediate frames)
+  bool rebal_exscan = false;        // zero-allgatherv critical-bucket MPI_Exscan rebalancing (Dist-Jet Alg 4)
+  bool pfanout = false;             // zero-RAM probabilistic fanout (cap=8 LUT) on early Jet rounds
+
+  // GPU-resident coarsening arbitration, CUB contraction & multilevel handoff
+  bool gpu_arb = false;             // GPU-resident owner_pair_round (local-first + seeker/target + k_apply_pair)
+  bool gpu_contract = false;        // GPU/parallel fused remap + radix-sort dedup + GPU incidence rebuild
+  int64_t gpu_fold_handoff_pins = 0; // hand off distributed ml coarsest to single-node fold_solve <= this pin count
+
+  // Direct k-way swap polish & RMA count exchange
+  bool shp_kway = false;            // SHP O(k^2*B) gain-histogram pairwise k-way swap matching
+  int rma_a2a = -1;                 // -1 auto (nr >= 32), 0 off, 1 force MPI_Win/MPI_Put count exchange
 };
 
 struct DistLevelRow {
@@ -277,20 +292,23 @@ struct DistNetDir {
     b += (int64_t)(home_own32.capacity() + c_own32.capacity() + home_w.capacity() + c_w.capacity()) * 4;
     return b;
   }
-  void clear() {
-    active = false;
-    unit_w = true;
-    nnets = 0;
+  void clear_cache() {
     cap = 0;
-    std::vector<uint32_t>().swap(home_sz_sh);
-    std::vector<uint16_t>().swap(home_own16);
-    std::vector<int>().swap(home_own32);
-    std::vector<int>().swap(home_w);
     std::vector<int>().swap(c_key);
     std::vector<uint32_t>().swap(c_sz_sh);
     std::vector<uint16_t>().swap(c_own16);
     std::vector<int>().swap(c_own32);
     std::vector<int>().swap(c_w);
+  }
+  void clear() {
+    active = false;
+    unit_w = true;
+    nnets = 0;
+    std::vector<uint32_t>().swap(home_sz_sh);
+    std::vector<uint16_t>().swap(home_own16);
+    std::vector<int>().swap(home_own32);
+    std::vector<int>().swap(home_w);
+    clear_cache();
   }
 };
 
@@ -308,6 +326,8 @@ struct DistGraph {
   int node_size = 4;
   bool topo_agg = false;
   bool topo_dedup = false;
+  bool gpu_contract = false;
+  int rma_a2a = -1;
   bool fanout = true;
   bool dist_net_meta = false;
   bool unit_net_w = false;
@@ -477,6 +497,10 @@ struct NetMsg {
 void init_topo_comms(DistGraph& g, int node_size, bool topo_agg, bool topo_dedup = false);
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
+// Flat contiguous MPI_Alltoallv with RMA/collective count exchange and comm accounting.
+bool alltoallv_device_counts_and_exchange(
+    DistGraph& g, const std::vector<int>& sc, const std::vector<int>& h_sb,
+    std::vector<int>& out_rc, std::vector<int>& out_h_rb);
 void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
                              std::vector<std::vector<int>>& recv);
 
@@ -524,7 +548,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
                       bool build_inc = true);
 
 // Losslessly merge parallel hyperedges with identical coarse pin sets and compact nnets.
-void dedup_compact_nets(DistGraph& g);
+void dedup_compact_nets(DistGraph& g, bool majority_owner = false);
 
 // Extract induced sub-hypergraph for vertices with side[v] == bit onto sub_comm.
 // Renumbers vertices and non-empty surviving nets densely inside sub_comm.
@@ -550,6 +574,8 @@ struct CompactDistGraph {
   int node_size = 4;
   bool topo_agg = false;
   bool topo_dedup = false;
+  bool gpu_contract = false;
+  int rma_a2a = -1;
   bool fanout = true;
   bool dist_net_meta = false;
   bool unit_vw = false;
@@ -571,10 +597,14 @@ struct CompactDistGraph {
   std::vector<uint16_t> net_owner16;
   std::vector<int> net_owner32;
   DistNetDir net_dir;
+  int owned_id_base = -1;
+  int owned_id_count = 0;
   std::vector<int> owned_ids;
+  std::vector<uint32_t> owned_off32;
   std::vector<int64_t> owned_off;
   std::vector<int> owned_data;
   std::vector<int> hub_ids;
+  std::vector<uint32_t> hub_off32;
   std::vector<int64_t> hub_off;
   std::vector<int> hub_data;
 };
