@@ -43,9 +43,9 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
   std::vector<double> deg((size_t)nloc, 0.0);
   for (int li = 0; li < nloc; ++li) {
     double s = 0.0;
-    for (int e : g.inc[li]) {
-      if (e >= 0 && e < g.nnets && g.net_size[e] >= 2)
-        s += (double)std::max(1, g.net_w[e]);
+    for (int e : g.inc_span(li)) {
+      if (e >= 0 && e < g.nnets && g.net_sz(e) >= 2)
+        s += (double)std::max(1, g.net_wt(e));
     }
     deg[li] = std::max(1.0, s);
   }
@@ -92,10 +92,11 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
     std::vector<char> seen(nr, 0);
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
+      auto op = g.owned_span(i);
       double avg[D] = {0, 0, 0, 0};
       int cnt = 0;
-      for (int v : g.owned_pins[i]) {
+      for (int v : op) {
         if (v < 0 || v >= g.n) continue;
         cnt++;
         for (int d = 0; d < D; ++d) avg[d] += x[(size_t)v * D + d];
@@ -108,7 +109,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
       small_cnt[e] = cnt;
 
       std::fill(seen.begin(), seen.end(), 0);
-      for (int v : g.owned_pins[i]) {
+      for (int v : op) {
         if (v < 0 || v >= g.n) continue;
         int dest = block_owner(g, v);
         if (dest == rank || dest < 0 || dest >= nr || seen[dest]) continue;
@@ -141,7 +142,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
         int pos = rd[r];
         for (int e : recv_id[r]) {
           if (e >= 0 && e < g.nnets) {
-            small_cnt[e] = g.net_size[e];
+            small_cnt[e] = g.net_sz(e);
             for (int d = 0; d < D; ++d) small_avg[(size_t)e * D + d] = rbuf[pos + d];
           }
           pos += D;
@@ -153,12 +154,12 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
     for (int li = 0; li < nloc; ++li) {
       int v = v_beg + li;
       double acc[D] = {0, 0, 0, 0};
-      for (int e : g.inc[li]) {
-        if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
-        double w = (double)std::max(1, g.net_w[e]);
-        double sz = (double)g.net_size[e];
+      for (int e : g.inc_span(li)) {
+        if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
+        double w = (double)std::max(1, g.net_wt(e));
+        double sz = (double)g.net_sz(e);
         // Exclude v itself cleanly via (sum - x[v]) / (sz - 1) on hubs or star mean on small nets
-        if (g.sharded[e]) {
+        if (g.is_sharded(e)) {
           for (int d = 0; d < D; ++d) {
             double nb = (hub_sum[(size_t)e * D + d] - x[(size_t)v * D + d]) / std::max(1.0, sz - 1.0);
             acc[d] += w * nb;
@@ -227,11 +228,11 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
   std::vector<double> loc_mult((size_t)g.nnets, 0.0);
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
     double span2 = 0.0;
     for (int d = 0; d < D; ++d) {
       double lo = 1e30, hi = -1e30;
-      for (int v : g.owned_pins[i]) {
+      for (int v : g.owned_span(i)) {
         if (v < 0 || v >= g.n) continue;
         double val = x[(size_t)v * D + d];
         lo = std::min(lo, val);
@@ -250,7 +251,7 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
     mult = loc_mult;
   }
   for (int e = 0; e < g.nnets; ++e) {
-    if (g.sharded[e]) {
+    if (g.is_sharded(e)) {
       double span2 = 0.0;
       for (int d = 0; d < D; ++d) {
         double lo = hub_min[(size_t)e * D + d];
@@ -283,21 +284,14 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
 
   // Star-graph edge weight w*(e) = w(e) / |e| on non-sharded nets (Heuer & Schlag SEA 2017).
   // Giant sharded hubs stay pinned in singleton net communities so they cannot fuse unrelated cores.
-  std::vector<double> w_star((size_t)m, 0.0);
-  std::vector<double> de((size_t)m, 0.0);
-  for (int e = 0; e < m; ++e) {
-    if (!g.sharded[e] && g.net_size[e] >= 2) {
-      double w = (double)std::max(1, g.net_w[e]);
-      de[e] = w;
-      w_star[e] = w / (double)g.net_size[e];
-    }
-  }
+  const bool unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
 
   std::vector<double> loc_dv((size_t)nloc, 0.0);
   for (int li = 0; li < nloc; ++li) {
     double s = 0.0;
-    for (int e : g.inc[li]) {
-      if (e >= 0 && e < m) s += w_star[e];
+    for (int e : g.inc_span(li)) {
+      if (e >= 0 && e < m && !g.is_sharded(e) && g.net_sz(e) >= 2)
+        s += (double)std::max(1, g.net_wt(e)) / (double)g.net_sz(e);
     }
     loc_dv[li] = s;
   }
@@ -323,42 +317,70 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
   double mean_dv = sum_dv / (double)n;
   double var_dv = std::max(0.0, sum_dv2 / (double)n - mean_dv * mean_dv);
   double cv_dv = (mean_dv > 1e-12) ? (std::sqrt(var_dv) / mean_dv) : 0.0;
-  double sum_nsz = 0.0, sum_nsz2 = 0.0;
-  int active_nets = 0;
-  for (int e = 0; e < m; ++e) {
-    if (g.net_size[e] >= 2) {
-      double z = (double)g.net_size[e];
-      sum_nsz += z;
-      sum_nsz2 += z * z;
-      active_nets++;
+
+  double loc_stats[4] = {0.0, 0.0, 0.0, 0.0};  // sum_nsz, sum_nsz2, active_nets, sum_de
+  for (int e = rank; e < m; e += nr) {
+    int sz = g.net_sz(e);
+    if (sz >= 2) {
+      double z = (double)sz;
+      loc_stats[0] += z;
+      loc_stats[1] += z * z;
+      loc_stats[2] += 1.0;
+      if (!g.is_sharded(e)) loc_stats[3] += (double)std::max(1, g.net_wt(e));
     }
   }
-  double mean_nsz = active_nets > 0 ? sum_nsz / (double)active_nets : 0.0;
-  double var_nsz = active_nets > 0 ? std::max(0.0, sum_nsz2 / (double)active_nets - mean_nsz * mean_nsz) : 0.0;
+  double glob_stats[4] = {0.0, 0.0, 0.0, 0.0};
+  if (nr > 1) MPI_Allreduce(loc_stats, glob_stats, 4, MPI_DOUBLE, MPI_SUM, g.comm);
+  else std::copy(loc_stats, loc_stats + 4, glob_stats);
+
+  double active_nets_d = glob_stats[2];
+  double mean_nsz = active_nets_d > 0.0 ? glob_stats[0] / active_nets_d : 0.0;
+  double var_nsz = active_nets_d > 0.0 ? std::max(0.0, glob_stats[1] / active_nets_d - mean_nsz * mean_nsz) : 0.0;
   double cv_nsz = (mean_nsz > 1e-12) ? (std::sqrt(var_nsz) / mean_nsz) : 0.0;
-  int outlier_hubs = 0;
-  for (int e = 0; e < m; ++e) {
-    if (g.sharded[e] && (double)g.net_size[e] > 6.0 * mean_nsz) outlier_hubs++;
+
+  int loc_outliers = 0;
+  for (int e = rank; e < m; e += nr) {
+    if (g.is_sharded(e) && (double)g.net_sz(e) > 6.0 * mean_nsz) loc_outliers++;
   }
+  int outlier_hubs = loc_outliers;
+  if (nr > 1) MPI_Allreduce(&loc_outliers, &outlier_hubs, 1, MPI_INT, MPI_SUM, g.comm);
   // Homogeneous meshes/lattices and 3D FEM stiffness matrices (e.g. shipsec1) lack outlier hubs
   // and heavy-tailed net sizes; standard heavy-edge agg already excels.
   if (outlier_hubs == 0 && (cv_dv < 0.60 || cv_nsz < 0.55)) return {};
 
-  double two_m = sum_dv;
-  for (int e = 0; e < m; ++e) two_m += de[e];
+  double two_m = sum_dv + glob_stats[3];
   if (two_m <= 1e-12) return {};
   const double inv_2m = 1.0 / two_m;
 
   std::vector<int> comm((size_t)n);
   std::vector<int> net_comm((size_t)m);
-  std::vector<double> vol((size_t)N, 0.0);
+  std::vector<double> vol((size_t)N, unit_w ? 1.0 : 0.0);
   for (int v = 0; v < n; ++v) {
     comm[v] = v;
     vol[v] = dv[v];
   }
   for (int e = 0; e < m; ++e) {
     net_comm[e] = n + e;
-    vol[n + e] = de[e];
+  }
+  if (!unit_w) {
+    std::vector<int> loc_de(g.net_dir.active ? (size_t)((m - rank + nr - 1) / nr) : 0, 0);
+    if (g.net_dir.active) {
+      std::vector<int> loc_buf;
+      loc_buf.reserve(loc_de.size());
+      for (int e = rank; e < m; e += nr)
+        loc_buf.push_back((!g.net_dir.sharded(e) && g.net_dir.size(e) >= 2) ? std::max(1, g.net_wt(e))
+                                                                           : 0);
+      std::vector<int> all_buf;
+      allgatherv_ints_comm(g.comm, loc_buf, all_buf);
+      size_t off = 0;
+      for (int r = 0; r < nr; ++r) {
+        for (int e = r; e < m && off < all_buf.size(); e += nr) vol[(size_t)n + e] = (double)all_buf[off++];
+      }
+    } else {
+      for (int e = 0; e < m; ++e) {
+        if (!g.is_sharded(e) && g.net_sz(e) >= 2) vol[(size_t)n + e] = (double)std::max(1, g.net_wt(e));
+      }
+    }
   }
 
   // Reusable O(deg) sparse community-weight accumulator.
@@ -400,11 +422,12 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
     net_upd.clear();
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
-      if (e < 0 || e >= m || de[e] <= 0.0) continue;
-      double ws = w_star[e];
+      if (e < 0 || e >= m || g.is_sharded(e) || g.net_sz(e) < 2) continue;
+      int de_e = std::max(1, g.net_wt(e));
+      double ws = (double)de_e / (double)g.net_sz(e);
       ++stamp;
       touched.clear();
-      for (int u : g.owned_pins[i]) {
+      for (int u : g.owned_span(i)) {
         if (u < 0 || u >= n) continue;
         int c = comm[u];
         if (mark[c] != stamp) {
@@ -416,23 +439,25 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
         }
       }
       int old_c = net_comm[e];
-      int best_c = pick_best_comm(old_c, de[e]);
+      int best_c = pick_best_comm(old_c, (double)de_e);
       if (best_c != old_c) {
         net_upd.push_back(e);
         net_upd.push_back(best_c);
+        net_upd.push_back(de_e);
       }
     }
     all_net_upd.clear();
     allgatherv_ints_comm(g.comm, net_upd, all_net_upd);
-    for (size_t i = 0; i + 1 < all_net_upd.size(); i += 2) {
+    for (size_t i = 0; i + 2 < all_net_upd.size(); i += 3) {
       int e = all_net_upd[i];
       int nc = all_net_upd[i + 1];
+      double de_e = (double)all_net_upd[i + 2];
       if (e < 0 || e >= m || nc < 0 || nc >= N) continue;
       int oc = net_comm[e];
       if (nc != oc) {
-        vol[oc] = std::max(0.0, vol[oc] - de[e]);
+        vol[oc] = std::max(0.0, vol[oc] - de_e);
         net_comm[e] = nc;
-        vol[nc] += de[e];
+        vol[nc] += de_e;
       }
     }
 
@@ -445,15 +470,16 @@ std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, 
       }
       ++stamp;
       touched.clear();
-      for (int e : g.inc[li]) {
-        if (e < 0 || e >= m || w_star[e] <= 0.0) continue;
+      for (int e : g.inc_span(li)) {
+        if (e < 0 || e >= m || g.is_sharded(e) || g.net_sz(e) < 2) continue;
+        double ws = (double)std::max(1, g.net_wt(e)) / (double)g.net_sz(e);
         int c = net_comm[e];
         if (mark[c] != stamp) {
           mark[c] = stamp;
-          acc[c] = w_star[e];
+          acc[c] = ws;
           touched.push_back(c);
         } else {
-          acc[c] += w_star[e];
+          acc[c] += ws;
         }
       }
       new_loc[li] = pick_best_comm(comm[v], dv[v]);

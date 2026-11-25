@@ -45,7 +45,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld peak_rss_bytes=%lld peak_device_bytes=%lld offload_bytes=%lld "
       "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld intra_node_ints=%lld inter_node_ints=%lld total_inter_node_ints=%lld inter_node_bytes=%lld intra_node_msgs=%lld inter_node_msgs=%lld total_inter_node_msgs=%lld alltoall_rounds=%lld "
       "bins_thread=%lld bins_warp=%lld bins_cta=%lld max_cta_pins=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
-      "cuda=%d fit=%d hash=%llu ok=%d\n",
+      "cuda=%d dist_net_meta=%d fit=%d hash=%llu ok=%d\n",
       name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, (long long)R.comm_vol,
       (long long)R.inter_node_soed, R.imb, R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
       opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below,
@@ -73,7 +73,8 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       (long long)R.total_inter_node_msgs, (long long)R.alltoall_rounds,
       (long long)R.bins_thread, (long long)R.bins_warp, (long long)R.bins_cta,
       (long long)R.max_cta_pins, (long long)R.migrate, R.seam_frac,
-      R.hub_whole, (opt.use_cuda != 0 && dist_cuda_available()) ? 1 : 0, R.fit,
+      R.hub_whole, (opt.use_cuda != 0 && dist_cuda_available()) ? 1 : 0,
+      opt.dist_net_meta ? 1 : 0, R.fit,
       (unsigned long long)R.hash, R.ok);
   for (const auto& row : R.levels) {
     std::printf(
@@ -160,6 +161,9 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--jet-fine-rounds", &opt.jet_fine_rounds},
       {"--band-polish-max-v", &opt.band_polish_max_v},
       {"--gpu-hub-sample", &opt.gpu_hub_sample},
+      {"--dist-fold-min-n", &opt.dist_fold_min_n},
+      {"--dist-fold-exact", &opt.dist_fold_exact},
+      {"--louvain-delay", &opt.louvain_delay},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
@@ -172,6 +176,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--eff-res-alpha", &opt.eff_res_alpha},
       {"--topo-alpha", &opt.topo_alpha},
       {"--min-shrink-pct", &opt.min_shrink_pct},
+      {"--louvain-penalty", &opt.louvain_penalty},
   };
   const StrFlag str_flags[] = {
       {"--mtx", &cfg.mtx},
@@ -181,6 +186,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--cmax-mode", &opt.cmax_mode},
       {"--refine", &opt.refine},
       {"--seam", &opt.seam},
+      {"--dist-fold-mode", &opt.dist_fold_mode},
       {"--name", &cfg.name},
       {"--part-out", &cfg.part_out},
   };
@@ -214,6 +220,9 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--louvain-comm", &opt.louvain_comm, true},
       {"--init-sssp", &opt.init_sssp, true},
       {"--gpu-deep", &opt.gpu_deep, true},
+      {"--compact-stack", &opt.compact_stack, false},
+      {"--dist-fold", &opt.dist_fold, true},
+      {"--dist-net-meta", &opt.dist_net_meta, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {
@@ -224,8 +233,66 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
     return std::string(argv[++i]);
   };
 
+  auto apply_preset = [&](const std::string& p) -> bool {
+    if (p == "cluster-gpu") {
+      opt.schema = "owner";
+      opt.coarsen = "agg";
+      opt.cmax_mode = "level";
+      opt.merge_frac = 0.6;
+      opt.tau_net = 64;
+      opt.hub_cap = 64;
+      opt.hub_fallback = false;
+      opt.node_size = 4;
+      opt.node_local_rounds = 2;
+      opt.refine = "jet_par";
+      opt.twohop_dist = true;
+      opt.hub_chunk = true;
+      opt.deep_mgp = true;
+      opt.net_dedup = true;
+      opt.topo_dedup = true;
+      opt.flow_corridor = true;
+      opt.flow_corr_max_n = 8000;
+      opt.polish_max_n = 25000;
+      opt.jet_patience = 2;
+      opt.jet_fine_rounds = 6;
+      opt.parallel_fold_seeds = true;
+      opt.fold_flow_max_pins = 25000;
+      opt.min_shrink_pct = 0.04;
+      opt.band_polish_max_v = 10000;
+      opt.skip_jet_on_polish = true;
+      opt.louvain_comm = true;
+      opt.init_sssp = true;
+      opt.jet_oracle = true;
+      opt.vcycles = 1;
+      opt.det_jet = false;
+      opt.isolates = true;
+      opt.flow = true;
+      opt.rounds = 20;
+      opt.compact_stack = true;
+      opt.dist_fold = true;
+      opt.dist_fold_min_n = 65536;
+      opt.dist_fold_mode = "ml";
+      opt.dist_fold_exact = 1;
+      opt.use_cuda = 1;
+      return true;
+    }
+    if (p == "default" || p == "cpu-base") {
+      opt = RunOpts();
+      return true;
+    }
+    return false;
+  };
+
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
+    if (a == "--preset") {
+      std::string pv = find_val("--preset", i);
+      if (!apply_preset(pv) && rank == 0) {
+        std::fprintf(stderr, "unknown preset %s (expected cluster-gpu|cpu-base|default)\n",
+                     pv.c_str());
+      }
+      continue;
+    }
     if (a == "--self-check") {
       cfg.self_check = true;
       continue;
@@ -264,6 +331,24 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
   }
 
   normalize_run_opts(opt, cfg);
+  if (rank == 0 && opt.use_cuda == 1) {
+    if (opt.coarsen != "agg" && opt.coarsen != "lp") {
+      std::fprintf(stderr,
+                   "[warn] --cuda 1 accelerates coarsen=agg/lp and refine=jet_par; "
+                   "coarsen=%s runs on CPU\n",
+                   opt.coarsen.c_str());
+    }
+    if (opt.schema == "central") {
+      std::fprintf(stderr,
+                   "[warn] --cuda 1 paired with --schema central serializes matching on Rank 0; "
+                   "consider --schema owner or --preset cluster-gpu\n");
+    }
+    if (!opt.dist_fold && !cfg.self_check) {
+      std::fprintf(stderr,
+                   "[warn] --cuda 1 without --dist-fold 1 falls back to Rank-0 gather in "
+                   "fold_solve for large graphs\n");
+    }
+  }
   if (opt.k > 2 && (opt.k & (opt.k - 1))) {
     if (rank == 0) std::fprintf(stderr, "k must be a power of two\n");
     return false;

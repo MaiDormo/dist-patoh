@@ -36,7 +36,8 @@ struct GpuClusterGraph {
                const int* parent, const int* weight,
                std::vector<int>& out_target,
                std::vector<int64_t>& out_score,
-               std::vector<uint8_t>& out_overflow);
+               std::vector<uint8_t>& out_overflow,
+               int comm_pen_q10 = 0);
 };
 
 // Persistent per-level GPU CSR cache for exact saturated ghost_gain scoring

@@ -28,19 +28,17 @@ void eval_boundary_jet_oracle(const DistGraph& g, int v, int64_t& tight_save,
   frag_syn = 0;
   cut_pen = 0;
   int li = v - g.v0[g.rank];
-  if (li < 0 || li >= (int)g.inc.size()) return;
+  if (li < 0 || li >= g.inc_verts()) return;
   int p = (v >= 0 && v < (int)g.part.size() && g.part[v]) ? 1 : 0;
-  const auto& nets = g.inc[li];
-  const auto& g0 = g.g0[li];
-  const auto& g1 = g.g1[li];
-  size_t lim = std::min(nets.size(), std::min(g0.size(), g1.size()));
-  for (size_t j = 0; j < lim; ++j) {
-    uint8_t s0 = g0[j], s1 = g1[j];
+  auto nets = g.inc_span(li);
+  for (int j = 0; j < (int)nets.size(); ++j) {
+    if (!g.has_ghost_slot(li, j)) break;
+    uint8_t s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
     if (s0 == 255 || s1 == 255) continue;
     int e = nets[j];
     if (e < 0 || e >= g.nnets) continue;
-    int64_t w = std::max(1, g.net_w[e]);
-    int64_t sz = std::max(2, std::min(64, g.net_size[e]));
+    int64_t w = std::max(1, g.net_wt(e));
+    int64_t sz = std::max(2, std::min(64, g.net_sz(e)));
     uint8_t s_my = (p == 0) ? s0 : s1;
     uint8_t s_oth = (p == 0) ? s1 : s0;
     if (s_my == 1 && s_oth > 0) {
@@ -91,28 +89,33 @@ int bucket_for_loss(int loss) {
 }
 
 void fill_gpu_jet_inputs(const DistGraph& g, int loc,
-                         std::vector<uint8_t>& flat_g0,
-                         std::vector<uint8_t>& flat_g1,
+                         const uint8_t*& out_g0,
+                         const uint8_t*& out_g1,
+                         int& out_total_inc,
+                         std::vector<uint8_t>& flat_g0_fallback,
+                         std::vector<uint8_t>& flat_g1_fallback,
                          std::vector<uint8_t>& part_loc) {
-  int total_inc = 0;
-  for (int li = 0; li < loc; ++li) total_inc += (int)g.inc[li].size();
-  flat_g0.assign((size_t)total_inc, 255);
-  flat_g1.assign((size_t)total_inc, 255);
   part_loc.resize((size_t)loc);
-  size_t pos = 0;
   int v0 = g.v0[g.rank];
-  for (int li = 0; li < loc; ++li) {
+  for (int li = 0; li < loc; ++li)
     part_loc[li] = ((v0 + li) < (int)g.part.size() && g.part[v0 + li]) ? 1 : 0;
-    size_t sz = g.inc[li].size();
-    size_t gsz = std::min(sz, std::min(g.g0[li].size(), g.g1[li].size()));
-    if (gsz > 0) {
-      std::copy(g.g0[li].begin(), g.g0[li].begin() + (ptrdiff_t)gsz,
-                flat_g0.begin() + (ptrdiff_t)pos);
-      std::copy(g.g1[li].begin(), g.g1[li].begin() + (ptrdiff_t)gsz,
-                flat_g1.begin() + (ptrdiff_t)pos);
-    }
-    pos += sz;
+  if ((int)g.g_ptr.size() == loc + 1 &&
+      (int)g.g0_flat.size() == g.g_ptr[loc] &&
+      (int)g.g1_flat.size() == g.g_ptr[loc]) {
+    out_total_inc = g.g_ptr[loc];
+    out_g0 = g.g0_flat.data();
+    out_g1 = g.g1_flat.data();
+    return;
   }
+  int total_inc = g.inc_verts() >= loc ? (int)g.inc_ptr[loc] : 0;
+  if (total_inc == 0) {
+    for (int li = 0; li < loc; ++li) total_inc += g.inc_span(li).size();
+  }
+  flat_g0_fallback.assign((size_t)total_inc, 255);
+  flat_g1_fallback.assign((size_t)total_inc, 255);
+  out_total_inc = total_inc;
+  out_g0 = flat_g0_fallback.data();
+  out_g1 = flat_g1_fallback.data();
 }
 
 // Compute priority-suppressed or deterministic prefix-exact parallel move mask
@@ -137,9 +140,11 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
   std::vector<uint8_t> gpu_bnd;
   bool pass_gpu = false;
   if (gpu_jet && opt.use_cuda != 0) {
-    std::vector<uint8_t> fg0, fg1, ploc;
-    fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
-    pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
+    const uint8_t *fg0_ptr = nullptr, *fg1_ptr = nullptr;
+    int total_inc = 0;
+    std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
+    fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
+    pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
                                    ploc.data(), gpu_gains, gpu_bnd);
   }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
@@ -152,9 +157,10 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       continue;
     }
     bool boundary = false;
-    for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-      if (j >= (int)g.g0[li].size()) break;
-      int s0 = g.g0[li][j], s1 = g.g1[li][j];
+    int deg = g.inc_span(li).size();
+    for (int j = 0; j < deg; ++j) {
+      if (!g.has_ghost_slot(li, j)) break;
+      int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
       if ((s0 > 0 && s1 > 0) || (g.part[v] == 0 && s0 == 1) || (g.part[v] == 1 && s1 == 1)) {
         boundary = true;
         break;
@@ -253,9 +259,10 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     std::vector<int> sup_send;
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_size[e] < 2 || g.net_size[e] > g.tau_net) continue;
+      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > g.tau_net) continue;
       int best_idx = -1;
-      for (int u : g.owned_pins[i]) {
+      auto op = g.owned_span(i);
+      for (int u : op) {
         int ui = clook.find(u);
         if (ui < 0) continue;
         if (best_idx < 0 || cands[ui].gain > cands[best_idx].gain ||
@@ -267,7 +274,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       }
       if (best_idx < 0) continue;
       int best_v = cands[best_idx].v;
-      for (int u : g.owned_pins[i]) {
+      for (int u : op) {
         if (u != best_v && clook.find(u) >= 0) sup_send.push_back(u);
       }
     }
@@ -319,10 +326,10 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
   local_nets.reserve(g.owned_ids.size());
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
     SimNet sn;
-    sn.w = std::max(1, g.net_w[e]);
-    for (int u : g.owned_pins[i]) {
+    sn.w = std::max(1, g.net_wt(e));
+    for (int u : g.owned_span(i)) {
       if (u < 0 || u >= n) continue;
       if (g.part[u] == 0) sn.s0++;
       else sn.s1++;
@@ -338,13 +345,8 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
 
   // Sharded hub nets: compute exact (s0, s1) and gather active movers onto owner (e % nr).
   std::vector<int> shard_nets;
-  std::vector<int> net_to_sh(g.nnets, -1);
-  for (int e = 0; e < g.nnets; ++e) {
-    if (e < (int)g.sharded.size() && g.sharded[e]) {
-      net_to_sh[e] = (int)shard_nets.size();
-      shard_nets.push_back(e);
-    }
-  }
+  std::vector<int> net_to_sh;
+  collect_global_sharded_hubs(g, shard_nets, net_to_sh);
   const int S = (int)shard_nets.size();
   if (S > 0) {
     std::vector<int> sh_s(2 * S, 0);
@@ -387,7 +389,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       SimNet sn;
       sn.s0 = s0;
       sn.s1 = s1;
-      sn.w = std::max(1, g.net_w[e]);
+      sn.w = std::max(1, g.net_wt(e));
       sn.movers = std::move(mv);
       local_nets.push_back(std::move(sn));
     }
@@ -482,9 +484,10 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
     for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
       int li = v - g.v0[g.rank];
       bool boundary = false;
-      for (int j = 0; j < (int)g.inc[li].size(); ++j) {
-        if (j >= (int)g.g0[li].size()) break;
-        int s0 = g.g0[li][j], s1 = g.g1[li][j];
+      int deg = g.inc_span(li).size();
+      for (int j = 0; j < deg; ++j) {
+        if (!g.has_ghost_slot(li, j)) break;
+        int s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
         if ((s0 > 0 && s1 > 0) || (g.part[v] == 0 && s0 == 1) || (g.part[v] == 1 && s1 == 1)) {
           boundary = true;
           break;
@@ -546,10 +549,10 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
     // Owned nets: exact shared-pair correction + 64-vertex conflict mask.
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
       int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
       int cs0 = 0, cs1 = 0;
       uint32_t m0 = 0, m1 = 0;
-      for (int u : g.owned_pins[i]) {
+      for (int u : g.owned_span(i)) {
         if (u < 0 || u >= n) continue;
         if (g.part[u] == 0) cs0++;
         else cs1++;
@@ -567,7 +570,7 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
         }
       }
       if (m0 && m1 && (cs0 == 1 || cs1 == 1)) {
-        int cw = ((cs0 == 1 ? 1 : 0) + (cs1 == 1 ? 1 : 0)) * std::max(1, g.net_w[e]);
+        int cw = ((cs0 == 1 ? 1 : 0) + (cs1 == 1 ? 1 : 0)) * std::max(1, g.net_wt(e));
         for (uint32_t t0 = m0; t0; t0 &= t0 - 1) {
           int a = __builtin_ctz(t0);
           for (uint32_t t1 = m1; t1; t1 &= t1 - 1) {
@@ -580,13 +583,8 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
 
     // Sharded nets: accumulate (cs0, cs1) + candidate masks (m0, m1) globally.
     std::vector<int> shard_nets;
-    std::vector<int> net_to_sh(g.nnets, -1);
-    for (int e = 0; e < g.nnets; ++e) {
-      if (e < (int)g.sharded.size() && g.sharded[e]) {
-        net_to_sh[e] = (int)shard_nets.size();
-        shard_nets.push_back(e);
-      }
-    }
+    std::vector<int> net_to_sh;
+    collect_global_sharded_hubs(g, shard_nets, net_to_sh);
     const int S = (int)shard_nets.size();
     if (S > 0) {
       std::vector<int> sh_s(2 * S, 0);
@@ -621,7 +619,7 @@ int ejection_chain_step(DistGraph& g, const RunOpts& opt) {
             }
           }
           if (m0 && m1 && (cs0 == 1 || cs1 == 1)) {
-            int cw = ((cs0 == 1 ? 1 : 0) + (cs1 == 1 ? 1 : 0)) * std::max(1, g.net_w[e]);
+            int cw = ((cs0 == 1 ? 1 : 0) + (cs1 == 1 ? 1 : 0)) * std::max(1, g.net_wt(e));
             for (uint32_t t0 = m0; t0; t0 &= t0 - 1) {
               int a = __builtin_ctz(t0);
               for (uint32_t t1 = m1; t1; t1 &= t1 - 1) {
@@ -708,9 +706,11 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
   std::vector<uint8_t> gpu_bnd;
   bool pass_gpu = false;
   if (gpu_jet && opt.use_cuda != 0) {
-    std::vector<uint8_t> fg0, fg1, ploc;
-    fill_gpu_jet_inputs(g, loc, fg0, fg1, ploc);
-    pass_gpu = gpu_jet->eval_gains(loc, (int)fg0.size(), fg0.data(), fg1.data(),
+    const uint8_t *fg0_ptr = nullptr, *fg1_ptr = nullptr;
+    int total_inc = 0;
+    std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
+    fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
+    pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
                                    ploc.data(), gpu_gains, gpu_bnd);
   }
 
@@ -819,7 +819,8 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
   }
 
   int rounds = std::max(2, opt.rounds);
-  if (opt.jet_fine_rounds > 0 && g.n > std::max(1, opt.core) * 32) {
+  if (opt.jet_fine_rounds > 0 &&
+      (g.n > std::max(1, opt.core) * 32 || g.nnets > 100000)) {
     rounds = std::min(rounds, std::max(2, opt.jet_fine_rounds));
   }
   int neg_floor = low_var ? 0 : -std::max(1, (int)std::ceil(std::sqrt((double)std::max(1, init_cut)) * 0.25));
@@ -830,14 +831,25 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
                       : 0;
   GpuJetGraph gpu_jet;
   GpuJetGraph* gpu_jet_ptr = nullptr;
-  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0) {
-    std::vector<int> v_ptr(loc + 1, 0), v_nets;
-    for (int li = 0; li < loc; ++li)
-      v_ptr[li + 1] = v_ptr[li] + (int)g.inc[li].size();
-    v_nets.resize((size_t)v_ptr[loc]);
-    for (int li = 0; li < loc; ++li)
-      std::copy(g.inc[li].begin(), g.inc[li].end(), v_nets.begin() + v_ptr[li]);
-    if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), v_nets.data(), g.net_w.data()))
+  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0 &&
+      (int)g.inc_ptr.size() >= loc + 1) {
+    std::vector<int> v_ptr(loc + 1, 0);
+    for (int li = 0; li <= loc; ++li) v_ptr[li] = (int)g.inc_ptr[li];
+    const int* nw_ptr = nullptr;
+    std::vector<int> nw_tmp;
+    const bool is_unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
+    if (!is_unit_w) {
+      if (!g.net_dir.active) {
+        nw_ptr = g.net_w.data();
+      } else {
+        nw_tmp.assign((size_t)g.nnets, 1);
+        for (int e : g.inc_data) {
+          if (e >= 0 && e < g.nnets) nw_tmp[(size_t)e] = g.net_wt(e);
+        }
+        nw_ptr = nw_tmp.data();
+      }
+    }
+    if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), g.inc_data.data(), nw_ptr))
       gpu_jet_ptr = &gpu_jet;
   }
 
@@ -973,25 +985,20 @@ void topo_map_parts(DistGraph& g, int k, int node_size) {
 
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
     std::fill(tmp_bits.begin(), tmp_bits.end(), 0ULL);
-    for (int v : g.owned_pins[i]) {
+    for (int v : g.owned_span(i)) {
       if (v >= 0 && v < g.n) {
         int p = g.part[v];
         if (p >= 0 && p < k) tmp_bits[p >> 6] |= (1ULL << (p & 63));
       }
     }
-    record_net(tmp_bits.data(), std::max(1, g.net_w[e]));
+    record_net(tmp_bits.data(), std::max(1, g.net_wt(e)));
   }
 
   std::vector<int> shard_nets;
-  std::vector<int> net_to_sh(g.nnets, -1);
-  for (int e = 0; e < g.nnets; ++e) {
-    if (e < (int)g.sharded.size() && g.sharded[e]) {
-      net_to_sh[e] = (int)shard_nets.size();
-      shard_nets.push_back(e);
-    }
-  }
+  std::vector<int> net_to_sh;
+  collect_global_sharded_hubs(g, shard_nets, net_to_sh);
   const int S = (int)shard_nets.size();
   if (S > 0) {
     std::vector<uint64_t> sh_mask((size_t)S * words, 0ULL);
@@ -1009,8 +1016,9 @@ void topo_map_parts(DistGraph& g, int k, int node_size) {
     MPI_Allreduce(MPI_IN_PLACE, sh_mask.data(), S * words, MPI_UNSIGNED_LONG_LONG, MPI_BOR, g.comm);
     for (int si = 0; si < S; ++si) {
       int e = shard_nets[si];
-      if (g.net_owner[e] == g.rank) {
-        record_net(&sh_mask[(size_t)si * words], std::max(1, g.net_w[e]));
+      bool is_rep = g.net_dir.active ? ((e % std::max(1, g.nranks)) == g.rank) : (g.net_own(e) == g.rank);
+      if (is_rep) {
+        record_net(&sh_mask[(size_t)si * words], std::max(1, g.net_wt(e)));
       }
     }
   }
@@ -1208,9 +1216,10 @@ void compute_kway_net_bitplanes(DistGraph& g, int k, int W2, int S, int words,
 
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
-    if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
+    if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
     uint64_t* dst = &small_bits[(size_t)e * W2];
-    for (int v : g.owned_pins[i]) {
+    auto op = g.owned_span(i);
+    for (int v : op) {
       if (v < 0 || v >= g.n) continue;
       int p = g.part[v];
       if (p < 0 || p >= k) continue;
@@ -1222,7 +1231,7 @@ void compute_kway_net_bitplanes(DistGraph& g, int k, int W2, int S, int words,
     have_small[e] = 1;
     std::fill(seen.begin(), seen.end(), 0);
     dests.clear();
-    for (int v : g.owned_pins[i]) {
+    for (int v : op) {
       int d = block_owner(g, v);
       if (d != g.rank && d >= 0 && d < g.nranks && !seen[d]) {
         seen[d] = 1;
@@ -1293,11 +1302,11 @@ std::vector<KMove> collect_kway_candidate_moves(
     int from_node = from / ns;
 
     int li = v - g.v0[g.rank];
-    for (int e : g.inc[li]) {
-      if (e < 0 || e >= g.nnets || g.net_size[e] < 2) continue;
-      int ew = std::max(1, g.net_w[e]);
+    for (int e : g.inc_span(li)) {
+      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
+      int ew = std::max(1, g.net_wt(e));
       const uint64_t* bits = nullptr;
-      if (e < (int)g.sharded.size() && g.sharded[e]) {
+      if (g.is_sharded(e)) {
         int si = net_to_sh[e];
         if (si >= 0) bits = &shard_bits[(size_t)si * W2];
       } else if (have_small[e]) {
@@ -1419,13 +1428,8 @@ int kway_vol_polish(DistGraph& g, const RunOpts& opt) {
   }
 
   std::vector<int> shard_nets;
-  std::vector<int> net_to_sh(g.nnets, -1);
-  for (int e = 0; e < g.nnets; ++e) {
-    if (e < (int)g.sharded.size() && g.sharded[e]) {
-      net_to_sh[e] = (int)shard_nets.size();
-      shard_nets.push_back(e);
-    }
-  }
+  std::vector<int> net_to_sh;
+  collect_global_sharded_hubs(g, shard_nets, net_to_sh);
   const int S = (int)shard_nets.size();
   Sat2OpGuard sat2_guard(S > 0);
 

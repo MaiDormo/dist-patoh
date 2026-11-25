@@ -106,16 +106,22 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   int fold_at = std::max(opt.core, opt.v_fold);
   struct Frame {
     DistGraph g;
+    CompactDistGraph cg;
+    bool compacted = false;
     std::vector<int> up;
   };
   std::vector<Frame> stack;
   if (g.n_orig <= 0) g.n_orig = g.n;
-  if (opt.louvain_comm && !opt.preserve_part && g.comm_id.empty() && g.n > opt.core * 4) {
+  if (opt.louvain_comm && opt.louvain_delay <= 0 && !opt.preserve_part &&
+      g.comm_id.empty() && g.n > opt.core * 4) {
     auto tl = std::chrono::steady_clock::now();
     g.comm_id = compute_louvain_communities(g, opt.seed, 8);
     R.ms_coarsen += (int64_t)ms_now(tl);
+    if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+      print_dist_mem_audit(g, "post_louvain");
+    }
   }
-  stack.push_back(Frame{std::move(g), {}});
+  stack.push_back(Frame{std::move(g), {}, false, {}});
   if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
   int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
   int64_t live_dev = (ProfileLevels || hbm_budget > 0) ? device_level_bytes(stack.back().g) : 0;
@@ -123,6 +129,13 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   int stall_levels = 0;
   RunOpts level_opt = opt;
   while (stack.back().g.n > fold_at && level < 40) {
+    if (opt.louvain_comm && opt.louvain_delay > 0 && level == opt.louvain_delay &&
+        !opt.preserve_part && stack.back().g.comm_id.empty() &&
+        stack.back().g.n > opt.core * 4) {
+      auto tl = std::chrono::steady_clock::now();
+      stack.back().g.comm_id = compute_louvain_communities(stack.back().g, opt.seed, 8);
+      R.ms_coarsen += (int64_t)ms_now(tl);
+    }
     int prev_n = stack.back().g.n;
     auto t0 = std::chrono::steady_clock::now();
     CoarsenInfo info;
@@ -200,7 +213,12 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
       if (max_live > R.peak_device_bytes) R.peak_device_bytes = max_live;
     }
     stack.back().up = std::move(info.coarse_of);
-    stack.push_back(Frame{std::move(nxt), {}});
+    if (opt.compact_stack) {
+      stack.back().cg = compact_dist_graph(std::move(stack.back().g));
+      stack.back().compacted = true;
+    }
+    trim_host_heap();
+    stack.push_back(Frame{std::move(nxt), {}, false, {}});
     if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
     level++;
     if (opt.min_shrink_pct > 0.0 && level >= 4 &&
@@ -232,6 +250,9 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     part_weight_vec(stack.back().g, cw, 2);
     saved_coarsest_bal = weights_balanced(cw, total_weight(stack.back().g), 2, opt.eps);
     saved_coarsest_part = stack.back().g.part;
+  }
+  if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+    print_dist_mem_audit(stack.back().g, "coarsest_pre_fold");
   }
   fold_solve(stack.back().g, opt, coarse_n);
   if (!saved_coarsest_part.empty()) {
@@ -267,6 +288,10 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   const int first_uncoarsen_l = (int)stack.size() - 2;
   int last_polish_n = -1;
   for (int l = first_uncoarsen_l; l >= 0; --l) {
+    if (stack[l].compacted) {
+      stack[l].g = restore_dist_graph(std::move(stack[l].cg));
+      stack[l].compacted = false;
+    }
     DistGraph& fine = stack[l].g;
     const DistGraph& coarse = stack[l + 1].g;
     fine.part.assign(fine.n, 0);
@@ -276,6 +301,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     }
     std::vector<int>().swap(stack[l].up);
     stack.pop_back();  // coarse frame l+1 is never needed again during uncoarsening
+    trim_host_heap();
     refresh_ghosts(fine, opt.bins, opt.slack_filter);
 
     const bool use_band_polish =
@@ -340,6 +366,9 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     }
   }
   part = stack.front().g.part;
+  if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+    print_dist_mem_audit(stack.front().g, "post_uncoarsen");
+  }
   if ((int)part.size() != stack.front().g.n) part.assign(stack.front().g.n, 0);
   if (out_finest) *out_finest = std::move(stack.front().g);
 }
@@ -378,7 +407,13 @@ void bisect_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part, RunRes
       vo.preserve_part = true;
       vo.seed = o.seed + (uint64_t)vc * 1009ull;
       std::vector<int> vp;
-      bisect_vcycle_impl<ProfileLevels>(std::move(gv), vo, vp, R);
+      if (o.compact_stack) {
+        CompactDistGraph chk_c = compact_dist_graph(std::move(chk));
+        bisect_vcycle_impl<ProfileLevels>(std::move(gv), vo, vp, R);
+        chk = restore_dist_graph(std::move(chk_c));
+      } else {
+        bisect_vcycle_impl<ProfileLevels>(std::move(gv), vo, vp, R);
+      }
       int vc_cut = 0;
       bool vc_bal = false;
       eval_bisect_part(chk, vp, o, vc_cut, vc_bal);
@@ -615,8 +650,12 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
   if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg ||
                        g.topo_dedup != opt.topo_dedup))
     init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
+  if (opt.dist_net_meta) enable_dist_net_meta(g);
   auto wall = std::chrono::steady_clock::now();
   if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
+  if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
+    print_dist_mem_audit(g, "level0_pre_louvain");
+  }
   RunOpts use = opt;
   if (use.k > 2) {
     int depth = 0;
@@ -1008,10 +1047,14 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     DistGraph ref_g = slice_hypergraph(legacy_h, rank, nr, true, 4);
     DistGraph new_g = load_and_slice_mtx(tmp_mtx, rank, nr, true, 4);
     if (ref_g.n != new_g.n || ref_g.nnets != new_g.nnets || ref_g.v0 != new_g.v0 ||
-        ref_g.net_size != new_g.net_size || ref_g.net_owner != new_g.net_owner ||
-        ref_g.sharded != new_g.sharded || ref_g.owned_ids != new_g.owned_ids ||
-        ref_g.owned_pins != new_g.owned_pins || ref_g.hub_ids != new_g.hub_ids ||
-        ref_g.hub_pins != new_g.hub_pins || ref_g.inc != new_g.inc) {
+        ref_g.net_size_sharded != new_g.net_size_sharded ||
+        ref_g.net_owner16 != new_g.net_owner16 ||
+        ref_g.net_owner32 != new_g.net_owner32 ||
+        ref_g.unit_net_w != new_g.unit_net_w || ref_g.net_w != new_g.net_w ||
+        ref_g.owned_ids != new_g.owned_ids ||
+        ref_g.owned_ptr != new_g.owned_ptr || ref_g.owned_data != new_g.owned_data ||
+        ref_g.hub_ids != new_g.hub_ids || ref_g.hub_pins != new_g.hub_pins ||
+        ref_g.inc_ptr != new_g.inc_ptr || ref_g.inc_data != new_g.inc_data) {
       mtx_parity = 0;
     }
   }
@@ -1061,10 +1104,14 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     DistGraph ref_g = slice_hypergraph(legacy_h, rank, nr, true, 4);
     DistGraph par_g = load_and_slice_mtx_parallel(tmp_rect, rank, nr, true, 4);
     if (ref_g.n != par_g.n || ref_g.nnets != par_g.nnets || ref_g.v0 != par_g.v0 ||
-        ref_g.net_size != par_g.net_size || ref_g.net_owner != par_g.net_owner ||
-        ref_g.sharded != par_g.sharded || ref_g.owned_ids != par_g.owned_ids ||
-        ref_g.owned_pins != par_g.owned_pins || ref_g.hub_ids != par_g.hub_ids ||
-        ref_g.hub_pins != par_g.hub_pins || ref_g.inc != par_g.inc) {
+        ref_g.net_size_sharded != par_g.net_size_sharded ||
+        ref_g.net_owner16 != par_g.net_owner16 ||
+        ref_g.net_owner32 != par_g.net_owner32 ||
+        ref_g.unit_net_w != par_g.unit_net_w || ref_g.net_w != par_g.net_w ||
+        ref_g.owned_ids != par_g.owned_ids ||
+        ref_g.owned_ptr != par_g.owned_ptr || ref_g.owned_data != par_g.owned_data ||
+        ref_g.hub_ids != par_g.hub_ids || ref_g.hub_pins != par_g.hub_pins ||
+        ref_g.inc_ptr != par_g.inc_ptr || ref_g.inc_data != par_g.inc_data) {
       mtx_parity = 0;
     }
   }
@@ -1072,7 +1119,32 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
   if (shm_rank == 0) std::remove(tmp_rect);
   MPI_Comm_free(&shm_comm);
 
-  return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d && mtx_parity);
+  // 5g) Sharded net metadata directory parity (--dist-net-meta 1 vs 0) across coarsening, dedup, deep-mgp, k>2.
+  int dir_parity = 1;
+  {
+    DistGraph gm = make_rmat(10, 6, 42, rank, nr, true, 16, nullptr, MPI_COMM_WORLD);
+    RunOpts o0;
+    o0.k = 4;
+    o0.coarsen = "agg";
+    o0.schema = "owner";
+    o0.refine = "jet_par";
+    o0.net_dedup = true;
+    o0.deep_mgp = true;
+    o0.louvain_comm = true;
+    o0.kway_vol_polish = true;
+    o0.compact_stack = true;
+    o0.dist_net_meta = false;
+    RunOpts o1 = o0;
+    o1.dist_net_meta = true;
+    RunResult R0 = run_partition(gm, o0);
+    RunResult R1 = run_partition(gm, o1);
+    if (!R0.ok || !R1.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
+        R0.comm_vol != R1.comm_vol) {
+      dir_parity = 0;
+    }
+  }
+
+  return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d && mtx_parity && dir_parity);
 }
 
 }  // namespace

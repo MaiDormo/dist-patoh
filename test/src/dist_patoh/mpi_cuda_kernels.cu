@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -106,7 +107,7 @@ __global__ void k_cluster_propose_small(
     const int* __restrict__ v_nets, const int* __restrict__ e_ptr,
     const int* __restrict__ e_pins, const int64_t* __restrict__ net_add,
     const int* __restrict__ parent, const int* __restrict__ weight,
-    const int* __restrict__ comm_id, int* __restrict__ out_target,
+    const int* __restrict__ comm_id, int comm_pen_q10, int* __restrict__ out_target,
     int64_t* __restrict__ out_score, uint8_t* __restrict__ out_overflow) {
   int tid = blockIdx.x * blockDim.x + threadIdx.x;
   if (tid >= num_small) return;
@@ -138,7 +139,12 @@ __global__ void k_cluster_propose_small(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      if (comm_id && comm_id[c] != my_comm) continue;
+      int64_t c_add = add;
+      if (comm_id && comm_id[c] != my_comm) {
+        if (comm_pen_q10 <= 0) continue;
+        c_add = (c_add * (int64_t)comm_pen_q10) >> 10;
+        if (c_add < 1) c_add = 1;
+      }
       int hit = -1;
       for (int j = 0; j < nkeys; ++j) {
         if (keys[j] == c) {
@@ -147,10 +153,10 @@ __global__ void k_cluster_propose_small(
         }
       }
       if (hit >= 0) {
-        vals[hit] += add;
+        vals[hit] += c_add;
       } else if (nkeys < kSmallPinCap) {
         keys[nkeys] = c;
-        vals[nkeys] = add;
+        vals[nkeys] = c_add;
         nkeys++;
       } else {
         out_target[li] = -1;
@@ -183,7 +189,7 @@ __global__ void k_cluster_propose_warp(
     const int* __restrict__ v_nets, const int* __restrict__ e_ptr,
     const int* __restrict__ e_pins, const int64_t* __restrict__ net_add,
     const int* __restrict__ parent, const int* __restrict__ weight,
-    const int* __restrict__ comm_id, int* __restrict__ out_target,
+    const int* __restrict__ comm_id, int comm_pen_q10, int* __restrict__ out_target,
     int64_t* __restrict__ out_score, uint8_t* __restrict__ out_overflow,
     int* __restrict__ ovf_state, int* __restrict__ ovf_list) {
   __shared__ unsigned long long sm_vals[kWarpsPerBlock][kWarpHashSlots];
@@ -231,8 +237,13 @@ __global__ void k_cluster_propose_warp(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      if (comm_id && comm_id[c] != my_comm) continue;
-      if (!dev_hash_accumulate(c, add, (uint32_t)(kWarpHashSlots - 1), kWarpHashSlots,
+      int64_t c_add = add;
+      if (comm_id && comm_id[c] != my_comm) {
+        if (comm_pen_q10 <= 0) continue;
+        c_add = (c_add * (int64_t)comm_pen_q10) >> 10;
+        if (c_add < 1) c_add = 1;
+      }
+      if (!dev_hash_accumulate(c, c_add, (uint32_t)(kWarpHashSlots - 1), kWarpHashSlots,
                                w_keys, w_vals, nullptr, 0)) {
         atomicExch(&sm_ovf[wid], 1);
       }
@@ -285,7 +296,7 @@ __global__ void k_cluster_propose_cta(
     const int* __restrict__ v_nets, const int* __restrict__ e_ptr,
     const int* __restrict__ e_pins, const int64_t* __restrict__ net_add,
     const int* __restrict__ parent, const int* __restrict__ weight,
-    const int* __restrict__ comm_id, int* __restrict__ out_target,
+    const int* __restrict__ comm_id, int comm_pen_q10, int* __restrict__ out_target,
     int64_t* __restrict__ out_score, uint8_t* __restrict__ out_overflow,
     int* __restrict__ ovf_state, int* __restrict__ ovf_list) {
   __shared__ unsigned long long s_vals[kCtaHashSlots];
@@ -340,8 +351,13 @@ __global__ void k_cluster_propose_cta(
       if (u == gv || u < 0 || u >= n_total) continue;
       int c = parent[u];
       if (c < 0 || c == my) continue;
-      if (comm_id && comm_id[c] != my_comm) continue;
-      if (!dev_hash_accumulate(c, add, (uint32_t)(kCtaHashSlots - 1), kCtaHashSlots,
+      int64_t c_add = add;
+      if (comm_id && comm_id[c] != my_comm) {
+        if (comm_pen_q10 <= 0) continue;
+        c_add = (c_add * (int64_t)comm_pen_q10) >> 10;
+        if (c_add < 1) c_add = 1;
+      }
+      if (!dev_hash_accumulate(c, c_add, (uint32_t)(kCtaHashSlots - 1), kCtaHashSlots,
                                s_keys, s_vals, &s_used, 1600)) {
         atomicExch(&s_ovf, 1);
       }
@@ -410,7 +426,7 @@ __global__ void k_cluster_propose_global(
     const int* __restrict__ v_ptr, const int* __restrict__ v_nets,
     const int* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const int64_t* __restrict__ net_add, const int* __restrict__ parent,
-    const int* __restrict__ weight, const int* __restrict__ comm_id,
+    const int* __restrict__ weight, const int* __restrict__ comm_id, int comm_pen_q10,
     int* __restrict__ ovf_state, const int* __restrict__ ovf_list,
     int* __restrict__ pool_keys, unsigned long long* __restrict__ pool_vals,
     int* __restrict__ pool_touched, int* __restrict__ out_target,
@@ -472,7 +488,12 @@ __global__ void k_cluster_propose_global(
         if (u == gv || u < 0 || u >= n_total) continue;
         int c = parent[u];
         if (c < 0 || c == my) continue;
-        if (comm_id && comm_id[c] != my_comm) continue;
+        int64_t c_add = add;
+        if (comm_id && comm_id[c] != my_comm) {
+          if (comm_pen_q10 <= 0) continue;
+          c_add = (c_add * (int64_t)comm_pen_q10) >> 10;
+          if (c_add < 1) c_add = 1;
+        }
         uint32_t h = (((uint32_t)c * 0x9e3779b1u) >> 16) ^ (uint32_t)c;
         h &= mask;
         bool inserted = false;
@@ -485,13 +506,13 @@ __global__ void k_cluster_propose_global(
             if (pos >= used_cap) {
               atomicExch(&s_ovf, 1);
             } else {
-              atomicAdd(&vals[slot], (unsigned long long)add);
+              atomicAdd(&vals[slot], (unsigned long long)c_add);
             }
             inserted = true;
             break;
           }
           if (prev == c) {
-            atomicAdd(&vals[slot], (unsigned long long)add);
+            atomicAdd(&vals[slot], (unsigned long long)c_add);
             inserted = true;
             break;
           }
@@ -587,7 +608,7 @@ __global__ void k_jet_eval_gains(
       bnd = 1;
     if (s0 == 255 || s1 == 255) continue;
     int e = v_nets[j];
-    int w = (e >= 0 && e < nnets) ? net_w[e] : 1;
+    int w = (net_w && e >= 0 && e < nnets) ? net_w[e] : 1;
     if (p == 0) {
       if (s0 == 1) gain += w;
       if (s1 == 0) gain -= w;
@@ -663,6 +684,7 @@ struct GpuClusterContext {
 struct GpuJetContext {
   int loc = 0;
   int nnets = 0;
+  bool has_net_w = false;
   GpuBuf<int> d_vptr, d_vnets, d_net_w;
   GpuBuf<uint8_t> d_g0, d_g1, d_part;
   GpuBuf<int> d_gains;
@@ -761,7 +783,7 @@ bool GpuClusterGraph::upload(int n_total, int loc, int nnets, uint64_t seed,
     size_t bound = (size_t)std::min<int64_t>(max_heavy_pins, n_total) * 2ULL;
     size_t slots = std::min<size_t>(262144ULL, std::max<size_t>(4096ULL, next_pow2_sz(bound)));
     impl->pool_slots = (int)slots;
-    int max_ctas = std::min(128, std::max(32, (int)(8388608ULL / (size_t)impl->pool_slots)));
+    int max_ctas = std::min(128, std::max(32, (int)(16777216ULL / (size_t)impl->pool_slots)));
     impl->pool_ctas = std::min(max_ctas, heavy_total);
   } else {
     impl->pool_slots = 0;
@@ -815,17 +837,15 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
                               const int* parent, const int* weight,
                               std::vector<int>& out_target,
                               std::vector<int64_t>& out_score,
-                              std::vector<uint8_t>& out_overflow) {
+                              std::vector<uint8_t>& out_overflow,
+                              int comm_pen_q10) {
   if (!impl || impl->loc != loc || impl->n_total != n_total || loc <= 0)
     return false;
 
   int ovf_init[2] = {impl->num_ovf, 0};
-  if (cudaMemcpy(impl->d_parent.ptr, parent, (size_t)n_total * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess ||
-      cudaMemcpy(impl->d_weight.ptr, weight, (size_t)n_total * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess ||
-      cudaMemcpy(impl->d_ovf_state.ptr, ovf_init, 2 * sizeof(int),
-                 cudaMemcpyHostToDevice) != cudaSuccess)
+  if (!upload_h2d(impl->d_parent, parent, (size_t)n_total) ||
+      !upload_h2d(impl->d_weight, weight, (size_t)n_total) ||
+      !upload_h2d(impl->d_ovf_state, ovf_init, 2))
     return false;
 
   const int* comm_arg = impl->has_comm ? impl->d_comm_id.ptr : nullptr;
@@ -836,7 +856,7 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->num_small, impl->d_small_verts.ptr, v0, n_total, c_max,
         impl->seed, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
         impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
-        impl->d_weight.ptr, comm_arg, impl->d_target.ptr, impl->d_score.ptr,
+        impl->d_weight.ptr, comm_arg, comm_pen_q10, impl->d_target.ptr, impl->d_score.ptr,
         impl->d_overflow.ptr);
   }
   int* ovf_list_arg = (impl->pool_ctas > 0 && impl->pool_slots > 0) ? impl->d_ovf_list.ptr : nullptr;
@@ -846,7 +866,7 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->num_large, impl->d_large_verts.ptr, v0, n_total, c_max,
         impl->seed, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
         impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
-        impl->d_weight.ptr, comm_arg, impl->d_target.ptr, impl->d_score.ptr,
+        impl->d_weight.ptr, comm_arg, comm_pen_q10, impl->d_target.ptr, impl->d_score.ptr,
         impl->d_overflow.ptr, impl->d_ovf_state.ptr, ovf_list_arg);
   }
   if (impl->num_cta > 0) {
@@ -854,7 +874,7 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->num_cta, impl->d_cta_verts.ptr, v0, n_total, c_max,
         impl->seed, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
         impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
-        impl->d_weight.ptr, comm_arg, impl->d_target.ptr, impl->d_score.ptr,
+        impl->d_weight.ptr, comm_arg, comm_pen_q10, impl->d_target.ptr, impl->d_score.ptr,
         impl->d_overflow.ptr, impl->d_ovf_state.ptr, ovf_list_arg);
   }
   if (impl->pool_ctas > 0 && impl->pool_slots > 0) {
@@ -862,7 +882,7 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
         impl->pool_slots, v0, n_total, c_max, impl->seed,
         impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_eptr.ptr,
         impl->d_epins.ptr, impl->d_net_add.ptr, impl->d_parent.ptr,
-        impl->d_weight.ptr, comm_arg, impl->d_ovf_state.ptr, impl->d_ovf_list.ptr,
+        impl->d_weight.ptr, comm_arg, comm_pen_q10, impl->d_ovf_state.ptr, impl->d_ovf_list.ptr,
         impl->d_pool_keys.ptr, impl->d_pool_vals.ptr, impl->d_pool_touched.ptr,
         impl->d_target.ptr, impl->d_score.ptr, impl->d_overflow.ptr);
   }
@@ -871,14 +891,11 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
   out_target.resize((size_t)loc);
   out_score.resize((size_t)loc);
   out_overflow.resize((size_t)loc);
-  if (cudaMemcpy(out_target.data(), impl->d_target.ptr,
-                 (size_t)loc * sizeof(int),
+  if (cudaMemcpy(out_target.data(), impl->d_target.ptr, (size_t)loc * sizeof(int),
                  cudaMemcpyDeviceToHost) != cudaSuccess ||
-      cudaMemcpy(out_score.data(), impl->d_score.ptr,
-                 (size_t)loc * sizeof(int64_t),
+      cudaMemcpy(out_score.data(), impl->d_score.ptr, (size_t)loc * sizeof(int64_t),
                  cudaMemcpyDeviceToHost) != cudaSuccess ||
-      cudaMemcpy(out_overflow.data(), impl->d_overflow.ptr,
-                 (size_t)loc * sizeof(uint8_t),
+      cudaMemcpy(out_overflow.data(), impl->d_overflow.ptr, (size_t)loc * sizeof(uint8_t),
                  cudaMemcpyDeviceToHost) != cudaSuccess)
     return false;
 
@@ -898,9 +915,10 @@ bool GpuJetGraph::upload(int loc, int nnets, const int* v_ptr, const int* v_nets
   impl->nnets = nnets;
 
   int total_inc = v_ptr[loc];
+  bool has_w = (net_w != nullptr);
   if (!impl->d_vptr.ensure((size_t)loc + 1) ||
       !impl->d_vnets.ensure((size_t)std::max(1, total_inc)) ||
-      !impl->d_net_w.ensure((size_t)nnets) ||
+      (has_w && !impl->d_net_w.ensure((size_t)nnets)) ||
       !impl->d_g0.ensure((size_t)std::max(1, total_inc)) ||
       !impl->d_g1.ensure((size_t)std::max(1, total_inc)) ||
       !impl->d_part.ensure((size_t)loc) ||
@@ -915,9 +933,11 @@ bool GpuJetGraph::upload(int loc, int nnets, const int* v_ptr, const int* v_nets
       cudaMemcpy(impl->d_vnets.ptr, v_nets, (size_t)total_inc * sizeof(int),
                  cudaMemcpyHostToDevice) != cudaSuccess)
     return false;
-  if (cudaMemcpy(impl->d_net_w.ptr, net_w, (size_t)nnets * sizeof(int),
+  if (has_w &&
+      cudaMemcpy(impl->d_net_w.ptr, net_w, (size_t)nnets * sizeof(int),
                  cudaMemcpyHostToDevice) != cudaSuccess)
     return false;
+  impl->has_net_w = has_w;
   return true;
 }
 
@@ -927,32 +947,26 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
                              std::vector<uint8_t>& out_boundary) {
   if (!impl || impl->loc != loc || loc <= 0) return false;
   if (total_inc > 0) {
-    if (cudaMemcpy(impl->d_g0.ptr, flat_g0, (size_t)total_inc,
-                   cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(impl->d_g1.ptr, flat_g1, (size_t)total_inc,
-                   cudaMemcpyHostToDevice) != cudaSuccess)
+    if (!upload_h2d(impl->d_g0, flat_g0, (size_t)total_inc) ||
+        !upload_h2d(impl->d_g1, flat_g1, (size_t)total_inc))
       return false;
   }
-  if (cudaMemcpy(impl->d_part.ptr, part_loc, (size_t)loc,
-                 cudaMemcpyHostToDevice) != cudaSuccess)
-    return false;
+  if (!upload_h2d(impl->d_part, part_loc, (size_t)loc)) return false;
 
   int blocks = (loc + 255) / 256;
   k_jet_eval_gains<<<blocks, 256>>>(
-      loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr, impl->d_net_w.ptr,
+      loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr,
+      impl->has_net_w ? impl->d_net_w.ptr : nullptr,
       impl->d_g0.ptr, impl->d_g1.ptr, impl->d_part.ptr, impl->d_gains.ptr,
       impl->d_boundary.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
 
   out_gains.resize((size_t)loc);
   out_boundary.resize((size_t)loc);
-  if (cudaMemcpy(out_gains.data(), impl->d_gains.ptr,
-                 (size_t)loc * sizeof(int),
-                 cudaMemcpyDeviceToHost) != cudaSuccess ||
-      cudaMemcpy(out_boundary.data(), impl->d_boundary.ptr, (size_t)loc,
-                 cudaMemcpyDeviceToHost) != cudaSuccess)
-    return false;
-  return true;
+  return cudaMemcpy(out_gains.data(), impl->d_gains.ptr,
+                    (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(out_boundary.data(), impl->d_boundary.ptr, (size_t)loc,
+                    cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 GpuDetJetSim::~GpuDetJetSim() = default;
