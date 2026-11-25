@@ -20,6 +20,8 @@ void set_scan_feasible(bool on);
 
 // One GHG trial from a seed + serial FM refine (shared-memory equivalent).
 BisectResult ghg_seed_bisect(Hypergraph h, uint64_t seed, double eps);
+// One 2-source farthest-pair weighted bipartite SSSP trial + serial FM refine.
+BisectResult sssp_2src_bisect(Hypergraph h, uint64_t seed, double eps);
 void serial_fm_refine(Hypergraph& h, double eps, int maxpasses = 5,
                       const std::vector<char>* locked = nullptr,
                       int patience = 0);
@@ -50,4 +52,5 @@ Frontier rank_local_proposals(Hypergraph& h, double eps, int P,
 // seed_offset 0 uses the historical base 0x1234. A positive offset shifts
 // every trial the same way, so one seed is reproducible and distinct.
 BisectResult init_partition_dist(const Hypergraph& hm, double eps, int nseeds,
-                                 CommLog* comm, uint64_t seed_offset = 0);
+                                 CommLog* comm, uint64_t seed_offset = 0,
+                                 bool use_sssp = false);

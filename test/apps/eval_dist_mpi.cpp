@@ -210,6 +210,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--skip-jet-on-polish", &opt.skip_jet_on_polish, true},
       {"--profile-levels", &opt.profile_levels, true},
       {"--jet-oracle", &opt.jet_oracle, true},
+      {"--louvain-comm", &opt.louvain_comm, true},
+      {"--init-sssp", &opt.init_sssp, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {

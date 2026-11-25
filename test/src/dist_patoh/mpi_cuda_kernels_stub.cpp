@@ -5,7 +5,7 @@ bool dist_cuda_available() { return false; }
 GpuClusterGraph::~GpuClusterGraph() = default;
 
 bool GpuClusterGraph::upload(int, int, int, uint64_t, const int*, const int*,
-                             const int*, const int*, const int64_t*) {
+                             const int*, const int*, const int64_t*, const int*) {
   return false;
 }
 

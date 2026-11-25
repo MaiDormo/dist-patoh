@@ -7,6 +7,7 @@
 #include "mpi_coarsen.hpp"
 #include "mpi_jet_par.hpp"
 #include "mpi_refine.hpp"
+#include "mpi_spectral.hpp"
 #include "mpi_whfc_flow.hpp"
 
 #include <algorithm>
@@ -109,6 +110,11 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   };
   std::vector<Frame> stack;
   if (g.n_orig <= 0) g.n_orig = g.n;
+  if (opt.louvain_comm && !opt.preserve_part && g.comm_id.empty() && g.n > opt.core * 4) {
+    auto tl = std::chrono::steady_clock::now();
+    g.comm_id = compute_louvain_communities(g, opt.seed, 8);
+    R.ms_coarsen += (int64_t)ms_now(tl);
+  }
   stack.push_back(Frame{std::move(g), {}});
   if constexpr (ProfileLevels) track_storage(stack.back().g, R, opt.sim_hbm_mb);
   int64_t hbm_budget = opt.sim_hbm_mb > 0 ? (int64_t)opt.sim_hbm_mb * 1024LL * 1024LL : 0;
@@ -144,13 +150,31 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     R.seam_frac = info.seam_frac;
     R.ints_sent = std::max(R.ints_sent, nxt.ints_sent);
     R.comm_ints = std::max(R.comm_ints, nxt.comm_ints);
-    if (!info.shrunk || info.ncoarse <= 0) break;
+    if (!info.shrunk || info.ncoarse <= 0) {
+      if (!stack.back().g.comm_id.empty()) {
+        // Community-restricted coarsening converged: lift community wall to coarsen quotient graph.
+        stack.back().g.comm_id.clear();
+        continue;
+      }
+      break;
+    }
     // Propagate preserved partition onto coarse graph during iterated V-cycles.
     if (opt.preserve_part && (int)stack.back().g.part.size() == stack.back().g.n) {
       nxt.part.assign(nxt.n, 0);
       for (int v = 0; v < stack.back().g.n && v < (int)info.coarse_of.size(); ++v) {
         int c = info.coarse_of[v];
         if (c >= 0 && c < nxt.n) nxt.part[c] = stack.back().g.part[v];
+      }
+    }
+    // Propagate Louvain community labels while intra-community coarsening makes progress;
+    // drop wall once shrink rate slows (<15%) or coarse size nears core so communities merge cleanly.
+    if (opt.louvain_comm && (int)stack.back().g.comm_id.size() == stack.back().g.n) {
+      if ((double)nxt.n <= (double)prev_n * 0.85 && nxt.n > opt.core * 4) {
+        nxt.comm_id.assign(nxt.n, 0);
+        for (int v = 0; v < stack.back().g.n && v < (int)info.coarse_of.size(); ++v) {
+          int c = info.coarse_of[v];
+          if (c >= 0 && c < nxt.n) nxt.comm_id[c] = stack.back().g.comm_id[v];
+        }
       }
     }
     if (ProfileLevels || hbm_budget > 0) {

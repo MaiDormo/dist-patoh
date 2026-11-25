@@ -268,3 +268,216 @@ std::vector<double> compute_eff_res_multipliers(const DistGraph& g, int iters, d
   }
   return mult;
 }
+
+std::vector<int> compute_louvain_communities(const DistGraph& g, uint64_t seed, int max_sweeps) {
+  const int n = g.n;
+  const int m = g.nnets;
+  if (n <= 4 || m <= 0 || max_sweeps <= 0) return {};
+
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int v_beg = g.v0[rank];
+  const int v_end = g.v0[rank + 1];
+  const int nloc = std::max(0, v_end - v_beg);
+  const int N = n + m;
+
+  // Star-graph edge weight w*(e) = w(e) / |e| on non-sharded nets (Heuer & Schlag SEA 2017).
+  // Giant sharded hubs stay pinned in singleton net communities so they cannot fuse unrelated cores.
+  std::vector<double> w_star((size_t)m, 0.0);
+  std::vector<double> de((size_t)m, 0.0);
+  for (int e = 0; e < m; ++e) {
+    if (!g.sharded[e] && g.net_size[e] >= 2) {
+      double w = (double)std::max(1, g.net_w[e]);
+      de[e] = w;
+      w_star[e] = w / (double)g.net_size[e];
+    }
+  }
+
+  std::vector<double> loc_dv((size_t)nloc, 0.0);
+  for (int li = 0; li < nloc; ++li) {
+    double s = 0.0;
+    for (int e : g.inc[li]) {
+      if (e >= 0 && e < m) s += w_star[e];
+    }
+    loc_dv[li] = s;
+  }
+
+  std::vector<int> counts(nr, 0), displ(nr, 0);
+  for (int r = 0; r < nr; ++r) {
+    counts[r] = std::max(0, g.v0[r + 1] - g.v0[r]);
+    displ[r] = g.v0[r];
+  }
+  std::vector<double> dv((size_t)n, 0.0);
+  if (nr > 1) {
+    MPI_Allgatherv(loc_dv.empty() ? dv.data() : loc_dv.data(), nloc, MPI_DOUBLE,
+                   dv.data(), counts.data(), displ.data(), MPI_DOUBLE, g.comm);
+  } else if (nloc == n) {
+    dv.swap(loc_dv);
+  }
+
+  double sum_dv = 0.0, sum_dv2 = 0.0;
+  for (int v = 0; v < n; ++v) {
+    sum_dv += dv[v];
+    sum_dv2 += dv[v] * dv[v];
+  }
+  double mean_dv = sum_dv / (double)n;
+  double var_dv = std::max(0.0, sum_dv2 / (double)n - mean_dv * mean_dv);
+  double cv_dv = (mean_dv > 1e-12) ? (std::sqrt(var_dv) / mean_dv) : 0.0;
+  bool any_sharded = false;
+  for (int e = 0; e < m; ++e) {
+    if (g.sharded[e]) {
+      any_sharded = true;
+      break;
+    }
+  }
+  // Homogeneous meshes/lattices lack community/hub skew; standard heavy-edge agg already excels.
+  if (!any_sharded && cv_dv < 0.60) return {};
+
+  double two_m = sum_dv;
+  for (int e = 0; e < m; ++e) two_m += de[e];
+  if (two_m <= 1e-12) return {};
+  const double inv_2m = 1.0 / two_m;
+
+  std::vector<int> comm((size_t)n);
+  std::vector<int> net_comm((size_t)m);
+  std::vector<double> vol((size_t)N, 0.0);
+  for (int v = 0; v < n; ++v) {
+    comm[v] = v;
+    vol[v] = dv[v];
+  }
+  for (int e = 0; e < m; ++e) {
+    net_comm[e] = n + e;
+    vol[n + e] = de[e];
+  }
+
+  // Reusable O(deg) sparse community-weight accumulator.
+  std::vector<double> acc((size_t)N, 0.0);
+  std::vector<int> mark((size_t)N, 0);
+  std::vector<int> touched;
+  touched.reserve(256);
+  int stamp = 0;
+
+  auto pick_best_comm = [&](int old_c, double deg_self) -> int {
+    double old_k = (mark[old_c] == stamp) ? acc[old_c] : 0.0;
+    double old_vol = std::max(0.0, vol[old_c] - deg_self);
+    double best_score = old_k - deg_self * old_vol * inv_2m;
+    int best_c = old_c;
+    uint64_t best_tie = splitmix64(seed ^ (uint64_t)old_c);
+    for (int c : touched) {
+      if (c == old_c) continue;
+      double sc = acc[c] - deg_self * vol[c] * inv_2m;
+      if (sc > best_score + 1e-12) {
+        best_score = sc;
+        best_c = c;
+        best_tie = splitmix64(seed ^ (uint64_t)c);
+      } else if (best_c != old_c && std::fabs(sc - best_score) <= 1e-12) {
+        uint64_t kt = splitmix64(seed ^ (uint64_t)c);
+        if (kt < best_tie || (kt == best_tie && c < best_c)) {
+          best_c = c;
+          best_tie = kt;
+        }
+      }
+    }
+    return best_c;
+  };
+
+  std::vector<int> net_upd, all_net_upd;
+  std::vector<int> new_loc((size_t)nloc, 0), new_comm((size_t)n, 0);
+
+  for (int sweep = 0; sweep < max_sweeps; ++sweep) {
+    // Half-step 1: update owned non-sharded net-nodes in parallel (no net-net edges).
+    net_upd.clear();
+    for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+      int e = g.owned_ids[i];
+      if (e < 0 || e >= m || de[e] <= 0.0) continue;
+      double ws = w_star[e];
+      ++stamp;
+      touched.clear();
+      for (int u : g.owned_pins[i]) {
+        if (u < 0 || u >= n) continue;
+        int c = comm[u];
+        if (mark[c] != stamp) {
+          mark[c] = stamp;
+          acc[c] = ws;
+          touched.push_back(c);
+        } else {
+          acc[c] += ws;
+        }
+      }
+      int old_c = net_comm[e];
+      int best_c = pick_best_comm(old_c, de[e]);
+      if (best_c != old_c) {
+        net_upd.push_back(e);
+        net_upd.push_back(best_c);
+      }
+    }
+    all_net_upd.clear();
+    allgatherv_ints_comm(g.comm, net_upd, all_net_upd);
+    for (size_t i = 0; i + 1 < all_net_upd.size(); i += 2) {
+      int e = all_net_upd[i];
+      int nc = all_net_upd[i + 1];
+      if (e < 0 || e >= m || nc < 0 || nc >= N) continue;
+      int oc = net_comm[e];
+      if (nc != oc) {
+        vol[oc] = std::max(0.0, vol[oc] - de[e]);
+        net_comm[e] = nc;
+        vol[nc] += de[e];
+      }
+    }
+
+    // Half-step 2: update local vertices in parallel (no vertex-vertex edges).
+    for (int li = 0; li < nloc; ++li) {
+      int v = v_beg + li;
+      if (dv[v] <= 0.0) {
+        new_loc[li] = comm[v];
+        continue;
+      }
+      ++stamp;
+      touched.clear();
+      for (int e : g.inc[li]) {
+        if (e < 0 || e >= m || w_star[e] <= 0.0) continue;
+        int c = net_comm[e];
+        if (mark[c] != stamp) {
+          mark[c] = stamp;
+          acc[c] = w_star[e];
+          touched.push_back(c);
+        } else {
+          acc[c] += w_star[e];
+        }
+      }
+      new_loc[li] = pick_best_comm(comm[v], dv[v]);
+    }
+    if (nr > 1) {
+      MPI_Allgatherv(new_loc.empty() ? new_comm.data() : new_loc.data(), nloc, MPI_INT,
+                     new_comm.data(), counts.data(), displ.data(), MPI_INT, g.comm);
+    } else if (nloc == n) {
+      new_comm = new_loc;
+    }
+
+    int moved = 0;
+    for (int v = 0; v < n; ++v) {
+      int nc = new_comm[v];
+      int oc = comm[v];
+      if (nc >= 0 && nc < N && nc != oc) {
+        vol[oc] = std::max(0.0, vol[oc] - dv[v]);
+        comm[v] = nc;
+        vol[nc] += dv[v];
+        moved++;
+      }
+    }
+    if (sweep >= 1 && (int64_t)moved * 100 < n) break;
+  }
+
+  // Degeneracy guard: drop community restriction if >80% singletons or >80% in one community.
+  std::vector<int> csz((size_t)N, 0);
+  int n_comms = 0, max_csz = 0;
+  for (int v = 0; v < n; ++v) {
+    int c = comm[v];
+    if (csz[c] == 0) n_comms++;
+    if (++csz[c] > max_csz) max_csz = csz[c];
+  }
+  if ((int64_t)n_comms * 5 > (int64_t)n * 4 || (int64_t)max_csz * 5 > (int64_t)n * 4) {
+    return {};
+  }
+  return comm;
+}

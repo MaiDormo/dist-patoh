@@ -20,12 +20,12 @@ struct GpuClusterGraph {
   GpuClusterGraph(const GpuClusterGraph&) = delete;
   GpuClusterGraph& operator=(const GpuClusterGraph&) = delete;
 
-  // Uploads local vertex -> valid small net CSR, net -> pin CSR, and
-  // precomputed net_add weights once per coarsening level.
+  // Uploads local vertex -> valid small net CSR, net -> pin CSR,
+  // precomputed net_add weights, and optional Louvain comm_id once per coarsening level.
   bool upload(int n_total, int loc, int nnets, uint64_t seed,
               const int* v_ptr, const int* v_nets,
               const int* e_ptr, const int* e_pins,
-              const int64_t* net_add);
+              const int64_t* net_add, const int* comm_id = nullptr);
 
   // Computes exact best (target[li], score[li]) for 0 <= li < loc when
   // weight[parent[v0 + li]] < c_max. CTA shared-memory overflows and

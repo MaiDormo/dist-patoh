@@ -685,14 +685,184 @@ BisectResult ghg_seed_bisect(Hypergraph h, uint64_t seed, double eps) {
   return r;
 }
 
+BisectResult sssp_2src_bisect(Hypergraph h, uint64_t seed, double eps) {
+  const int n = h.nverts;
+  const int m = h.nnets;
+  if (n <= 1) {
+    h.part.assign(n, 0);
+    recompute_sigma(h);
+    BisectResult r;
+    r.part = h.part;
+    r.cut = 0;
+    r.imbalance = 0.0;
+    r.balanced = true;
+    return r;
+  }
+
+  // Hyperedge traversal length l(e) = (|e| - 1) / w(e): routes through tight heavy local nets.
+  std::vector<double> net_len((size_t)m, 1e30);
+  for (int e = 0; e < m; ++e) {
+    int sz = h.e_ptr[e + 1] - h.e_ptr[e];
+    if (sz >= 2) {
+      double w = (double)std::max(1, e < (int)h.e_w.size() ? h.e_w[e] : 1);
+      net_len[e] = (double)(sz - 1) / w;
+    }
+  }
+
+  uint64_t rng = seed ^ 0xbf58476d1ce4e5b9ull;
+  auto rnd_next = [&]() {
+    rng = splitmix64(rng);
+    return rng;
+  };
+  std::vector<uint64_t> tie((size_t)n);
+  for (int v = 0; v < n; ++v) tie[v] = splitmix64(seed ^ ((uint64_t)(v + 1) * 0x94d049bb133111ebull));
+
+  struct DItem {
+    double d;
+    uint64_t t;
+    int v;
+    bool operator>(const DItem& o) const {
+      if (d != o.d) return d > o.d;
+      if (t != o.t) return t > o.t;
+      return v > o.v;
+    }
+  };
+
+  auto farthest_from = [&](int src) -> int {
+    constexpr double kInf = 1e300;
+    std::vector<double> dist((size_t)n, kInf);
+    std::vector<char> net_done((size_t)m, 0);
+    std::priority_queue<DItem, std::vector<DItem>, std::greater<DItem>> pq;
+    dist[src] = 0.0;
+    pq.push({0.0, tie[src], src});
+    int far_v = src;
+    double far_d = -1.0;
+    while (!pq.empty()) {
+      DItem cur = pq.top();
+      pq.pop();
+      if (cur.d > dist[cur.v]) continue;
+      if (cur.d > far_d || (cur.d == far_d && tie[cur.v] < tie[far_v])) {
+        far_d = cur.d;
+        far_v = cur.v;
+      }
+      for (int i = h.v_ptr[cur.v]; i < h.v_ptr[cur.v + 1]; ++i) {
+        int e = h.v_nets[i];
+        if (net_done[e] || net_len[e] >= 1e29) continue;
+        net_done[e] = 1;
+        double nd = cur.d + net_len[e];
+        for (int j = h.e_ptr[e]; j < h.e_ptr[e + 1]; ++j) {
+          int u = h.e_pins[j];
+          if (nd < dist[u]) {
+            dist[u] = nd;
+            pq.push({nd, tie[u], u});
+          }
+        }
+      }
+    }
+    return far_v;
+  };
+
+  int r0 = (int)(rnd_next() % (uint64_t)n);
+  int s0 = farthest_from(r0);
+  int s1 = farthest_from(s0);
+  if (s1 == s0) s1 = (s0 + 1) % n;
+
+  // Balanced 2-source weighted Dijkstra region growing from farthest pair (s0, s1).
+  h.part.assign(n, -1);
+  constexpr double kInf = 1e300;
+  std::vector<double> dist0((size_t)n, kInf), dist1((size_t)n, kInf);
+  std::vector<char> net_done0((size_t)m, 0), net_done1((size_t)m, 0);
+  std::priority_queue<DItem, std::vector<DItem>, std::greater<DItem>> pq[2];
+  dist0[s0] = 0.0;
+  dist1[s1] = 0.0;
+  pq[0].push({0.0, tie[s0], s0});
+  pq[1].push({0.0, tie[s1], s1});
+
+  double total = h.total_weight();
+  double w[2] = {0.0, 0.0};
+  int placed = 0;
+  int scan_pos = 0;
+  auto assign_and_relax = [&](int side, int v, double dcur) {
+    h.part[v] = side;
+    w[side] += (double)h.v_w[v];
+    placed++;
+    auto& dist = (side == 0) ? dist0 : dist1;
+    auto& ndone = (side == 0) ? net_done0 : net_done1;
+    for (int i = h.v_ptr[v]; i < h.v_ptr[v + 1]; ++i) {
+      int e = h.v_nets[i];
+      if (ndone[e] || net_len[e] >= 1e29) continue;
+      ndone[e] = 1;
+      double nd = dcur + net_len[e];
+      for (int j = h.e_ptr[e]; j < h.e_ptr[e + 1]; ++j) {
+        int u = h.e_pins[j];
+        if (h.part[u] >= 0) continue;
+        if (nd < dist[u]) {
+          dist[u] = nd;
+          pq[side].push({nd, tie[u], u});
+        }
+      }
+    }
+  };
+
+  auto pop_unassigned = [&](int side, int& out_v, double& out_d) -> bool {
+    auto& dist = (side == 0) ? dist0 : dist1;
+    while (!pq[side].empty()) {
+      DItem cur = pq[side].top();
+      pq[side].pop();
+      if (h.part[cur.v] >= 0 || cur.d > dist[cur.v]) continue;
+      out_v = cur.v;
+      out_d = cur.d;
+      return true;
+    }
+    return false;
+  };
+
+  while (placed < n) {
+    int pref = (w[0] <= w[1]) ? 0 : 1;
+    int v = -1;
+    double dv = 0.0;
+    if (pop_unassigned(pref, v, dv)) {
+      assign_and_relax(pref, v, dv);
+    } else if (pop_unassigned(pref ^ 1, v, dv)) {
+      assign_and_relax(pref ^ 1, v, dv);
+    } else {
+      // Disconnected component: pick next unassigned vertex for the lighter side.
+      while (scan_pos < n && h.part[scan_pos] >= 0) scan_pos++;
+      if (scan_pos >= n) break;
+      int u = scan_pos++;
+      auto& dist = (pref == 0) ? dist0 : dist1;
+      dist[u] = 0.0;
+      assign_and_relax(pref, u, 0.0);
+    }
+  }
+  for (int v = 0; v < n; ++v)
+    if (h.part[v] < 0) h.part[v] = (w[0] <= w[1]) ? 0 : 1;
+
+  recompute_sigma(h);
+  serial_fm_refine(h, eps);
+  BisectResult r;
+  r.part = h.part;
+  r.cut = cut_size(h);
+  int w0 = 0, w1 = 0;
+  h.part_weights(w0, w1);
+  double avg = total / 2.0;
+  r.imbalance = avg > 0.0 ? (double)std::max(w0, w1) / avg - 1.0 : 0.0;
+  r.balanced = balanced_parts(w0, w1, (int)total, eps);
+  return r;
+}
+
 BisectResult init_partition_dist(const Hypergraph& hm, double eps, int nseeds,
-                                 CommLog* comm, uint64_t seed_offset) {
+                                 CommLog* comm, uint64_t seed_offset,
+                                 bool use_sssp) {
   if (nseeds < 1) nseeds = 1;
   std::vector<BisectResult> all(nseeds);
   const uint64_t base = 0x1234ull + seed_offset;
 #pragma omp parallel for schedule(static)
-  for (int s = 0; s < nseeds; ++s)
-    all[s] = ghg_seed_bisect(hm, base + (uint64_t)s * 0x9e3779b9u, eps);
+  for (int s = 0; s < nseeds; ++s) {
+    uint64_t sd = base + (uint64_t)s * 0x9e3779b9u;
+    all[s] = (use_sssp && (s % 3 == 2)) ? sssp_2src_bisect(hm, sd, eps)
+                                        : ghg_seed_bisect(hm, sd, eps);
+  }
   int best = 0;
   for (int s = 1; s < nseeds; ++s) {
     // best post-refinement balanced cut; prefer balanced over raw cut
