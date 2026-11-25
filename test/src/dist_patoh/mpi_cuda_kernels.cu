@@ -1958,7 +1958,7 @@ bool GpuClusterGraph::arb_collect_local_pairs(
 
 bool GpuClusterGraph::apply_merges_and_stats(
     int n_total, int loc, int v0_lo, int n_pairs, const int* mv_ids,
-    const int* jn_ids, bool download_pw, int* out_parent, int* out_weight,
+    const int* jn_ids, bool do_download_pw, int* out_parent, int* out_weight,
     int64_t& out_moved_w, int& out_joins) {
   (void)loc;
   (void)v0_lo;
@@ -1998,7 +1998,7 @@ bool GpuClusterGraph::apply_merges_and_stats(
     if (cudaMemcpyAsync(&mw, impl->d_moved_w_sum.ptr, sizeof(unsigned long long),
                         cudaMemcpyDeviceToHost, st) != cudaSuccess)
       return false;
-    if (download_pw && out_parent && out_weight) {
+    if (do_download_pw && out_parent && out_weight) {
       if (cudaMemcpyAsync(out_parent, impl->d_parent.ptr, (size_t)n_total * sizeof(int),
                           cudaMemcpyDeviceToHost, st) != cudaSuccess ||
           cudaMemcpyAsync(out_weight, impl->d_weight.ptr, (size_t)n_total * sizeof(int),
@@ -2009,8 +2009,8 @@ bool GpuClusterGraph::apply_merges_and_stats(
     out_moved_w = (int64_t)mw;
     return true;
   }
-  if (download_pw && out_parent && out_weight) {
-    return download_pw(n_total, out_parent, out_weight);
+  if (do_download_pw && out_parent && out_weight) {
+    return this->download_pw(n_total, out_parent, out_weight);
   }
   return true;
 }

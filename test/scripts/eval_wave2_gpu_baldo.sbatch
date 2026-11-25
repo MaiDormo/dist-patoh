@@ -30,9 +30,13 @@ GMAT=/home/elia.gatti/giant_matrices
 BUILD="/home/elia.gatti/dist-patoh/test/logs/build-${SLURM_JOB_ID}"
 mkdir -p "$BUILD"
 
-cmake -S "$SRC/test" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON
-cmake --build "$BUILD" --target check_dist_patoh eval_dist_mpi eval_dist_mpi_bench -j 8
+cmake -S "$SRC/test" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON || exit 1
+cmake --build "$BUILD" --target check_dist_patoh eval_dist_mpi eval_dist_mpi_bench -j 8 || exit 1
 BIN="$BUILD/eval_dist_mpi_bench"
+if [[ ! -x "$BIN" ]]; then
+  echo "FATAL: missing binary $BIN" >&2
+  exit 1
+fi
 echo "HOST=$(hostname) JOB=${SLURM_JOB_ID} GIT=$(git -C "$SRC" rev-parse --short HEAD) BIN=$BIN"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 
