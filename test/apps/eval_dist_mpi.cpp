@@ -164,6 +164,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--dist-fold-min-n", &opt.dist_fold_min_n},
       {"--dist-fold-exact", &opt.dist_fold_exact},
       {"--louvain-delay", &opt.louvain_delay},
+      {"--rma-a2a", &opt.rma_a2a},
   };
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
@@ -235,6 +236,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--pfanout", &opt.pfanout, true},
       {"--gpu-arb", &opt.gpu_arb, true},
       {"--gpu-contract", &opt.gpu_contract, true},
+      {"--local-net-ids", &opt.local_net_ids, true},
+      {"--shp-kway", &opt.shp_kway, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {

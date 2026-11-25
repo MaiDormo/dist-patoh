@@ -695,7 +695,9 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
                        g.topo_dedup != opt.topo_dedup))
     init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
   g.cuda_mpi = opt.cuda_mpi;
+  g.rma_a2a = opt.rma_a2a;
   if (opt.dist_net_meta) enable_dist_net_meta(g);
+  if (opt.local_net_ids) enable_local_net_ids(g);
   auto wall = std::chrono::steady_clock::now();
   if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
   if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
@@ -723,7 +725,7 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
     topo_map_parts(g, opt.k, opt.node_size);
     labels = g.part;
   }
-  if (opt.k > 2 && opt.kway_vol_polish) {
+  if (opt.k > 2 && (opt.kway_vol_polish || opt.shp_kway)) {
     kway_vol_polish(g, opt);
     if (opt.topo_map) topo_map_parts(g, opt.k, opt.node_size);
     labels = g.part;
@@ -1181,10 +1183,15 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     o0.dist_net_meta = false;
     RunOpts o1 = o0;
     o1.dist_net_meta = true;
+    RunOpts o2 = o0;
+    o2.dist_net_meta = true;
+    o2.local_net_ids = true;
     RunResult R0 = run_partition(gm, o0);
     RunResult R1 = run_partition(gm, o1);
-    if (!R0.ok || !R1.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
-        R0.comm_vol != R1.comm_vol) {
+    RunResult R2 = run_partition(gm, o2);
+    if (!R0.ok || !R1.ok || !R2.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
+        R0.comm_vol != R1.comm_vol || R0.cut != R2.cut || R0.hash != R2.hash ||
+        R0.comm_vol != R2.comm_vol) {
       dir_parity = 0;
     }
   }
@@ -1226,7 +1233,7 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     RunResult Rw2 = run_partition(gw, ow);
     if (!Rw2.ok || !Rw2.balanced || Rw2.cut < 0) wave1_ok = 0;
 
-    // Also test k=4 + dist_net_meta + Wave 1 + Wave 2 flags together (safe CPU fallback + handoff).
+    // Also test k=4 + k=16 with dist_net_meta + Wave 1 + Wave 2 + Wave 3 flags together.
     RunOpts ow4 = ow;
     ow4.k = 4;
     ow4.deep_mgp = true;
@@ -1234,8 +1241,17 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     ow4.gpu_arb = true;
     ow4.gpu_contract = true;
     ow4.gpu_fold_handoff_pins = 20000;
+    ow4.local_net_ids = true;
+    ow4.shp_kway = true;
+    ow4.rma_a2a = 1;
     RunResult Rw4 = run_partition(gw, ow4);
     if (!Rw4.ok || !Rw4.balanced || Rw4.cut < 0) wave1_ok = 0;
+
+    RunOpts ow16 = ow4;
+    ow16.k = 16;
+    ow16.eps = 0.05;
+    RunResult Rw16 = run_partition(gw, ow16);
+    if (!Rw16.ok || !Rw16.balanced || Rw16.cut < 0) wave1_ok = 0;
   }
 
   return reduce_all_min(r2a && r2b_h && r2b_b && r2c && r2d && mtx_parity && dir_parity && wave1_ok);

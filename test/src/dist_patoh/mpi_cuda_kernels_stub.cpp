@@ -103,3 +103,9 @@ bool dist_cuda_remap_small_owned(int, int, int, int, bool, const int*, const int
                                  std::vector<int>&) {
   return false;
 }
+
+bool dist_cuda_kway_best_moves(int, int, int, int, const int*, const int*,
+                               const int*, const uint64_t*, const int*, int,
+                               std::vector<int>&, std::vector<int>&) {
+  return false;
+}

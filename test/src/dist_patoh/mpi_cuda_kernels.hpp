@@ -141,3 +141,11 @@ bool dist_cuda_remap_small_owned(int n, int n_new, int nranks, int rank,
                                  std::vector<int>& out_dest,
                                  std::vector<int64_t>& out_off,
                                  std::vector<int>& out_pins);
+
+// WS12: GPU parallel k-way best destination & integer gain evaluator across 2-bit bitplanes (k <= 256).
+bool dist_cuda_kway_best_moves(int loc, int k, int W2, int loc_nnets,
+                               const int* v_ptr, const int* v_nets,
+                               const int* net_wt, const uint64_t* net_bits,
+                               const int* part_loc, int min_gain,
+                               std::vector<int>& out_best_to,
+                               std::vector<int>& out_best_gain);

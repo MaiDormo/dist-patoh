@@ -179,31 +179,37 @@ Accepted accept_all(const DistGraph& g, const RunOpts& opt, int n, const std::ve
 }
 
 struct SmallPins {
-  // Single O(nnets) index table: >=0 owned_pins index, -1 absent, <=-2 -(off+2) in recv_arena.
+  // Dense O(n_loc) or O(nnets) index table: >=0 owned_pins index, -1 absent, <=-2 -(off+2) in recv_arena.
+  bool use_loc = false;
+  int max_id = 0;
   std::vector<int> slot;
   std::vector<int> recv_arena;
 
   void init(const DistGraph& g) {
-    slot.assign(g.nnets, -1);
+    use_loc = g.loc_meta.active;
+    max_id = use_loc ? g.loc_meta.n_loc : g.nnets;
+    slot.assign(std::max(0, max_id), -1);
     recv_arena.clear();
     for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
-      int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > g.tau_net) continue;
-      slot[e] = i;
+      int id = use_loc ? i : g.owned_ids[i];
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= max_id || sz < 2 || sz > g.tau_net) continue;
+      slot[id] = i;
     }
   }
-  bool has(int e) const {
-    return e >= 0 && e < (int)slot.size() && slot[e] != -1;
+  bool has(int id) const {
+    return id >= 0 && id < (int)slot.size() && slot[id] != -1;
   }
-  void add_recv(int e, const int* p, int len) {
-    if (e < 0 || e >= (int)slot.size() || slot[e] != -1) return;
+  void add_recv(const DistGraph& g, int e, const int* p, int len) {
+    int id = use_loc ? g.loc_meta.find_loc(e) : e;
+    if (id < 0 || id >= (int)slot.size() || slot[id] != -1) return;
     int off = (int)recv_arena.size();
-    slot[e] = -(off + 2);
+    slot[id] = -(off + 2);
     recv_arena.push_back(len);
     recv_arena.insert(recv_arena.end(), p, p + len);
   }
-  void span(const DistGraph& g, int e, const int*& b, const int*& ed) const {
-    int s = slot[e];
+  void span(const DistGraph& g, int id, const int*& b, const int*& ed) const {
+    int s = slot[id];
     if (s >= 0) {
       auto sp = g.owned_span(s);
       b = sp.begin();
@@ -1466,36 +1472,42 @@ bool try_setup_gpu_cluster_level(const DistGraph& g, const RunOpts& opt, const S
                                  GpuClusterGraph& gpu_cg) {
   const int n = g.n;
   const int loc = std::max(0, g.v0[g.rank + 1] - g.v0[g.rank]);
+  const int n_space = g.loc_n_nets();
   if (opt.use_cuda == 0 || !dist_cuda_available() || (label_prop && !opt.gpu_deep) ||
-      opt.scale_hubs || opt.hub_vote > 0 || opt.hub_anchor_k > 0 || loc < 2048 || g.nnets <= 0) {
+      opt.scale_hubs || opt.hub_vote > 0 || opt.hub_anchor_k > 0 || loc < 2048 || n_space <= 0) {
     return false;
   }
-  std::vector<int> global_to_loc(g.nnets, -1);
+  std::vector<int> net_to_packed(n_space, -1);
   std::vector<int> touched_nets;
   size_t local_inc_cnt = 0;
   for (int li = 0; li < loc; ++li) {
-    for (int e : g.inc_span(li)) {
-      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
-      bool valid_small = (g.net_sz(e) <= g.tau_net && pins.has(e));
-      bool valid_hub = (!valid_small && shubs.has(e));
+    for (int id : g.loc_span(li)) {
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= n_space || sz < 2) continue;
+      bool valid_small = (sz <= g.tau_net && pins.has(id));
+      int gid = g.loc_net_gid(id);
+      bool valid_hub = (!valid_small && shubs.has(gid));
       if (!valid_small && !valid_hub) continue;
       local_inc_cnt++;
-      if (global_to_loc[e] < 0) {
-        global_to_loc[e] = (int)touched_nets.size();
-        touched_nets.push_back(e);
+      if (net_to_packed[id] < 0) {
+        net_to_packed[id] = (int)touched_nets.size();
+        touched_nets.push_back(id);
       }
     }
   }
   size_t unique_pins = 0;
-  for (int e : touched_nets) {
+  for (int id : touched_nets) {
     const int* pb = nullptr;
     const int* pe = nullptr;
-    if (g.net_sz(e) <= g.tau_net && pins.has(e)) pins.span(g, e, pb, pe);
-    else if (shubs.has(e)) shubs.span(e, pb, pe);
+    if (g.loc_net_sz(id) <= g.tau_net && pins.has(id)) pins.span(g, id, pb, pe);
+    else {
+      int gid = g.loc_net_gid(id);
+      if (shubs.has(gid)) shubs.span(gid, pb, pe);
+    }
     if (pb && pe && pe >= pb) unique_pins += (size_t)(pe - pb);
   }
-  size_t min_inc = shubs.active() ? (size_t)loc : 2ULL * (size_t)loc;
-  if (unique_pins < 4ULL * (size_t)n / std::max(1, g.nranks) || local_inc_cnt < min_inc)
+  size_t min_inc = shubs.active() ? (size_t)std::max(1, loc / 4) : (size_t)std::max(1, loc / 2);
+  if (unique_pins < (size_t)loc || local_inc_cnt < min_inc)
     return false;
   if (unique_pins > (size_t)INT_MAX || local_inc_cnt > (size_t)INT_MAX) return false;
 
@@ -1504,22 +1516,23 @@ bool try_setup_gpu_cluster_level(const DistGraph& g, const RunOpts& opt, const S
   std::vector<int64_t> net_add_arr(loc_nnets, 0);
   e_pins.reserve(unique_pins);
   for (int le = 0; le < loc_nnets; ++le) {
-    int e = touched_nets[le];
+    int id = touched_nets[le];
     e_ptr[le] = (int)e_pins.size();
     const int* pb = nullptr;
     const int* pe = nullptr;
-    if (g.net_sz(e) <= g.tau_net && pins.has(e)) pins.span(g, e, pb, pe);
-    else shubs.span(e, pb, pe);
+    int sz = g.loc_net_sz(id);
+    if (sz <= g.tau_net && pins.has(id)) pins.span(g, id, pb, pe);
+    else shubs.span(g.loc_net_gid(id), pb, pe);
     if (pb && pe && pe > pb) e_pins.insert(e_pins.end(), pb, pe);
-    net_add_arr[le] = net_add(g.net_sz(e), g.net_wt(e));
+    net_add_arr[le] = net_add(sz, g.loc_net_wt(id));
   }
   e_ptr[loc_nnets] = (int)e_pins.size();
   std::vector<int> v_ptr(loc + 1, 0), v_nets;
   v_nets.reserve(local_inc_cnt);
   for (int li = 0; li < loc; ++li) {
     v_ptr[li] = (int)v_nets.size();
-    for (int e : g.inc_span(li)) {
-      int le = (e >= 0 && e < g.nnets) ? global_to_loc[e] : -1;
+    for (int id : g.loc_span(li)) {
+      int le = (id >= 0 && id < n_space) ? net_to_packed[id] : -1;
       if (le >= 0) v_nets.push_back(le);
     }
   }
@@ -1554,14 +1567,19 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
     }
   };
   acc.begin();
-  for (int e : g.inc_span(li)) {
-    if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
+  const int n_space = g.loc_n_nets();
+  for (int id : g.loc_span(li)) {
+    int sz = g.loc_net_sz(id);
+    if (id < 0 || id >= n_space || sz < 2) continue;
     const int* pb = nullptr;
     const int* pe = nullptr;
-    if (g.net_sz(e) <= g.tau_net && pins.has(e)) pins.span(g, e, pb, pe);
-    else if (shubs.has(e)) shubs.span(e, pb, pe);
-    else continue;
-    int64_t add = net_add(g.net_sz(e), g.net_wt(e));
+    if (sz <= g.tau_net && pins.has(id)) pins.span(g, id, pb, pe);
+    else {
+      int gid = g.loc_net_gid(id);
+      if (shubs.has(gid)) shubs.span(gid, pb, pe);
+      else continue;
+    }
+    int64_t add = net_add(sz, g.loc_net_wt(id));
     for (const int* it_p = pb; it_p != pe; ++it_p) {
       int u = *it_p;
       if (u == v || u < 0 || u >= n) continue;
@@ -1570,34 +1588,40 @@ void score_vertex_on_cpu(const DistGraph& g, const RunOpts& opt, int v, int my,
     }
   }
   if (opt.scale_hubs) {
-    for (int e : g.inc_span(li)) {
-      if (e < 0 || e >= g.nnets || g.net_sz(e) <= g.tau_net) continue;
-      if (e >= (int)seeded_best.size()) continue;
+    for (int id : g.loc_span(li)) {
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= n_space || sz <= g.tau_net) continue;
+      int e = g.loc_net_gid(id);
+      if (e < 0 || e >= (int)seeded_best.size()) continue;
       int u = seeded_best[e];
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
-      if (c != my) comm_scaled_add(c, net_add(g.net_sz(e), g.net_wt(e)));
+      if (c != my) comm_scaled_add(c, net_add(sz, g.loc_net_wt(id)));
     }
   }
   if (opt.hub_vote > 0) {
     int sample = std::max(2, opt.hub_sample);
-    for (int e : g.inc_span(li)) {
-      if (e < 0 || e >= g.nnets || g.net_sz(e) <= g.tau_net) continue;
-      int u = (e < (int)hub_anchor.size()) ? hub_anchor[e] : -1;
+    for (int id : g.loc_span(li)) {
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= n_space || sz <= g.tau_net) continue;
+      int e = g.loc_net_gid(id);
+      int u = (e >= 0 && e < (int)hub_anchor.size()) ? hub_anchor[e] : -1;
       if (u < 0 || u >= n || u == v) continue;
       int c = parent[u];
       if (c == my) continue;
-      int esz = std::min(g.net_sz(e), sample);
-      comm_scaled_add(c, net_add(esz, g.net_wt(e)));
+      int esz = std::min(sz, sample);
+      comm_scaled_add(c, net_add(esz, g.loc_net_wt(id)));
     }
   }
   if (opt.hub_anchor_k > 0 && !hub_anchors.empty()) {
     int K = opt.hub_anchor_k;
     int sample = std::max(2, opt.hub_sample);
-    for (int e : g.inc_span(li)) {
-      if (e < 0 || e >= g.nnets || g.net_sz(e) <= g.tau_net) continue;
-      int esz = std::min(g.net_sz(e), sample);
-      int64_t add = net_add(esz, g.net_wt(e)) / std::max(1, K);
+    for (int id : g.loc_span(li)) {
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= n_space || sz <= g.tau_net) continue;
+      int e = g.loc_net_gid(id);
+      int esz = std::min(sz, sample);
+      int64_t add = net_add(esz, g.loc_net_wt(id)) / std::max(1, K);
       if (add <= 0) add = 1;
       for (int j = 0; j < K; ++j) {
         int idx = e * K + j;
@@ -1712,6 +1736,11 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   SampledHubPins shubs = collect_sampled_hub_pins(g, opt.gpu_hub_sample, lp_hi);
   GpuClusterGraph gpu_cg;
   bool gpu_cg_ok = try_setup_gpu_cluster_level(g, opt, pins, shubs, label_prop, gpu_cg);
+  if (g.nranks > 1) {
+    int ok_i = gpu_cg_ok ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &ok_i, 1, MPI_INT, MPI_MIN, g.comm);
+    gpu_cg_ok = (ok_i != 0);
+  }
   bool gpu_pw_synced = false;
 
   std::vector<int> pass_mv, pass_jn;
@@ -1780,6 +1809,11 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
           rank, g.nranks, n, loc, g.v0[rank], c_max, g.node_size, opt.locality_boost, opt.seed,
           g.v0.data(), parent.data(), weight.data(), gpu_pw_synced,
           opt.gpu_persist || use_gpu_arb, pass, sc, sb, nullptr, direct_dev);
+      if (g.nranks > 1) {
+        int ok_i = ok_arb ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &ok_i, 1, MPI_INT, MPI_MIN, g.comm);
+        ok_arb = (ok_i != 0);
+      }
       if (ok_arb) {
         ok_arb = alltoallv_device_counts_and_exchange(
             g, sc, sb, direct_dev, rc, rb, direct_dev, &d_rb);
@@ -1792,6 +1826,11 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
         ok_arb = gpu_cg.arb_arbitrate_incoming(
             rank, g.nranks, n, loc, g.v0[rank], opt.seed, rb.data(), rt_ints,
             (d_rb != nullptr), d_rb, acc_sc, acc_sb, nullptr, direct_dev);
+      }
+      if (g.nranks > 1) {
+        int ok_i = ok_arb ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &ok_i, 1, MPI_INT, MPI_MIN, g.comm);
+        ok_arb = (ok_i != 0);
       }
       if (ok_arb) {
         ok_arb = alltoallv_device_counts_and_exchange(
@@ -2454,7 +2493,7 @@ SmallPins collect_small_pins_for_level(DistGraph& g) {
       int e = buf[i++];
       int len = buf[i++];
       if (i + (size_t)len > buf.size()) break;
-      if (!pins.has(e)) pins.add_recv(e, buf.data() + i, len);
+      pins.add_recv(g, e, buf.data() + i, len);
       i += len;
     }
   }
@@ -2617,12 +2656,13 @@ void run_match_coarsen_arbitration(DistGraph& g, const RunOpts& opt, int c_max,
     std::vector<Proposal> hop_props;
     for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
       std::vector<int> nbr;
-      for (int e : g.inc_span(v - g.v0[rank])) {
-        if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > g.tau_net) continue;
-        if (!pins.has(e)) continue;
+      for (int id : g.loc_span(v - g.v0[rank])) {
+        int sz = g.loc_net_sz(id);
+        if (id < 0 || sz < 2 || sz > g.tau_net) continue;
+        if (!pins.has(id)) continue;
         const int* pb = nullptr;
         const int* pe = nullptr;
-        pins.span(g, e, pb, pe);
+        pins.span(g, id, pb, pe);
         for (const int* it_p = pb; it_p != pe; ++it_p) {
           int u = *it_p;
           if (u != v && u >= 0 && u < g.n && single[u]) nbr.push_back(u);
@@ -2713,40 +2753,46 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
   std::vector<Proposal> mine;
   int local_hub_only = 0;
   TouchAcc acc(g.n);
+  const int n_space = g.loc_n_nets();
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
     acc.begin();
-    int best_net = -1, best_hub = -1;
+    int best_id = -1, best_hub_gid = -1;
     int64_t best_add = -1, best_hub_add = -1;
     bool any_small = false, on_seam = false;
-    for (int e : g.inc_span(li)) {
-      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
-      if (e < (int)seam_net.size() && seam_net[e]) on_seam = true;
-      int64_t add = eff_net_add(e, g.net_sz(e), g.net_wt(e), eff_mult);
-      if (g.net_sz(e) <= g.tau_net) {
+    for (int id : g.loc_span(li)) {
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= n_space || sz < 2) continue;
+      int gid = g.loc_net_gid(id);
+      if (gid >= 0 && gid < (int)seam_net.size() && seam_net[gid]) on_seam = true;
+      int64_t add = eff_net_add(gid, sz, g.loc_net_wt(id), eff_mult);
+      if (sz <= g.tau_net) {
         any_small = true;
-        if (add > best_add || (add == best_add && (best_net < 0 || e < best_net))) {
+        if (add > best_add || (add == best_add && (best_id < 0 || gid < g.loc_net_gid(best_id)))) {
           best_add = add;
-          best_net = e;
+          best_id = id;
         }
-      } else if (add > best_hub_add || (add == best_hub_add && (best_hub < 0 || e < best_hub))) {
+      } else if (add > best_hub_add || (add == best_hub_add && (best_hub_gid < 0 || gid < best_hub_gid))) {
         best_hub_add = add;
-        best_hub = e;
+        best_hub_gid = gid;
       }
     }
+    int best_hub = best_hub_gid;
     if (!any_small && best_hub < 0) isolate[v] = 1;
     if (!any_small && best_hub >= 0) local_hub_only++;
     if (on_seam) seam_v[v] = 1;
     if (opt.seam == "seam" && !on_seam) continue;
     if (any_small) {
-      for (int e : g.inc_span(li)) {
-        if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > g.tau_net) continue;
-        if (ldh && e != best_net) continue;
-        if (!pins.has(e)) continue;
-        int64_t add = eff_net_add(e, g.net_sz(e), g.net_wt(e), eff_mult);
+      for (int id : g.loc_span(li)) {
+        int sz = g.loc_net_sz(id);
+        if (id < 0 || id >= n_space || sz < 2 || sz > g.tau_net) continue;
+        if (ldh && id != best_id) continue;
+        if (!pins.has(id)) continue;
+        int gid = g.loc_net_gid(id);
+        int64_t add = eff_net_add(gid, sz, g.loc_net_wt(id), eff_mult);
         const int* pb = nullptr;
         const int* pe = nullptr;
-        pins.span(g, e, pb, pe);
+        pins.span(g, id, pb, pe);
         for (const int* it_p = pb; it_p != pe; ++it_p) {
           int u = *it_p;
           if (u == v || u < 0 || u >= g.n) continue;
@@ -2989,20 +3035,23 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
                      g.inc_verts() == v_end - v_beg;
   SmallPins pins;
   if (exact) pins = collect_small_pins_for_level(g);
-  auto is_exact_net = [&](int e) -> bool {
-    return exact && e >= 0 && e < g.nnets && g.net_sz(e) >= 2 &&
-           g.net_sz(e) <= g.tau_net && g.net_sz(e) <= max_net_sz && pins.has(e);
+  const int n_space = g.loc_n_nets();
+  auto is_exact_loc = [&](int id) -> bool {
+    int sz = g.loc_net_sz(id);
+    return exact && id >= 0 && id < n_space && sz >= 2 && sz <= g.tau_net &&
+           sz <= max_net_sz && pins.has(id);
   };
   TouchAcc acc(exact ? n : 0);
   // Adds the exact contributions of local vertex v (member of root r) to acc.
   auto rate_member = [&](int v, int r) {
-    for (int e : g.inc_span(v - v_beg)) {
-      if (!is_exact_net(e)) continue;
+    for (int id : g.loc_span(v - v_beg)) {
+      if (!is_exact_loc(id)) continue;
       const int* pb = nullptr;
       const int* pe = nullptr;
-      pins.span(g, e, pb, pe);
+      pins.span(g, id, pb, pe);
       int64_t w_add = std::max<int64_t>(
-          1, (1024LL * (int64_t)std::max(1, g.net_wt(e))) / std::max(1, g.net_sz(e) - 1));
+          1, (1024LL * (int64_t)std::max(1, g.loc_net_wt(id))) /
+                 std::max(1, g.loc_net_sz(id) - 1));
       for (const int* p = pb; p != pe; ++p) {
         int u = *p;
         if (u < 0 || u >= n) continue;
@@ -3049,9 +3098,10 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
 
     std::vector<int> roots;
     for (size_t i = 0; i < g.owned_ids.size(); ++i) {
-      int e = g.owned_ids[i];
-      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2 || g.net_sz(e) > max_net_sz) continue;
-      if (is_exact_net(e)) continue;
+      int id = pins.use_loc ? (int)i : g.owned_ids[i];
+      int sz = g.loc_net_sz(id);
+      if (id < 0 || id >= n_space || sz < 2 || sz > max_net_sz) continue;
+      if (is_exact_loc(id)) continue;
       roots.clear();
       for (int u : g.owned_span(i)) {
         if (u >= 0 && u < n) roots.push_back(parent[u]);
@@ -3060,7 +3110,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
       roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
       if (roots.size() < 2) continue;
 
-      int64_t w_net = (int64_t)std::max(1, g.net_wt(e));
+      int64_t w_net = (int64_t)std::max(1, g.loc_net_wt(id));
       int64_t w_add = std::max<int64_t>(1, (1024LL * w_net) / std::max(1, (int)roots.size() - 1));
       if (roots.size() <= 6) {
         bool any_sink = false;

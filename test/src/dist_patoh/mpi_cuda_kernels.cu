@@ -2236,3 +2236,132 @@ bool dist_cuda_remap_small_owned(
   cudaStreamDestroy(st);
   return ok;
 }
+
+// ---------- WS12 GPU k-way SHP Gain Evaluator ----------
+
+__global__ void k_shp_kway_best_moves(
+    int loc, int k, int W2, int loc_nnets, int min_gain,
+    const int* __restrict__ v_ptr, const int* __restrict__ v_nets,
+    const int* __restrict__ net_wt, const uint64_t* __restrict__ net_bits,
+    const int* __restrict__ part_loc, int* __restrict__ out_best_to,
+    int* __restrict__ out_best_gain) {
+  int li = blockIdx.x;
+  if (li >= loc) return;
+  int t = threadIdx.x;
+  int from = part_loc[li];
+  int wf = from >> 6;
+  uint64_t mf = 1ULL << (from & 63);
+  int wt_idx = t >> 6;
+  uint64_t mt = 1ULL << (t & 63);
+  int64_t g_to = 0;
+
+  if (t < k && t != from && from >= 0 && from < k) {
+    int p0 = v_ptr[li], p1 = v_ptr[li + 1];
+    for (int p = p0; p < p1; ++p) {
+      int le = v_nets[p];
+      if (le < 0 || le >= loc_nnets) continue;
+      int w = net_wt ? net_wt[le] : 1;
+      const uint64_t* b = net_bits + (size_t)le * (size_t)W2;
+      bool lose_from = ((b[2 * wf] & mf) != 0ULL) && ((b[2 * wf + 1] & mf) == 0ULL);
+      bool gain_to = ((b[2 * wt_idx] & mt) == 0ULL);
+      int delta = (lose_from ? 1 : 0) - (gain_to ? 1 : 0);
+      g_to += (int64_t)w * (int64_t)delta;
+    }
+  }
+
+  __shared__ int64_t s_g[256];
+  __shared__ int s_t[256];
+  s_g[t] = (t < k && t != from) ? g_to : (INT64_MIN / 4);
+  s_t[t] = (t < k && t != from) ? t : INT_MAX;
+  __syncthreads();
+
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (t < stride) {
+      int64_t og = s_g[t + stride];
+      int ot = s_t[t + stride];
+      if (og > s_g[t] || (og == s_g[t] && ot < s_t[t])) {
+        s_g[t] = og;
+        s_t[t] = ot;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (t == 0) {
+    int64_t bg = s_g[0];
+    int bt = s_t[0];
+    if (bt < k && bg >= (int64_t)min_gain) {
+      if (bg > 2000000000LL) bg = 2000000000LL;
+      if (bg < -2000000000LL) bg = -2000000000LL;
+      out_best_to[li] = bt;
+      out_best_gain[li] = (int)bg;
+    } else {
+      out_best_to[li] = -1;
+      out_best_gain[li] = 0;
+    }
+  }
+}
+
+bool dist_cuda_kway_best_moves(int loc, int k, int W2, int loc_nnets,
+                               const int* v_ptr, const int* v_nets,
+                               const int* net_wt, const uint64_t* net_bits,
+                               const int* part_loc, int min_gain,
+                               std::vector<int>& out_best_to,
+                               std::vector<int>& out_best_gain) {
+  if (!dist_cuda_available() || loc <= 0 || k <= 1 || k > 256 || loc_nnets <= 0) return false;
+  int total_inc = v_ptr[loc];
+  if (total_inc <= 0) {
+    out_best_to.assign((size_t)loc, -1);
+    out_best_gain.assign((size_t)loc, 0);
+    return true;
+  }
+  ensure_gpu_mempool();
+  cudaStream_t st = nullptr;
+  if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+
+  PoolBuf<int> d_vptr, d_vnets, d_nwt, d_part, d_out_to, d_out_g;
+  PoolBuf<uint64_t> d_bits;
+  size_t bits_len = (size_t)loc_nnets * (size_t)W2;
+  bool ok = d_vptr.alloc((size_t)loc + 1, st) &&
+            d_vnets.alloc((size_t)total_inc, st) &&
+            d_bits.alloc(bits_len, st) &&
+            d_part.alloc((size_t)loc, st) &&
+            d_out_to.alloc((size_t)loc, st) &&
+            d_out_g.alloc((size_t)loc, st) &&
+            cudaMemcpyAsync(d_vptr.ptr, v_ptr, (size_t)(loc + 1) * sizeof(int),
+                            cudaMemcpyHostToDevice, st) == cudaSuccess &&
+            cudaMemcpyAsync(d_vnets.ptr, v_nets, (size_t)total_inc * sizeof(int),
+                            cudaMemcpyHostToDevice, st) == cudaSuccess &&
+            cudaMemcpyAsync(d_bits.ptr, net_bits, bits_len * sizeof(uint64_t),
+                            cudaMemcpyHostToDevice, st) == cudaSuccess &&
+            cudaMemcpyAsync(d_part.ptr, part_loc, (size_t)loc * sizeof(int),
+                            cudaMemcpyHostToDevice, st) == cudaSuccess;
+  if (ok && net_wt) {
+    ok = d_nwt.alloc((size_t)loc_nnets, st) &&
+         cudaMemcpyAsync(d_nwt.ptr, net_wt, (size_t)loc_nnets * sizeof(int),
+                         cudaMemcpyHostToDevice, st) == cudaSuccess;
+  }
+  if (ok) {
+    k_shp_kway_best_moves<<<loc, 256, 0, st>>>(
+        loc, k, W2, loc_nnets, min_gain, d_vptr.ptr, d_vnets.ptr,
+        net_wt ? d_nwt.ptr : nullptr, d_bits.ptr, d_part.ptr,
+        d_out_to.ptr, d_out_g.ptr);
+    out_best_to.resize((size_t)loc);
+    out_best_gain.resize((size_t)loc);
+    ok = cudaGetLastError() == cudaSuccess &&
+         cudaMemcpyAsync(out_best_to.data(), d_out_to.ptr, (size_t)loc * sizeof(int),
+                         cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+         cudaMemcpyAsync(out_best_gain.data(), d_out_g.ptr, (size_t)loc * sizeof(int),
+                         cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+         cudaStreamSynchronize(st) == cudaSuccess;
+  }
+  d_nwt.free();
+  d_bits.free();
+  d_out_g.free();
+  d_out_to.free();
+  d_part.free();
+  d_vnets.free();
+  d_vptr.free();
+  cudaStreamDestroy(st);
+  return ok;
+}
