@@ -27,7 +27,7 @@ bool GpuJetGraph::upload(int, int, const int*, const int*, const int*) {
 
 bool GpuJetGraph::eval_gains(int, int, const uint8_t*, const uint8_t*,
                              const uint8_t*, std::vector<int>&,
-                             std::vector<uint8_t>&, bool) {
+                             std::vector<uint8_t>&, bool, int) {
   return false;
 }
 

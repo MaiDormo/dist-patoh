@@ -602,7 +602,7 @@ std::vector<int> serial_heavy_coarse(const Hypergraph& h, int c_max, bool fallba
 
 DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int> weight,
                            const std::vector<char>& seam_net, CoarsenInfo& info,
-                           bool build_inc = true) {
+                           bool build_inc = true, bool deg_owner = false, uint64_t seed = 1) {
   flatten_parent(parent);
   int n = g.n;
   int nr = g.nranks;
@@ -610,11 +610,67 @@ DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int
   int migrate = 0;
   int local_intra = 0, local_inter = 0;
   const int node_size = std::max(1, g.node_size);
+  std::vector<int> root_owner;
+  if (deg_owner && nr > 1) {
+    // Distributed Jet Eq. 1 generalized to multi-vertex clusters via exact exponential racing:
+    // for every cross-rank cluster r, P(owner(r) = p) = deg_p(r) / sum_q deg_q(r).
+    std::vector<uint8_t> is_cross((size_t)n, 0);
+    for (int v = 0; v < n; ++v) {
+      int r = parent[v];
+      if (block_owner(g, v) != block_owner(g, r)) is_cross[(size_t)r] = 1;
+    }
+    std::vector<int> cross_roots;
+    std::vector<int> cross_idx((size_t)n, -1);
+    for (int r = 0; r < n; ++r) {
+      if (parent[r] == r && is_cross[(size_t)r]) {
+        cross_idx[(size_t)r] = (int)cross_roots.size();
+        cross_roots.push_back(r);
+      }
+    }
+    root_owner.resize((size_t)n, 0);
+    for (int r = 0; r < n; ++r) {
+      if (parent[r] == r) root_owner[(size_t)r] = block_owner(g, r);
+    }
+    if (!cross_roots.empty()) {
+      const int C = (int)cross_roots.size();
+      std::vector<int64_t> loc_deg((size_t)C, 0);
+      const int v_lo = g.v0[g.rank];
+      const int v_hi = g.v0[g.rank + 1];
+      for (int v = v_lo; v < v_hi; ++v) {
+        int ci = cross_idx[(size_t)parent[v]];
+        if (ci < 0) continue;
+        int d = (v - v_lo < g.inc_verts()) ? (int)g.inc_span(v - v_lo).size() : 1;
+        loc_deg[(size_t)ci] += std::max(1, d);
+      }
+      struct DblInt {
+        double val;
+        int rank;
+      };
+      std::vector<DblInt> loc_key((size_t)C), glob_key((size_t)C);
+      for (int ci = 0; ci < C; ++ci) {
+        if (loc_deg[(size_t)ci] <= 0) {
+          loc_key[(size_t)ci] = {-1.0, g.rank};
+        } else {
+          uint64_t h = mix_net(cross_roots[(size_t)ci] ^ (g.rank * 0x9e3779b1), seed);
+          double u = ((double)(h & 0xffffffffull) + 0.5) / 4294967296.0;
+          loc_key[(size_t)ci] = {(double)loc_deg[(size_t)ci] / (-std::log(u)), g.rank};
+        }
+      }
+      MPI_Allreduce(loc_key.data(), glob_key.data(), C, MPI_DOUBLE_INT, MPI_MAXLOC, g.comm);
+      for (int ci = 0; ci < C; ++ci) {
+        int own = glob_key[(size_t)ci].rank;
+        if (own >= 0 && own < nr) root_owner[(size_t)cross_roots[(size_t)ci]] = own;
+      }
+    }
+  }
+  auto owner_of_root = [&](int r) -> int {
+    return !root_owner.empty() ? root_owner[(size_t)r] : block_owner(g, r);
+  };
   for (int v = 0; v < n; ++v) {
     int r = parent[v];
     int rv = block_owner(g, v);
-    int rr = block_owner(g, r);
-    if (r == v) counts_root[rv]++;
+    int rr = owner_of_root(r);
+    if (r == v) counts_root[rr]++;
     if (rv != rr) migrate++;
     if (r != v) {
       if (rv / node_size == rr / node_size) local_intra++;
@@ -636,7 +692,7 @@ DistGraph contract_parents(DistGraph g, std::vector<int> parent, std::vector<int
   for (int v = 0; v < n; ++v) {
     int r = parent[v];
     if (root_id[r] >= 0) continue;
-    root_id[r] = next[block_owner(g, r)]++;
+    root_id[r] = next[owner_of_root(r)]++;
   }
   info.coarse_of.resize(n);
   for (int v = 0; v < n; ++v) info.coarse_of[v] = root_id[parent[v]];
@@ -1789,7 +1845,7 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   std::vector<int>().swap(hub_anchors);
   std::vector<char>().swap(packable);
   DistGraph c_out = contract_parents(std::move(g), std::move(parent), std::move(weight),
-                                     seam_net, info, !opt.net_dedup);
+                                     seam_net, info, !opt.net_dedup, opt.deg_owner, opt.seed);
   if (cprof) {
     auto tf2 = std::chrono::steady_clock::now();
     std::fprintf(stderr, "  [CR_TAIL] n=%d fb=%.1fms contract=%.1fms\n",
@@ -2683,21 +2739,25 @@ DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInf
   MPI_Allreduce(&local_unmatched, &unmatched_all, 1, MPI_INT, MPI_SUM, g.comm);
   info.unmatched_connected = unmatched_all;
   return contract_parents(std::move(g), std::move(parent), std::move(weight), seam_net, info,
-                          !opt.net_dedup);
+                          !opt.net_dedup, opt.deg_owner, opt.seed);
 }
 
-DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
+DistGraph coarsen_once(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info,
+                       bool skip_dedup) {
   const bool cprof = (src.rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
   auto t0 = std::chrono::steady_clock::now();
-  DistGraph out = coarsen_once_impl(src, opt, info);
+  RunOpts eff_opt = opt;
+  if (skip_dedup) eff_opt.net_dedup = false;
+  DistGraph out = coarsen_once_impl(src, eff_opt, info);
   auto t1 = std::chrono::steady_clock::now();
-  if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
+  if (eff_opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out, opt.dedup_majority);
   if (cprof) {
     auto t2 = std::chrono::steady_clock::now();
-    std::fprintf(stderr, "[COARSEN_PROF] n=%d->%d impl=%.1fms dedup=%.1fms\n",
+    std::fprintf(stderr, "[COARSEN_PROF] n=%d->%d impl=%.1fms dedup=%.1fms skip=%d\n",
                  src.n, out.n,
                  std::chrono::duration<double, std::milli>(t1 - t0).count(),
-                 std::chrono::duration<double, std::milli>(t2 - t1).count());
+                 std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                 skip_dedup ? 1 : 0);
   }
   return out;
 }
@@ -3109,7 +3169,7 @@ DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt,
   pack_isolated_roots_dist(g, parent, weight, c_max);
 
   DistGraph out = contract_parents(std::move(g), std::move(parent), std::move(weight), {}, info,
-                                   true);
-  if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out);
+                                   !opt.net_dedup, opt.deg_owner, opt.seed);
+  if (opt.net_dedup && info.shrunk && out.n > 0) dedup_compact_nets(out, opt.dedup_majority);
   return out;
 }

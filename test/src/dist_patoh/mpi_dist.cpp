@@ -126,6 +126,74 @@ void enable_dist_net_meta(DistGraph& g) {
   trim_host_heap();
 }
 
+static void rebuild_dist_net_dir_cache(DistGraph& g) {
+  if (!g.net_dir.active || g.nranks <= 1 || g.nnets <= 0) return;
+  auto& dir = g.net_dir;
+  const int rank = g.rank;
+  const int nr = g.nranks;
+  const int m = g.nnets;
+  std::vector<int> touched;
+  touched.reserve(g.owned_ids.size() + g.hub_ids.size() + g.inc_data.size());
+  auto push_non_home = [&](int e) {
+    if (e >= 0 && e < m && (e % nr) != rank) touched.push_back(e);
+  };
+  for (int e : g.owned_ids) push_non_home(e);
+  for (int e : g.hub_ids) push_non_home(e);
+  for (int e : g.inc_data) push_non_home(e);
+  std::sort(touched.begin(), touched.end());
+  touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+
+  std::vector<std::vector<int>> req(nr);
+  for (int e : touched) req[e % nr].push_back(e);
+  std::vector<std::vector<int>> rreq;
+  alltoallv_ints(g, req, rreq);
+  std::vector<std::vector<int>>().swap(req);
+
+  std::vector<std::vector<int>> resp(nr);
+  for (int src = 0; src < nr; ++src) {
+    const auto& q = rreq[src];
+    auto& out = resp[src];
+    out.reserve(q.size() * 4);
+    for (int e : q) {
+      if (e < 0 || e >= m || (e % nr) != rank) continue;
+      size_t hi = (size_t)(e / nr);
+      out.push_back(e);
+      out.push_back((int)dir.home_sz_sh[hi]);
+      out.push_back(!dir.home_own16.empty() ? (int)dir.home_own16[hi] : dir.home_own32[hi]);
+      out.push_back(dir.unit_w ? 1 : dir.home_w[hi]);
+    }
+  }
+  std::vector<std::vector<int>>().swap(rreq);
+  std::vector<std::vector<int>> rresp;
+  alltoallv_ints(g, resp, rresp);
+  std::vector<std::vector<int>>().swap(resp);
+
+  uint32_t cap = (uint32_t)std::max<size_t>(16ULL, (touched.size() * 10ULL) / 7ULL + 8ULL);
+  std::vector<int>().swap(touched);
+  dir.cap = cap;
+  dir.c_key.assign((size_t)cap, -1);
+  dir.c_sz_sh.assign((size_t)cap, 0u);
+  if (nr <= 65535) dir.c_own16.assign((size_t)cap, 0u);
+  else dir.c_own32.assign((size_t)cap, 0);
+  if (!dir.unit_w) dir.c_w.assign((size_t)cap, 1);
+
+  for (int src = 0; src < nr; ++src) {
+    const auto& buf = rresp[src];
+    for (size_t i = 0; i + 3 < buf.size(); i += 4) {
+      int e = buf[i];
+      uint32_t idx = (uint32_t)(((uint64_t)DistNetDir::mix32((uint32_t)e) * (uint64_t)cap) >> 32);
+      while (dir.c_key[(size_t)idx] >= 0 && dir.c_key[(size_t)idx] != e) {
+        if (++idx == cap) idx = 0;
+      }
+      dir.c_key[(size_t)idx] = e;
+      dir.c_sz_sh[(size_t)idx] = (uint32_t)buf[i + 1];
+      if (!dir.c_own16.empty()) dir.c_own16[(size_t)idx] = (uint16_t)std::max(0, buf[i + 2]);
+      else dir.c_own32[(size_t)idx] = buf[i + 2];
+      if (!dir.unit_w) dir.c_w[(size_t)idx] = buf[i + 3];
+    }
+  }
+}
+
 void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
                                  std::vector<int>& net_to_sh) {
   shard_nets.clear();
@@ -1950,6 +2018,7 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
     local_size[e] = sz;
     if (!shard && sz > 1) {
       // Assemble on the coordinator and drop the per-rank fragments.
+      o.set_net_sz_sharded(e, sz, false);
       o.append_owned_net(e, kv.second.data(), sz);
     }
   }
@@ -2012,20 +2081,81 @@ struct DedupMerged {
   std::vector<int> arena;
 };
 
-DedupMerged bucket_and_merge_owned_nets(DistGraph& g) {
+// Deterministic majority-owner rank for a sorted pin span.
+// Because `pins` is sorted and `g.v0` is monotonic, pins on the same rank form a
+// single contiguous run, so this runs in O(|pins|) time with O(1) stack space.
+// Ties among equal-count majority ranks break deterministically using a hash of
+// (pin_hash, rank) so cross-rank nets balance evenly across their incident ranks
+// instead of piling onto rank 0, while identical pin sets always map identically.
+int majority_owner_rank(const DistGraph& g, IntSpan pins, uint64_t pin_hash) {
   const int nr = g.nranks;
+  if (nr <= 1 || pins.empty()) return 0;
+  auto rank_tie = [pin_hash](int r) -> uint64_t {
+    uint64_t x = pin_hash ^ ((uint64_t)(uint32_t)r * 0x9e3779b97f4a7c15ull);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+  };
+  int best_r = -1;
+  int best_cnt = 0;
+  uint64_t best_tie = ~0ull;
+  int cur_r = -1;
+  int cur_cnt = 0;
+  auto consider = [&](int r, int cnt) {
+    if (cnt <= 0) return;
+    if (cnt > best_cnt) {
+      best_cnt = cnt;
+      best_r = r;
+      best_tie = rank_tie(r);
+    } else if (cnt == best_cnt) {
+      uint64_t t = rank_tie(r);
+      if (t < best_tie || (t == best_tie && r < best_r)) {
+        best_r = r;
+        best_tie = t;
+      }
+    }
+  };
+  for (int v : pins) {
+    int r = block_owner(g, v);
+    if (r == cur_r) {
+      cur_cnt++;
+    } else {
+      consider(cur_r, cur_cnt);
+      cur_r = r;
+      cur_cnt = 1;
+    }
+  }
+  consider(cur_r, cur_cnt);
+  return (best_r >= 0 && best_r < nr) ? best_r : 0;
+}
+
+DedupMerged bucket_and_merge_owned_nets(DistGraph& g, bool majority_owner) {
+  const int nr = g.nranks;
+  const int rank = g.rank;
   std::vector<std::vector<int>> ship(nr);
+  DedupMerged out;
+  std::vector<DedupSpan> spans;
+  if (majority_owner) {
+    out.arena.reserve(g.owned_data.size());
+    spans.reserve(g.owned_ids.size() + 16);
+  }
   for (size_t i = 0; i < g.owned_ids.size(); ++i) {
     int e = g.owned_ids[i];
     auto op = g.owned_span((int)i);
     if (e < 0 || e >= g.nnets || op.size() <= 1) continue;
     uint64_t h = hash_sorted_pins(op);
-    int dest = (int)(h % (uint64_t)nr);
+    int dest = majority_owner ? majority_owner_rank(g, op, h) : (int)(h % (uint64_t)nr);
     int w = g.net_wt(e);
+    if (majority_owner && dest == rank) {
+      size_t off = out.arena.size();
+      out.arena.insert(out.arena.end(), op.begin(), op.end());
+      spans.push_back({h, off, (int)op.size(), std::max<int64_t>(1, (int64_t)w)});
+      continue;
+    }
     ship[dest].push_back((int)(h & 0xffffffffu));
     ship[dest].push_back((int)(h >> 32));
     ship[dest].push_back(w);
-    ship[dest].push_back(op.size());
+    ship[dest].push_back((int)op.size());
     ship[dest].insert(ship[dest].end(), op.begin(), op.end());
   }
   // Free pre-dedup owned nets and incidence caches before alltoallv allocates recv/merged arenas.
@@ -2038,10 +2168,8 @@ DedupMerged bucket_and_merge_owned_nets(DistGraph& g) {
 
   size_t total_pins_recv = 0;
   for (int r = 0; r < nr; ++r) total_pins_recv += recv[r].size();
-  DedupMerged out;
-  out.arena.reserve(total_pins_recv);
-  std::vector<DedupSpan> spans;
-  spans.reserve(total_pins_recv / 6 + 16);
+  out.arena.reserve(out.arena.size() + total_pins_recv);
+  spans.reserve(spans.size() + total_pins_recv / 6 + 16);
   for (int r = 0; r < nr; ++r) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 3 < buf.size();) {
@@ -2232,7 +2360,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
     auto pins = rewrite_pin_list(g.owned_span(i), map, n_new);
     if ((int)pins.size() <= 1) continue;
     local_size[e] = (int)pins.size();
-    o.set_net_sharded(e, false);
+    o.set_net_sz_sharded(e, (int)pins.size(), false);
     o.append_owned_net(e, pins.data(), (int)pins.size());
   }
 
@@ -2246,16 +2374,52 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
 
   assemble_sharded_coarse_nets(o, local_size);
 
-  if (o.nnets > 0)
-    MPI_Allreduce(MPI_IN_PLACE, local_size.data(), o.nnets, MPI_INT, MPI_SUM, o.comm);
-
-  std::vector<int> sh_in(std::max(1, o.nnets), 0), sh_out(std::max(1, o.nnets), 0);
-  for (int e = 0; e < o.nnets; ++e) sh_in[e] = o.is_sharded(e) ? 1 : 0;
-  MPI_Allreduce(sh_in.data(), sh_out.data(), std::max(1, o.nnets), MPI_INT, MPI_MAX, o.comm);
-  for (int e = 0; e < o.nnets; ++e) o.set_net_sz_sharded(e, local_size[e], sh_out[e] != 0);
+  if (o.nnets > 0) {
+    if (!build_inc) {
+      // Caller will immediately run dedup_compact_nets, which rebuilds net_size_sharded
+      // from scratch and only needs exact (size, sharded) on surviving sharded hub nets.
+      int any_hub = o.hub_ids.empty() ? 0 : 1;
+      if (o.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, &any_hub, 1, MPI_INT, MPI_MAX, o.comm);
+      if (any_hub) {
+        std::vector<int> uniq_hubs;
+        if (o.nranks > 1) allgatherv_ints_comm(o.comm, o.hub_ids, uniq_hubs);
+        else uniq_hubs = o.hub_ids;
+        std::sort(uniq_hubs.begin(), uniq_hubs.end());
+        uniq_hubs.erase(std::unique(uniq_hubs.begin(), uniq_hubs.end()), uniq_hubs.end());
+        const int S = (int)uniq_hubs.size();
+        std::vector<uint32_t> hub_pk((size_t)S, 0u);
+        for (int si = 0; si < S; ++si) {
+          int e = uniq_hubs[(size_t)si];
+          if (e >= 0 && e < o.nnets && o.net_own(e) == o.rank) {
+            uint32_t sz = (uint32_t)std::max(0, local_size[(size_t)e]) & 0x7fffffffu;
+            hub_pk[(size_t)si] = sz | (o.is_sharded(e) ? 0x80000000u : 0u);
+          }
+        }
+        if (o.nranks > 1 && S > 0) {
+          MPI_Allreduce(MPI_IN_PLACE, hub_pk.data(), S, MPI_UINT32_T, MPI_BOR, o.comm);
+        }
+        for (int si = 0; si < S; ++si) {
+          int e = uniq_hubs[(size_t)si];
+          if (e >= 0 && e < o.nnets) {
+            o.set_net_sz_sharded(e, (int)(hub_pk[(size_t)si] & 0x7fffffffu),
+                                 (hub_pk[(size_t)si] & 0x80000000u) != 0);
+          }
+        }
+      }
+    } else {
+      // Every net's coarse size & sharded flag is computed by exactly one rank (its owner),
+      // so a single packed uint32_t MPI_BOR Allreduce replaces two O(nnets) Allreduces.
+      for (int e = 0; e < o.nnets; ++e) {
+        uint32_t sz = (uint32_t)std::max(0, local_size[(size_t)e]) & 0x7fffffffu;
+        o.net_size_sharded[(size_t)e] = sz | (o.is_sharded(e) ? 0x80000000u : 0u);
+      }
+      if (o.nranks > 1) {
+        MPI_Allreduce(MPI_IN_PLACE, o.net_size_sharded.data(), o.nnets, MPI_UINT32_T, MPI_BOR,
+                      o.comm);
+      }
+    }
+  }
   std::vector<int>().swap(local_size);
-  std::vector<int>().swap(sh_in);
-  std::vector<int>().swap(sh_out);
 
   prune_inactive_nets(o);
   o.compress_net_w();
@@ -2267,7 +2431,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   return o;
 }
 
-void dedup_compact_nets(DistGraph& g) {
+void dedup_compact_nets(DistGraph& g, bool majority_owner) {
   if (g.nnets <= 0 || g.n <= 0) {
     int loc = g.v0.empty() ? 0 : std::max(0, g.v0[g.rank + 1] - g.v0[g.rank]);
     if (g.inc_verts() != loc) {
@@ -2282,7 +2446,7 @@ void dedup_compact_nets(DistGraph& g) {
   const int rank = g.rank;
   const int nr = std::max(1, g.nranks);
 
-  DedupMerged merged = bucket_and_merge_owned_nets(g);
+  DedupMerged merged = bucket_and_merge_owned_nets(g, majority_owner);
   int local_owned = (int)merged.spans.size();
   std::vector<int> rank_cnts(nr, local_owned);
   if (nr > 1) MPI_Allgather(&local_owned, 1, MPI_INT, rank_cnts.data(), 1, MPI_INT, g.comm);
@@ -3273,12 +3437,36 @@ CompactDistGraph compact_dist_graph(DistGraph&& g) {
   cg.net_owner16 = std::move(g.net_owner16);
   cg.net_owner32 = std::move(g.net_owner32);
   cg.net_dir = std::move(g.net_dir);
+  if (cg.net_dir.active) cg.net_dir.clear_cache();
 
-  cg.owned_ids = std::move(g.owned_ids);
-  cg.owned_off = std::move(g.owned_ptr);
+  bool contig_owned = !g.owned_ids.empty();
+  int base_id = contig_owned ? g.owned_ids[0] : -1;
+  for (size_t i = 1; contig_owned && i < g.owned_ids.size(); ++i) {
+    if (g.owned_ids[i] != base_id + (int)i) contig_owned = false;
+  }
+  if (contig_owned) {
+    cg.owned_id_base = base_id;
+    cg.owned_id_count = (int)g.owned_ids.size();
+    std::vector<int>().swap(g.owned_ids);
+  } else {
+    cg.owned_ids = std::move(g.owned_ids);
+  }
+
+  if (!g.owned_ptr.empty() && g.owned_ptr.back() <= (int64_t)UINT32_MAX) {
+    cg.owned_off32.resize(g.owned_ptr.size());
+    for (size_t i = 0; i < g.owned_ptr.size(); ++i) cg.owned_off32[i] = (uint32_t)g.owned_ptr[i];
+    std::vector<int64_t>().swap(g.owned_ptr);
+  } else {
+    cg.owned_off = std::move(g.owned_ptr);
+  }
   cg.owned_data = std::move(g.owned_data);
   cg.hub_ids = std::move(g.hub_ids);
   flatten_jagged_pins(g.hub_pins, cg.hub_off, cg.hub_data);
+  if (!cg.hub_off.empty() && cg.hub_off.back() <= (int64_t)UINT32_MAX) {
+    cg.hub_off32.resize(cg.hub_off.size());
+    for (size_t i = 0; i < cg.hub_off.size(); ++i) cg.hub_off32[i] = (uint32_t)cg.hub_off[i];
+    std::vector<int64_t>().swap(cg.hub_off);
+  }
 
   // Release rebuildable host incidence, ghost, community, and partition caches.
   g.clear_inc_and_ghosts();
@@ -3320,14 +3508,31 @@ DistGraph restore_dist_graph(CompactDistGraph&& cg) {
   g.net_owner32 = std::move(cg.net_owner32);
   g.net_dir = std::move(cg.net_dir);
 
-  g.owned_ids = std::move(cg.owned_ids);
-  g.owned_ptr = std::move(cg.owned_off);
+  if (cg.owned_id_count > 0) {
+    g.owned_ids.resize((size_t)cg.owned_id_count);
+    for (int i = 0; i < cg.owned_id_count; ++i) g.owned_ids[(size_t)i] = cg.owned_id_base + i;
+  } else {
+    g.owned_ids = std::move(cg.owned_ids);
+  }
+  if (!cg.owned_off32.empty()) {
+    g.owned_ptr.resize(cg.owned_off32.size());
+    for (size_t i = 0; i < cg.owned_off32.size(); ++i) g.owned_ptr[i] = (int64_t)cg.owned_off32[i];
+    std::vector<uint32_t>().swap(cg.owned_off32);
+  } else {
+    g.owned_ptr = std::move(cg.owned_off);
+  }
   g.owned_data = std::move(cg.owned_data);
   if (g.owned_ptr.empty()) g.owned_ptr.push_back(0);
   g.hub_ids = std::move(cg.hub_ids);
+  if (!cg.hub_off32.empty()) {
+    cg.hub_off.resize(cg.hub_off32.size());
+    for (size_t i = 0; i < cg.hub_off32.size(); ++i) cg.hub_off[i] = (int64_t)cg.hub_off32[i];
+    std::vector<uint32_t>().swap(cg.hub_off32);
+  }
   expand_jagged_pins(cg.hub_off, cg.hub_data, g.hub_pins);
 
   rebuild_incidence_from_nets(g);
+  if (g.net_dir.active && g.net_dir.cap == 0) rebuild_dist_net_dir_cache(g);
   // Preserve prior coarsening communication counters cleanly across stack thaw.
   g.ints_sent = cg.ints_sent;
   g.comm_ints = cg.comm_ints;

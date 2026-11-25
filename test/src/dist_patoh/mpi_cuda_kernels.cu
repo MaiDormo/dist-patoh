@@ -621,6 +621,44 @@ __global__ void k_jet_eval_gains(
   out_boundary[li] = bnd;
 }
 
+struct PfLut9 {
+  int v[9];
+};
+
+__global__ void k_jet_eval_gains_pfanout(
+    int loc, int nnets, const int* __restrict__ v_ptr,
+    const int* __restrict__ v_nets, const int* __restrict__ net_w,
+    const uint8_t* __restrict__ g0, const uint8_t* __restrict__ g1,
+    const uint8_t* __restrict__ part_loc, PfLut9 lut,
+    int* __restrict__ out_gains, uint8_t* __restrict__ out_boundary) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc) return;
+  int p = part_loc[li] ? 1 : 0;
+  int nb = v_ptr[li];
+  int ne = v_ptr[li + 1];
+  int64_t gain_q10 = 0;
+  uint8_t bnd = 0;
+  for (int j = nb; j < ne; ++j) {
+    uint8_t s0 = g0[j];
+    uint8_t s1 = g1[j];
+    if ((s0 > 0 && s1 > 0) || (p == 0 && s0 == 1) || (p == 1 && s1 == 1))
+      bnd = 1;
+    if (s0 == 255 || s1 == 255) continue;
+    int e = v_nets[j];
+    int64_t w = (net_w && e >= 0 && e < nnets) ? (int64_t)net_w[e] : 1LL;
+    int smy = (p == 0) ? (int)s0 : (int)s1;
+    int soth = (p == 0) ? (int)s1 : (int)s0;
+    if (smy <= 0) continue;
+    int a = (smy - 1 < 9) ? lut.v[smy - 1] : 0;
+    int b = (soth < 9) ? lut.v[soth] : 0;
+    gain_q10 += w * (int64_t)(a - b);
+  }
+  if (gain_q10 > 2000000000LL) gain_q10 = 2000000000LL;
+  if (gain_q10 < -2000000000LL) gain_q10 = -2000000000LL;
+  out_gains[li] = (int)gain_q10;
+  out_boundary[li] = bnd;
+}
+
 __global__ void k_det_jet_sim(int n_nets, const int* __restrict__ sn_ptr,
                               const int* __restrict__ sn_movers,
                               const int* __restrict__ sn_s0,
@@ -1105,7 +1143,7 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
                              const uint8_t* flat_g1, const uint8_t* part_loc,
                              std::vector<int>& out_gains,
                              std::vector<uint8_t>& out_boundary,
-                             bool use_pinned) {
+                             bool use_pinned, int p_q10) {
   if (!impl || impl->loc != loc || loc <= 0) return false;
   if (!impl->stream) cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
   cudaStream_t st = impl->stream;
@@ -1140,11 +1178,27 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
   }
 
   int blocks = (loc + 255) / 256;
-  k_jet_eval_gains<<<blocks, 256, 0, st>>>(
-      loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr,
-      impl->has_net_w ? impl->d_net_w.ptr : nullptr,
-      impl->d_g0.ptr, impl->d_g1.ptr, impl->d_part.ptr, impl->d_gains.ptr,
-      impl->d_boundary.ptr);
+  if (p_q10 > 0 && p_q10 < 1024) {
+    PfLut9 lut{};
+    double p = (double)p_q10 / 1024.0;
+    double q = 1.0 - p;
+    double pw = p;
+    for (int c = 0; c < 9; ++c) {
+      lut.v[c] = (int)(pw * 1024.0 + 0.5);
+      pw *= q;
+    }
+    k_jet_eval_gains_pfanout<<<blocks, 256, 0, st>>>(
+        loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr,
+        impl->has_net_w ? impl->d_net_w.ptr : nullptr,
+        impl->d_g0.ptr, impl->d_g1.ptr, impl->d_part.ptr, lut,
+        impl->d_gains.ptr, impl->d_boundary.ptr);
+  } else {
+    k_jet_eval_gains<<<blocks, 256, 0, st>>>(
+        loc, impl->nnets, impl->d_vptr.ptr, impl->d_vnets.ptr,
+        impl->has_net_w ? impl->d_net_w.ptr : nullptr,
+        impl->d_g0.ptr, impl->d_g1.ptr, impl->d_part.ptr, impl->d_gains.ptr,
+        impl->d_boundary.ptr);
+  }
   if (cudaGetLastError() != cudaSuccess) return false;
 
   out_gains.resize((size_t)loc);

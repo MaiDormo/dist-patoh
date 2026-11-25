@@ -130,6 +130,14 @@ struct RunOpts {
   int dist_fold_exact = 1;          // dist-fold coarsening: exact 2-hop heavy-edge rating over owned nets <= tau_net
   bool star_sink_role = false;      // Option A: deterministic alternating sink role for star_absorb
   bool dist_net_meta = false;       // sharded net directory (home shard + sparse open-addressed cache)
+
+  // --- Wave 1: Majority-Owner Dedup, Milestone Stack, Exscan Rebalance, Deg-Owner & p-fanout ---
+  bool dedup_majority = false;      // WS4: route dedup nets to majority_owner(pins) + sparse hub remap sync
+  double dedup_skip_pct = 0.0;      // WS4: skip dedup for 1 level when prior collapse < pct (e.g. 0.05)
+  double stack_stride = 1.0;        // WS5: geometric milestone stack retention stride (>1.0 drops intermediate frames)
+  bool rebal_exscan = false;        // WS6: zero-allgatherv critical-bucket MPI_Exscan rebalancing (Dist-Jet Alg 4)
+  bool deg_owner = false;           // WS7a: pin-degree-proportional coarse vertex ownership (Dist-Jet Eq 1)
+  bool pfanout = false;             // WS7b: zero-RAM probabilistic fanout (cap=8 LUT) on early Jet rounds
 };
 
 struct DistLevelRow {
@@ -280,20 +288,23 @@ struct DistNetDir {
     b += (int64_t)(home_own32.capacity() + c_own32.capacity() + home_w.capacity() + c_w.capacity()) * 4;
     return b;
   }
-  void clear() {
-    active = false;
-    unit_w = true;
-    nnets = 0;
+  void clear_cache() {
     cap = 0;
-    std::vector<uint32_t>().swap(home_sz_sh);
-    std::vector<uint16_t>().swap(home_own16);
-    std::vector<int>().swap(home_own32);
-    std::vector<int>().swap(home_w);
     std::vector<int>().swap(c_key);
     std::vector<uint32_t>().swap(c_sz_sh);
     std::vector<uint16_t>().swap(c_own16);
     std::vector<int>().swap(c_own32);
     std::vector<int>().swap(c_w);
+  }
+  void clear() {
+    active = false;
+    unit_w = true;
+    nnets = 0;
+    std::vector<uint32_t>().swap(home_sz_sh);
+    std::vector<uint16_t>().swap(home_own16);
+    std::vector<int>().swap(home_own32);
+    std::vector<int>().swap(home_w);
+    clear_cache();
   }
 };
 
@@ -528,7 +539,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
                       bool build_inc = true);
 
 // Losslessly merge parallel hyperedges with identical coarse pin sets and compact nnets.
-void dedup_compact_nets(DistGraph& g);
+void dedup_compact_nets(DistGraph& g, bool majority_owner = false);
 
 // Extract induced sub-hypergraph for vertices with side[v] == bit onto sub_comm.
 // Renumbers vertices and non-empty surviving nets densely inside sub_comm.
@@ -576,10 +587,14 @@ struct CompactDistGraph {
   std::vector<uint16_t> net_owner16;
   std::vector<int> net_owner32;
   DistNetDir net_dir;
+  int owned_id_base = -1;
+  int owned_id_count = 0;
   std::vector<int> owned_ids;
+  std::vector<uint32_t> owned_off32;
   std::vector<int64_t> owned_off;
   std::vector<int> owned_data;
   std::vector<int> hub_ids;
+  std::vector<uint32_t> hub_off32;
   std::vector<int64_t> hub_off;
   std::vector<int> hub_data;
 };

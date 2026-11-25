@@ -1570,10 +1570,26 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       CoarsenInfo info;
       DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, lvl_cap, info, lvl);
       if (!info.shrunk || info.ncoarse <= 0 || info.ncoarse >= (int)((double)ref.n * 0.98)) break;
-      ml_up.push_back(std::move(info.coarse_of));
-      if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
-      cur = std::move(nxt);
-      cur_is_g = false;
+      bool drop_mid = false;
+      if (!cur_is_g && opt.stack_stride > 1.0 && !ml_up.empty()) {
+        int prev_kept_n = ml_cg.empty() ? g.n : ml_cg.back().n;
+        if ((double)prev_kept_n < (double)cur.n * opt.stack_stride) drop_mid = true;
+      }
+      if (drop_mid) {
+        auto& prev_up = ml_up.back();
+        for (size_t i = 0; i < prev_up.size(); ++i) {
+          int mid = prev_up[i];
+          if (mid >= 0 && mid < (int)info.coarse_of.size())
+            prev_up[i] = info.coarse_of[(size_t)mid];
+        }
+        cur = std::move(nxt);
+        trim_host_heap();
+      } else {
+        ml_up.push_back(std::move(info.coarse_of));
+        if (!cur_is_g) ml_cg.push_back(compact_dist_graph(std::move(cur)));
+        cur = std::move(nxt);
+        cur_is_g = false;
+      }
     }
 
     auto tr0 = std::chrono::steady_clock::now();

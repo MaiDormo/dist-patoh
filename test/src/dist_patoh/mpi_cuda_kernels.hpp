@@ -62,7 +62,8 @@ struct GpuJetGraph {
                   const uint8_t* flat_g1, const uint8_t* part_loc,
                   std::vector<int>& out_gains,
                   std::vector<uint8_t>& out_boundary,
-                  bool use_pinned = true);
+                  bool use_pinned = true,
+                  int p_q10 = 1024);
 };
 
 // Persistent per-wave GPU simulator for deterministic prefix-exact --det-jet passes.

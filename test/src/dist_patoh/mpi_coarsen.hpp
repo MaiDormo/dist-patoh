@@ -19,7 +19,8 @@ struct CoarsenInfo {
 
 // One heavy-edge level. The same accept order runs on rank 0 for every P,
 // so a 1-rank run and a P-rank run take the same merges on small nets.
-DistGraph coarsen_once(const DistGraph& g, const RunOpts& opt, CoarsenInfo& info);
+DistGraph coarsen_once(const DistGraph& g, const RunOpts& opt, CoarsenInfo& info,
+                       bool skip_dedup = false);
 
 // Linear O(pins) distributed net-anchor absorption coarsening across nets up to max(64, n/4).
 DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,

@@ -177,6 +177,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--topo-alpha", &opt.topo_alpha},
       {"--min-shrink-pct", &opt.min_shrink_pct},
       {"--louvain-penalty", &opt.louvain_penalty},
+      {"--dedup-skip-pct", &opt.dedup_skip_pct},
+      {"--stack-stride", &opt.stack_stride},
   };
   const StrFlag str_flags[] = {
       {"--mtx", &cfg.mtx},
@@ -226,6 +228,10 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--dist-fold", &opt.dist_fold, true},
       {"--star-sink-role", &opt.star_sink_role, true},
       {"--dist-net-meta", &opt.dist_net_meta, true},
+      {"--dedup-majority", &opt.dedup_majority, true},
+      {"--rebal-exscan", &opt.rebal_exscan, true},
+      {"--deg-owner", &opt.deg_owner, true},
+      {"--pfanout", &opt.pfanout, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {

@@ -118,11 +118,61 @@ void fill_gpu_jet_inputs(const DistGraph& g, int loc,
   out_g1 = flat_g1_fallback.data();
 }
 
+void invalidate_ghost_cache(DistGraph& g) {
+  std::fill(g.g0_flat.begin(), g.g0_flat.end(), (uint8_t)255);
+  std::fill(g.g1_flat.begin(), g.g1_flat.end(), (uint8_t)255);
+  std::fill(g.owned_sig0.begin(), g.owned_sig0.end(), 0);
+  std::fill(g.owned_sig1.begin(), g.owned_sig1.end(), 0);
+}
+
+int ghost_gain_pfanout(const DistGraph& g, int v, const int lut[9]) {
+  if (v < g.v0[g.rank] || v >= g.v0[g.rank + 1]) return 0;
+  int li = v - g.v0[g.rank];
+  int p = (v < (int)g.part.size() && g.part[v]) ? 1 : 0;
+  int64_t gain_q10 = 0;
+  auto sp = g.inc_span(li);
+  for (int j = 0; j < (int)sp.size(); ++j) {
+    int e = sp[j];
+    if (!g.has_ghost_slot(li, j)) continue;
+    uint8_t s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
+    if (s0 == 255 || s1 == 255) continue;
+    int64_t w = std::max(1, g.net_wt(e));
+    int smy = (p == 0) ? (int)s0 : (int)s1;
+    int soth = (p == 0) ? (int)s1 : (int)s0;
+    if (smy <= 0) continue;
+    int a = (smy - 1 < 9) ? lut[smy - 1] : 0;
+    int b = (soth < 9) ? lut[soth] : 0;
+    gain_q10 += w * (int64_t)(a - b);
+  }
+  if (gain_q10 > 2000000000LL) gain_q10 = 2000000000LL;
+  if (gain_q10 < -2000000000LL) gain_q10 = -2000000000LL;
+  return (int)gain_q10;
+}
+
 // Compute priority-suppressed or deterministic prefix-exact parallel move mask
 // on boundary vertices.
 int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
-                 uint64_t round_seed, GpuJetGraph* gpu_jet = nullptr) {
-  refresh_ghosts(g, opt.bins, opt.slack_filter);
+                 uint64_t round_seed, GpuJetGraph* gpu_jet = nullptr,
+                 int p_q10 = 1024) {
+  const bool use_pf = (p_q10 > 0 && p_q10 < 1024 && !opt.det_jet);
+  if (use_pf) {
+    invalidate_ghost_cache(g);
+    refresh_ghosts(g, std::max(8, opt.bins), false);
+  } else {
+    refresh_ghosts(g, opt.bins, opt.slack_filter);
+  }
+  int pf_lut[9] = {};
+  if (use_pf) {
+    double p = (double)p_q10 / 1024.0;
+    double q = 1.0 - p;
+    double pw = p;
+    for (int c = 0; c < 9; ++c) {
+      pf_lut[c] = (int)(pw * 1024.0 + 0.5);
+      pw *= q;
+    }
+  }
+  const int eff_floor = use_pf ? (gain_floor > 0 ? 1 : (int)std::max<int64_t>(-2000000000LL, (int64_t)gain_floor * 1024LL))
+                               : gain_floor;
   const int rank = g.rank;
   const int nr = g.nranks;
   const int n = g.n;
@@ -145,14 +195,15 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
     fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
     pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
-                                   ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist);
+                                   ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist,
+                                   use_pf ? p_q10 : 1024);
   }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
     int li = v - g.v0[rank];
     if (pass_gpu) {
       if (!gpu_bnd[li]) continue;
       int gain = gpu_gains[li];
-      if (gain < gain_floor) continue;
+      if (gain < eff_floor) continue;
       mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
       continue;
     }
@@ -167,10 +218,11 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       }
     }
     if (!boundary) continue;
-    int gain = ghost_gain(g, v);
-    if (gain < gain_floor) continue;
+    int gain = use_pf ? ghost_gain_pfanout(g, v, pf_lut) : ghost_gain(g, v);
+    if (gain < eff_floor) continue;
     mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
   }
+  if (use_pf) invalidate_ghost_cache(g);
 
   // Exchange active candidates across ranks.
   std::vector<int> flat;
@@ -727,13 +779,79 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
   MPI_Allreduce(loc_bw, glob_bw, 64, MPI_LONG_LONG, MPI_SUM, g.comm);
 
   int64_t pref = 0;
+  int64_t before_w = 0;
   int cutoff_b = 63;
   for (int b = 0; b < 64; ++b) {
-    pref += glob_bw[b];
-    if (pref >= excess) {
+    if (pref + glob_bw[b] >= excess) {
+      before_w = pref;
       cutoff_b = b;
       break;
     }
+    pref += glob_bw[b];
+  }
+
+  if (opt.rebal_exscan) {
+    // Distributed Jet Algorithm 4: zero-allgatherv critical-bucket MPI_Exscan rebalancing.
+    // Every vertex in buckets < cutoff_b moves unconditionally; in cutoff_b, one 8-byte
+    // MPI_Exscan gives each rank its exact weight budget. Only actually moved IDs are synced
+    // (strict-bucket IDs positive, critical-bucket IDs bitwise-inverted).
+    const int64_t crit_need = std::max<int64_t>(0, excess - before_w);
+    long long my_crit_w = loc_bw[cutoff_b];
+    long long crit_off = 0;
+    if (g.nranks > 1) MPI_Exscan(&my_crit_w, &crit_off, 1, MPI_LONG_LONG, MPI_SUM, g.comm);
+    if (g.rank == 0) crit_off = 0;
+
+    std::vector<int> local_moved;
+    std::vector<RebCand> crit_cands;
+    for (const auto& c : local_cands) {
+      if (c.bucket < cutoff_b) {
+        local_moved.push_back(c.v);
+      } else if (c.bucket == cutoff_b && crit_off < crit_need) {
+        crit_cands.push_back(c);
+      }
+    }
+    if (!crit_cands.empty()) {
+      if (opt.jet_oracle) {
+        for (auto& c : crit_cands) c.frag = jet_oracle_rebalance_frag(g, opt, c.v);
+      }
+      std::sort(crit_cands.begin(), crit_cands.end(), [](const RebCand& a, const RebCand& b) {
+        if (a.loss != b.loss) return a.loss < b.loss;
+        if (a.frag != b.frag) return a.frag < b.frag;
+        if (a.w != b.w) return a.w < b.w;
+        return a.v < b.v;
+      });
+      const int64_t my_budget = crit_need - crit_off;
+      int64_t picked = 0;
+      for (const auto& c : crit_cands) {
+        if (picked >= my_budget) break;
+        local_moved.push_back(~c.v);
+        picked += c.w;
+      }
+    }
+    std::vector<int> all_moved;
+    allgatherv_ints(g, local_moved, all_moved, true);
+
+    int moved = 0;
+    int64_t cur_over = pw[over_p];
+    int64_t cur_under = pw[1 - over_p];
+    auto try_apply = [&](int v) {
+      if (cur_over <= cap + 1e-6) return;
+      if (v < 0 || v >= g.n) return;
+      int w = std::max(1, g.vw[v]);
+      if ((double)(cur_under + w) > cap + 1e-6 && cur_over - w >= (int64_t)std::floor(cap))
+        return;
+      g.part[v] = 1 - over_p;
+      cur_over -= w;
+      cur_under += w;
+      moved++;
+    };
+    for (int enc : all_moved) {
+      if (enc >= 0) try_apply(enc);
+    }
+    for (int enc : all_moved) {
+      if (enc < 0) try_apply(~enc);
+    }
+    return moved;
   }
 
   if (opt.jet_oracle) {
@@ -856,10 +974,15 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
   for (int r = 0; r < rounds; ++r) {
     // Alternate unconstrained Jet wave + rebalancing + afterburner + optional ejection chains
     bool explore = (r % 2 == 0) && best_bal && r < rounds - 1;
+    int p_q10 = 1024;
+    if (opt.pfanout && !opt.det_jet && r < rounds - 1) {
+      if (r == 0) p_q10 = 512;
+      else if (r == 1 && rounds >= 4) p_q10 = 768;
+    }
     int round_moved = 0;
     int moved = run_jet_wave(g, opt, explore ? neg_floor : 1,
                              opt.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
-                             gpu_jet_ptr);
+                             gpu_jet_ptr, p_q10);
     round_moved += moved;
     if (moved > 0 || !best_bal) {
       round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
