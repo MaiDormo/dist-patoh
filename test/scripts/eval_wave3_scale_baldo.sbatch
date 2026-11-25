@@ -52,6 +52,9 @@ echo "=== 5-SEC GPU WAVE3 SMOKE CHECK (loc>=2048, CUDA SHP k-way & local-net-ids
   --dedup-majority 1 --stack-stride 1.45 --rebal-exscan 1 --pfanout 1 \
   --name smoke_gpu_w3_np4_k16
 
+export DIST_PATOH_MEM_AUDIT=1
+export DIST_PATOH_PROFILE_FOLD=1
+
 run_case() {
   local name="$1" np="$2" lim="$3"; shift 3
   echo ">>> START ${name} at $(date +%H:%M:%S)"
