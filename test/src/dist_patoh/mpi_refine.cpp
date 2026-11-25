@@ -1566,6 +1566,10 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
     for (int lvl = 0; lvl < 20; ++lvl) {
       const DistGraph& ref = cur_is_g ? g : cur;
       if (ref.n <= small_thresh) break;
+      if (opt.gpu_fold_handoff_pins > 0 && ref.n <= 250000 &&
+          global_pins(ref) <= opt.gpu_fold_handoff_pins) {
+        break;
+      }
       const int lvl_cap = (use_diff && ref.n <= 8192) ? c_max_of(tot_w) : c_max;
       CoarsenInfo info;
       DistGraph nxt = dist_linear_phg_coarsen_once(ref, opt, lvl_cap, info, lvl);
@@ -1601,9 +1605,16 @@ void dist_fold_bisect(DistGraph& g, const RunOpts& opt, int& coarse_n) {
       coarse_n = g.n;
     } else {
       if (use_diff) {
-        run_dist_diffusion_init(cur, opt);
-        coarse_n = cur.n;
-      } else if (cur.n <= small_thresh) {
+        if (opt.gpu_fold_handoff_pins > 0 && cur.n <= 250000 &&
+            global_pins(cur) <= opt.gpu_fold_handoff_pins) {
+          fold_solve_serial(cur, opt, coarse_n);
+        } else {
+          run_dist_diffusion_init(cur, opt);
+          coarse_n = cur.n;
+        }
+      } else if (cur.n <= small_thresh ||
+                 (opt.gpu_fold_handoff_pins > 0 && cur.n <= 250000 &&
+                  global_pins(cur) <= opt.gpu_fold_handoff_pins)) {
         fold_solve_serial(cur, opt, coarse_n);
       } else {
         run_dist_gggp_init(cur, opt, true);

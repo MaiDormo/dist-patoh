@@ -754,6 +754,69 @@ void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
   }
 }
 
+bool alltoallv_device_counts_and_exchange(
+    DistGraph& g, const std::vector<int>& sc, const std::vector<int>& h_sb,
+    bool send_on_device, std::vector<int>& out_rc, std::vector<int>& out_h_rb,
+    bool want_recv_on_device, int** out_d_rb) {
+  const int nr = std::max(1, g.nranks);
+  const int ns = std::max(1, g.node_size);
+  const int my_node = g.rank / ns;
+  MPI_Comm comm = g.comm == MPI_COMM_NULL ? MPI_COMM_WORLD : g.comm;
+  g.alltoall_rounds++;
+  out_rc.assign((size_t)nr, 0);
+  for (int r = 0; r < nr; ++r) {
+    g.ints_sent += sc[(size_t)r];
+    if (r != g.rank && sc[(size_t)r] > 0) {
+      if ((r / ns) == my_node) {
+        g.intra_node_ints += sc[(size_t)r];
+        g.intra_node_msgs++;
+      } else {
+        g.inter_node_ints += sc[(size_t)r];
+        g.inter_node_bytes += (int64_t)sc[(size_t)r] * 4;
+        g.inter_node_msgs++;
+      }
+    }
+  }
+  if (nr == 1) {
+    out_rc[0] = sc[0];
+    if (want_recv_on_device) {
+      int *d_sb = nullptr, *d_rb = nullptr;
+      if (!dist_cuda_comm_ensure(sc[0], sc[0], &d_sb, &d_rb)) return false;
+      if (out_d_rb) *out_d_rb = d_rb;
+    } else {
+      out_h_rb = h_sb;
+    }
+    return true;
+  }
+  MPI_Alltoall(sc.data(), 1, MPI_INT, out_rc.data(), 1, MPI_INT, comm);
+  std::vector<int> sd((size_t)nr), rd((size_t)nr);
+  int st = 0, rt = 0;
+  for (int r = 0; r < nr; ++r) {
+    sd[(size_t)r] = st;
+    rd[(size_t)r] = rt;
+    st += sc[(size_t)r];
+    rt += out_rc[(size_t)r];
+  }
+  if (out_d_rb) *out_d_rb = nullptr;
+  int *d_sb = nullptr, *d_rb = nullptr;
+  if (send_on_device && want_recv_on_device && g.cuda_mpi &&
+      dist_cuda_comm_ensure(st, rt, &d_sb, &d_rb)) {
+    MPI_Alltoallv(d_sb, sc.data(), sd.data(), MPI_INT,
+                  d_rb, out_rc.data(), rd.data(), MPI_INT, comm);
+    if (out_d_rb) *out_d_rb = d_rb;
+    out_h_rb.clear();
+    return true;
+  }
+  if (send_on_device) {
+    // Only happens if want_recv_on_device is false or !cuda_mpi; caller uses host fallback.
+    return false;
+  }
+  out_h_rb.resize((size_t)rt);
+  MPI_Alltoallv(h_sb.data(), sc.data(), sd.data(), MPI_INT,
+                out_h_rb.data(), out_rc.data(), rd.data(), MPI_INT, comm);
+  return true;
+}
+
 void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
                              std::vector<std::vector<int>>& recv) {
   int nr = g.nranks;
@@ -2188,14 +2251,53 @@ DedupMerged bucket_and_merge_owned_nets(DistGraph& g, bool majority_owner) {
   }
   std::vector<std::vector<int>>().swap(recv);
 
-  const int* base = out.arena.data();
-  std::sort(spans.begin(), spans.end(), [base](const DedupSpan& a, const DedupSpan& b) {
-    if (a.len != b.len) return a.len < b.len;
-    if (a.h != b.h) return a.h < b.h;
-    return std::lexicographical_compare(base + a.off, base + a.off + a.len,
-                                        base + b.off, base + b.off + b.len);
-  });
+  if (g.gpu_contract && spans.size() > 4096) {
+    const int nsp = (int)spans.size();
+    std::vector<uint64_t> keys((size_t)nsp);
+    std::vector<uint32_t> vals((size_t)nsp);
+    for (int i = 0; i < nsp; ++i) {
+      uint64_t lbits = (uint64_t)std::min(spans[(size_t)i].len, 65535);
+      uint64_t hmix = (spans[(size_t)i].h ^ (spans[(size_t)i].h >> 16)) & 0xffffffffffffULL;
+      keys[(size_t)i] = (lbits << 48) | hmix;
+      vals[(size_t)i] = (uint32_t)i;
+    }
+    if (dist_cuda_sort_u64_u32(nsp, keys.data(), vals.data())) {
+      std::vector<DedupSpan> sorted_spans((size_t)nsp);
+      for (int i = 0; i < nsp; ++i) sorted_spans[(size_t)i] = spans[(size_t)vals[(size_t)i]];
+      spans.swap(sorted_spans);
+      const int* base = out.arena.data();
+      for (int i = 0; i < nsp;) {
+        int j = i + 1;
+        while (j < nsp && keys[(size_t)j] == keys[(size_t)i]) j++;
+        if (j - i > 1) {
+          std::sort(spans.begin() + i, spans.begin() + j,
+                    [base](const DedupSpan& a, const DedupSpan& b) {
+                      if (a.len != b.len) return a.len < b.len;
+                      if (a.h != b.h) return a.h < b.h;
+                      return std::lexicographical_compare(base + a.off, base + a.off + a.len,
+                                                          base + b.off, base + b.off + b.len);
+                    });
+        }
+        i = j;
+      }
+      keys.clear();
+      vals.clear();
+      goto dedup_sorted_done;
+    }
+  }
 
+  {
+    const int* base = out.arena.data();
+    std::sort(spans.begin(), spans.end(), [base](const DedupSpan& a, const DedupSpan& b) {
+      if (a.len != b.len) return a.len < b.len;
+      if (a.h != b.h) return a.h < b.h;
+      return std::lexicographical_compare(base + a.off, base + a.off + a.len,
+                                          base + b.off, base + b.off + b.len);
+    });
+  }
+
+dedup_sorted_done:
+  const int* base = out.arena.data();
   out.spans.reserve(spans.size());
   for (size_t i = 0; i < spans.size();) {
     int64_t sum_w = spans[i].w;
@@ -2220,14 +2322,19 @@ void rebuild_incidence_from_nets(DistGraph& g) {
   int rank = g.rank;
   int loc = std::max(0, g.v0[rank + 1] - g.v0[rank]);
   int v_lo = g.v0[rank], v_hi = g.v0[rank + 1];
-  std::vector<int> deg((size_t)loc, 0);
+  const bool try_gpu_inc = g.gpu_contract && loc >= 2048;
+  std::vector<int> deg(try_gpu_inc ? 0 : (size_t)loc, 0);
   std::vector<std::vector<int>> ship(g.nranks);
+  size_t loc_pairs_est = 0;
   auto count_or_ship = [&](int e, IntSpan pins) {
     for (int v : pins) {
       if (v < 0 || v >= g.n) continue;
       int dest = block_owner(g, v);
       if (dest == rank) {
-        if (v >= v_lo && v < v_hi) deg[(size_t)(v - v_lo)]++;
+        if (v >= v_lo && v < v_hi) {
+          if (try_gpu_inc) loc_pairs_est++;
+          else deg[(size_t)(v - v_lo)]++;
+        }
       } else {
         ship[dest].push_back(v);
         ship[dest].push_back(e);
@@ -2241,6 +2348,54 @@ void rebuild_incidence_from_nets(DistGraph& g) {
   alltoallv_ints(g, ship, recv);
   std::vector<std::vector<int>>().swap(ship);
 
+  if (try_gpu_inc) {
+    size_t rem_pairs = 0;
+    for (int r = 0; r < g.nranks; ++r) rem_pairs += recv[r].size() / 2;
+    std::vector<uint64_t> pairs;
+    pairs.reserve(loc_pairs_est + rem_pairs);
+    auto push_local = [&](int e, IntSpan pins) {
+      for (int v : pins) {
+        if (v >= v_lo && v < v_hi) {
+          pairs.push_back(((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e);
+        }
+      }
+    };
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) push_local(g.owned_ids[i], g.owned_span(i));
+    for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+      push_local(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
+    for (int r = 0; r < g.nranks; ++r) {
+      const auto& buf = recv[r];
+      for (size_t i = 0; i + 1 < buf.size(); i += 2) {
+        int v = buf[i], e = buf[i + 1];
+        if (v >= v_lo && v < v_hi) {
+          pairs.push_back(((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e);
+        }
+      }
+      std::vector<int>().swap(recv[r]);
+    }
+    std::vector<std::vector<int>>().swap(recv);
+    if (dist_cuda_build_inc_from_pairs(loc, (int64_t)pairs.size(), pairs.data(),
+                                       g.inc_ptr, g.inc_data)) {
+      return;
+    }
+    // Fallback to CPU CSR construction from `pairs` without extra alltoallv.
+    deg.assign((size_t)loc, 0);
+    for (uint64_t kv : pairs) deg[(size_t)(uint32_t)(kv >> 32)]++;
+    g.inc_ptr.assign((size_t)loc + 1, 0);
+    for (int lv = 0; lv < loc; ++lv) g.inc_ptr[(size_t)lv + 1] = g.inc_ptr[(size_t)lv] + deg[(size_t)lv];
+    std::vector<int>().swap(deg);
+    std::vector<int64_t> cur = g.inc_ptr;
+    g.inc_data.resize((size_t)g.inc_ptr[(size_t)loc]);
+    for (uint64_t kv : pairs) {
+      uint32_t lv = (uint32_t)(kv >> 32);
+      int e = (int)(uint32_t)(kv & 0xffffffffULL);
+      g.inc_data[(size_t)cur[(size_t)lv]++] = e;
+    }
+    std::vector<uint64_t>().swap(pairs);
+    std::vector<int64_t>().swap(cur);
+    goto finish_cpu_inc_sort;
+  }
+
   for (int r = 0; r < g.nranks; ++r) {
     const auto& buf = recv[r];
     for (size_t i = 0; i + 1 < buf.size(); i += 2) {
@@ -2251,28 +2406,30 @@ void rebuild_incidence_from_nets(DistGraph& g) {
   g.inc_ptr.assign((size_t)loc + 1, 0);
   for (int lv = 0; lv < loc; ++lv) g.inc_ptr[(size_t)lv + 1] = g.inc_ptr[(size_t)lv] + deg[(size_t)lv];
   std::vector<int>().swap(deg);
-  std::vector<int64_t> cur = g.inc_ptr;
-  g.inc_data.resize((size_t)g.inc_ptr[(size_t)loc]);
+  {
+    std::vector<int64_t> cur = g.inc_ptr;
+    g.inc_data.resize((size_t)g.inc_ptr[(size_t)loc]);
 
-  auto fill_local = [&](int e, IntSpan pins) {
-    for (int v : pins) {
-      if (v >= v_lo && v < v_hi) g.inc_data[(size_t)cur[(size_t)(v - v_lo)]++] = e;
+    auto fill_local = [&](int e, IntSpan pins) {
+      for (int v : pins) {
+        if (v >= v_lo && v < v_hi) g.inc_data[(size_t)cur[(size_t)(v - v_lo)]++] = e;
+      }
+    };
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) fill_local(g.owned_ids[i], g.owned_span(i));
+    for (int i = 0; i < (int)g.hub_ids.size(); ++i)
+      fill_local(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
+    for (int r = 0; r < g.nranks; ++r) {
+      const auto& buf = recv[r];
+      for (size_t i = 0; i + 1 < buf.size(); i += 2) {
+        int v = buf[i], e = buf[i + 1];
+        if (v >= v_lo && v < v_hi) g.inc_data[(size_t)cur[(size_t)(v - v_lo)]++] = e;
+      }
+      std::vector<int>().swap(recv[r]);
     }
-  };
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) fill_local(g.owned_ids[i], g.owned_span(i));
-  for (int i = 0; i < (int)g.hub_ids.size(); ++i)
-    fill_local(g.hub_ids[i], IntSpan{g.hub_pins[i].data(), g.hub_pins[i].size()});
-  for (int r = 0; r < g.nranks; ++r) {
-    const auto& buf = recv[r];
-    for (size_t i = 0; i + 1 < buf.size(); i += 2) {
-      int v = buf[i], e = buf[i + 1];
-      if (v >= v_lo && v < v_hi) g.inc_data[(size_t)cur[(size_t)(v - v_lo)]++] = e;
-    }
-    std::vector<int>().swap(recv[r]);
+    std::vector<std::vector<int>>().swap(recv);
   }
-  std::vector<std::vector<int>>().swap(recv);
-  std::vector<int64_t>().swap(cur);
 
+finish_cpu_inc_sort:
   int64_t wpos = 0;
   int64_t prev_end = g.inc_ptr[0];
   g.inc_ptr[0] = 0;
@@ -2306,6 +2463,7 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.topo_agg = g.topo_agg;
   o.topo_dedup = g.topo_dedup;
   o.cuda_mpi = g.cuda_mpi;
+  o.gpu_contract = g.gpu_contract;
   o.rank = g.rank;
   o.nranks = g.nranks;
   o.tau_net = g.tau_net;
@@ -2355,13 +2513,61 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
   o.n_orig = g.n_orig > 0 ? g.n_orig : g.n;
 
   std::vector<int> local_size(g.nnets, 0);
-  for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
-    int e = g.owned_ids[i];
-    auto pins = rewrite_pin_list(g.owned_span(i), map, n_new);
-    if ((int)pins.size() <= 1) continue;
-    local_size[e] = (int)pins.size();
-    o.set_net_sz_sharded(e, (int)pins.size(), false);
-    o.append_owned_net(e, pins.data(), (int)pins.size());
+  bool used_gpu_remap = false;
+  if (g.gpu_contract && !g.owned_ids.empty()) {
+    std::vector<int> new_len, tmp_dest, new_pins;
+    std::vector<uint64_t> tmp_h;
+    std::vector<int64_t> new_off;
+    if (dist_cuda_remap_small_owned(
+            g.n, n_new, g.nranks, g.rank, false, g.v0.data(), map.data(),
+            (int)g.owned_ids.size(), g.owned_ptr.data(), g.owned_data.data(),
+            new_len, tmp_h, tmp_dest, new_off, new_pins)) {
+      used_gpu_remap = true;
+      std::vector<int> fb;
+      for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+        int e = g.owned_ids[(size_t)i];
+        int nl = new_len[(size_t)i];
+        if (nl == 0) continue;
+        if (nl > 0) {
+          local_size[(size_t)e] = nl;
+          o.set_net_sz_sharded(e, nl, false);
+          o.append_owned_net(e, new_pins.data() + new_off[(size_t)i], nl);
+        } else {
+          // Fallback for >64-pin owned nets using reusable scratch vector `fb`.
+          fb.clear();
+          for (int v : g.owned_span(i)) {
+            if (v < 0 || v >= (int)map.size()) continue;
+            int m = map[v];
+            if (m >= 0 && m < n_new) fb.push_back(m);
+          }
+          unique_sorted(fb);
+          if ((int)fb.size() <= 1) continue;
+          local_size[(size_t)e] = (int)fb.size();
+          o.set_net_sz_sharded(e, (int)fb.size(), false);
+          o.append_owned_net(e, fb.data(), (int)fb.size());
+        }
+      }
+    }
+  }
+  if (!used_gpu_remap) {
+    // Reusable scratch buffer eliminates millions of per-net heap vector allocations on CPU.
+    std::vector<int> scratch;
+    scratch.reserve(128);
+    for (int i = 0; i < (int)g.owned_ids.size(); ++i) {
+      int e = g.owned_ids[i];
+      scratch.clear();
+      for (int v : g.owned_span(i)) {
+        if (v < 0 || v >= (int)map.size()) continue;
+        int m = map[v];
+        if (m >= 0 && m < n_new) scratch.push_back(m);
+      }
+      if (scratch.size() <= 1) continue;
+      unique_sorted(scratch);
+      if ((int)scratch.size() <= 1) continue;
+      local_size[e] = (int)scratch.size();
+      o.set_net_sz_sharded(e, (int)scratch.size(), false);
+      o.append_owned_net(e, scratch.data(), (int)scratch.size());
+    }
   }
 
   for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
@@ -3278,6 +3484,7 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   o.topo_agg = g.topo_agg;
   o.topo_dedup = g.topo_dedup;
   o.cuda_mpi = g.cuda_mpi;
+  o.gpu_contract = g.gpu_contract;
   o.ints_sent = tmp.ints_sent;
   o.comm_ints = tmp.comm_ints;
   o.ghost_msgs = tmp.ghost_msgs;
@@ -3410,6 +3617,7 @@ CompactDistGraph compact_dist_graph(DistGraph&& g) {
   cg.topo_agg = g.topo_agg;
   cg.topo_dedup = g.topo_dedup;
   cg.cuda_mpi = g.cuda_mpi;
+  cg.gpu_contract = g.gpu_contract;
   cg.fanout = g.fanout;
   cg.dist_net_meta = g.dist_net_meta;
   cg.ints_sent = g.ints_sent;
@@ -3494,6 +3702,7 @@ DistGraph restore_dist_graph(CompactDistGraph&& cg) {
   g.topo_agg = cg.topo_agg;
   g.topo_dedup = cg.topo_dedup;
   g.cuda_mpi = cg.cuda_mpi;
+  g.gpu_contract = cg.gpu_contract;
   g.fanout = cg.fanout;
   g.dist_net_meta = cg.dist_net_meta;
   g.v0 = std::move(cg.v0);

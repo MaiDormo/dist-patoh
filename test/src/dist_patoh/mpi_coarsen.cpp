@@ -1714,10 +1714,15 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
   bool gpu_cg_ok = try_setup_gpu_cluster_level(g, opt, pins, shubs, label_prop, gpu_cg);
   bool gpu_pw_synced = false;
 
+  std::vector<int> pass_mv, pass_jn;
+  const bool use_gpu_arb = gpu_cg_ok && opt.gpu_arb && !label_prop &&
+                           opt.schema == "owner" && opt.score_buckets <= 1 &&
+                           !opt.star_absorb && (opt.central_below <= 0 || n > opt.central_below);
+
   for (int pass = 0; pass < 6 && moved < limit; ++pass) {
     const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
     auto tp0 = std::chrono::steady_clock::now();
-    flatten_parent(parent);
+    if (!gpu_pw_synced) flatten_parent(parent);
     std::vector<Proposal> mine;
     std::vector<int> gpu_target;
     std::vector<int64_t> gpu_score;
@@ -1729,7 +1734,119 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
     bool pass_gpu = gpu_cg_ok &&
                     gpu_cg.propose(n, loc, g.v0[rank], c_max, parent.data(),
                                    weight.data(), gpu_target, gpu_score, gpu_ovf, comm_pen_q10,
-                                   opt.gpu_persist && gpu_pw_synced, opt.gpu_persist);
+                                   (opt.gpu_persist || use_gpu_arb) && gpu_pw_synced,
+                                   opt.gpu_persist || use_gpu_arb);
+
+    if (use_gpu_arb && pass_gpu) {
+      std::vector<int> ovf_li, ovf_t;
+      std::vector<int64_t> ovf_s;
+      for (int li = 0; li < loc; ++li) {
+        if (gpu_ovf[(size_t)li]) ovf_li.push_back(li);
+      }
+      if (!ovf_li.empty()) {
+        if (gpu_pw_synced) {
+          gpu_cg.download_pw(n, parent.data(), weight.data());
+          flatten_parent(parent);
+        }
+        ovf_t.reserve(ovf_li.size());
+        ovf_s.reserve(ovf_li.size());
+        std::vector<int> keep_li;
+        keep_li.reserve(ovf_li.size());
+        for (int li : ovf_li) {
+          int v = g.v0[rank] + li;
+          int my = parent[(size_t)v];
+          if (weight[(size_t)my] >= c_max) continue;
+          int target = -1;
+          int64_t ts = 0;
+          bool any = false;
+          score_vertex_on_cpu(g, opt, v, my, pins, shubs, parent, seeded_best, hub_anchor,
+                              hub_anchors, acc, target, ts, any);
+          if (any && target >= 0) {
+            keep_li.push_back(li);
+            ovf_t.push_back(target);
+            ovf_s.push_back(ts);
+          }
+        }
+        if (!keep_li.empty()) {
+          gpu_cg.patch_proposals(loc, (int)keep_li.size(), keep_li.data(), ovf_t.data(),
+                                 ovf_s.data());
+        }
+      }
+      auto tp1 = std::chrono::steady_clock::now();
+      std::vector<int> sc, sb, rc, rb;
+      int* d_rb = nullptr;
+      bool direct_dev = g.cuda_mpi && (g.nranks > 1);
+      bool ok_arb = gpu_cg.arb_prepare_and_pack(
+          rank, g.nranks, n, loc, g.v0[rank], c_max, g.node_size, opt.locality_boost, opt.seed,
+          g.v0.data(), parent.data(), weight.data(), gpu_pw_synced,
+          opt.gpu_persist || use_gpu_arb, pass, sc, sb, nullptr, direct_dev);
+      if (ok_arb) {
+        ok_arb = alltoallv_device_counts_and_exchange(
+            g, sc, sb, direct_dev, rc, rb, direct_dev, &d_rb);
+      }
+      int rt_ints = 0;
+      for (int r : rc) rt_ints += r;
+      std::vector<int> acc_sc, acc_sb, acc_rc, acc_rb;
+      int* d_acc_rb = nullptr;
+      if (ok_arb) {
+        ok_arb = gpu_cg.arb_arbitrate_incoming(
+            rank, g.nranks, n, loc, g.v0[rank], opt.seed, rb.data(), rt_ints,
+            (d_rb != nullptr), d_rb, acc_sc, acc_sb, nullptr, direct_dev);
+      }
+      if (ok_arb) {
+        ok_arb = alltoallv_device_counts_and_exchange(
+            g, acc_sc, acc_sb, direct_dev, acc_rc, acc_rb, direct_dev, &d_acc_rb);
+      }
+      int acc_rt = 0;
+      for (int r : acc_rc) acc_rt += r;
+      std::vector<int> loc_mv, loc_jn;
+      if (ok_arb) {
+        ok_arb = gpu_cg.arb_collect_local_pairs(
+            rank, g.nranks, loc, g.v0[rank], acc_rb.data(), acc_rt,
+            (d_acc_rb != nullptr), d_acc_rb, loc_mv, loc_jn);
+      }
+      int got_vertices = 0, got_joins = 0;
+      if (ok_arb) {
+        std::vector<int> loc_flat;
+        loc_flat.reserve(loc_mv.size() * 2);
+        for (size_t i = 0; i < loc_mv.size(); ++i) {
+          loc_flat.push_back(loc_mv[i]);
+          loc_flat.push_back(loc_jn[i]);
+        }
+        std::vector<int> all_flat;
+        allgatherv_ints(g, loc_flat, all_flat, true);
+        int np = (int)all_flat.size() / 2;
+        std::vector<int> all_mv((size_t)np), all_jn((size_t)np);
+        for (int i = 0; i < np; ++i) {
+          all_mv[(size_t)i] = all_flat[(size_t)i * 2];
+          all_jn[(size_t)i] = all_flat[(size_t)i * 2 + 1];
+        }
+        int64_t mv64 = 0;
+        if (gpu_cg.apply_merges_and_stats(n, loc, g.v0[rank], np, all_mv.data(),
+                                          all_jn.data(), false, nullptr, nullptr, mv64,
+                                          got_joins)) {
+          got_vertices = (int)std::min<int64_t>(INT_MAX, mv64);
+          gpu_pw_synced = true;
+        }
+      }
+      moved += got_vertices;
+      rated += got_joins;
+      last_joins = got_joins;
+      if (cprof) {
+        auto tp2 = std::chrono::steady_clock::now();
+        double pms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        double ams = std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+        std::fprintf(stderr, "  [CR_PASS] n=%d pass=%d prop=%.1fms gpu_arb=%.1fms mv=%d jn=%d\n",
+                     n, pass, pms, ams, got_vertices, got_joins);
+      }
+      if (got_joins == 0) break;
+      if (pass >= 2 && opt.fold_flow_max_pins >= 0 && !opt.preserve_part &&
+          n > 65536 && (int64_t)got_joins * 100 < n) {
+        break;
+      }
+      continue;
+    }
+
     for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
       int my = parent[v];
       if (!label_prop && weight[my] >= c_max) continue;
@@ -1813,6 +1930,11 @@ DistGraph cluster_rounds(DistGraph g, const RunOpts& opt, CoarsenInfo& info, int
         n > 65536 && (int64_t)pack[1] * 100 < n) {
       break;
     }
+  }
+  if (use_gpu_arb && gpu_pw_synced) {
+    gpu_cg.download_pw(n, parent.data(), weight.data());
+    flatten_parent(parent);
+    gpu_pw_synced = false;
   }
   const bool cprof = (rank == 0) && (std::getenv("DIST_PATOH_PROFILE_COARSEN") != nullptr);
   auto tf0 = std::chrono::steady_clock::now();
@@ -2530,6 +2652,8 @@ void run_match_coarsen_arbitration(DistGraph& g, const RunOpts& opt, int c_max,
 
 DistGraph coarsen_once_impl(const DistGraph& src, const RunOpts& opt, CoarsenInfo& info) {
   DistGraph g = src;
+  g.cuda_mpi = opt.cuda_mpi;
+  g.gpu_contract = opt.gpu_contract;
   info = CoarsenInfo();
   info.coarse_of.assign(g.n, 0);
   if (g.n <= 1) {
@@ -2825,6 +2949,8 @@ void pack_isolated_roots_dist(const DistGraph& g, std::vector<int>& parent,
 DistGraph dist_linear_phg_coarsen_once(const DistGraph& src, const RunOpts& opt, int c_max,
                                        CoarsenInfo& info, int pass_seed) {
   DistGraph g = src;
+  g.cuda_mpi = opt.cuda_mpi;
+  g.gpu_contract = opt.gpu_contract;
   info = CoarsenInfo();
   info.coarse_of.assign(g.n, 0);
   if (g.n <= 2) {

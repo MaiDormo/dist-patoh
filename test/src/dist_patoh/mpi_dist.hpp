@@ -138,6 +138,11 @@ struct RunOpts {
   bool rebal_exscan = false;        // WS6: zero-allgatherv critical-bucket MPI_Exscan rebalancing (Dist-Jet Alg 4)
   bool deg_owner = false;           // WS7a: pin-degree-proportional coarse vertex ownership (Dist-Jet Eq 1)
   bool pfanout = false;             // WS7b: zero-RAM probabilistic fanout (cap=8 LUT) on early Jet rounds
+
+  // --- Wave 2: GPU-Resident Arbitration, Contraction/Dedup & Two-Regime ms_local ---
+  bool gpu_arb = false;             // WS8: GPU-resident owner_pair_round (local-first + seeker/target + k_apply_pair)
+  bool gpu_contract = false;        // WS9: GPU/parallel fused remap + radix-sort dedup + GPU incidence rebuild
+  int64_t gpu_fold_handoff_pins = 0; // WS10: hand off distributed ml coarsest to single-node fold_solve <= this pin count
 };
 
 struct DistLevelRow {
@@ -323,6 +328,7 @@ struct DistGraph {
   bool topo_agg = false;
   bool topo_dedup = false;
   bool cuda_mpi = false;
+  bool gpu_contract = false;
   bool fanout = true;
   bool dist_net_meta = false;
   bool unit_net_w = false;
@@ -492,6 +498,12 @@ struct NetMsg {
 void init_topo_comms(DistGraph& g, int node_size, bool topo_agg, bool topo_dedup = false);
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
+// WS8: Device-native flat MPI_Alltoallv over dedicated GPU comm slab (d_sb -> d_rb when cuda_mpi=1,
+// otherwise single contiguous host MPI_Alltoallv). Updates DistGraph comm counters cleanly.
+bool alltoallv_device_counts_and_exchange(
+    DistGraph& g, const std::vector<int>& sc, const std::vector<int>& h_sb,
+    bool send_on_device, std::vector<int>& out_rc, std::vector<int>& out_h_rb,
+    bool want_recv_on_device, int** out_d_rb);
 void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
                              std::vector<std::vector<int>>& recv);
 
@@ -566,6 +578,7 @@ struct CompactDistGraph {
   bool topo_agg = false;
   bool topo_dedup = false;
   bool cuda_mpi = false;
+  bool gpu_contract = false;
   bool fanout = true;
   bool dist_net_meta = false;
   bool unit_vw = false;

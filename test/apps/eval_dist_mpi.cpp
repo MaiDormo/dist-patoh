@@ -168,6 +168,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
   const I64Flag i64_flags[] = {
       {"--sim-hbm-mb", &opt.sim_hbm_mb},
       {"--fold-flow-max-pins", &opt.fold_flow_max_pins},
+      {"--gpu-fold-handoff-pins", &opt.gpu_fold_handoff_pins},
   };
   const DblFlag dbl_flags[] = {
       {"--eps", &opt.eps},
@@ -232,6 +233,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--rebal-exscan", &opt.rebal_exscan, true},
       {"--deg-owner", &opt.deg_owner, true},
       {"--pfanout", &opt.pfanout, true},
+      {"--gpu-arb", &opt.gpu_arb, true},
+      {"--gpu-contract", &opt.gpu_contract, true},
   };
 
   auto find_val = [&](const char* f, int& i) -> std::string {
@@ -408,6 +411,8 @@ bool build_initial_graph(const CliConfig& cfg, const RunOpts& one, int rank, int
   g.tau_net = one.tau_net;
   g.hub_cap = one.hub_cap;
   g.node_size = one.node_size;
+  g.cuda_mpi = one.cuda_mpi;
+  g.gpu_contract = one.gpu_contract;
   init_topo_comms(g, one.node_size, one.topo_agg, one.topo_dedup);
   return true;
 }

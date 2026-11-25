@@ -153,14 +153,18 @@ int ghost_gain_pfanout(const DistGraph& g, int v, const int lut[9]) {
 // on boundary vertices.
 int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
                  uint64_t round_seed, GpuJetGraph* gpu_jet = nullptr,
-                 int p_q10 = 1024) {
+                 int p_q10 = 1024, int* io_ghost_bins = nullptr) {
   const bool use_pf = (p_q10 > 0 && p_q10 < 1024 && !opt.det_jet);
-  if (use_pf) {
+  const int target_bins = use_pf ? std::max(8, opt.bins) : opt.bins;
+  if (io_ghost_bins) {
+    if (*io_ghost_bins != target_bins) {
+      invalidate_ghost_cache(g);
+      *io_ghost_bins = target_bins;
+    }
+  } else if (use_pf) {
     invalidate_ghost_cache(g);
-    refresh_ghosts(g, std::max(8, opt.bins), false);
-  } else {
-    refresh_ghosts(g, opt.bins, opt.slack_filter);
   }
+  refresh_ghosts(g, target_bins, opt.slack_filter);
   int pf_lut[9] = {};
   if (use_pf) {
     double p = (double)p_q10 / 1024.0;
@@ -171,8 +175,11 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
       pw *= q;
     }
   }
-  const int eff_floor = use_pf ? (gain_floor > 0 ? 1 : (int)std::max<int64_t>(-2000000000LL, (int64_t)gain_floor * 1024LL))
-                               : gain_floor;
+  const int eff_floor =
+      use_pf ? (gain_floor > 0 ? 1
+                               : (int)std::max<int64_t>(-2000000000LL,
+                                                        (int64_t)gain_floor * (int64_t)p_q10))
+             : gain_floor;
   const int rank = g.rank;
   const int nr = g.nranks;
   const int n = g.n;
@@ -222,7 +229,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     if (gain < eff_floor) continue;
     mine.push_back({v, gain, jet_oracle_prio(g, opt, v, round_seed)});
   }
-  if (use_pf) invalidate_ghost_cache(g);
+  if (!io_ghost_bins && use_pf) invalidate_ghost_cache(g);
 
   // Exchange active candidates across ranks.
   std::vector<int> flat;
@@ -971,6 +978,7 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
       gpu_jet_ptr = &gpu_jet;
   }
 
+  int ghost_bins_state = opt.bins;
   for (int r = 0; r < rounds; ++r) {
     // Alternate unconstrained Jet wave + rebalancing + afterburner + optional ejection chains
     bool explore = (r % 2 == 0) && best_bal && r < rounds - 1;
@@ -982,16 +990,20 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     int round_moved = 0;
     int moved = run_jet_wave(g, opt, explore ? neg_floor : 1,
                              opt.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
-                             gpu_jet_ptr, p_q10);
+                             gpu_jet_ptr, p_q10, &ghost_bins_state);
     round_moved += moved;
     if (moved > 0 || !best_bal) {
+      if (ghost_bins_state != opt.bins) {
+        invalidate_ghost_cache(g);
+        ghost_bins_state = opt.bins;
+      }
       round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
     }
     // Positive-gain afterburner rounds after rebalancing
     for (int ab = 0; ab < 2; ++ab) {
       int am = run_jet_wave(g, opt, 1,
                             opt.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull),
-                            gpu_jet_ptr);
+                            gpu_jet_ptr, 1024, &ghost_bins_state);
       round_moved += am;
       if (am == 0) break;
       round_moved += parallel_64bucket_rebalance_impl(g, opt, gpu_jet_ptr);
@@ -1001,6 +1013,10 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
     }
     total_moved += round_moved;
 
+    if (ghost_bins_state != opt.bins) {
+      invalidate_ghost_cache(g);
+      ghost_bins_state = opt.bins;
+    }
     refresh_ghosts(g, opt.bins, opt.slack_filter);
     std::vector<int64_t> pw;
     part_weight_vec(g, pw, 2);

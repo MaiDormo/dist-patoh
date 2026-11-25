@@ -128,6 +128,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
   int level = 0;
   int stall_levels = 0;
   bool skip_next_dedup = false;
+  bool coarsest_skipped_dedup = false;
   int last_dedup_n = stack.back().g.n;
   RunOpts level_opt = opt;
   while (stack.back().g.n > fold_at && level < 40) {
@@ -142,13 +143,14 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     int prev_nnets = stack.back().g.nnets;
     bool run_skip_dedup =
         opt.net_dedup && opt.dedup_skip_pct > 0.0 && skip_next_dedup &&
-        ((double)prev_n > (double)last_dedup_n * 0.75);
+        ((double)prev_n > (double)last_dedup_n * 0.75) && (level > 0);
     auto t0 = std::chrono::steady_clock::now();
     CoarsenInfo info;
     DistGraph nxt = coarsen_once(stack.back().g, level_opt, info, run_skip_dedup);
     double ms = ms_now(t0);
     R.ms_coarsen += (int64_t)ms;
     if (opt.net_dedup && opt.dedup_skip_pct > 0.0 && info.shrunk && nxt.n > 0) {
+      coarsest_skipped_dedup = run_skip_dedup;
       if (!run_skip_dedup) {
         last_dedup_n = nxt.n;
         double removed_frac =
@@ -276,6 +278,9 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     } else {
       stall_levels = 0;
     }
+  }
+  if (opt.net_dedup && coarsest_skipped_dedup && stack.back().g.n > 0) {
+    dedup_compact_nets(stack.back().g, opt.dedup_majority);
   }
   auto tfold = std::chrono::steady_clock::now();
   int coarse_n = stack.back().g.n;
@@ -1221,11 +1226,14 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     RunResult Rw2 = run_partition(gw, ow);
     if (!Rw2.ok || !Rw2.balanced || Rw2.cut < 0) wave1_ok = 0;
 
-    // Also test k=4 + dist_net_meta + Wave 1 together (exercises net_dir cache clear/rebuild).
+    // Also test k=4 + dist_net_meta + Wave 1 + Wave 2 flags together (safe CPU fallback + handoff).
     RunOpts ow4 = ow;
     ow4.k = 4;
     ow4.deep_mgp = true;
     ow4.dist_net_meta = true;
+    ow4.gpu_arb = true;
+    ow4.gpu_contract = true;
+    ow4.gpu_fold_handoff_pins = 20000;
     RunResult Rw4 = run_partition(gw, ow4);
     if (!Rw4.ok || !Rw4.balanced || Rw4.cut < 0) wave1_ok = 0;
   }
