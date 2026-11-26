@@ -30,15 +30,16 @@ void eval_boundary_jet_oracle(const DistGraph& g, int v, int64_t& tight_save,
   int li = v - g.v0[g.rank];
   if (li < 0 || li >= g.inc_verts()) return;
   int p = (v >= 0 && v < (int)g.part.size() && g.part[v]) ? 1 : 0;
-  auto nets = g.inc_span(li);
+  auto nets = g.loc_span(li);
+  const int n_space = g.loc_n_nets();
   for (int j = 0; j < (int)nets.size(); ++j) {
     if (!g.has_ghost_slot(li, j)) break;
     uint8_t s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
     if (s0 == 255 || s1 == 255) continue;
-    int e = nets[j];
-    if (e < 0 || e >= g.nnets) continue;
-    int64_t w = std::max(1, g.net_wt(e));
-    int64_t sz = std::max(2, std::min(64, g.net_sz(e)));
+    int le = nets[j];
+    if (le < 0 || le >= n_space) continue;
+    int64_t w = std::max(1, g.loc_net_wt(le));
+    int64_t sz = std::max(2, std::min(64, g.loc_net_sz(le)));
     uint8_t s_my = (p == 0) ? s0 : s1;
     uint8_t s_oth = (p == 0) ? s1 : s0;
     if (s_my == 1 && s_oth > 0) {
@@ -130,13 +131,13 @@ int ghost_gain_pfanout(const DistGraph& g, int v, const int lut[9]) {
   int li = v - g.v0[g.rank];
   int p = (v < (int)g.part.size() && g.part[v]) ? 1 : 0;
   int64_t gain_q10 = 0;
-  auto sp = g.inc_span(li);
+  auto sp = g.loc_span(li);
   for (int j = 0; j < (int)sp.size(); ++j) {
-    int e = sp[j];
+    int le = sp[j];
     if (!g.has_ghost_slot(li, j)) continue;
     uint8_t s0 = g.ghost0(li, j), s1 = g.ghost1(li, j);
     if (s0 == 255 || s1 == 255) continue;
-    int64_t w = std::max(1, g.net_wt(e));
+    int64_t w = std::max(1, g.loc_net_wt(le));
     int smy = (p == 0) ? (int)s0 : (int)s1;
     int soth = (p == 0) ? (int)s1 : (int)s0;
     if (smy <= 0) continue;
@@ -202,7 +203,7 @@ int run_jet_wave(DistGraph& g, const RunOpts& opt, int gain_floor,
     std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
     fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
     pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
-                                   ploc.data(), gpu_gains, gpu_bnd,
+                                   ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist,
                                    use_pf ? p_q10 : 1024);
   }
   for (int v = g.v0[rank]; v < g.v0[rank + 1]; ++v) {
@@ -770,7 +771,7 @@ int parallel_64bucket_rebalance_impl(DistGraph& g, const RunOpts& opt,
     std::vector<uint8_t> fg0_fb, fg1_fb, ploc;
     fill_gpu_jet_inputs(g, loc, fg0_ptr, fg1_ptr, total_inc, fg0_fb, fg1_fb, ploc);
     pass_gpu = gpu_jet->eval_gains(loc, total_inc, fg0_ptr, fg1_ptr,
-                                   ploc.data(), gpu_gains, gpu_bnd);
+                                   ploc.data(), gpu_gains, gpu_bnd, opt.gpu_persist);
   }
 
   for (int v = g.v0[g.rank]; v < g.v0[g.rank + 1]; ++v) {
@@ -956,15 +957,19 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
                       : 0;
   GpuJetGraph gpu_jet;
   GpuJetGraph* gpu_jet_ptr = nullptr;
-  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0 &&
+  const int jet_nnets = g.loc_meta.active ? g.loc_meta.n_loc : g.nnets;
+  if (opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && jet_nnets > 0 &&
       (int)g.inc_ptr.size() >= loc + 1) {
     std::vector<int> v_ptr(loc + 1, 0);
     for (int li = 0; li <= loc; ++li) v_ptr[li] = (int)g.inc_ptr[li];
     const int* nw_ptr = nullptr;
     std::vector<int> nw_tmp;
-    const bool is_unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
+    const bool is_unit_w = g.loc_meta.active ? g.loc_meta.unit_w
+                                             : (g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w);
     if (!is_unit_w) {
-      if (!g.net_dir.active) {
+      if (g.loc_meta.active) {
+        nw_ptr = g.loc_meta.loc_wt.data();
+      } else if (!g.net_dir.active) {
         nw_ptr = g.net_w.data();
       } else {
         nw_tmp.assign((size_t)g.nnets, 1);
@@ -974,7 +979,8 @@ int jet_par_refine(DistGraph& g, const RunOpts& opt) {
         nw_ptr = nw_tmp.data();
       }
     }
-    if (gpu_jet.upload(loc, g.nnets, v_ptr.data(), g.inc_data.data(), nw_ptr))
+    const int* inc_data_ptr = g.loc_meta.active ? g.loc_meta.inc_loc.data() : g.inc_data.data();
+    if (gpu_jet.upload(loc, jet_nnets, v_ptr.data(), inc_data_ptr, nw_ptr))
       gpu_jet_ptr = &gpu_jet;
   }
 
@@ -1441,16 +1447,19 @@ std::vector<KMove> collect_kway_candidate_moves(
     int from_node = from / ns;
 
     int li = v - g.v0[g.rank];
-    for (int e : g.inc_span(li)) {
-      if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
-      int ew = std::max(1, g.net_wt(e));
+    const int n_space = g.loc_n_nets();
+    for (int id : g.loc_span(li)) {
+      if (id < 0 || id >= n_space || g.loc_net_sz(id) < 2) continue;
+      int ew = std::max(1, g.loc_net_wt(id));
       const uint64_t* bits = nullptr;
-      if (g.is_sharded(e)) {
-        int si = (e >= 0 && e < (int)net_to_sh.size()) ? net_to_sh[e] : -1;
+      if (g.loc_is_sharded(id)) {
+        int gid = g.loc_net_gid(id);
+        int si = (gid >= 0 && gid < (int)net_to_sh.size()) ? net_to_sh[gid] : -1;
         if (si >= 0) bits = &shard_bits[(size_t)si * W2];
       } else {
-        if (e >= 0 && e < (int)have_small.size() && have_small[e])
-          bits = &small_bits[(size_t)e * W2];
+        int gid = g.loc_net_gid(id);
+        if (gid >= 0 && gid < (int)have_small.size() && have_small[gid])
+          bits = &small_bits[(size_t)gid * W2];
       }
       if (!bits) continue;
 
@@ -1602,37 +1611,40 @@ int shp_kway_polish_impl(DistGraph& g, const RunOpts& opt, int k, int ns, int nn
     cands.reserve((size_t)loc);
 
     bool used_gpu = false;
-    if (!use_alpha && opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && g.nnets > 0 &&
-        (int)g.inc_ptr.size() >= loc + 1 && (int64_t)g.nnets * W2 <= 64000000LL) {
+    const int n_space = g.loc_n_nets();
+    if (!use_alpha && opt.use_cuda != 0 && dist_cuda_available() && loc >= 2048 && n_space > 0 &&
+        (int)g.inc_ptr.size() >= loc + 1 && (int64_t)n_space * W2 <= 64000000LL) {
       std::vector<int> v_ptr(loc + 1, 0);
       for (int li = 0; li <= loc; ++li) v_ptr[(size_t)li] = (int)g.inc_ptr[(size_t)li];
+      const int* inc_ptr_data = g.loc_meta.active ? g.loc_meta.inc_loc.data() : g.inc_data.data();
       std::vector<int> loc_wt;
       const int* wt_ptr = nullptr;
-      bool is_unit_w = g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w;
+      bool is_unit_w = g.loc_meta.active ? g.loc_meta.unit_w
+                                         : (g.net_dir.active ? g.net_dir.unit_w : g.unit_net_w);
       if (!is_unit_w) {
-        if (!g.net_dir.active) {
-          wt_ptr = g.net_w.data();
-        } else {
-          loc_wt.resize((size_t)g.nnets);
-          for (int e = 0; e < g.nnets; ++e) loc_wt[(size_t)e] = std::max(1, g.net_wt(e));
+        if (g.loc_meta.active) wt_ptr = g.loc_meta.loc_wt.data();
+        else {
+          loc_wt.resize((size_t)n_space);
+          for (int id = 0; id < n_space; ++id) loc_wt[(size_t)id] = std::max(1, g.net_wt(id));
           wt_ptr = loc_wt.data();
         }
       }
-      std::vector<uint64_t> net_bits((size_t)g.nnets * (size_t)W2, 0ULL);
-      for (int e = 0; e < g.nnets; ++e) {
-        if (g.net_sz(e) < 2) continue;
+      std::vector<uint64_t> net_bits((size_t)n_space * (size_t)W2, 0ULL);
+      for (int id = 0; id < n_space; ++id) {
+        int gid = g.loc_net_gid(id);
+        if (gid < 0 || gid >= g.nnets || g.loc_net_sz(id) < 2) continue;
         const uint64_t* src = nullptr;
-        if (g.is_sharded(e)) {
-          int si = net_to_sh[(size_t)e];
+        if (g.loc_is_sharded(id)) {
+          int si = net_to_sh[(size_t)gid];
           if (si >= 0) src = &shard_bits[(size_t)si * (size_t)W2];
-        } else if (have_small[(size_t)e]) {
-          src = &small_bits[(size_t)e * (size_t)W2];
+        } else if (have_small[(size_t)gid]) {
+          src = &small_bits[(size_t)gid * (size_t)W2];
         }
-        if (src) std::copy_n(src, (size_t)W2, &net_bits[(size_t)e * (size_t)W2]);
+        if (src) std::copy_n(src, (size_t)W2, &net_bits[(size_t)id * (size_t)W2]);
       }
       std::vector<int> part_loc((size_t)loc), best_to, best_gain;
       for (int li = 0; li < loc; ++li) part_loc[(size_t)li] = g.part[(size_t)(v_lo + li)];
-      if (dist_cuda_kway_best_moves(loc, k, W2, g.nnets, v_ptr.data(), g.inc_data.data(), wt_ptr,
+      if (dist_cuda_kway_best_moves(loc, k, W2, n_space, v_ptr.data(), inc_ptr_data, wt_ptr,
                                     net_bits.data(), part_loc.data(), min_neg_gain,
                                     best_to, best_gain)) {
         used_gpu = true;
@@ -1661,15 +1673,16 @@ int shp_kway_polish_impl(DistGraph& g, const RunOpts& opt, int k, int ns, int nn
         uint64_t mf = 1ULL << (from & 63);
         int from_node = from / ns;
         int li = v - v_lo;
-        for (int e : g.inc_span(li)) {
-          if (e < 0 || e >= g.nnets || g.net_sz(e) < 2) continue;
-          int ew = std::max(1, g.net_wt(e));
+        for (int id : g.loc_span(li)) {
+          if (id < 0 || id >= n_space || g.loc_net_sz(id) < 2) continue;
+          int ew = std::max(1, g.loc_net_wt(id));
+          int gid = g.loc_net_gid(id);
           const uint64_t* bits = nullptr;
-          if (g.is_sharded(e)) {
-            int si = (e >= 0 && e < (int)net_to_sh.size()) ? net_to_sh[(size_t)e] : -1;
+          if (g.loc_is_sharded(id)) {
+            int si = (gid >= 0 && gid < (int)net_to_sh.size()) ? net_to_sh[(size_t)gid] : -1;
             if (si >= 0) bits = &shard_bits[(size_t)si * (size_t)W2];
-          } else if (have_small[(size_t)e]) {
-            bits = &small_bits[(size_t)e * (size_t)W2];
+          } else if (gid >= 0 && gid < (int)have_small.size() && have_small[(size_t)gid]) {
+            bits = &small_bits[(size_t)gid * (size_t)W2];
           }
           if (!bits) continue;
           bool lose_from = ((bits[2 * wf] & mf) != 0ULL) && ((bits[2 * wf + 1] & mf) == 0ULL);

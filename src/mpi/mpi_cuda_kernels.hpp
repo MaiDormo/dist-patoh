@@ -38,26 +38,35 @@ struct GpuClusterGraph {
                std::vector<int64_t>& out_score,
                std::vector<uint8_t>& out_overflow,
                int comm_pen_q10 = 0,
-               bool skip_pw_upload = false);
+               bool skip_pw_upload = false,
+               bool use_pinned = false);
+
+  bool apply_merges(int n_total, int n_pairs, const int* mv_ids,
+                    const int* jn_ids);
 
   bool patch_proposals(int loc, int count, const int* li_ids,
                        const int* targets, const int64_t* scores);
 
-  // Device-resident owner-pair arbitration (uses cudaMemPool_t + dedicated comm slab).
+  // WS8: GPU-resident owner-pair arbitration (uses cudaMemPool_t + dedicated comm slab).
   bool arb_prepare_and_pack(int rank, int nranks, int n_total, int loc, int v0_lo,
                             int c_max, int node_size, int locality_boost,
                             uint64_t seed, const int* v0_arr, const int* parent,
-                            const int* weight, bool skip_pw_upload, int pass_id,
+                            const int* weight, bool skip_pw_upload,
+                            bool use_pinned, int pass_id,
                             std::vector<int>& out_send_cnt,
-                            std::vector<int>& out_send_buf);
+                            std::vector<int>& out_send_buf,
+                            int* out_d_sb, bool direct_device_buf);
 
   bool arb_arbitrate_incoming(int rank, int nranks, int n_total, int loc, int v0_lo,
                               uint64_t seed, const int* h_recv_buf, int rt_ints,
+                              bool recv_on_device, int* d_rb_ptr,
                               std::vector<int>& out_acc_send_cnt,
-                              std::vector<int>& out_acc_send_buf);
+                              std::vector<int>& out_acc_send_buf,
+                              int* out_d_acc_sb, bool direct_device_buf);
 
   bool arb_collect_local_pairs(int rank, int nranks, int loc, int v0_lo,
                                const int* h_acc_recv, int rt_ints,
+                               bool recv_on_device, int* d_acc_rb_ptr,
                                std::vector<int>& out_mv,
                                std::vector<int>& out_jn);
 
@@ -86,6 +95,7 @@ struct GpuJetGraph {
                   const uint8_t* flat_g1, const uint8_t* part_loc,
                   std::vector<int>& out_gains,
                   std::vector<uint8_t>& out_boundary,
+                  bool use_pinned = true,
                   int p_q10 = 1024);
 };
 
@@ -105,6 +115,15 @@ struct GpuDetJetSim {
   bool eval_pass(const uint8_t* alive, std::vector<int>& out_real_gain);
 };
 
+// Reusable GPU staging buffers for CUDA-aware MPI_Alltoallv (Track 3B & WS8).
+bool dist_cuda_stage_alltoallv_prep(int st, const int* h_sb, int rt,
+                                    int** out_d_sb, int** out_d_rb);
+bool dist_cuda_stage_alltoallv_finish(int rt, int* h_rb);
+
+// WS8/WS9: Dedicated GPU comm slab direct pointers (zero H2D/D2H for device-resident Alltoallv).
+bool dist_cuda_comm_ensure(int st, int rt, int** out_d_sb, int** out_d_rb);
+
+// WS9: GPU radix-sort (key64, idx32) pairs via CUB DeviceRadixSort + cudaMemPool_t scratch.
 bool dist_cuda_sort_u64_u32(int count, uint64_t* keys_inout, uint32_t* vals_inout);
 
 // WS9: GPU incidence CSR builder: deduplicates & sorts (lv, e) keys using CUB + cudaMemPool_t.

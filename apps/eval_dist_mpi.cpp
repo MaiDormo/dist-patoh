@@ -214,6 +214,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--det-jet", &opt.det_jet, true},
       {"--eject-chain", &opt.eject_chain, true},
       {"--topo-dedup", &opt.topo_dedup, true},
+      {"--gpu-persist", &opt.gpu_persist, true},
+      {"--cuda-mpi", &opt.cuda_mpi, true},
       {"--topo-map", &opt.topo_map, true},
       {"--twin-contract", &opt.twin_contract, true},
       {"--parallel-fold-seeds", &opt.parallel_fold_seeds, true},
@@ -231,6 +233,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--pfanout", &opt.pfanout, true},
       {"--gpu-arb", &opt.gpu_arb, true},
       {"--gpu-contract", &opt.gpu_contract, true},
+      {"--local-net-ids", &opt.local_net_ids, true},
       {"--shp-kway", &opt.shp_kway, true},
   };
 
@@ -408,6 +411,7 @@ bool build_initial_graph(const CliConfig& cfg, const RunOpts& one, int rank, int
   g.tau_net = one.tau_net;
   g.hub_cap = one.hub_cap;
   g.node_size = one.node_size;
+  g.cuda_mpi = one.cuda_mpi;
   g.gpu_contract = one.gpu_contract;
   init_topo_comms(g, one.node_size, one.topo_agg, one.topo_dedup);
   return true;

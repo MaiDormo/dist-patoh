@@ -698,6 +698,31 @@ __global__ void k_det_jet_sim(int n_nets, const int* __restrict__ sn_ptr,
 
 }  // namespace
 
+template <typename T>
+struct PinnedBuf {
+  T* ptr = nullptr;
+  size_t cap = 0;
+  ~PinnedBuf() {
+    if (ptr) cudaFreeHost(ptr);
+  }
+  bool ensure(size_t n) {
+    if (n <= cap) return true;
+    if (ptr) {
+      cudaFreeHost(ptr);
+      ptr = nullptr;
+      cap = 0;
+    }
+    size_t want = n + (n >> 2) + 64;
+    if (cudaHostAlloc(&ptr, want * sizeof(T), cudaHostAllocDefault) != cudaSuccess) {
+      ptr = nullptr;
+      cap = 0;
+      return false;
+    }
+    cap = want;
+    return true;
+  }
+};
+
 __global__ void k_apply_pair_parent(int n_pairs, const int* mv_ids, const int* jn_ids,
                                     int* parent, const int* weight, int* mv_w) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -757,6 +782,9 @@ struct GpuClusterContext {
   GpuBuf<int> d_local_acc_s, d_local_acc_d;
   GpuBuf<int64_t> d_my_score;
   GpuBuf<unsigned long long> d_best_sc, d_best_tie, d_moved_w_sum;
+  PinnedBuf<int> h_parent, h_weight, h_target, h_pair_mv, h_pair_jn;
+  PinnedBuf<int64_t> h_score;
+  PinnedBuf<uint8_t> h_overflow;
   ~GpuClusterContext() {
     if (stream) cudaStreamDestroy(stream);
   }
@@ -771,6 +799,8 @@ struct GpuJetContext {
   GpuBuf<uint8_t> d_g0, d_g1, d_part;
   GpuBuf<int> d_gains;
   GpuBuf<uint8_t> d_boundary;
+  PinnedBuf<uint8_t> h_g0, h_g1, h_part, h_boundary;
+  PinnedBuf<int> h_gains;
   ~GpuJetContext() {
     if (stream) cudaStreamDestroy(stream);
   }
@@ -926,7 +956,8 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
                               std::vector<int64_t>& out_score,
                               std::vector<uint8_t>& out_overflow,
                               int comm_pen_q10,
-                              bool skip_pw_upload) {
+                              bool skip_pw_upload,
+                              bool use_pinned) {
   if (!impl || impl->loc != loc || impl->n_total != n_total || loc <= 0)
     return false;
 
@@ -934,11 +965,22 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
   cudaStream_t st = impl->stream;
   int ovf_init[2] = {impl->num_ovf, 0};
   if (!skip_pw_upload || !impl->pw_ready) {
-    if (cudaMemcpyAsync(impl->d_parent.ptr, parent, (size_t)n_total * sizeof(int),
-                        cudaMemcpyHostToDevice, st) != cudaSuccess ||
-        cudaMemcpyAsync(impl->d_weight.ptr, weight, (size_t)n_total * sizeof(int),
-                        cudaMemcpyHostToDevice, st) != cudaSuccess)
-      return false;
+    if (use_pinned && impl->h_parent.ensure((size_t)n_total) &&
+        impl->h_weight.ensure((size_t)n_total)) {
+      std::memcpy(impl->h_parent.ptr, parent, (size_t)n_total * sizeof(int));
+      std::memcpy(impl->h_weight.ptr, weight, (size_t)n_total * sizeof(int));
+      if (cudaMemcpyAsync(impl->d_parent.ptr, impl->h_parent.ptr, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(impl->d_weight.ptr, impl->h_weight.ptr, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+    } else {
+      if (cudaMemcpyAsync(impl->d_parent.ptr, parent, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(impl->d_weight.ptr, weight, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+    }
     impl->pw_ready = true;
   }
   if (cudaMemcpyAsync(impl->d_ovf_state.ptr, ovf_init, 2 * sizeof(int),
@@ -988,15 +1030,80 @@ bool GpuClusterGraph::propose(int n_total, int loc, int v0, int c_max,
   out_target.resize((size_t)loc);
   out_score.resize((size_t)loc);
   out_overflow.resize((size_t)loc);
-  if (cudaMemcpyAsync(out_target.data(), impl->d_target.ptr,
-                      (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaMemcpyAsync(out_score.data(), impl->d_score.ptr,
-                      (size_t)loc * sizeof(int64_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaMemcpyAsync(out_overflow.data(), impl->d_overflow.ptr,
-                      (size_t)loc * sizeof(uint8_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess)
-    return false;
+  if (use_pinned && impl->h_target.ensure((size_t)loc) &&
+      impl->h_score.ensure((size_t)loc) && impl->h_overflow.ensure((size_t)loc)) {
+    if (cudaMemcpyAsync(impl->h_target.ptr, impl->d_target.ptr,
+                        (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(impl->h_score.ptr, impl->d_score.ptr,
+                        (size_t)loc * sizeof(int64_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(impl->h_overflow.ptr, impl->d_overflow.ptr,
+                        (size_t)loc * sizeof(uint8_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+      return false;
+    std::memcpy(out_target.data(), impl->h_target.ptr, (size_t)loc * sizeof(int));
+    std::memcpy(out_score.data(), impl->h_score.ptr, (size_t)loc * sizeof(int64_t));
+    std::memcpy(out_overflow.data(), impl->h_overflow.ptr, (size_t)loc * sizeof(uint8_t));
+  } else {
+    if (cudaMemcpyAsync(out_target.data(), impl->d_target.ptr,
+                        (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(out_score.data(), impl->d_score.ptr,
+                        (size_t)loc * sizeof(int64_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(out_overflow.data(), impl->d_overflow.ptr,
+                        (size_t)loc * sizeof(uint8_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+      return false;
+  }
 
+  return true;
+}
+
+bool GpuClusterGraph::apply_merges(int n_total, int n_pairs, const int* mv_ids,
+                                   const int* jn_ids) {
+  if (!impl || !impl->pw_ready || impl->n_total != n_total || n_total <= 0)
+    return false;
+  if (n_pairs <= 0) return true;
+  if (!impl->stream) cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
+  cudaStream_t st = impl->stream;
+  if (!impl->d_pair_mv.ensure((size_t)n_pairs) || !impl->d_pair_jn.ensure((size_t)n_pairs) ||
+      !impl->d_mv_w.ensure((size_t)n_pairs) || !impl->d_parent_tmp.ensure((size_t)n_total)) {
+    impl->pw_ready = false;
+    return false;
+  }
+  if (impl->h_pair_mv.ensure((size_t)n_pairs) && impl->h_pair_jn.ensure((size_t)n_pairs)) {
+    std::memcpy(impl->h_pair_mv.ptr, mv_ids, (size_t)n_pairs * sizeof(int));
+    std::memcpy(impl->h_pair_jn.ptr, jn_ids, (size_t)n_pairs * sizeof(int));
+    if (cudaMemcpyAsync(impl->d_pair_mv.ptr, impl->h_pair_mv.ptr, (size_t)n_pairs * sizeof(int),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(impl->d_pair_jn.ptr, impl->h_pair_jn.ptr, (size_t)n_pairs * sizeof(int),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+      impl->pw_ready = false;
+      return false;
+    }
+  } else {
+    if (cudaMemcpyAsync(impl->d_pair_mv.ptr, mv_ids, (size_t)n_pairs * sizeof(int),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(impl->d_pair_jn.ptr, jn_ids, (size_t)n_pairs * sizeof(int),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+      impl->pw_ready = false;
+      return false;
+    }
+  }
+  int p_blocks = (n_pairs + 255) / 256;
+  int v_blocks = (n_total + 255) / 256;
+  k_apply_pair_parent<<<p_blocks, 256, 0, st>>>(
+      n_pairs, impl->d_pair_mv.ptr, impl->d_pair_jn.ptr,
+      impl->d_parent.ptr, impl->d_weight.ptr, impl->d_mv_w.ptr);
+  k_flatten_parent_step<<<v_blocks, 256, 0, st>>>(
+      n_total, impl->d_parent.ptr, impl->d_parent_tmp.ptr);
+  cudaMemcpyAsync(impl->d_parent.ptr, impl->d_parent_tmp.ptr,
+                  (size_t)n_total * sizeof(int), cudaMemcpyDeviceToDevice, st);
+  k_apply_pair_weight<<<p_blocks, 256, 0, st>>>(
+      n_pairs, impl->d_pair_mv.ptr, impl->d_mv_w.ptr,
+      impl->d_parent.ptr, impl->d_weight.ptr);
+  if (cudaGetLastError() != cudaSuccess) {
+    impl->pw_ready = false;
+    return false;
+  }
   return true;
 }
 
@@ -1043,19 +1150,37 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
                              const uint8_t* flat_g1, const uint8_t* part_loc,
                              std::vector<int>& out_gains,
                              std::vector<uint8_t>& out_boundary,
-                             int p_q10) {
+                             bool use_pinned, int p_q10) {
   if (!impl || impl->loc != loc || loc <= 0) return false;
   if (!impl->stream) cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
   cudaStream_t st = impl->stream;
-  if (total_inc > 0 &&
-      (cudaMemcpyAsync(impl->d_g0.ptr, flat_g0, (size_t)total_inc,
-                       cudaMemcpyHostToDevice, st) != cudaSuccess ||
-       cudaMemcpyAsync(impl->d_g1.ptr, flat_g1, (size_t)total_inc,
-                       cudaMemcpyHostToDevice, st) != cudaSuccess)) {
-    return false;
+  bool pin_in = use_pinned && (total_inc <= 0 || (impl->h_g0.ensure((size_t)total_inc) &&
+                                                  impl->h_g1.ensure((size_t)total_inc))) &&
+                impl->h_part.ensure((size_t)loc);
+  if (total_inc > 0) {
+    if (pin_in) {
+      std::memcpy(impl->h_g0.ptr, flat_g0, (size_t)total_inc);
+      std::memcpy(impl->h_g1.ptr, flat_g1, (size_t)total_inc);
+      if (cudaMemcpyAsync(impl->d_g0.ptr, impl->h_g0.ptr, (size_t)total_inc,
+                          cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(impl->d_g1.ptr, impl->h_g1.ptr, (size_t)total_inc,
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+    } else {
+      if (cudaMemcpyAsync(impl->d_g0.ptr, flat_g0, (size_t)total_inc,
+                          cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(impl->d_g1.ptr, flat_g1, (size_t)total_inc,
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+    }
   }
-  if (cudaMemcpyAsync(impl->d_part.ptr, part_loc, (size_t)loc,
-                      cudaMemcpyHostToDevice, st) != cudaSuccess) {
+  if (pin_in) {
+    std::memcpy(impl->h_part.ptr, part_loc, (size_t)loc);
+    if (cudaMemcpyAsync(impl->d_part.ptr, impl->h_part.ptr, (size_t)loc,
+                        cudaMemcpyHostToDevice, st) != cudaSuccess)
+      return false;
+  } else if (cudaMemcpyAsync(impl->d_part.ptr, part_loc, (size_t)loc,
+                             cudaMemcpyHostToDevice, st) != cudaSuccess) {
     return false;
   }
 
@@ -1085,12 +1210,23 @@ bool GpuJetGraph::eval_gains(int loc, int total_inc, const uint8_t* flat_g0,
 
   out_gains.resize((size_t)loc);
   out_boundary.resize((size_t)loc);
-  if (cudaMemcpyAsync(out_gains.data(), impl->d_gains.ptr,
-                      (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaMemcpyAsync(out_boundary.data(), impl->d_boundary.ptr, (size_t)loc,
-                      cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess)
-    return false;
+  if (use_pinned && impl->h_gains.ensure((size_t)loc) && impl->h_boundary.ensure((size_t)loc)) {
+    if (cudaMemcpyAsync(impl->h_gains.ptr, impl->d_gains.ptr,
+                        (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(impl->h_boundary.ptr, impl->d_boundary.ptr,
+                        (size_t)loc, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+      return false;
+    std::memcpy(out_gains.data(), impl->h_gains.ptr, (size_t)loc * sizeof(int));
+    std::memcpy(out_boundary.data(), impl->h_boundary.ptr, (size_t)loc);
+  } else {
+    if (cudaMemcpyAsync(out_gains.data(), impl->d_gains.ptr,
+                        (size_t)loc * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(out_boundary.data(), impl->d_boundary.ptr, (size_t)loc,
+                        cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+      return false;
+  }
   return true;
 }
 
@@ -1562,12 +1698,37 @@ bool ensure_device_alltoall_slab(int st, int rt, int** out_d_sb, int** out_d_rb)
 
 }  // namespace
 
+bool dist_cuda_comm_ensure(int st, int rt, int** out_d_sb, int** out_d_rb) {
+  if (!dist_cuda_available() || st < 0 || rt < 0) return false;
+  return ensure_device_alltoall_slab(st, rt, out_d_sb, out_d_rb);
+}
+
+bool dist_cuda_stage_alltoallv_prep(int st, const int* h_sb, int rt,
+                                    int** out_d_sb, int** out_d_rb) {
+  if (!dist_cuda_available() || st < 0 || rt < 0) return false;
+  if (!ensure_device_alltoall_slab(st, rt, out_d_sb, out_d_rb)) return false;
+  if (st > 0 && cudaMemcpy(*out_d_sb, h_sb,
+                           (size_t)st * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+    return false;
+  }
+  cudaDeviceSynchronize();
+  return true;
+}
+
+bool dist_cuda_stage_alltoallv_finish(int rt, int* h_rb) {
+  if (rt <= 0) return true;
+  return cudaMemcpy(h_rb, a2a_scratch().d_rb.ptr,
+                    (size_t)rt * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 bool GpuClusterGraph::arb_prepare_and_pack(
     int rank, int nranks, int n_total, int loc, int v0_lo, int c_max,
     int node_size, int locality_boost, uint64_t seed, const int* v0_arr,
-    const int* parent, const int* weight, bool skip_pw_upload, int pass_id,
-    std::vector<int>& out_send_cnt, std::vector<int>& out_send_buf) {
+    const int* parent, const int* weight, bool skip_pw_upload, bool use_pinned,
+    int pass_id, std::vector<int>& out_send_cnt, std::vector<int>& out_send_buf,
+    int* out_d_sb, bool direct_device_buf) {
   (void)pass_id;
+  (void)out_d_sb;
   if (!impl || impl->loc != loc || impl->n_total != n_total || loc <= 0) return false;
   if (!impl->stream) cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
   cudaStream_t st = impl->stream;
@@ -1581,11 +1742,22 @@ bool GpuClusterGraph::arb_prepare_and_pack(
     return false;
 
   if (!skip_pw_upload || !impl->pw_ready) {
-    if (cudaMemcpyAsync(impl->d_parent.ptr, parent, (size_t)n_total * sizeof(int),
-                        cudaMemcpyHostToDevice, st) != cudaSuccess ||
-        cudaMemcpyAsync(impl->d_weight.ptr, weight, (size_t)n_total * sizeof(int),
-                        cudaMemcpyHostToDevice, st) != cudaSuccess)
-      return false;
+    if (use_pinned && impl->h_parent.ensure((size_t)n_total) &&
+        impl->h_weight.ensure((size_t)n_total)) {
+      std::memcpy(impl->h_parent.ptr, parent, (size_t)n_total * sizeof(int));
+      std::memcpy(impl->h_weight.ptr, weight, (size_t)n_total * sizeof(int));
+      if (cudaMemcpyAsync(impl->d_parent.ptr, impl->h_parent.ptr, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(impl->d_weight.ptr, impl->h_weight.ptr, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+    } else {
+      if (cudaMemcpyAsync(impl->d_parent.ptr, parent, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(impl->d_weight.ptr, weight, (size_t)n_total * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+    }
     impl->pw_ready = true;
   }
 
@@ -1627,18 +1799,22 @@ bool GpuClusterGraph::arb_prepare_and_pack(
       impl->d_my_score.ptr, impl->d_arb_disp.ptr, d_sb);
   if (cudaGetLastError() != cudaSuccess) return false;
 
-  out_send_buf.resize((size_t)total_send);
-  if (cudaMemcpyAsync(out_send_buf.data(), d_sb, (size_t)total_send * sizeof(int),
-                      cudaMemcpyDeviceToHost, st) != cudaSuccess)
-    return false;
+  if (!direct_device_buf) {
+    out_send_buf.resize((size_t)total_send);
+    if (cudaMemcpyAsync(out_send_buf.data(), d_sb, (size_t)total_send * sizeof(int),
+                        cudaMemcpyDeviceToHost, st) != cudaSuccess)
+      return false;
+  }
   return cudaStreamSynchronize(st) == cudaSuccess;
 }
 
 bool GpuClusterGraph::arb_arbitrate_incoming(
     int rank, int nranks, int n_total, int loc, int v0_lo, uint64_t seed,
-    const int* h_recv_buf, int rt_ints, std::vector<int>& out_acc_send_cnt,
-    std::vector<int>& out_acc_send_buf) {
+    const int* h_recv_buf, int rt_ints, bool recv_on_device, int* d_rb_ptr,
+    std::vector<int>& out_acc_send_cnt, std::vector<int>& out_acc_send_buf,
+    int* out_d_acc_sb, bool direct_device_buf) {
   (void)n_total;
+  (void)out_d_acc_sb;
   if (!impl || impl->loc != loc || loc <= 0) return false;
   cudaStream_t st = impl->stream;
   if (!impl->d_best_sc.ensure((size_t)loc) ||
@@ -1656,12 +1832,16 @@ bool GpuClusterGraph::arb_arbitrate_incoming(
   const int* d_rb = nullptr;
   int n_in = rt_ints / 4;
   if (n_in > 0) {
-    int *d_sb_unused = nullptr, *d_rb_alloc = nullptr;
-    if (!ensure_device_alltoall_slab(0, rt_ints, &d_sb_unused, &d_rb_alloc)) return false;
-    if (cudaMemcpyAsync(d_rb_alloc, h_recv_buf, (size_t)rt_ints * sizeof(int),
-                        cudaMemcpyHostToDevice, st) != cudaSuccess)
-      return false;
-    d_rb = d_rb_alloc;
+    if (recv_on_device && d_rb_ptr) {
+      d_rb = d_rb_ptr;
+    } else {
+      int *d_sb_unused = nullptr, *d_rb_alloc = nullptr;
+      if (!ensure_device_alltoall_slab(0, rt_ints, &d_sb_unused, &d_rb_alloc)) return false;
+      if (cudaMemcpyAsync(d_rb_alloc, h_recv_buf, (size_t)rt_ints * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess)
+        return false;
+      d_rb = d_rb_alloc;
+    }
   }
 
   int vblocks = (loc + 255) / 256;
@@ -1723,7 +1903,7 @@ bool GpuClusterGraph::arb_arbitrate_incoming(
   }
 
   out_acc_send_buf.clear();
-  if (total_acc > 0) {
+  if (total_acc > 0 && !direct_device_buf) {
     out_acc_send_buf.resize((size_t)total_acc);
     if (cudaMemcpyAsync(out_acc_send_buf.data(), d_sb, (size_t)total_acc * sizeof(int),
                         cudaMemcpyDeviceToHost, st) != cudaSuccess)
@@ -1734,7 +1914,8 @@ bool GpuClusterGraph::arb_arbitrate_incoming(
 
 bool GpuClusterGraph::arb_collect_local_pairs(
     int rank, int nranks, int loc, int v0_lo, const int* h_acc_recv, int rt_ints,
-    std::vector<int>& out_mv, std::vector<int>& out_jn) {
+    bool recv_on_device, int* d_acc_rb_ptr, std::vector<int>& out_mv,
+    std::vector<int>& out_jn) {
   (void)rank;
   (void)nranks;
   (void)loc;
@@ -1752,10 +1933,25 @@ bool GpuClusterGraph::arb_collect_local_pairs(
                         cudaMemcpyDeviceToHost, st) != cudaSuccess)
       return false;
   }
-  if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-  for (int i = 0; i < rem_cnt; ++i) {
-    out_mv[(size_t)loc_cnt + i] = h_acc_recv[i * 2];
-    out_jn[(size_t)loc_cnt + i] = h_acc_recv[i * 2 + 1];
+  if (rem_cnt > 0) {
+    std::vector<int> tmp_rem;
+    const int* rptr = h_acc_recv;
+    if (recv_on_device && d_acc_rb_ptr) {
+      tmp_rem.resize((size_t)rt_ints);
+      if (cudaMemcpyAsync(tmp_rem.data(), d_acc_rb_ptr, (size_t)rt_ints * sizeof(int),
+                          cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+          cudaStreamSynchronize(st) != cudaSuccess)
+        return false;
+      rptr = tmp_rem.data();
+    } else if (cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    for (int i = 0; i < rem_cnt; ++i) {
+      out_mv[(size_t)loc_cnt + i] = rptr[i * 2];
+      out_jn[(size_t)loc_cnt + i] = rptr[i * 2 + 1];
+    }
+  } else if (cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
   }
   return true;
 }

@@ -673,8 +673,10 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
   if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg ||
                        g.topo_dedup != opt.topo_dedup))
     init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
+  g.cuda_mpi = opt.cuda_mpi;
   g.rma_a2a = opt.rma_a2a;
   if (opt.dist_net_meta) enable_dist_net_meta(g);
+  if (opt.local_net_ids) enable_local_net_ids(g);
   auto wall = std::chrono::steady_clock::now();
   if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
   if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
@@ -1160,15 +1162,21 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     o0.dist_net_meta = false;
     RunOpts o1 = o0;
     o1.dist_net_meta = true;
+    RunOpts o2 = o0;
+    o2.dist_net_meta = true;
+    o2.local_net_ids = true;
     RunResult R0 = run_partition(gm, o0);
     RunResult R1 = run_partition(gm, o1);
-    if (!R0.ok || !R1.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
-        R0.comm_vol != R1.comm_vol) {
+    RunResult R2 = run_partition(gm, o2);
+    if (!R0.ok || !R1.ok || !R2.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
+        R0.comm_vol != R1.comm_vol || R0.cut != R2.cut || R0.hash != R2.hash ||
+        R0.comm_vol != R2.comm_vol) {
       dir_parity = 0;
     }
   }
 
-  // 5h) Coarsening dedup, stack stride, Exscan rebalance, p-fanout, GPU arb/contract & Wave 3 checks
+  // Self-checks for majority dedup, milestone stack stride, Exscan rebalance, p-fanout,
+  // GPU arbitration/contraction/handoff, 3-zone local net IDs, and SHP k-way swaps.
   int wave1_ok = 1;
   {
     DistGraph g_d0 = make_rmat(10, 6, 77, rank, nr, true, 16, nullptr, MPI_COMM_WORLD);
@@ -1196,13 +1204,13 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     ow.dist_fold_min_n = 256;
     ow.dist_fold_mode = "ml";
     ow.dedup_majority = true;
-    ow.stack_stride = 1.45;
+    ow.stack_stride = 1.8;
     ow.rebal_exscan = true;
     ow.pfanout = true;
     RunResult Rw2 = run_partition(gw, ow);
     if (!Rw2.ok || !Rw2.balanced || Rw2.cut < 0) wave1_ok = 0;
 
-    // Also test k=4 + k=16 with dist_net_meta, GPU arb/contract, SHP k-way, and RMA counts.
+    // Also test k=4 + k=16 with dist_net_meta + Wave 1 + Wave 2 + Wave 3 flags together.
     RunOpts ow4 = ow;
     ow4.k = 4;
     ow4.deep_mgp = true;
@@ -1210,6 +1218,7 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     ow4.gpu_arb = true;
     ow4.gpu_contract = true;
     ow4.gpu_fold_handoff_pins = 20000;
+    ow4.local_net_ids = true;
     ow4.shp_kway = true;
     ow4.rma_a2a = 1;
     RunResult Rw4 = run_partition(gw, ow4);
