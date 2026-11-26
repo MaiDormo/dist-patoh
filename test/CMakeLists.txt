@@ -44,16 +44,6 @@ set(COMMON_SOURCES
   src/csr.cpp
   src/generators.cpp
   src/mm_loader.cpp
-  src/reorder_rcm.cpp
-  src/reorder_gray.cpp
-  src/reorder_misc.cpp
-  src/reorder_greedy_gp.cpp
-  src/reorder_metis.cpp
-  src/spmv.cpp
-  src/spmm.cpp
-  src/csr_cluster.cpp
-  src/jaccard.cpp
-  src/var_cluster.cpp
   src/bench_common.cpp
   src/dist_patoh/comm.cpp
   src/dist_patoh/dist.cpp
@@ -71,30 +61,6 @@ set(COMMON_SOURCES
   src/dist_patoh/refine_owned.cpp
   src/dist_patoh/refine_resident.cpp
 )
-
-add_executable(bench_cluster apps/bench_cluster.cpp ${COMMON_SOURCES})
-target_link_libraries(bench_cluster OpenMP::OpenMP_CXX)
-if(USE_METIS AND METIS_LIB)
-  target_link_libraries(bench_cluster ${METIS_LIB} ${GKLIB_LIB} m)
-endif()
-
-add_executable(bench_spmv apps/bench_spmv.cpp ${COMMON_SOURCES})
-target_link_libraries(bench_spmv OpenMP::OpenMP_CXX)
-if(USE_METIS AND METIS_LIB)
-  target_link_libraries(bench_spmv ${METIS_LIB} ${GKLIB_LIB} m)
-endif()
-
-add_executable(bench_spmm apps/bench_spmm.cpp ${COMMON_SOURCES})
-target_link_libraries(bench_spmm OpenMP::OpenMP_CXX)
-if(USE_METIS AND METIS_LIB)
-  target_link_libraries(bench_spmm ${METIS_LIB} ${GKLIB_LIB} m)
-endif()
-
-add_executable(check_correctness apps/check_correctness.cpp ${COMMON_SOURCES})
-target_link_libraries(check_correctness OpenMP::OpenMP_CXX)
-if(USE_METIS AND METIS_LIB)
-  target_link_libraries(check_correctness ${METIS_LIB} ${GKLIB_LIB} m)
-endif()
 
 add_executable(check_dist_patoh apps/check_dist_patoh.cpp ${COMMON_SOURCES})
 target_link_libraries(check_dist_patoh OpenMP::OpenMP_CXX)
