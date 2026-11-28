@@ -5,6 +5,7 @@
 #include "io/generators.hpp"
 #include "io/mm_loader.hpp"
 #include "mpi/mpi_coarsen.hpp"
+#include "mpi/mpi_cuda_kernels.hpp"
 #include "mpi/mpi_jet_par.hpp"
 #include "mpi/mpi_refine.hpp"
 #include "mpi/mpi_spectral.hpp"
@@ -670,17 +671,24 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
   R.n = g.n;
   R.fit = g.n > 0 ? 1 : 0;
   if (!R.fit) return R;
-  if (g.nranks > 1 && (!g.topo || g.node_size != opt.node_size || g.topo_agg != opt.topo_agg ||
-                       g.topo_dedup != opt.topo_dedup))
-    init_topo_comms(g, opt.node_size, opt.topo_agg, opt.topo_dedup);
-  g.rma_a2a = opt.rma_a2a;
-  if (opt.dist_net_meta) enable_dist_net_meta(g);
+  RunOpts use = opt;
+  if (use.node_size <= 0) use.node_size = detect_local_node_size(g.comm);
+  g.node_size = use.node_size;
+  if (g.nranks > 1 && (!g.topo || g.node_size != use.node_size || g.topo_agg != use.topo_agg ||
+                       g.topo_dedup != use.topo_dedup))
+    init_topo_comms(g, use.node_size, use.topo_agg, use.topo_dedup);
+  const bool cuda_ok = (use.use_cuda != 0) && dist_cuda_available();
+  g.cuda_mpi = resolve_cuda_mpi_mode(g.comm, use.cuda_mpi, cuda_ok);
+  use.cuda_mpi = g.cuda_mpi ? 1 : 0;
+  use.gpu_persist = resolve_gpu_persist_mode(g.comm, use.gpu_persist, cuda_ok) ? 1 : 0;
+  g.rma_a2a = use.rma_a2a;
+  if (use.dist_net_meta) enable_dist_net_meta(g);
+  if (use.local_net_ids) enable_local_net_ids(g);
   auto wall = std::chrono::steady_clock::now();
-  if constexpr (ProfileLevels) track_storage(g, R, opt.sim_hbm_mb);
+  if constexpr (ProfileLevels) track_storage(g, R, use.sim_hbm_mb);
   if (std::getenv("DIST_PATOH_MEM_AUDIT") != nullptr) {
     print_dist_mem_audit(g, "level0_pre_louvain");
   }
-  RunOpts use = opt;
   if (use.k > 2) {
     int depth = 0;
     while ((1 << depth) < use.k && depth < 16) depth++;
@@ -698,20 +706,20 @@ RunResult run_partition_impl(DistGraph g, const RunOpts& opt) {
   }
   if ((int)labels.size() != g.n) labels.assign(g.n, 0);
   g.part = labels;
-  if (opt.k > 2 && opt.topo_map) {
-    topo_map_parts(g, opt.k, opt.node_size);
+  if (use.k > 2 && use.topo_map) {
+    topo_map_parts(g, use.k, use.node_size);
     labels = g.part;
   }
-  if (opt.k > 2 && (opt.kway_vol_polish || opt.shp_kway)) {
-    kway_vol_polish(g, opt);
-    if (opt.topo_map) topo_map_parts(g, opt.k, opt.node_size);
+  if (use.k > 2 && (use.kway_vol_polish || use.shp_kway)) {
+    kway_vol_polish(g, use);
+    if (use.topo_map) topo_map_parts(g, use.k, use.node_size);
     labels = g.part;
   }
-  refresh_ghosts(g, opt.bins, opt.slack_filter);
+  refresh_ghosts(g, use.bins, use.slack_filter);
   R.part = labels;
-  R.cut = distributed_connectivity(g, std::max(2, opt.k));
-  R.comm_vol = distributed_comm_volume(g, std::max(2, opt.k));
-  R.inter_node_soed = distributed_inter_node_volume(g, std::max(2, opt.k), opt.node_size);
+  R.cut = distributed_connectivity(g, std::max(2, use.k));
+  R.comm_vol = distributed_comm_volume(g, std::max(2, use.k));
+  R.inter_node_soed = distributed_inter_node_volume(g, std::max(2, use.k), use.node_size);
 #ifndef DIST_BENCHMARK
   bipartite_bin_stats(g, R.bins_thread, R.bins_warp, R.bins_cta, R.max_cta_pins);
 #endif
@@ -1160,15 +1168,34 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
     o0.dist_net_meta = false;
     RunOpts o1 = o0;
     o1.dist_net_meta = true;
+    RunOpts o2 = o0;
+    o2.dist_net_meta = true;
+    o2.local_net_ids = true;
     RunResult R0 = run_partition(gm, o0);
     RunResult R1 = run_partition(gm, o1);
-    if (!R0.ok || !R1.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
-        R0.comm_vol != R1.comm_vol) {
+    RunResult R2 = run_partition(gm, o2);
+    if (!R0.ok || !R1.ok || !R2.ok || R0.cut != R1.cut || R0.hash != R1.hash ||
+        R0.comm_vol != R1.comm_vol || R0.cut != R2.cut || R0.hash != R2.hash ||
+        R0.comm_vol != R2.comm_vol) {
+      dir_parity = 0;
+    }
+    // Verify auto-detected node_size == 0 produces bit-exact parity with detected node_size.
+    RunOpts oa0 = o0;
+    oa0.node_size = 0;
+    RunOpts oa1 = o0;
+    oa1.node_size = detect_local_node_size(MPI_COMM_WORLD);
+    oa1.cuda_mpi = 0;
+    oa0.cuda_mpi = -1;
+    if (resolve_cuda_mpi_mode(MPI_COMM_WORLD, 0, false)) dir_parity = 0;
+    RunResult Ra0 = run_partition(gm, oa0);
+    RunResult Ra1 = run_partition(gm, oa1);
+    if (!Ra0.ok || !Ra1.ok || Ra0.hash != Ra1.hash || Ra0.cut != Ra1.cut) {
       dir_parity = 0;
     }
   }
 
-  // 5h) Coarsening dedup, stack stride, Exscan rebalance, p-fanout, GPU arb/contract & Wave 3 checks
+  // Self-checks for majority dedup, milestone stack stride, Exscan rebalance, p-fanout,
+  // GPU arb/contract, local_net_ids, SHP k-way, and RMA count exchange.
   int wave1_ok = 1;
   {
     DistGraph g_d0 = make_rmat(10, 6, 77, rank, nr, true, 16, nullptr, MPI_COMM_WORLD);

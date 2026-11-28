@@ -45,7 +45,7 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       "max_pins=%lld max_net_stored=%lld peak_bytes=%lld band_bytes=%lld peak_rss_bytes=%lld peak_device_bytes=%lld offload_bytes=%lld "
       "ghost_msgs=%lld ints_sent=%lld comm_ints=%lld intra_node_ints=%lld inter_node_ints=%lld total_inter_node_ints=%lld inter_node_bytes=%lld intra_node_msgs=%lld inter_node_msgs=%lld total_inter_node_msgs=%lld alltoall_rounds=%lld "
       "bins_thread=%lld bins_warp=%lld bins_cta=%lld max_cta_pins=%lld migrate=%lld seam_frac=%.5f hub_whole=%d "
-      "cuda=%d dist_net_meta=%d fit=%d hash=%llu ok=%d\n",
+      "cuda=%d dist_net_meta=%d cuda_mpi=%d gpu_persist=%d local_net_ids=%d fit=%d hash=%llu ok=%d\n",
       name.c_str(), opt.k, opt.eps, (unsigned long long)opt.seed, ranks, R.cut, (long long)R.comm_vol,
       (long long)R.inter_node_soed, R.imb, R.balanced, R.n, R.coarse_n, opt.v_fold, opt.coarsen.c_str(), opt.schema.c_str(),
       opt.score_buckets, opt.star_absorb ? 1 : 0, opt.spoke_contract ? 1 : 0, opt.central_below,
@@ -74,7 +74,10 @@ void print_result(const std::string& name, const RunOpts& opt, int ranks, const 
       (long long)R.bins_thread, (long long)R.bins_warp, (long long)R.bins_cta,
       (long long)R.max_cta_pins, (long long)R.migrate, R.seam_frac,
       R.hub_whole, (opt.use_cuda != 0 && dist_cuda_available()) ? 1 : 0,
-      opt.dist_net_meta ? 1 : 0, R.fit,
+      opt.dist_net_meta ? 1 : 0,
+      (opt.cuda_mpi > 0) ? 1 : 0,
+      (opt.gpu_persist > 0) ? 1 : 0,
+      opt.local_net_ids ? 1 : 0, R.fit,
       (unsigned long long)R.hash, R.ok);
   for (const auto& row : R.levels) {
     std::printf(
@@ -104,10 +107,11 @@ struct CliConfig {
   bool self_check = false;
 };
 
-void normalize_run_opts(RunOpts& opt, CliConfig& cfg) {
+void normalize_run_opts(RunOpts& opt, CliConfig& cfg, MPI_Comm comm) {
   if (opt.k < 2) opt.k = 2;
   if (opt.tau_net < 2) opt.tau_net = 2;
   if (opt.hub_cap < opt.tau_net) opt.hub_cap = opt.tau_net;
+  if (opt.node_size <= 0) opt.node_size = detect_local_node_size(comm);
   if (opt.node_size < 1) opt.node_size = 1;
   if (opt.node_local_rounds < 0) opt.node_local_rounds = 0;
   if (opt.locality_boost < 0) opt.locality_boost = 0;
@@ -118,6 +122,13 @@ void normalize_run_opts(RunOpts& opt, CliConfig& cfg) {
   if (opt.v_fold < opt.core) opt.v_fold = opt.core;
   if (opt.nseeds < 1) opt.nseeds = 1;
   if (cfg.seeds < 1) cfg.seeds = 1;
+}
+
+int tri_flag(const std::string& a, int fallback) {
+  if (a == "auto" || a == "-1") return -1;
+  if (a == "0" || a == "off" || a == "false") return 0;
+  if (a == "1" || a == "on" || a == "true") return 1;
+  return fallback;
 }
 
 bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& opt) {
@@ -231,6 +242,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       {"--pfanout", &opt.pfanout, true},
       {"--gpu-arb", &opt.gpu_arb, true},
       {"--gpu-contract", &opt.gpu_contract, true},
+      {"--local-net-ids", &opt.local_net_ids, true},
       {"--shp-kway", &opt.shp_kway, true},
   };
 
@@ -251,7 +263,7 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       opt.tau_net = 64;
       opt.hub_cap = 64;
       opt.hub_fallback = false;
-      opt.node_size = 4;
+      opt.node_size = 0;  // auto-detect shared-memory ranks per node via MPI_Comm_split_type
       opt.node_local_rounds = 2;
       opt.refine = "jet_par";
       opt.twohop_dist = true;
@@ -283,6 +295,8 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       opt.dist_fold_mode = "ml";
       opt.dist_fold_exact = 1;
       opt.use_cuda = 1;
+      opt.cuda_mpi = -1;     // auto (enable only when NVLink P2P + CUDA-aware MPI)
+      opt.gpu_persist = -1;  // auto (enable on NVLink P2P + CUDA, keep off on PCIe)
       return true;
     }
     if (p == "default" || p == "cpu-base") {
@@ -334,12 +348,14 @@ bool parse_cli_args(int argc, char** argv, int rank, CliConfig& cfg, RunOpts& op
       opt.eff_res = std::atoi(find_val("--eff-res", i).c_str());
       if (opt.eff_res > 0) opt.eff_res_iters = opt.eff_res;
     } else if (a == "--cuda") opt.use_cuda = std::atoi(find_val("--cuda", i).c_str()) ? 1 : 0;
+    else if (a == "--cuda-mpi") opt.cuda_mpi = tri_flag(find_val("--cuda-mpi", i), -1);
+    else if (a == "--gpu-persist") opt.gpu_persist = tri_flag(find_val("--gpu-persist", i), -1);
     else if (a == "--bench") opt.profile_levels = !flag(find_val("--bench", i), false);
     else if (a == "--weights") opt.random_weights = find_val("--weights", i) == "random";
     else if (rank == 0) std::fprintf(stderr, "unknown argument %s\n", a.c_str());
   }
 
-  normalize_run_opts(opt, cfg);
+  normalize_run_opts(opt, cfg, MPI_COMM_WORLD);
   if (rank == 0 && opt.use_cuda == 1) {
     if (opt.coarsen != "agg" && opt.coarsen != "lp") {
       std::fprintf(stderr,
@@ -407,9 +423,11 @@ bool build_initial_graph(const CliConfig& cfg, const RunOpts& one, int rank, int
   apply_weights(g, one.seed, one.random_weights);
   g.tau_net = one.tau_net;
   g.hub_cap = one.hub_cap;
-  g.node_size = one.node_size;
+  g.node_size = one.node_size > 0 ? one.node_size : detect_local_node_size(MPI_COMM_WORLD);
+  g.cuda_mpi = resolve_cuda_mpi_mode(MPI_COMM_WORLD, one.cuda_mpi, one.use_cuda != 0);
   g.gpu_contract = one.gpu_contract;
-  init_topo_comms(g, one.node_size, one.topo_agg, one.topo_dedup);
+  g.local_net_ids = one.local_net_ids;
+  init_topo_comms(g, g.node_size, one.topo_agg, one.topo_dedup);
   return true;
 }
 
@@ -439,6 +457,9 @@ int main(int argc, char** argv) {
   for (int s = 0; s < cfg.seeds; ++s) {
     RunOpts one = opt;
     one.seed = opt.seed + (uint64_t)s;
+    const bool cuda_ok = (one.use_cuda != 0) && dist_cuda_available();
+    one.cuda_mpi = resolve_cuda_mpi_mode(MPI_COMM_WORLD, one.cuda_mpi, cuda_ok) ? 1 : 0;
+    one.gpu_persist = resolve_gpu_persist_mode(MPI_COMM_WORLD, one.gpu_persist, cuda_ok) ? 1 : 0;
     DistGraph g;
     std::string tag;
     int fit = 1;

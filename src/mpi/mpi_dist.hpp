@@ -14,6 +14,8 @@
 
 #include "serial/hypergraph.hpp"
 
+struct GpuJetGraph;
+
 struct TopoComms {
   MPI_Comm parent = MPI_COMM_NULL;
   MPI_Comm node_comm = MPI_COMM_NULL;
@@ -23,6 +25,8 @@ struct TopoComms {
   int node_id = 0;
   int local_rank = 0;
   int local_size = 1;
+  mutable uint64_t nccl_key = 0;
+  mutable int nccl_state = 0;  // 0=uninit, 1=ready, -1=unavailable
   ~TopoComms();
 };
 
@@ -38,7 +42,7 @@ struct RunOpts {
   int frontier = 64;
   int tau_net = 64;    // largest net scored exactly during coarsening
   int hub_cap = 64;    // largest net stored whole on one rank; above this, shard
-  int node_size = 4;   // ranks per simulated NVLink node
+  int node_size = 0;   // 0: auto-detect via MPI_Comm_split_type(SHARED); >0: explicit/simulated node size
   int bins = 2;
   double localize_mb = 1.5;
 
@@ -114,6 +118,9 @@ struct RunOpts {
   int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
   bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
   int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
+  int gpu_persist = -1;             // -1: auto (on when NVLink P2P + CUDA), 0: off, 1: force pinned/GPU parent persistence
+  int cuda_mpi = -1;                // -1: auto (on when NVLink P2P + CUDA-aware MPI), 0: off, 1: force device collectives
+  bool local_net_ids = false;       // 3-zone rank-local net ID table (owned + remote small + sharded hubs)
   bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
   bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
   double louvain_penalty = 0.0;     // 0.0: hard same-community wall; >0: cross-community score multiplier (e.g. 0.25)
@@ -208,6 +215,7 @@ struct RunResult {
 };
 
 struct LocalNetSlotIndex {
+  bool use_local = false;
   std::vector<int> net_ptr, slot_li, slot_j;
 };
 
@@ -312,6 +320,74 @@ struct DistNetDir {
   }
 };
 
+// Dense 3-zone per-rank net IDs [0..n_owned) owned, [..+n_rem_small) remote small,
+// [..n_loc) local sharded hubs. Avoids O(nnets) allocations & DistNetDir probes in hot loops.
+struct LocalNetMeta {
+  bool active = false;
+  bool unit_w = true;
+  int n_owned = 0;
+  int n_rem_small = 0;
+  int n_loc = 0;
+  std::vector<int> loc_gid;         // size n_loc: le -> global net e
+  std::vector<uint32_t> loc_sz_sh;  // size n_loc: bit 31 sharded, bits 0..30 size
+  std::vector<uint16_t> loc_own16;  // size n_loc (if nranks <= 65535)
+  std::vector<int> loc_own32;       // size n_loc (if nranks > 65535)
+  std::vector<int> loc_wt;          // size n_loc (when !unit_w)
+  std::vector<int> hub_loc;         // size hub_ids.size(): hub slot i -> le
+  std::vector<int> inc_loc;         // parallel to inc_data: local net id le in [0..n_loc)
+  uint32_t cap = 0;                 // open-addressed gid -> le map of size O(n_loc)
+  std::vector<int> map_key;
+  std::vector<int> map_val;
+
+  inline int find_loc(int gid) const {
+    if (!active || cap == 0 || gid < 0) return -1;
+    uint32_t idx = (uint32_t)(((uint64_t)DistNetDir::mix32((uint32_t)gid) * (uint64_t)cap) >> 32);
+    for (uint32_t step = 0; step < cap; ++step) {
+      int k = map_key[(size_t)idx];
+      if (k == gid) return map_val[(size_t)idx];
+      if (k < 0) return -1;
+      if (++idx == cap) idx = 0;
+    }
+    return -1;
+  }
+  inline int size(int le) const {
+    return (le >= 0 && le < n_loc) ? (int)(loc_sz_sh[(size_t)le] & 0x7fffffffu) : 0;
+  }
+  inline bool sharded(int le) const {
+    return (le >= 0 && le < n_loc) ? ((loc_sz_sh[(size_t)le] & 0x80000000u) != 0) : false;
+  }
+  inline int owner(int le) const {
+    if (le < 0 || le >= n_loc) return 0;
+    return !loc_own16.empty() ? (int)loc_own16[(size_t)le] : loc_own32[(size_t)le];
+  }
+  inline int weight(int le) const {
+    if (unit_w || le < 0 || le >= n_loc) return 1;
+    return loc_wt[(size_t)le];
+  }
+  int64_t bytes() const {
+    int64_t b = (int64_t)(loc_gid.capacity() + loc_sz_sh.capacity() + loc_own32.capacity() +
+                          loc_wt.capacity() + hub_loc.capacity() + inc_loc.capacity() +
+                          map_key.capacity() + map_val.capacity()) * 4;
+    b += (int64_t)loc_own16.capacity() * 2;
+    return b;
+  }
+  void clear() {
+    active = false;
+    unit_w = true;
+    n_owned = n_rem_small = n_loc = 0;
+    cap = 0;
+    std::vector<int>().swap(loc_gid);
+    std::vector<uint32_t>().swap(loc_sz_sh);
+    std::vector<uint16_t>().swap(loc_own16);
+    std::vector<int>().swap(loc_own32);
+    std::vector<int>().swap(loc_wt);
+    std::vector<int>().swap(hub_loc);
+    std::vector<int>().swap(inc_loc);
+    std::vector<int>().swap(map_key);
+    std::vector<int>().swap(map_val);
+  }
+};
+
 struct DistGraph {
   int n = 0;
   int n_orig = 0;  // original finest-level vertex count |V_0| for level-normalized scoring
@@ -321,12 +397,17 @@ struct DistGraph {
   MPI_Comm comm = MPI_COMM_WORLD;
   std::shared_ptr<TopoComms> topo;
   std::shared_ptr<const LocalNetSlotIndex> slot_idx;  // cached inverse of inc; reset when inc changes
+  std::shared_ptr<GpuJetGraph> gpu_jet;               // persistent per-level GPU CSR cache (when HBM allows)
+  int64_t gpu_jet_nnets = -1;
+  int64_t gpu_jet_inc_len = -1;
   int tau_net = 64;
   int hub_cap = 64;
   int node_size = 4;
   bool topo_agg = false;
   bool topo_dedup = false;
+  bool cuda_mpi = false;
   bool gpu_contract = false;
+  bool local_net_ids = false;
   int rma_a2a = -1;
   bool fanout = true;
   bool dist_net_meta = false;
@@ -339,6 +420,7 @@ struct DistGraph {
   std::vector<uint16_t> net_owner16;
   std::vector<int> net_owner32;
   DistNetDir net_dir;
+  LocalNetMeta loc_meta;
   std::vector<int> owned_ids;
   std::vector<int64_t> owned_ptr;
   std::vector<int> owned_data;
@@ -427,6 +509,31 @@ struct DistGraph {
     int64_t b = inc_ptr[(size_t)li], e = inc_ptr[(size_t)li + 1];
     return {inc_data.data() + b, (size_t)(e - b)};
   }
+  IntSpan loc_span(int li) const {
+    if (li < 0 || li + 1 >= (int)inc_ptr.size()) return {};
+    int64_t b = inc_ptr[(size_t)li], e = inc_ptr[(size_t)li + 1];
+    const int* base = loc_meta.active ? loc_meta.inc_loc.data() : inc_data.data();
+    return {base + b, (size_t)(e - b)};
+  }
+  inline int loc_net_sz(int id) const {
+    return loc_meta.active ? loc_meta.size(id) : net_sz(id);
+  }
+  inline int loc_net_wt(int id) const {
+    return loc_meta.active ? loc_meta.weight(id) : net_wt(id);
+  }
+  inline bool loc_is_sharded(int id) const {
+    return loc_meta.active ? loc_meta.sharded(id) : is_sharded(id);
+  }
+  inline int loc_net_own(int id) const {
+    return loc_meta.active ? loc_meta.owner(id) : net_own(id);
+  }
+  inline int loc_gid_of(int id) const {
+    return (loc_meta.active && id >= 0 && id < loc_meta.n_loc) ? loc_meta.loc_gid[(size_t)id] : id;
+  }
+  inline int loc_net_gid(int id) const { return loc_gid_of(id); }
+  inline int loc_n_nets() const {
+    return loc_meta.active ? loc_meta.n_loc : nnets;
+  }
   IntSpan owned_span(int i) const {
     if (i < 0 || i + 1 >= (int)owned_ptr.size()) return {};
     int64_t b = owned_ptr[(size_t)i], e = owned_ptr[(size_t)i + 1];
@@ -445,6 +552,10 @@ struct DistGraph {
   }
   void clear_inc_and_ghosts() {
     slot_idx.reset();
+    gpu_jet.reset();
+    gpu_jet_nnets = -1;
+    gpu_jet_inc_len = -1;
+    loc_meta.clear();
     std::vector<int64_t>().swap(inc_ptr);
     std::vector<int>().swap(inc_data);
     std::vector<int>().swap(g_ptr);
@@ -485,6 +596,12 @@ int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
 void trim_host_heap();
 void enable_dist_net_meta(DistGraph& g);
+void rebuild_local_net_meta(DistGraph& g);
+void enable_local_net_ids(DistGraph& g);
+int detect_local_node_size(MPI_Comm comm);
+bool dist_mpi_cuda_aware();
+bool resolve_cuda_mpi_mode(MPI_Comm comm, int cuda_mpi_opt, bool require_cuda);
+bool resolve_gpu_persist_mode(MPI_Comm comm, int gpu_persist_opt, bool require_cuda);
 void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
                                  std::vector<int>& net_to_sh);
 void print_dist_mem_audit(const DistGraph& g, const char* tag);
@@ -497,10 +614,12 @@ struct NetMsg {
 void init_topo_comms(DistGraph& g, int node_size, bool topo_agg, bool topo_dedup = false);
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
-// Flat contiguous MPI_Alltoallv with RMA/collective count exchange and comm accounting.
+// Two-tier / device-native flat MPI_Alltoallv: routes intra-node via node_comm
+// (NVLink P2P / NCCL) and inter-node via RDMA when cuda_mpi=1, else host MPI_Alltoallv.
 bool alltoallv_device_counts_and_exchange(
     DistGraph& g, const std::vector<int>& sc, const std::vector<int>& h_sb,
-    std::vector<int>& out_rc, std::vector<int>& out_h_rb);
+    bool send_on_device, std::vector<int>& out_rc, std::vector<int>& out_h_rb,
+    bool want_recv_on_device, int** out_d_rb);
 void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
                              std::vector<std::vector<int>>& recv);
 
@@ -574,7 +693,9 @@ struct CompactDistGraph {
   int node_size = 4;
   bool topo_agg = false;
   bool topo_dedup = false;
+  bool cuda_mpi = false;
   bool gpu_contract = false;
+  bool local_net_ids = false;
   int rma_a2a = -1;
   bool fanout = true;
   bool dist_net_meta = false;
