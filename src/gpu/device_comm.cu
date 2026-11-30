@@ -9,12 +9,15 @@
 
 namespace {
 
-enum class ElemKind { I32, U32, I64 };
+enum class ElemKind { I32, U32, I64, F64 };
 
-size_t elem_bytes(ElemKind k) { return (k == ElemKind::I64) ? sizeof(int64_t) : sizeof(int); }
+size_t elem_bytes(ElemKind k) {
+  return (k == ElemKind::I64 || k == ElemKind::F64) ? sizeof(int64_t) : sizeof(int);
+}
 
 ncclDataType_t to_nccl_type(ElemKind k) {
   if (k == ElemKind::I64) return ncclInt64;
+  if (k == ElemKind::F64) return ncclFloat64;
   if (k == ElemKind::U32) return ncclUint32;
   return ncclInt32;
 }
@@ -68,7 +71,6 @@ bool alltoallv_raw(const gpu::DeviceComm& dc, const void* d_send,
   void* d_recv = nullptr;
   if (!ensure_recv(recv_ctx, (size_t)total_recv, &d_recv)) return false;
   if (total_send == 0 && total_recv == 0) return true;
-  if (cudaDeviceSynchronize() != cudaSuccess) return false;
 
   if (dc.nranks == 1) {
     return cudaMemcpyAsync(d_recv, d_send, (size_t)total_recv * esz, cudaMemcpyDeviceToDevice,
@@ -114,7 +116,6 @@ bool allreduce_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKin
                    ncclRedOp_t op) {
   if (count == 0 || dc.nranks <= 1) return true;
   if (!d_buf || !dc.nccl_comm) return false;
-  if (cudaDeviceSynchronize() != cudaSuccess) return false;
   if (ncclAllReduce(d_buf, d_buf, count, to_nccl_type(kind), op, dc.nccl_comm, dc.stream) !=
       ncclSuccess) {
     return false;
@@ -138,7 +139,6 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
   void* d_recv = nullptr;
   if (!ensure_recv(recv_ctx, (size_t)total, &d_recv)) return false;
   if (total == 0) return true;
-  if (cudaDeviceSynchronize() != cudaSuccess) return false;
 
   if (dc.nranks == 1) {
     return cudaMemcpyAsync(d_recv, d_send, (size_t)total * esz, cudaMemcpyDeviceToDevice,
@@ -242,6 +242,10 @@ bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf) {
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int64_t>& buf) {
   return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::I64, ncclSum);
+}
+
+bool device_allreduce_sum(const DeviceComm& dc, DevBuf<double>& buf) {
+  return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::F64, ncclSum);
 }
 
 bool device_allreduce_max(const DeviceComm& dc, DevBuf<uint32_t>& buf) {

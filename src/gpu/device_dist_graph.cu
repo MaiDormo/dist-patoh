@@ -14,7 +14,14 @@ bool gpu_set_device_for_rank(int local_rank) {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return false;
   int dev = ((local_rank % count) + count) % count;
-  return cudaSetDevice(dev) == cudaSuccess;
+  if (cudaSetDevice(dev) != cudaSuccess) return false;
+  // Retain default stream-ordered mempool memory so transient ScratchBuf allocs avoid driver stalls
+  cudaMemPool_t pool = nullptr;
+  if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool != nullptr) {
+    uint64_t thresh = UINT64_MAX;
+    cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
+  }
+  return true;
 }
 
 bool upload_from_host(const DistGraph& h, DeviceDistGraph* d) {

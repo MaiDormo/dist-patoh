@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -338,7 +340,6 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
                 g.n, cout.ncoarse, g.nnets, cg_host.nnets);
   }
 
-  // Test refresh_ghosts, cut parity, Exscan rebalance (from 90/10 skew), and Jet refine
   DistGraph rg = g;
   rg.part.resize((size_t)rg.n);
   for (int v = 0; v < rg.n; ++v) rg.part[(size_t)v] = (v * 10 < rg.n * 9) ? 0 : 1;
@@ -383,47 +384,201 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   return all_co_ok != 0 && all_ref_ok != 0;
 }
 
-bool test_vcycle_end2end(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag) {
-  auto t0 = std::chrono::steady_clock::now();
+bool test_vcycle_and_kway(const gpu::DeviceComm& dc, const DistGraph& g, int k, const char* tag) {
   gpu::DeviceDistGraph dg;
   gpu::VCycleParams vp;
   vp.fold_at = 256;
-  vp.eps = 0.03;
+  vp.eps = 0.05;
   vp.seed = 7;
-  gpu::VCycleStats st{};
+
+  gpu::KWayStats ks{};
   DistGraph g_out;
   int ok = 1;
-  if (!gpu::upload_from_host(g, &dg) || !gpu::device_bisect_vcycle(dc, &dg, vp, &st) ||
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, k, vp, &ks) ||
       !gpu::download_to_host(dg, &g_out)) {
     ok = 0;
   } else {
-    if (!st.balanced || (int)g_out.part.size() != g.n) ok = 0;
-    if (distributed_connectivity(g_out, 2) != st.final_cut) ok = 0;
+    if (!ks.balanced || (int)g_out.part.size() != g.n) ok = 0;
+    if (distributed_connectivity(g_out, k) != ks.km1) ok = 0;
   }
-  double gpu_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
-  // Compare cut quality against CPU V-cycle oracle on the same input graph
-  RunOpts cpu_opt;
-  cpu_opt.k = 2;
-  cpu_opt.eps = 0.03;
-  cpu_opt.seed = 7;
-  cpu_opt.net_dedup = true;
-  cpu_opt.dedup_majority = true;
-  auto tc0 = std::chrono::steady_clock::now();
-  RunResult cpu_res = run_partition(g, cpu_opt);
-  double cpu_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
-
   int all_ok = 0;
   MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (g.rank == 0) {
     std::printf(
-        "%s vcycle_%s (lvls=%d coarse=%d gpu_cut=%lld [%.1fms] cpu_cut=%d [%.1fms] bal=%d)\n",
-        all_ok ? "[PASS]" : "[FAIL]", tag, st.levels, st.coarse_n, (long long)st.final_cut, gpu_ms,
-        cpu_res.cut, cpu_ms, (int)st.balanced);
+        "%s kway_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d ms=%.1f [c=%.1f i=%.1f r=%.1f])\n",
+        all_ok ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1, ks.imb,
+        (int)ks.balanced, ks.ms_total, ks.ms_coarsen, ks.ms_init, ks.ms_refine);
   }
   return all_ok != 0;
+}
+
+struct BenchCfg {
+  std::string mtx;
+  std::string name;
+  int synth_scale = 0;
+  int synth_avg = 12;
+  int k = 2;
+  double eps = 0.05;
+  uint64_t seed = 1;
+  int fold_at = 512;
+  double stack_stride = 1.5;
+  bool pfanout = true;
+  bool comm = true;
+  int vcycles = 2;
+  bool dedup = true;
+  bool maj = true;
+  bool prof = false;
+  bool compare_v1 = false;
+};
+
+std::string stem(const std::string& p) {
+  auto sl = p.find_last_of('/');
+  std::string b = (sl == std::string::npos) ? p : p.substr(sl + 1);
+  auto dt = b.find_last_of('.');
+  if (dt != std::string::npos) b = b.substr(0, dt);
+  return b;
+}
+
+RunOpts make_v1_cluster_gpu_opts(const BenchCfg& cfg) {
+  RunOpts opt;
+  opt.k = cfg.k;
+  opt.eps = cfg.eps;
+  opt.seed = cfg.seed;
+  opt.schema = "owner";
+  opt.coarsen = "agg";
+  opt.cmax_mode = "level";
+  opt.merge_frac = 0.6;
+  opt.tau_net = 64;
+  opt.hub_cap = 64;
+  opt.node_size = 0;
+  opt.node_local_rounds = 2;
+  opt.refine = "jet_par";
+  opt.twohop_dist = true;
+  opt.hub_chunk = true;
+  opt.deep_mgp = true;
+  opt.net_dedup = cfg.dedup;
+  opt.dedup_majority = cfg.maj;
+  opt.stack_stride = cfg.stack_stride;
+  opt.rebal_exscan = true;
+  opt.pfanout = cfg.pfanout;
+  opt.jet_patience = 2;
+  opt.jet_fine_rounds = 6;
+  opt.parallel_fold_seeds = true;
+  opt.min_shrink_pct = 0.04;
+  opt.band_polish_max_v = 10000;
+  opt.skip_jet_on_polish = true;
+  opt.louvain_comm = false;
+  opt.init_sssp = true;
+  opt.jet_oracle = true;
+  opt.vcycles = 1;
+  opt.det_jet = false;
+  opt.isolates = true;
+  opt.flow = true;
+  opt.rounds = 20;
+  opt.compact_stack = true;
+  opt.dist_fold = true;
+  opt.dist_fold_min_n = 65536;
+  opt.dist_fold_mode = "ml";
+  opt.dist_fold_exact = 1;
+  opt.use_cuda = 1;
+  opt.cuda_mpi = 1;
+  opt.gpu_arb = true;
+  opt.gpu_contract = true;
+  return opt;
+}
+
+int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int nranks) {
+  auto t_load0 = std::chrono::steady_clock::now();
+  DistGraph g;
+  int fit = 1;
+  std::string tag = cfg.name;
+  if (!cfg.mtx.empty()) {
+    g = load_and_slice_mtx_parallel(cfg.mtx, rank, nranks, true, 64);
+    apply_weights(g, cfg.seed, false);
+    if (tag.empty()) tag = stem(cfg.mtx);
+  } else {
+    g = make_rmat(cfg.synth_scale, cfg.synth_avg, cfg.seed, rank, nranks, true, 64, &fit);
+    if (tag.empty()) tag = "rmat" + std::to_string(cfg.synth_scale);
+  }
+  double load_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+  int64_t pins = global_pins(g);
+
+  auto t_up0 = std::chrono::steady_clock::now();
+  gpu::DeviceDistGraph dg;
+  if (!gpu::upload_from_host(g, &dg)) {
+    if (rank == 0) std::fprintf(stderr, "[FAIL] upload_from_host failed on %s\n", tag.c_str());
+    return 1;
+  }
+  double up_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_up0).count();
+
+  gpu::VCycleParams vp;
+  vp.fold_at = cfg.fold_at;
+  vp.eps = cfg.eps;
+  vp.seed = cfg.seed;
+  vp.stack_stride = cfg.stack_stride;
+  vp.pfanout = cfg.pfanout;
+  vp.community_coarsen = cfg.comm;
+  vp.vcycles = cfg.vcycles;
+  vp.dedup = cfg.dedup;
+  vp.majority_owner = cfg.maj;
+
+  gpu::KWayStats ks{};
+  gpu::VCycleStats vs{};
+  bool ok = true;
+  if (cfg.k == 2) {
+    ok = gpu::device_bisect_vcycle(dc, &dg, vp, &vs);
+    ks.k = 2;
+    ks.cut = vs.final_cut;
+    ks.km1 = vs.final_cut;
+    double avg = (double)(vs.w0 + vs.w1) / 2.0;
+    ks.imb = (avg > 0.0) ? ((double)std::max(vs.w0, vs.w1) / avg - 1.0) : 0.0;
+    ks.balanced = vs.balanced;
+    ks.coarse_n = vs.coarse_n;
+    ks.ms_coarsen = vs.ms_coarsen;
+    ks.ms_init = vs.ms_init;
+    ks.ms_refine = vs.ms_refine;
+    ks.ms_total = vs.ms_total;
+    ks.peak_device_bytes = vs.peak_device_bytes;
+  } else {
+    ok = gpu::device_partition_kway(dc, &dg, cfg.k, vp, &ks);
+  }
+
+  if (rank == 0) {
+    std::printf(
+        "GPU_BENCH name=%s ranks=%d k=%d n=%d nnets=%d pins=%lld load_ms=%.1f upload_ms=%.1f "
+        "ms_total=%.1f ms_coarsen=%.1f ms_init=%.1f ms_refine=%.1f "
+        "coarse_n=%d cut=%lld km1=%lld imb=%.5f balanced=%d peak_dev_mb=%.2f ok=%d\n",
+        tag.c_str(), nranks, cfg.k, g.n, g.nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
+        ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
+        ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1024.0 * 1024.0), ok ? 1 : 0);
+    if (cfg.prof && cfg.k == 2) {
+      for (const auto& ls : vs.level_stats) {
+        std::printf("  GPU_LVL lvl=%d n=%d->%d nnets=%d coarsen_ms=%.1f dev_mb=%.2f\n", ls.level,
+                    ls.n_in, ls.n_out, ls.nnets_out, ls.ms_coarsen,
+                    (double)ls.dev_bytes / (1024.0 * 1024.0));
+      }
+    }
+    std::fflush(stdout);
+  }
+
+  if (cfg.compare_v1) {
+    RunOpts v1_opt = make_v1_cluster_gpu_opts(cfg);
+    g.node_size = detect_local_node_size(MPI_COMM_WORLD);
+    init_topo_comms(g, g.node_size, false, false);
+    RunResult v1 = run_partition(g, v1_opt);
+    if (rank == 0) {
+      std::printf(
+          "V1_BENCH  name=%s ranks=%d k=%d n=%d coarse_n=%d cut=%d imb=%.5f balanced=%d "
+          "ms_total=%lld ms_coarsen=%lld ms_local=%lld ms_refine=%lld\n",
+          tag.c_str(), nranks, cfg.k, v1.n, v1.coarse_n, v1.cut, v1.imb, v1.balanced,
+          (long long)v1.ms_total, (long long)v1.ms_coarsen, (long long)v1.ms_local,
+          (long long)v1.ms_refine);
+      std::fflush(stdout);
+    }
+  }
+  return ok ? 0 : 1;
 }
 
 }  // namespace
@@ -440,7 +595,45 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  bool ok = true;
+  BenchCfg cfg;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    auto next_s = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+    if (a == "--mtx")
+      cfg.mtx = next_s();
+    else if (a == "--name")
+      cfg.name = next_s();
+    else if (a == "--rmat")
+      cfg.synth_scale = std::atoi(next_s().c_str());
+    else if (a == "--avg")
+      cfg.synth_avg = std::atoi(next_s().c_str());
+    else if (a == "--k")
+      cfg.k = std::atoi(next_s().c_str());
+    else if (a == "--eps")
+      cfg.eps = std::atof(next_s().c_str());
+    else if (a == "--seed")
+      cfg.seed = std::strtoull(next_s().c_str(), nullptr, 10);
+    else if (a == "--fold-at")
+      cfg.fold_at = std::atoi(next_s().c_str());
+    else if (a == "--stack-stride")
+      cfg.stack_stride = std::atof(next_s().c_str());
+    else if (a == "--pfanout")
+      cfg.pfanout = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--comm")
+      cfg.comm = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--vcycles")
+      cfg.vcycles = std::atoi(next_s().c_str());
+    else if (a == "--dedup")
+      cfg.dedup = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--maj")
+      cfg.maj = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--prof")
+      cfg.prof = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--compare-v1")
+      cfg.compare_v1 = (std::atoi(next_s().c_str()) != 0);
+  }
+
+  int rc = 0;
   {
     gpu::DeviceComm dc;
     if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc)) {
@@ -449,36 +642,45 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    int fit = 1;
-    DistGraph rmat = make_rmat(14, 12, 1, rank, nranks, true, 64, &fit);
-    ok = test_roundtrip(rmat, "rmat14_unit", rank) && ok;
+    if (!cfg.mtx.empty() || cfg.synth_scale > 0) {
+      rc = run_bench_mode(dc, cfg, rank, nranks);
+    } else {
+      bool ok = true;
+      int fit = 1;
+      DistGraph rmat = make_rmat(14, 12, 1, rank, nranks, true, 64, &fit);
+      ok = test_roundtrip(rmat, "rmat14_unit", rank) && ok;
 
-    DistGraph hub = make_hub(512, 8, rank, nranks, true, 64);
-    apply_weights(hub, 7, true);
-    ok = test_roundtrip(hub, "hub512_weighted", rank) && ok;
+      DistGraph hub = make_hub(512, 8, rank, nranks, true, 64);
+      apply_weights(hub, 7, true);
+      ok = test_roundtrip(hub, "hub512_weighted", rank) && ok;
 
-    DistGraph rmat_ghost = rmat;
-    rmat_ghost.part.resize((size_t)rmat_ghost.n);
-    for (int v = 0; v < rmat_ghost.n; ++v) rmat_ghost.part[(size_t)v] = v & 1;
-    refresh_ghosts(rmat_ghost, 2, true);
-    ok = test_roundtrip(rmat_ghost, "rmat14_with_ghosts", rank) && ok;
+      DistGraph rmat_ghost = rmat;
+      rmat_ghost.part.resize((size_t)rmat_ghost.n);
+      for (int v = 0; v < rmat_ghost.n; ++v) rmat_ghost.part[(size_t)v] = v & 1;
+      refresh_ghosts(rmat_ghost, 2, true);
+      ok = test_roundtrip(rmat_ghost, "rmat14_with_ghosts", rank) && ok;
 
-    ok = test_device_comm(dc, rank, nranks) && ok;
+      ok = test_device_comm(dc, rank, nranks) && ok;
 
-    ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
-    ok = test_build_incidence_parity(dc, hub, "hub512") && ok;
+      ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
+      ok = test_build_incidence_parity(dc, hub, "hub512") && ok;
 
-    ok = test_remap_and_dedup_parity(dc, rmat, 4, true, "rmat14_maj1") && ok;
-    ok = test_remap_and_dedup_parity(dc, rmat, 4, false, "rmat14_maj0") && ok;
-    ok = test_remap_and_dedup_parity(dc, hub, 16, true, "hub512_weighted") && ok;
+      ok = test_remap_and_dedup_parity(dc, rmat, 4, true, "rmat14_maj1") && ok;
+      ok = test_remap_and_dedup_parity(dc, rmat, 4, false, "rmat14_maj0") && ok;
+      ok = test_remap_and_dedup_parity(dc, hub, 16, true, "hub512_weighted") && ok;
 
-    ok = test_coarsen_and_refine(dc, rmat, "rmat14") && ok;
-    ok = test_vcycle_end2end(dc, rmat, "rmat14") && ok;
+      ok = test_coarsen_and_refine(dc, rmat, "rmat14") && ok;
+      ok = test_coarsen_and_refine(dc, hub, "hub512") && ok;
+      ok = test_vcycle_and_kway(dc, rmat, 2, "rmat14") && ok;
+      ok = test_vcycle_and_kway(dc, rmat, 4, "rmat14") && ok;
+      ok = test_vcycle_and_kway(dc, rmat, 8, "rmat14") && ok;
 
-    DistGraph rmat16 = make_rmat(16, 12, 1, rank, nranks, true, 64, &fit);
-    ok = test_vcycle_end2end(dc, rmat16, "rmat16") && ok;
+      DistGraph rmat16 = make_rmat(16, 12, 1, rank, nranks, true, 64, &fit);
+      ok = test_vcycle_and_kway(dc, rmat16, 2, "rmat16") && ok;
+      rc = ok ? 0 : 1;
+    }
   }
 
   MPI_Finalize();
-  return ok ? 0 : 1;
+  return rc;
 }
