@@ -206,7 +206,8 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     ${DIST_MPI_LIB_SOURCES}
     src/mpi/mpi_cuda_kernels.cu
     src/gpu/device_dist_graph.cu
-    src/gpu/device_comm.cu)
+    src/gpu/device_comm.cu
+    src/gpu/device_contract.cu)
   set_property(TARGET eval_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
   target_link_libraries(eval_gpu OpenMP::OpenMP_CXX MPI::MPI_CXX CUDA::cudart)
   target_compile_options(eval_gpu PRIVATE

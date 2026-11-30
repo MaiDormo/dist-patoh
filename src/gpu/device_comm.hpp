@@ -15,7 +15,8 @@ namespace gpu {
 struct DeviceComm;
 void device_comm_destroy(DeviceComm* dc);
 
-// Move-only RAII wrapper owning an MPI communicator, CUDA stream, and NCCL communicator
+// Move-only RAII wrapper owning an MPI communicator, CUDA stream, and NCCL
+// communicator
 struct DeviceComm {
   MPI_Comm comm = MPI_COMM_NULL;
   int rank = 0;
@@ -51,10 +52,12 @@ struct DeviceComm {
   void reset() { device_comm_destroy(this); }
 };
 
-// Initialize GPU communicator from an MPI_Comm (must reset() / go out of scope before MPI_Finalize)
+// Initialize GPU communicator from an MPI_Comm (must reset() / go out of scope
+// before MPI_Finalize)
 bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out);
 
-// NCCL collective operations purely on GPU DevBufs (with np == 1 local copy shortcut)
+// NCCL collective operations purely on GPU DevBufs (with np == 1 local copy
+// shortcut)
 bool device_alltoallv(const DeviceComm& dc, const DevBuf<int>& send,
                       const std::vector<int>& send_counts, DevBuf<int>& recv,
                       std::vector<int>& recv_counts);
@@ -64,8 +67,10 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf);
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int64_t>& buf);
+bool device_allreduce_max(const DeviceComm& dc, DevBuf<uint32_t>& buf);
 
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int>& recv);
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv);
+bool device_allgatherv(const DeviceComm& dc, const DevBuf<uint32_t>& send, DevBuf<uint32_t>& recv);
 
 }  // namespace gpu

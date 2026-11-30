@@ -1,10 +1,14 @@
 #include <mpi.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include "gpu/device_comm.hpp"
+#include "gpu/device_contract.hpp"
 #include "gpu/device_dist_graph.hpp"
 #include "mpi/mpi_dist.hpp"
 
@@ -29,7 +33,8 @@ bool vec_eq(const std::vector<T>& a, const std::vector<T>& b, const char* field,
   return false;
 }
 
-bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int rank) {
+bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int rank,
+                  bool check_owned_order = true) {
   bool ok = true;
   auto chk = [&](bool cond, const char* what) {
     if (!cond) {
@@ -59,9 +64,24 @@ bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int r
       ok = false;
     }
   }
-  ok = vec_eq(a.owned_ids, b.owned_ids, "owned_ids", tag, rank) && ok;
-  ok = vec_eq(a.owned_ptr, b.owned_ptr, "owned_ptr", tag, rank) && ok;
-  ok = vec_eq(a.owned_data, b.owned_data, "owned_data", tag, rank) && ok;
+  if (check_owned_order) {
+    ok = vec_eq(a.owned_ids, b.owned_ids, "owned_ids", tag, rank) && ok;
+    ok = vec_eq(a.owned_ptr, b.owned_ptr, "owned_ptr", tag, rank) && ok;
+    ok = vec_eq(a.owned_data, b.owned_data, "owned_data", tag, rank) && ok;
+  } else {
+    auto to_map = [](const DistGraph& g) {
+      std::map<int, std::vector<int>> m;
+      for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+        auto sp = g.owned_span((int)i);
+        m[g.owned_ids[i]].assign(sp.begin(), sp.end());
+      }
+      return m;
+    };
+    if (to_map(a) != to_map(b)) {
+      std::fprintf(stderr, "[FAIL] %s rank=%d owned map mismatch\n", tag, rank);
+      ok = false;
+    }
+  }
   ok = vec_eq(a.hub_ids, b.hub_ids, "hub_ids", tag, rank) && ok;
   ok = vec_eq(a.hub_pins, b.hub_pins, "hub_pins", tag, rank) && ok;
   ok = vec_eq(a.inc_ptr, b.inc_ptr, "inc_ptr", tag, rank) && ok;
@@ -84,7 +104,6 @@ bool test_roundtrip(const DistGraph& g, const char* tag, int rank) {
       !graphs_equal(g, roundtrip, tag, rank)) {
     local_ok = 0;
   }
-  // Check across ALL ranks so a failure on rank 3 never goes unnoticed on rank 0
   int all_ok = 0;
   MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (rank == 0) {
@@ -94,15 +113,9 @@ bool test_roundtrip(const DistGraph& g, const char* tag, int rank) {
   return all_ok != 0;
 }
 
-bool test_device_comm(int rank, int nranks) {
-  gpu::DeviceComm dc;
-  if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc)) {
-    if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
-    return false;
-  }
+bool test_device_comm(const gpu::DeviceComm& dc, int rank, int nranks) {
   int local_ok = 1;
 
-  // 1) Skewed int32 alltoallv (includes 0-count destinations and >100K elements)
   std::vector<int> sc((size_t)nranks, 0);
   std::vector<int> h_send;
   for (int d = 0; d < nranks; ++d) {
@@ -140,7 +153,6 @@ bool test_device_comm(int rank, int nranks) {
     if (off != h_recv.size()) local_ok = 0;
   }
 
-  // 2) int64_t allreduce_sum + allgatherv
   std::vector<int64_t> h_red(4);
   for (int i = 0; i < 4; ++i) h_red[(size_t)i] = (int64_t)(rank + 1) * (i + 10);
   gpu::DevBuf<int64_t> d_red, d_gsend, d_grecv;
@@ -174,6 +186,142 @@ bool test_device_comm(int rank, int nranks) {
   return all_ok != 0;
 }
 
+bool test_build_incidence_parity(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag) {
+  DistGraph cpu_g = g;
+  rebuild_incidence_from_nets(cpu_g);
+
+  gpu::DeviceDistGraph dg;
+  DistGraph gpu_g;
+  int local_ok = 1;
+  if (!gpu::upload_from_host(g, &dg)) {
+    local_ok = 0;
+  } else {
+    dg.inc_ptr.reset();
+    dg.inc_data.reset();
+    if (!gpu::device_build_incidence(dc, &dg) || !gpu::download_to_host(dg, &gpu_g) ||
+        !vec_eq(cpu_g.inc_ptr, gpu_g.inc_ptr, "inc_ptr", tag, g.rank) ||
+        !vec_eq(cpu_g.inc_data, gpu_g.inc_data, "inc_data", tag, g.rank)) {
+      local_ok = 0;
+    }
+  }
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s build_inc_%s (loc=%d inc_len=%zu)\n", all_ok ? "[PASS]" : "[FAIL]", tag, dg.loc,
+                gpu_g.inc_data.size());
+  }
+  return all_ok != 0;
+}
+
+// Build a deterministic cross-rank coarsening map that creates duplicate nets
+// and shrinks hubs.
+void make_coarse_map(const DistGraph& g, int divisor, std::vector<int>& map, int& n_new,
+                     std::vector<int>& v0_new, std::vector<int>& vw_new) {
+  n_new = std::max(2, g.n / divisor);
+  map.resize((size_t)g.n);
+  vw_new.assign((size_t)n_new, 0);
+  for (int v = 0; v < g.n; ++v) {
+    int c = (int)(((uint64_t)(uint32_t)v * 2654435761ULL >> 16) % (uint64_t)n_new);
+    if (v % 7 == 0) c = (v / divisor) % n_new;
+    map[(size_t)v] = c;
+    int w = (v < (int)g.vw.size()) ? g.vw[(size_t)v] : 1;
+    vw_new[(size_t)c] += w;
+  }
+  v0_new = block_starts(n_new, g.nranks);
+}
+
+using OwnedMultiset = std::map<std::vector<int>, int64_t>;
+
+OwnedMultiset collect_owned_multiset(const DistGraph& g) {
+  OwnedMultiset out;
+  for (size_t i = 0; i < g.owned_ids.size(); ++i) {
+    auto sp = g.owned_span((int)i);
+    std::vector<int> pins(sp.begin(), sp.end());
+    out[pins] = std::min<int64_t>(1000000000LL, out[pins] + g.net_wt(g.owned_ids[i]));
+  }
+  return out;
+}
+
+bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, int divisor,
+                                 bool majority_owner, const char* tag) {
+  std::vector<int> map, v0_new, vw_new;
+  int n_new = 0;
+  make_coarse_map(g, divisor, map, n_new, v0_new, vw_new);
+
+  // 1) Remap with build_inc=true: verify exact graph + incidence parity
+  DistGraph cpu_rem = remap_graph(g, map, n_new, v0_new, vw_new, true);
+
+  gpu::DeviceDistGraph dg, dg_rem;
+  gpu::DevBuf<int> d_map, d_v0_new, d_vw_new;
+  DistGraph gpu_rem;
+  int rem_ok = 1;
+  if (!gpu::upload_from_host(g, &dg) || !d_map.upload(map) || !d_v0_new.upload(v0_new) ||
+      !d_vw_new.upload(vw_new) ||
+      !gpu::device_remap_graph(dc, dg, d_map, n_new, d_v0_new, d_vw_new, g.fanout, true, &dg_rem) ||
+      !gpu::download_to_host(dg_rem, &gpu_rem) ||
+      !graphs_equal(cpu_rem, gpu_rem, tag, g.rank,
+                    /*check_owned_order=*/false)) {
+    rem_ok = 0;
+  }
+  int all_rem_ok = 0;
+  MPI_Allreduce(&rem_ok, &all_rem_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s remap_%s (n=%d->%d owned=%zu hubs=%zu inc=%zu)\n",
+                all_rem_ok ? "[PASS]" : "[FAIL]", tag, g.n, gpu_rem.n, gpu_rem.owned_ids.size(),
+                gpu_rem.hub_ids.size(), gpu_rem.inc_data.size());
+  }
+
+  // 2) Fused remap(build_inc=false) + dedup_compact_nets parity
+  DistGraph cpu_dd = remap_graph(g, map, n_new, v0_new, vw_new, false);
+  dedup_compact_nets(cpu_dd, majority_owner);
+
+  gpu::DeviceDistGraph dg_dd;
+  DistGraph gpu_dd;
+  int dd_ok = 1;
+  if (!gpu::device_remap_graph(dc, dg, d_map, n_new, d_v0_new, d_vw_new, g.fanout, false, &dg_dd) ||
+      !gpu::device_dedup_compact_nets(dc, &dg_dd, majority_owner) ||
+      !gpu::download_to_host(dg_dd, &gpu_dd)) {
+    dd_ok = 0;
+  } else {
+    if (cpu_dd.n != gpu_dd.n || cpu_dd.nnets != gpu_dd.nnets ||
+        cpu_dd.unit_net_w != gpu_dd.unit_net_w || cpu_dd.v0 != gpu_dd.v0 ||
+        cpu_dd.vw != gpu_dd.vw) {
+      std::fprintf(stderr,
+                   "[FAIL] dedup_%s rank=%d meta mismatch (nnets %d vs %d, "
+                   "unit %d vs %d)\n",
+                   tag, g.rank, cpu_dd.nnets, gpu_dd.nnets, (int)cpu_dd.unit_net_w,
+                   (int)gpu_dd.unit_net_w);
+      dd_ok = 0;
+    }
+    // Same majority-owner routing -> exact per-rank (sorted_pins -> weight)
+    // multiset
+    if (dd_ok && collect_owned_multiset(cpu_dd) != collect_owned_multiset(gpu_dd)) {
+      std::fprintf(stderr, "[FAIL] dedup_%s rank=%d owned multiset mismatch\n", tag, g.rank);
+      dd_ok = 0;
+    }
+    // Surviving hub fragment pins & weights must match exact global IDs/pins
+    if (dd_ok && (cpu_dd.hub_ids != gpu_dd.hub_ids || cpu_dd.hub_pins != gpu_dd.hub_pins)) {
+      std::fprintf(stderr, "[FAIL] dedup_%s rank=%d hub mismatch\n", tag, g.rank);
+      dd_ok = 0;
+    }
+    // GPU incidence must match CPU incidence rebuilt from GPU's own net lists
+    DistGraph gpu_inc_ref = gpu_dd;
+    rebuild_incidence_from_nets(gpu_inc_ref);
+    if (dd_ok &&
+        (gpu_dd.inc_ptr != gpu_inc_ref.inc_ptr || gpu_dd.inc_data != gpu_inc_ref.inc_data)) {
+      std::fprintf(stderr, "[FAIL] dedup_%s rank=%d inc mismatch\n", tag, g.rank);
+      dd_ok = 0;
+    }
+  }
+  int all_dd_ok = 0;
+  MPI_Allreduce(&dd_ok, &all_dd_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s dedup_%s (nnets %d->%d unit_w=%d maj=%d)\n", all_dd_ok ? "[PASS]" : "[FAIL]",
+                tag, g.nnets, gpu_dd.nnets, (int)gpu_dd.unit_net_w, (int)majority_owner);
+  }
+  return all_rem_ok != 0 && all_dd_ok != 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -190,7 +338,13 @@ int main(int argc, char** argv) {
 
   bool ok = true;
   {
-    // Scope all DistGraph / DeviceDistGraph / DeviceComm objects BEFORE MPI_Finalize()
+    gpu::DeviceComm dc;
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc)) {
+      if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
+      MPI_Finalize();
+      return 1;
+    }
+
     int fit = 1;
     DistGraph rmat = make_rmat(14, 12, 1, rank, nranks, true, 64, &fit);
     ok = test_roundtrip(rmat, "rmat14_unit", rank) && ok;
@@ -199,12 +353,20 @@ int main(int argc, char** argv) {
     apply_weights(hub, 7, true);
     ok = test_roundtrip(hub, "hub512_weighted", rank) && ok;
 
-    rmat.part.resize((size_t)rmat.n);
-    for (int v = 0; v < rmat.n; ++v) rmat.part[(size_t)v] = v & 1;
-    refresh_ghosts(rmat, 2, true);
-    ok = test_roundtrip(rmat, "rmat14_with_ghosts", rank) && ok;
+    DistGraph rmat_ghost = rmat;
+    rmat_ghost.part.resize((size_t)rmat_ghost.n);
+    for (int v = 0; v < rmat_ghost.n; ++v) rmat_ghost.part[(size_t)v] = v & 1;
+    refresh_ghosts(rmat_ghost, 2, true);
+    ok = test_roundtrip(rmat_ghost, "rmat14_with_ghosts", rank) && ok;
 
-    ok = test_device_comm(rank, nranks) && ok;
+    ok = test_device_comm(dc, rank, nranks) && ok;
+
+    ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
+    ok = test_build_incidence_parity(dc, hub, "hub512") && ok;
+
+    ok = test_remap_and_dedup_parity(dc, rmat, 4, true, "rmat14_maj1") && ok;
+    ok = test_remap_and_dedup_parity(dc, rmat, 4, false, "rmat14_maj0") && ok;
+    ok = test_remap_and_dedup_parity(dc, hub, 16, true, "hub512_weighted") && ok;
   }
 
   MPI_Finalize();

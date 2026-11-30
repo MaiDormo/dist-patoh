@@ -9,11 +9,15 @@
 
 namespace {
 
-enum class ElemKind { I32, I64 };
+enum class ElemKind { I32, U32, I64 };
 
 size_t elem_bytes(ElemKind k) { return (k == ElemKind::I64) ? sizeof(int64_t) : sizeof(int); }
 
-ncclDataType_t to_nccl_type(ElemKind k) { return (k == ElemKind::I64) ? ncclInt64 : ncclInt32; }
+ncclDataType_t to_nccl_type(ElemKind k) {
+  if (k == ElemKind::I64) return ncclInt64;
+  if (k == ElemKind::U32) return ncclUint32;
+  return ncclInt32;
+}
 
 bool check_all_ranks(MPI_Comm comm, int nranks, bool local_ok) {
   int val = local_ok ? 1 : 0;
@@ -47,7 +51,8 @@ bool alltoallv_raw(const gpu::DeviceComm& dc, const void* d_send,
   if ((int)send_counts.size() != dc.nranks) return false;
   size_t esz = elem_bytes(kind);
 
-  // Trade 1 int per peer so every rank knows the exact receive size before allocating
+  // Trade 1 int per peer so every rank knows the exact receive size before
+  // allocating
   recv_counts.assign((size_t)dc.nranks, 0);
   if (dc.nranks == 1) {
     recv_counts[0] = send_counts[0];
@@ -105,11 +110,12 @@ bool alltoallv_raw(const gpu::DeviceComm& dc, const void* d_send,
   return cudaStreamSynchronize(dc.stream) == cudaSuccess;
 }
 
-bool allreduce_sum_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKind kind) {
+bool allreduce_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKind kind,
+                   ncclRedOp_t op) {
   if (count == 0 || dc.nranks <= 1) return true;
   if (!d_buf || !dc.nccl_comm) return false;
   if (cudaDeviceSynchronize() != cudaSuccess) return false;
-  if (ncclAllReduce(d_buf, d_buf, count, to_nccl_type(kind), ncclSum, dc.nccl_comm, dc.stream) !=
+  if (ncclAllReduce(d_buf, d_buf, count, to_nccl_type(kind), op, dc.nccl_comm, dc.stream) !=
       ncclSuccess) {
     return false;
   }
@@ -231,11 +237,15 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
 }
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf) {
-  return allreduce_sum_raw(dc, buf.ptr, buf.len, ElemKind::I32);
+  return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::I32, ncclSum);
 }
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int64_t>& buf) {
-  return allreduce_sum_raw(dc, buf.ptr, buf.len, ElemKind::I64);
+  return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::I64, ncclSum);
+}
+
+bool device_allreduce_max(const DeviceComm& dc, DevBuf<uint32_t>& buf) {
+  return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::U32, ncclMax);
 }
 
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int>& recv) {
@@ -244,6 +254,10 @@ bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int
 
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv) {
   return allgatherv_raw(dc, send.ptr, send.len, ElemKind::I64, ensure_devbuf_cb<int64_t>, &recv);
+}
+
+bool device_allgatherv(const DeviceComm& dc, const DevBuf<uint32_t>& send, DevBuf<uint32_t>& recv) {
+  return allgatherv_raw(dc, send.ptr, send.len, ElemKind::U32, ensure_devbuf_cb<uint32_t>, &recv);
 }
 
 }  // namespace gpu
