@@ -414,24 +414,35 @@ struct DistGraph {
   bool unit_net_w = false;
   std::vector<int> v0;  // size nranks+1, rank r owns [v0[r], v0[r+1])
   std::vector<int> vw;
-  std::vector<int> comm_id;  // optional Louvain community labels for community-restricted coarsening
-  std::vector<int> net_w;
+  std::vector<int> comm_id;  // optional Louvain community labels for community-restricted coarsening (i.e. two vertices with commi_id different are forbidden to merge)
+
+  //Global Metadata for hyperedges: 
+  std::vector<int> net_w; //weight
   std::vector<uint32_t> net_size_sharded;  // bit 31 = sharded, bits 0..30 = net_size
+  // owner 16 / 32 which rank own it's value (uses half ram if ranks are below 65535)
   std::vector<uint16_t> net_owner16;
   std::vector<int> net_owner32;
-  DistNetDir net_dir;
+  DistNetDir net_dir; // Optional RAM-saver (--dist-net-meta 1) so you don't replicate O(nnets)
+                      // arrays on every rank
   LocalNetMeta loc_meta;
-  std::vector<int> owned_ids;
-  std::vector<int64_t> owned_ptr;
-  std::vector<int> owned_data;
-  std::vector<int> hub_ids;
-  std::vector<std::vector<int>> hub_pins;
+  //Small nets <= hub_cap (in this case 64)
+  std::vector<int> owned_ids; //global id of the net
+  std::vector<int64_t> owned_ptr; // slice of owned data
+  std::vector<int> owned_data; // the vertex ids (pins) inside those owned nets
+  // Hub net >  hub_cap (64)
+  std::vector<int> hub_ids; // global id of the hub net
+  std::vector<std::vector<int>> hub_pins; // only the pin inside it's rank
+  
+  //incidence list: local (to this rank) vertices -> nets
   std::vector<int64_t> inc_ptr;  // local vertices only, index v - v0[rank]
-  std::vector<int> inc_data;
-  std::vector<int> g_ptr;
-  std::vector<uint8_t> g0_flat, g1_flat;
-  std::vector<int> owned_sig0, owned_sig1;
-  std::vector<int> hub_sig0, hub_sig1;
+  std::vector<int> inc_data; // holds global net (also hubs) ids touching those local vertices
+  
+  // g -> ghost partition counts, 
+  // sig -> sigma0/sigma1 ("how many pins of net e are currently in partition 0 / partition 1")
+  std::vector<int> g_ptr; // mirrors inc_ptr
+  std::vector<uint8_t> g0_flat, g1_flat; // mirrors inc_data (exact same length as inc_data)
+  std::vector<int> owned_sig0, owned_sig1; // Exact for small net (owned_ids[])
+  std::vector<int> hub_sig0, hub_sig1; // Exact global for hub (hub_ids[]) (summed across ranks)
 
   inline int net_wt(int e) const {
     if (net_dir.active) return net_dir.weight(e);

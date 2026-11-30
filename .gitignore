@@ -2,6 +2,7 @@
 .vscode/
 /build/
 /build-*/
+/compile_commands.json
 /logs/
 /python312/
 /venv_baselines/

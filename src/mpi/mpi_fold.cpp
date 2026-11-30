@@ -16,7 +16,6 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
-#include <unordered_map>
 #include <unistd.h>
 
 namespace {
@@ -112,7 +111,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     std::vector<int> up;
   };
   std::vector<Frame> stack;
-  if (g.n_orig <= 0) g.n_orig = g.n;
+  if (g.n_orig <= 0) g.n_orig = g.n; // finest input graph's vertex count
   if (opt.louvain_comm && opt.louvain_delay <= 0 && !opt.preserve_part &&
       g.comm_id.empty() && g.n > opt.core * 4) {
     auto tl = std::chrono::steady_clock::now();
@@ -165,12 +164,15 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     R.seam_frac = info.seam_frac;
     R.ints_sent = std::max(R.ints_sent, nxt.ints_sent);
     R.comm_ints = std::max(R.comm_ints, nxt.comm_ints);
-    if (!info.shrunk || info.ncoarse <= 0) {
+    if (!info.shrunk || info.ncoarse <= 0) { // Coarsening round has 0 merged vertices.
       if (!stack.back().g.comm_id.empty()) {
-        // Community-restricted coarsening converged: lift community wall to coarsen quotient graph.
+        // If Louvain communities were blocking merges across community borders, clear comm_id
+        // to unlock borders and retry the exact same level
         stack.back().g.comm_id.clear();
         continue;
       }
+      // if still stuck above 65k verticee, turn on emergency hub sampling + star absorption
+      // and retry once
       if (opt.gpu_deep && level_opt.gpu_hub_sample <= 0 &&
           stack.back().g.n > std::max(fold_at * 2, 65536)) {
         level_opt.gpu_hub_sample = (opt.gpu_hub_sample > 0) ? opt.gpu_hub_sample : 64;
@@ -320,6 +322,7 @@ void bisect_vcycle_impl(DistGraph g, const RunOpts& opt, std::vector<int>& part,
     const DistGraph& coarse = stack[l + 1].g;
     fine.part.assign(fine.n, 0);
     for (int v = 0; v < fine.n && v < (int)stack[l].up.size(); ++v) {
+      //give every fine vertex v the partition of it's coarse parten c
       int c = stack[l].up[v];
       if (c >= 0 && c < (int)coarse.part.size()) fine.part[v] = coarse.part[c];
     }

@@ -197,6 +197,30 @@ elseif(USE_CUDA)
   message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
 endif()
 
+set(DIST_MPI_LIB_SOURCES ${DIST_MPI_SOURCES})
+list(REMOVE_ITEM DIST_MPI_LIB_SOURCES apps/eval_dist_mpi.cpp)
+
+add_executable(eval_gpu apps/prototypes/eval_gpu.cpp ${DIST_MPI_LIB_SOURCES})
+target_link_libraries(eval_gpu OpenMP::OpenMP_CXX MPI::MPI_CXX)
+target_compile_options(eval_gpu PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+if(USE_CUDA AND CUDAToolkit_FOUND)
+  set_property(TARGET eval_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
+  target_sources(eval_gpu PRIVATE
+    src/mpi/mpi_cuda_kernels.cu
+    src/gpu/device_dist_graph.cu
+    src/gpu/device_comm.cu)
+  target_link_libraries(eval_gpu CUDA::cudart)
+  target_compile_definitions(eval_gpu PRIVATE DIST_MPI_CUDA)
+  dist_patoh_attach_nccl(eval_gpu DIST_MPI_NCCL)
+else()
+  target_sources(eval_gpu PRIVATE
+    src/mpi/mpi_cuda_kernels_stub.cpp
+    src/gpu/device_graph_stub.cpp
+    src/gpu/device_comm_stub.cpp)
+endif()
+
 # ---------------------------------------------------------------------------
 # Optional Distributed Baselines
 # ---------------------------------------------------------------------------
