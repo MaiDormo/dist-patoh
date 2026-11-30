@@ -8,43 +8,135 @@
 #include <vector>
 
 #include "gpu/device_contract.hpp"
+#include "gpu/device_util.cuh"
+
+namespace gpu {
+namespace detail {
+
+__global__ void k_i32_to_i64_util(int n, const int* __restrict__ in, int64_t* __restrict__ out) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = (int64_t)in[i];
+}
+
+__global__ void k_fill_iota_util(int n, int offset, int* __restrict__ out) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = offset + i;
+}
+
+bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n, DevBuf<int64_t>* out_ptr,
+                            int64_t* total_out) {
+  if (!out_ptr->ensure((size_t)n + 1)) return false;
+  if (cudaMemsetAsync(out_ptr->ptr, 0, sizeof(int64_t), st) != cudaSuccess) return false;
+  if (n <= 0) {
+    if (total_out) *total_out = 0;
+    return cudaStreamSynchronize(st) == cudaSuccess;
+  }
+
+  DevBuf<int64_t> d_in64;
+  if (!d_in64.ensure((size_t)n)) return false;
+  k_i32_to_i64_util<<<grid_for(n), kBlockSize, 0, st>>>(n, d_counts, d_in64.ptr);
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  size_t tmp_bytes = 0;
+  if (cub::DeviceScan::InclusiveSum(nullptr, tmp_bytes, d_in64.ptr, out_ptr->ptr + 1, n, st) !=
+      cudaSuccess) {
+    return false;
+  }
+  DevBuf<uint8_t> d_tmp;
+  if (!d_tmp.ensure(std::max<size_t>(1, tmp_bytes))) return false;
+  if (cub::DeviceScan::InclusiveSum(d_tmp.ptr, tmp_bytes, d_in64.ptr, out_ptr->ptr + 1, n, st) !=
+      cudaSuccess) {
+    return false;
+  }
+  int64_t tot = 0;
+  if (cudaMemcpyAsync(&tot, out_ptr->ptr + n, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  if (total_out) *total_out = tot;
+  return true;
+}
+
+bool cub_sort_unique_u64(cudaStream_t st, int64_t count, DevBuf<uint64_t>& d_keys,
+                         DevBuf<uint64_t>* d_uniq, int64_t* out_nuniq) {
+  if (count <= 0) {
+    d_uniq->reset();
+    *out_nuniq = 0;
+    return true;
+  }
+  if (count > std::numeric_limits<int>::max()) return false;
+  int n = (int)count;
+
+  DevBuf<uint64_t> d_sorted;
+  DevBuf<int> d_nuniq;
+  if (!d_sorted.ensure((size_t)n) || !d_uniq->ensure((size_t)n) || !d_nuniq.ensure(1)) {
+    return false;
+  }
+  size_t b_sort = 0, b_uniq = 0;
+  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys.ptr, d_sorted.ptr, n, 0, 64, st) !=
+          cudaSuccess ||
+      cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, n, st) !=
+          cudaSuccess) {
+    return false;
+  }
+  DevBuf<uint8_t> d_tmp;
+  if (!d_tmp.ensure(std::max<size_t>(1, std::max(b_sort, b_uniq)))) return false;
+  if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys.ptr, d_sorted.ptr, n, 0, 64, st) !=
+          cudaSuccess ||
+      cub::DeviceSelect::Unique(d_tmp.ptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, n, st) !=
+          cudaSuccess) {
+    return false;
+  }
+  int n_uniq = 0;
+  if (cudaMemcpyAsync(&n_uniq, d_nuniq.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  d_uniq->len = (size_t)n_uniq;
+  *out_nuniq = (int64_t)n_uniq;
+  return true;
+}
+
+bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, DevBuf<uint64_t>& d_keys_in,
+                            DevBuf<uint64_t>* d_keys_out, DevBuf<int>& d_vals_in,
+                            DevBuf<int>* d_vals_out) {
+  if (n <= 0) {
+    d_keys_out->reset();
+    d_vals_out->reset();
+    return true;
+  }
+  if (!d_keys_out->ensure((size_t)n) || !d_vals_out->ensure((size_t)n)) return false;
+  size_t tmp_bytes = 0;
+  if (cub::DeviceRadixSort::SortPairs(nullptr, tmp_bytes, d_keys_in.ptr, d_keys_out->ptr,
+                                      d_vals_in.ptr, d_vals_out->ptr, n, 0, 64,
+                                      st) != cudaSuccess) {
+    return false;
+  }
+  DevBuf<uint8_t> d_tmp;
+  if (!d_tmp.ensure(std::max<size_t>(1, tmp_bytes))) return false;
+  return cub::DeviceRadixSort::SortPairs(d_tmp.ptr, tmp_bytes, d_keys_in.ptr, d_keys_out->ptr,
+                                         d_vals_in.ptr, d_vals_out->ptr, n, 0, 64,
+                                         st) == cudaSuccess &&
+         cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+bool fill_iota_i32(cudaStream_t st, int n, int offset, DevBuf<int>* out) {
+  if (!out->ensure((size_t)n)) return false;
+  if (n <= 0) return true;
+  k_fill_iota_util<<<grid_for(n), kBlockSize, 0, st>>>(n, offset, out->ptr);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace detail
+}  // namespace gpu
 
 namespace {
 
-constexpr int kBlockSize = 256;
+using namespace gpu::detail;
+
 constexpr int64_t kMaxNetWeight = 1000000000LL;
-constexpr uint64_t kInvalidKey = 0xffffffffffffffffULL;
-
-int grid_for(int64_t n) { return (n <= 0) ? 0 : (int)((n + kBlockSize - 1) / kBlockSize); }
-
-// ---------- Device primitives ----------
-
-__device__ __forceinline__ int dev_block_owner(int v, int nranks, const int* __restrict__ v0) {
-  int lo = 0, hi = nranks;
-  while (lo + 1 < hi) {
-    int mid = lo + ((hi - lo) >> 1);
-    if (v >= v0[mid])
-      lo = mid;
-    else
-      hi = mid;
-  }
-  return lo;
-}
-
-// Finds segment `i in [0, n_segs)` such that `ptr[i] <= pos < ptr[i + 1]` even
-// across empty segments.
-__device__ __forceinline__ int dev_upper_bound_seg(const int64_t* __restrict__ ptr, int n_segs,
-                                                   int64_t pos) {
-  int lo = 0, hi = n_segs;
-  while (lo + 1 < hi) {
-    int mid = lo + ((hi - lo) >> 1);
-    if (ptr[mid] <= pos)
-      lo = mid;
-    else
-      hi = mid;
-  }
-  return lo;
-}
 
 __device__ __forceinline__ uint64_t dev_hash_pins_arr(const int* __restrict__ pins, int len) {
   uint64_t h = 0x9e3779b97f4a7c15ull ^ (uint64_t)(uint32_t)len;
@@ -131,105 +223,6 @@ __global__ void k_fill_const(int n, int val, int* __restrict__ out) {
 __global__ void k_check_non_unit_w(int n, const int* __restrict__ w, int* __restrict__ flag) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n && w[i] != 1) atomicExch(flag, 1);
-}
-
-bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n,
-                            gpu::DevBuf<int64_t>* out_ptr, int64_t* total_out) {
-  if (!out_ptr->ensure((size_t)n + 1)) return false;
-  if (cudaMemsetAsync(out_ptr->ptr, 0, sizeof(int64_t), st) != cudaSuccess) return false;
-  if (n <= 0) {
-    if (total_out) *total_out = 0;
-    return cudaStreamSynchronize(st) == cudaSuccess;
-  }
-
-  gpu::DevBuf<int64_t> d_in64;
-  if (!d_in64.ensure((size_t)n)) return false;
-  k_i32_to_i64<<<grid_for(n), kBlockSize, 0, st>>>(n, d_counts, d_in64.ptr);
-  if (cudaGetLastError() != cudaSuccess) return false;
-
-  size_t tmp_bytes = 0;
-  if (cub::DeviceScan::InclusiveSum(nullptr, tmp_bytes, d_in64.ptr, out_ptr->ptr + 1, n, st) !=
-      cudaSuccess) {
-    return false;
-  }
-  gpu::DevBuf<uint8_t> d_tmp;
-  if (!d_tmp.ensure(std::max<size_t>(1, tmp_bytes))) return false;
-  if (cub::DeviceScan::InclusiveSum(d_tmp.ptr, tmp_bytes, d_in64.ptr, out_ptr->ptr + 1, n, st) !=
-      cudaSuccess) {
-    return false;
-  }
-  int64_t tot = 0;
-  if (cudaMemcpyAsync(&tot, out_ptr->ptr + n, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
-  }
-  if (total_out) *total_out = tot;
-  return true;
-}
-
-bool cub_sort_unique_u64(cudaStream_t st, int64_t count, gpu::DevBuf<uint64_t>& d_keys,
-                         gpu::DevBuf<uint64_t>* d_uniq, int64_t* out_nuniq) {
-  if (count <= 0) {
-    d_uniq->reset();
-    *out_nuniq = 0;
-    return true;
-  }
-  if (count > std::numeric_limits<int>::max()) return false;
-  int n = (int)count;
-
-  gpu::DevBuf<uint64_t> d_sorted;
-  gpu::DevBuf<int> d_nuniq;
-  if (!d_sorted.ensure((size_t)n) || !d_uniq->ensure((size_t)n) || !d_nuniq.ensure(1)) {
-    return false;
-  }
-  size_t b_sort = 0, b_uniq = 0;
-  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys.ptr, d_sorted.ptr, n, 0, 64, st) !=
-          cudaSuccess ||
-      cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, n, st) !=
-          cudaSuccess) {
-    return false;
-  }
-  gpu::DevBuf<uint8_t> d_tmp;
-  if (!d_tmp.ensure(std::max<size_t>(1, std::max(b_sort, b_uniq)))) return false;
-  if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys.ptr, d_sorted.ptr, n, 0, 64, st) !=
-          cudaSuccess ||
-      cub::DeviceSelect::Unique(d_tmp.ptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, n, st) !=
-          cudaSuccess) {
-    return false;
-  }
-  int n_uniq = 0;
-  if (cudaMemcpyAsync(&n_uniq, d_nuniq.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
-  }
-  d_uniq->len = (size_t)n_uniq;
-  *out_nuniq = (int64_t)n_uniq;
-  return true;
-}
-
-bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, gpu::DevBuf<uint64_t>& d_keys_in,
-                            gpu::DevBuf<uint64_t>* d_keys_out, gpu::DevBuf<int>& d_vals_in,
-                            gpu::DevBuf<int>* d_vals_out) {
-  if (n <= 0) {
-    d_keys_out->reset();
-    d_vals_out->reset();
-    return true;
-  }
-  if (!d_keys_out->ensure((size_t)n) || !d_vals_out->ensure((size_t)n)) return false;
-  size_t tmp_bytes = 0;
-  if (cub::DeviceRadixSort::SortPairs(nullptr, tmp_bytes, d_keys_in.ptr, d_keys_out->ptr,
-                                      d_vals_in.ptr, d_vals_out->ptr, n, 0, 64,
-                                      st) != cudaSuccess) {
-    return false;
-  }
-  gpu::DevBuf<uint8_t> d_tmp;
-  if (!d_tmp.ensure(std::max<size_t>(1, tmp_bytes))) return false;
-  return cub::DeviceRadixSort::SortPairs(d_tmp.ptr, tmp_bytes, d_keys_in.ptr, d_keys_out->ptr,
-                                         d_vals_in.ptr, d_vals_out->ptr, n, 0, 64,
-                                         st) == cudaSuccess &&
-         cudaStreamSynchronize(st) == cudaSuccess;
 }
 
 bool compress_net_weights_gpu(cudaStream_t st, gpu::DeviceDistGraph* g) {
