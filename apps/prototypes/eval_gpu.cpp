@@ -94,19 +94,19 @@ bool test_roundtrip(const DistGraph& g, const char* tag, int rank) {
   return all_ok != 0;
 }
 
-bool test_comm_mode(gpu::CommMode mode, const char* name, int rank, int nranks) {
+bool test_device_comm(int rank, int nranks) {
   gpu::DeviceComm dc;
-  if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, mode)) {
-    if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm(%s)\n", name);
+  if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc)) {
+    if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
     return false;
   }
   int local_ok = 1;
 
-  // 1) Skewed alltoallv (includes 0-count destinations and >100K element transfers)
+  // 1) Skewed int32 alltoallv (includes 0-count destinations and >100K elements)
   std::vector<int> sc((size_t)nranks, 0);
   std::vector<int> h_send;
   for (int d = 0; d < nranks; ++d) {
-    if (nranks > 1 && ((rank + d) % 3 == 2)) continue;  // test 0-count destination
+    if (nranks > 1 && ((rank + d) % 3 == 2)) continue;
     int cnt = (d == 0) ? 131072 : (17 * (rank + 1) + 5 * (d + 1));
     sc[(size_t)d] = cnt;
     for (int i = 0; i < cnt; ++i) h_send.push_back(rank * 1000000 + d * 10000 + i);
@@ -140,13 +140,13 @@ bool test_comm_mode(gpu::CommMode mode, const char* name, int rank, int nranks) 
     if (off != h_recv.size()) local_ok = 0;
   }
 
-  // 2) int64_t alltoallv + allreduce_sum + allgatherv
+  // 2) int64_t allreduce_sum + allgatherv
   std::vector<int64_t> h_red(4);
   for (int i = 0; i < 4; ++i) h_red[(size_t)i] = (int64_t)(rank + 1) * (i + 10);
   gpu::DevBuf<int64_t> d_red, d_gsend, d_grecv;
   std::vector<int64_t> h_red_out, h_grecv;
   std::vector<int64_t> h_gsend = {(int64_t)rank * 100 + 1, (int64_t)rank * 100 + 2};
-  if (rank == 1) h_gsend.push_back(103);  // variable lengths across ranks
+  if (rank == 1) h_gsend.push_back(103);
   if (!d_red.upload(h_red) || !gpu::device_allreduce_sum(dc, d_red) || !d_red.download(h_red_out) ||
       !d_gsend.upload(h_gsend) || !gpu::device_allgatherv(dc, d_gsend, d_grecv) ||
       !d_grecv.download(h_grecv)) {
@@ -168,24 +168,10 @@ bool test_comm_mode(gpu::CommMode mode, const char* name, int rank, int nranks) 
   int all_ok = 0;
   MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (rank == 0) {
-    std::printf("%s comm_%s (mode=%d nccl=%d cuda_mpi=%d)\n", all_ok ? "[PASS]" : "[FAIL]", name,
-                (int)dc.active_mode, (int)dc.has_nccl, (int)dc.has_cuda_mpi);
+    std::printf("%s comm_nccl (ranks=%d nccl=%d)\n", all_ok ? "[PASS]" : "[FAIL]", nranks,
+                dc.nccl_comm ? 1 : 0);
   }
   return all_ok != 0;
-}
-
-bool test_all_comm_modes(int rank, int nranks) {
-  gpu::DeviceComm probe;
-  if (!gpu::init_device_comm(MPI_COMM_WORLD, &probe, gpu::CommMode::Auto)) return false;
-  bool has_nccl = probe.has_nccl;
-  bool has_cuda_mpi = probe.has_cuda_mpi;
-  probe.reset();
-
-  bool ok = test_comm_mode(gpu::CommMode::Auto, "auto", rank, nranks);
-  ok = test_comm_mode(gpu::CommMode::HostFallback, "host", rank, nranks) && ok;
-  if (has_nccl) ok = test_comm_mode(gpu::CommMode::Nccl, "nccl", rank, nranks) && ok;
-  if (has_cuda_mpi) ok = test_comm_mode(gpu::CommMode::CudaMpi, "cuda_mpi", rank, nranks) && ok;
-  return ok;
 }
 
 }  // namespace
@@ -197,15 +183,9 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
   if (!gpu::gpu_set_device_for_rank(get_local_node_rank())) {
-#ifdef DIST_MPI_CUDA
-    if (rank == 0) std::fprintf(stderr, "[FAIL] CUDA enabled but no GPU bound\n");
+    if (rank == 0) std::fprintf(stderr, "[FAIL] failed to bind CUDA device\n");
     MPI_Finalize();
     return 1;
-#else
-    if (rank == 0) std::printf("[SKIP] eval_gpu built without CUDA (USE_CUDA=OFF)\n");
-    MPI_Finalize();
-    return 0;
-#endif
   }
 
   bool ok = true;
@@ -224,7 +204,7 @@ int main(int argc, char** argv) {
     refresh_ghosts(rmat, 2, true);
     ok = test_roundtrip(rmat, "rmat14_with_ghosts", rank) && ok;
 
-    ok = test_all_comm_modes(rank, nranks) && ok;
+    ok = test_device_comm(rank, nranks) && ok;
   }
 
   MPI_Finalize();
