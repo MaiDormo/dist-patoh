@@ -62,15 +62,9 @@ set(SERIAL_SOURCES
   src/serial/score.cpp
 )
 
-set(PROTOTYPE_COMMON_SOURCES
-  src/prototypes/refine_owned.cpp
-  src/prototypes/refine_resident.cpp
-)
-
 set(COMMON_SOURCES
   ${IO_SOURCES}
   ${SERIAL_SOURCES}
-  ${PROTOTYPE_COMMON_SOURCES}
 )
 
 # ---------------------------------------------------------------------------
@@ -197,18 +191,19 @@ elseif(USE_CUDA)
   message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
 endif()
 
-set(DIST_MPI_LIB_SOURCES ${DIST_MPI_SOURCES})
-list(REMOVE_ITEM DIST_MPI_LIB_SOURCES apps/eval_dist_mpi.cpp)
-
 if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   add_executable(eval_gpu
-    apps/prototypes/eval_gpu.cpp
-    ${DIST_MPI_LIB_SOURCES}
+    apps/eval_gpu.cpp
+    ${IO_SOURCES}
+    src/serial/hypergraph.cpp
+    src/serial/experiments.cpp
+    src/mpi/mpi_dist.cpp
     src/mpi/mpi_cuda_kernels.cu
     src/gpu/device_dist_graph.cu
     src/gpu/device_comm.cu
     src/gpu/device_contract.cu
     src/gpu/device_coarsen.cu
+    src/gpu/device_coarsest_gpu.cu
     src/gpu/device_refine.cu
     src/gpu/device_vcycle.cu)
   set_property(TARGET eval_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
@@ -251,77 +246,10 @@ if(USE_ZOLTAN)
 endif()
 
 # ---------------------------------------------------------------------------
-# Standalone Historical Prototypes (prunable via src/prototypes + apps/prototypes)
+# Baseline Unified Scorer
 # ---------------------------------------------------------------------------
-add_executable(score_part apps/prototypes/score_part.cpp ${COMMON_SOURCES})
+add_executable(score_part apps/score_part.cpp ${COMMON_SOURCES})
 target_link_libraries(score_part OpenMP::OpenMP_CXX)
-
-add_executable(dist_census apps/prototypes/dist_census.cpp
-  src/io/mm_loader.cpp src/io/csr.cpp src/io/generators.cpp
-  src/serial/hypergraph.cpp src/serial/experiments.cpp)
-target_link_libraries(dist_census OpenMP::OpenMP_CXX)
-
-add_executable(eval_refine_scale
-  apps/prototypes/eval_refine_scale.cpp
-  src/prototypes/refine_scale.cpp
-  ${COMMON_SOURCES})
-target_link_libraries(eval_refine_scale OpenMP::OpenMP_CXX)
-if(USE_CUDA)
-  set_property(TARGET eval_refine_scale PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-  target_sources(eval_refine_scale PRIVATE src/prototypes/refine_gpu.cu)
-  target_compile_definitions(eval_refine_scale PRIVATE USE_CUDA)
-else()
-  target_sources(eval_refine_scale PRIVATE src/prototypes/refine_gpu_stub.cpp)
-endif()
-
-add_executable(eval_owned apps/prototypes/eval_owned.cpp ${COMMON_SOURCES})
-target_link_libraries(eval_owned OpenMP::OpenMP_CXX)
-if(USE_CUDA)
-  set_property(TARGET eval_owned PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-  target_sources(eval_owned PRIVATE src/prototypes/refine_owned.cu)
-  target_compile_definitions(eval_owned PRIVATE OWNED_CUDA)
-endif()
-
-add_executable(eval_pipeline apps/prototypes/eval_pipeline.cpp ${COMMON_SOURCES})
-target_link_libraries(eval_pipeline OpenMP::OpenMP_CXX)
-if(USE_CUDA)
-  set_property(TARGET eval_pipeline PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-  target_sources(eval_pipeline PRIVATE
-    src/prototypes/refine_owned.cu
-    src/prototypes/refine_resident.cu)
-  target_compile_definitions(eval_pipeline PRIVATE OWNED_CUDA RESIDENT_CUDA)
-endif()
-
-add_executable(eval_resident
-  apps/prototypes/eval_resident.cpp
-  src/prototypes/refine_resident.cpp
-  src/io/mm_loader.cpp
-  src/io/generators.cpp
-  src/io/csr.cpp
-  src/serial/hypergraph.cpp
-  src/serial/kway_fm.cpp
-  src/serial/comm.cpp
-  src/serial/bfm.cpp
-  src/serial/experiments.cpp
-  src/serial/init_partition.cpp)
-target_link_libraries(eval_resident OpenMP::OpenMP_CXX)
-if(USE_CUDA)
-  set_property(TARGET eval_resident PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-  target_sources(eval_resident PRIVATE src/prototypes/refine_resident.cu)
-  target_compile_definitions(eval_resident PRIVATE RESIDENT_CUDA)
-  dist_patoh_attach_nccl(eval_resident RESIDENT_NCCL)
-  if(NOT DIST_PATOH_NCCL_FOUND)
-    message(STATUS "NCCL not found; eval_resident keeps host frontier copies")
-  endif()
-  add_executable(hw_probe apps/prototypes/hw_probe.cu)
-  set_property(TARGET hw_probe PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-  dist_patoh_attach_nccl(hw_probe HW_NCCL)
-  find_package(MPI QUIET COMPONENTS CXX)
-  if(MPI_FOUND)
-    target_link_libraries(hw_probe MPI::MPI_CXX)
-    target_compile_definitions(hw_probe PRIVATE HW_MPI)
-  endif()
-endif()
 
 # ---------------------------------------------------------------------------
 # Testing (CTest)

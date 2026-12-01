@@ -23,4 +23,15 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
 bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g,
                                bool majority_owner = true);
 
+// Global consensus check on whether `g` is small enough (and HBM has enough headroom)
+// to replicate onto every rank as a single-rank graph for coarsest-level solving.
+bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& g, int max_n = 8192,
+                                   int64_t max_pins = 60000000LL);
+
+// Allgather owned nets and merge sharded hub fragments across `dc` into a complete,
+// self-contained 1-rank `DeviceDistGraph` (`rank = 0, nranks = 1, loc = g.n`, all nets
+// unified in `out->owned_*`, `out->hub_*` empty) with incidence built on `self_dc`.
+bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
+                            const DeviceComm& self_dc, DeviceDistGraph* out);
+
 }  // namespace gpu

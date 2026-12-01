@@ -792,22 +792,3 @@ void trans_observe(int src_count, int dst_count, int net_size) {
 }
 
 TransStats trans_snapshot() { return g_trans; }
-
-void trans_report(FILE* out) {
-  if (!out) return;
-  std::fprintf(out,
-               "[trans] pin_updates=%lld transitions=%lld ratio=%.4f"
-               " b0=%lld/%lld b1=%lld/%lld b2=%lld/%lld b3=%lld/%lld\n",
-               (long long)g_trans.pin_updates, (long long)g_trans.transitions,
-               g_trans.pin_updates
-                   ? (double)g_trans.transitions / (double)g_trans.pin_updates
-                   : 0.0,
-               (long long)g_trans.transitions_bucket[0],
-               (long long)g_trans.updates_bucket[0],
-               (long long)g_trans.transitions_bucket[1],
-               (long long)g_trans.updates_bucket[1],
-               (long long)g_trans.transitions_bucket[2],
-               (long long)g_trans.updates_bucket[2],
-               (long long)g_trans.transitions_bucket[3],
-               (long long)g_trans.updates_bucket[3]);
-}

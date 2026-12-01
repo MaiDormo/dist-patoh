@@ -11,19 +11,17 @@ namespace gpu {
 struct VCycleParams {
   int fold_at = 256;
   int max_levels = 40;
-  double stack_stride = 1.5;  // > 1.0 composes intermediate coarse maps to cut GPU HBM usage
+  double stack_stride = 1.5;  // > 1.0 composes intermediate vertex maps between kept frames
   double eps = 0.03;
-  int bins = 2;
   int refine_rounds = 8;
   int refine_patience = 3;
   int init_seeds = 6;
   int c_max_div = 320;
   double c_max_frac = 0.02;
-  bool fanout = true;
-  bool dedup = true;
-  bool majority_owner = true;
   bool pfanout = true;
   bool community_coarsen = true;
+  bool force_recursive = false;
+  bool prof = false;
   int vcycles = 2;
   double min_shrink_pct = 0.04;
   uint64_t seed = 1;
@@ -36,6 +34,14 @@ struct LevelStat {
   int nnets_out = 0;
   double ms_coarsen = 0.0;
   int64_t dev_bytes = 0;
+  int64_t inc_pins = 0;
+  int max_deg = 0;
+  int net_le1 = 0;
+  int net_sz2 = 0;
+  int net_3_8 = 0;
+  int net_9_64 = 0;
+  int net_gt64 = 0;
+  int net_sharded = 0;
 };
 
 struct VCycleStats {
@@ -68,8 +74,7 @@ struct KWayStats {
   int64_t peak_device_bytes = 0;
 };
 
-// Complete GPU-resident multilevel hypergraph bisection V-cycle:
-// coarsening -> coarsest GPU GGGP init -> uncoarsening + Jet refinement + Exscan rebalance.
+// Execute multilevel GPU bisection V-cycle (coarsening, coarsest solve, uncoarsening + Jet refinement).
 bool device_bisect_vcycle(const DeviceComm& dc, DeviceDistGraph* g, const VCycleParams& params,
                           VCycleStats* stats = nullptr);
 
@@ -77,7 +82,7 @@ bool device_bisect_vcycle(const DeviceComm& dc, DeviceDistGraph* g, const VCycle
 bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, int64_t* cut_out,
                          int64_t* km1_out, double* imb_out, bool* bal_out, double eps);
 
-// Full GPU-resident recursive k-way partitioning (calls device_bisect_vcycle at each split).
+// Partition graph into k parts on GPU (direct k-way V-cycle for 2 < k <= 64; recursive bisection otherwise).
 bool device_partition_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
                            const VCycleParams& params, KWayStats* stats = nullptr);
 

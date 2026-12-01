@@ -43,23 +43,6 @@ struct GainHeap {
   std::vector<uint64_t> tieb;
 };
 
-static inline void heap_push(GainHeap& hh, int v, int g) {
-  hh.ver[v]++;
-  hh.pq.push({g, hh.tieb[v], v, hh.ver[v]});
-}
-
-static inline int heap_pop_valid(GainHeap& hh, const std::vector<char>& moved,
-                                 const std::vector<int>& g) {
-  while (!hh.pq.empty()) {
-    auto it = hh.pq.top();
-    hh.pq.pop();
-    if (moved[it.v] || it.ver != hh.ver[it.v]) continue;
-    if (it.g != g[it.v]) continue;  // extra safety
-    return it.v;
-  }
-  return -1;
-}
-
 // Single-net gain contribution of net e to vertex u (bisection model).
 static inline int contrib(const Hypergraph& h, int e, int u) {
   int s0 = h.sigma[(size_t)e * 2], s1 = h.sigma[(size_t)e * 2 + 1];
@@ -132,9 +115,7 @@ struct TwoQueueFM {
     return -1;
   }
 
-  // Top-of-heap infeasible entries are stashed and restored: a heavy move
-  // that breaks balance must not end the pass while a lighter feasible move is
-  // still queued (the old code only inspected the top of each queue).
+  // Scratch buffer holding top-of-heap entries skipped while scanning for a feasible move.
   std::vector<GainHeap::Item> stash;
   // Returns the feasible vertex and, in *out, the exact item that was popped
   // (so the caller can push it back if the other queue wins).

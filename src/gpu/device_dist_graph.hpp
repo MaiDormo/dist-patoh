@@ -11,6 +11,13 @@ struct DistGraph;  // forward-declare CPU graph so MPI headers stay out of this 
 
 namespace gpu {
 
+struct DeviceComm;
+
+namespace detail {
+void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_bytes);
+void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes);
+}  // namespace detail
+
 // Pick one GPU per MPI rank cleanly
 bool gpu_set_device_for_rank(int local_rank);
 
@@ -20,8 +27,11 @@ struct DevBuf {
   T* ptr = nullptr;
   size_t len = 0;  // active element count currently stored
   size_t cap = 0;  // allocated capacity in elements (>= len)
+  size_t cap_bytes = 0;
+  const DeviceComm* pool_dc = nullptr;
 
   DevBuf() = default;
+  explicit DevBuf(const DeviceComm& dc) : pool_dc(&dc) {}
   ~DevBuf() { reset(); }
 
   // Disallow copies so two DevBuf instances can never double-free the same GPU pointer
@@ -32,7 +42,9 @@ struct DevBuf {
   DevBuf(DevBuf&& other) noexcept
       : ptr(std::exchange(other.ptr, nullptr)),
         len(std::exchange(other.len, 0)),
-        cap(std::exchange(other.cap, 0)) {}
+        cap(std::exchange(other.cap, 0)),
+        cap_bytes(std::exchange(other.cap_bytes, 0)),
+        pool_dc(other.pool_dc) {}
 
   DevBuf& operator=(DevBuf&& other) noexcept {
     if (this != &other) {
@@ -40,15 +52,24 @@ struct DevBuf {
       ptr = std::exchange(other.ptr, nullptr);
       len = std::exchange(other.len, 0);
       cap = std::exchange(other.cap, 0);
+      cap_bytes = std::exchange(other.cap_bytes, 0);
+      pool_dc = other.pool_dc;
     }
     return *this;
   }
 
   void reset() {
-    if (ptr) cudaFree(ptr);
+    if (ptr) {
+      if (pool_dc) {
+        detail::dev_pool_release(pool_dc, ptr, cap_bytes);
+      } else {
+        cudaFree(ptr);
+      }
+    }
     ptr = nullptr;
     len = 0;
     cap = 0;
+    cap_bytes = 0;
   }
 
   // Ensure capacity for at least `n` elements; reuses existing HBM when shrinking (n <= cap)
@@ -59,12 +80,13 @@ struct DevBuf {
     }
     reset();
     if (n == 0) return true;
-    if (cudaMalloc(&ptr, n * sizeof(T)) != cudaSuccess) {
-      ptr = nullptr;
-      return false;
-    }
+    size_t cb = 0;
+    void* p = detail::dev_pool_acquire(pool_dc, n * sizeof(T), &cb);
+    if (!p) return false;
+    ptr = static_cast<T*>(p);
     len = n;
-    cap = n;
+    cap_bytes = cb;
+    cap = cb / sizeof(T);
     return true;
   }
 
@@ -101,11 +123,15 @@ struct DeviceDistGraph {
   int nnets = 0;
   int rank = 0;
   int nranks = 1;
-  int loc = 0;       // local vertices on this rank: v0[rank + 1] - v0[rank]
+  int v_lo = 0;  // cached host copy of v0[rank]
+  int v_hi = 0;  // cached host copy of v0[rank + 1]
+  int loc = 0;   // local vertices on this rank: v_hi - v_lo
+  bool has_v_range = false;
   int hub_cap = 64;  // nets > hub_cap are sharded across ranks
   int tau_net = 64;  // coarsening cutoff above which nets use sampled scoring
   bool unit_net_w = false;
   bool has_ghosts = false;
+  int ghost_bins = 0;
 
   // --- Global & vertex-level arrays ---
   DevBuf<int> v0;                     // [nranks + 1]

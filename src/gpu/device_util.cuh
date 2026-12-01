@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -120,11 +121,97 @@ __device__ __forceinline__ int dev_upper_bound_seg(const int64_t* __restrict__ p
   return lo;
 }
 
+// Block-cooperative tile CSR segment lookup for contiguous pin indices
+// p = blockIdx.x * blockDim.x + threadIdx.x. Must be called by all threads in the block
+// before any early `if (p >= tot_pins) return;`.
+__device__ __forceinline__ int dev_block_find_seg(const int64_t* __restrict__ ptr, int n_segs,
+                                                  int64_t tot_pins, int64_t p) {
+  __shared__ int sm_lo;
+  __shared__ int sm_hi;
+  __shared__ int64_t sm_ptr[kBlockSize + 1];
+
+  int64_t p_base = (int64_t)blockIdx.x * (int64_t)blockDim.x;
+  int64_t p_last = p_base + (int64_t)blockDim.x - 1;
+  if (p_last >= tot_pins) p_last = tot_pins - 1;
+
+  if (threadIdx.x == 0) {
+    sm_lo = (p_base < tot_pins && n_segs > 0) ? dev_upper_bound_seg(ptr, n_segs, p_base) : 0;
+  }
+  if (threadIdx.x == 1 || (blockDim.x == 1 && threadIdx.x == 0)) {
+    sm_hi = (p_last >= p_base && p_last < tot_pins && n_segs > 0)
+                ? dev_upper_bound_seg(ptr, n_segs, p_last)
+                : 0;
+  }
+  __syncthreads();
+
+  int lo_seg = sm_lo;
+  int hi_seg = sm_hi;
+  if (lo_seg == hi_seg) return (p < tot_pins) ? lo_seg : -1;
+
+  int span = hi_seg - lo_seg + 1;
+  if (span <= kBlockSize) {
+    for (int i = threadIdx.x; i <= span; i += blockDim.x) {
+      sm_ptr[i] = ptr[lo_seg + i];
+    }
+    __syncthreads();
+    if (p >= tot_pins) return -1;
+    int a = 0, b = span;
+    while (a + 1 < b) {
+      int mid = a + ((b - a) >> 1);
+      if (sm_ptr[mid] <= p)
+        a = mid;
+      else
+        b = mid;
+    }
+    return lo_seg + a;
+  }
+
+  if (p >= tot_pins) return -1;
+  int a = lo_seg, b = hi_seg + 1;
+  while (a + 1 < b) {
+    int mid = a + ((b - a) >> 1);
+    if (ptr[mid] <= p)
+      a = mid;
+    else
+      b = mid;
+  }
+  return a;
+}
+
 __device__ __forceinline__ uint64_t dev_mix64(int v, uint64_t seed) {
   uint64_t x = (uint64_t)(uint32_t)v ^ (seed + 0x9e3779b97f4a7c15ull);
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
   x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
   return x ^ (x >> 31);
+}
+
+// Fetch this rank's vertex range [v_lo, v_hi) and local count from device `v0` array.
+inline bool fetch_v_range(cudaStream_t st, const DevBuf<int>& v0, int rank, int* v_lo, int* v_hi,
+                          int* loc) {
+  int vr[2] = {0, 0};
+  if (v0.len >= (size_t)rank + 2) {
+    if (cudaMemcpyAsync(vr, v0.ptr + rank, 2 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (v_lo) *v_lo = vr[0];
+  if (v_hi) *v_hi = vr[1];
+  if (loc) *loc = std::max(0, vr[1] - vr[0]);
+  return true;
+}
+
+// Fast zero-sync vertex range lookup using host-cached range on DeviceDistGraph when available.
+inline bool graph_v_range(cudaStream_t st, const DeviceDistGraph& g, int rank, int* v_lo, int* v_hi,
+                          int* loc) {
+  if (g.has_v_range && rank == g.rank) {
+    if (v_lo) *v_lo = g.v_lo;
+    if (v_hi) *v_hi = g.v_hi;
+    if (loc) *loc = g.loc;
+    return true;
+  }
+  return fetch_v_range(st, g.v0, rank, v_lo, v_hi, loc);
 }
 
 // Shared CUB / array utilities defined in device_contract.cu
@@ -133,7 +220,8 @@ bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n, DevBuf<
 bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n,
                             ScratchBuf<int64_t>* out_ptr, int64_t* total_out);
 bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
-                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq);
+                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                         bool trim_invalid = false);
 bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
                             ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
                             ScratchBuf<int>* d_vals_out);

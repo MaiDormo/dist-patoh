@@ -23,6 +23,7 @@ struct DeviceComm {
   int nranks = 1;
   cudaStream_t stream = nullptr;
   ncclComm_t nccl_comm = nullptr;
+  mutable std::vector<std::pair<void*, size_t>> free_pool;
 
   DeviceComm() = default;
   ~DeviceComm() { reset(); }
@@ -35,7 +36,8 @@ struct DeviceComm {
         rank(std::exchange(other.rank, 0)),
         nranks(std::exchange(other.nranks, 1)),
         stream(std::exchange(other.stream, nullptr)),
-        nccl_comm(std::exchange(other.nccl_comm, nullptr)) {}
+        nccl_comm(std::exchange(other.nccl_comm, nullptr)),
+        free_pool(std::move(other.free_pool)) {}
 
   DeviceComm& operator=(DeviceComm&& other) noexcept {
     if (this != &other) {
@@ -45,6 +47,7 @@ struct DeviceComm {
       nranks = std::exchange(other.nranks, 1);
       stream = std::exchange(other.stream, nullptr);
       nccl_comm = std::exchange(other.nccl_comm, nullptr);
+      free_pool = std::move(other.free_pool);
     }
     return *this;
   }
@@ -61,9 +64,6 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out);
 bool device_alltoallv(const DeviceComm& dc, const DevBuf<int>& send,
                       const std::vector<int>& send_counts, DevBuf<int>& recv,
                       std::vector<int>& recv_counts);
-bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
-                      const std::vector<int>& send_counts, DevBuf<int64_t>& recv,
-                      std::vector<int>& recv_counts);
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf);
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int64_t>& buf);
@@ -73,5 +73,7 @@ bool device_allreduce_max(const DeviceComm& dc, DevBuf<uint32_t>& buf);
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int>& recv);
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv);
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<uint32_t>& send, DevBuf<uint32_t>& recv);
+
+bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root);
 
 }  // namespace gpu

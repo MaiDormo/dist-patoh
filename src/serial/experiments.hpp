@@ -91,4 +91,3 @@ void trans_enable(bool on);
 void trans_reset();
 void trans_observe(int src_count, int dst_count, int net_size);
 TransStats trans_snapshot();
-void trans_report(FILE* out);

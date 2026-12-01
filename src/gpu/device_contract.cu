@@ -30,8 +30,8 @@ __global__ void k_pack_subset_pins_util(int64_t tot_out_pins, int n_keep,
                                         const int64_t* __restrict__ new_ptr,
                                         int* __restrict__ out_data) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_out_pins) return;
-  int j = dev_upper_bound_seg(new_ptr, n_keep, p);
+  int j = dev_block_find_seg(new_ptr, n_keep, tot_out_pins, p);
+  if (j < 0) return;
   int64_t off = p - new_ptr[j];
   int orig_i = src_idx[j];
   out_data[p] = old_data[old_ptr[orig_i] + off];
@@ -101,7 +101,7 @@ bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n,
 }
 
 bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
-                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq) {
+                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq, bool trim_invalid) {
   if (count <= 0) {
     d_uniq->reset();
     *out_nuniq = 0;
@@ -135,6 +135,15 @@ bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
           cudaSuccess ||
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
+  }
+  if (trim_invalid && n_uniq > 0) {
+    uint64_t last = 0;
+    if (cudaMemcpyAsync(&last, d_uniq->ptr + (n_uniq - 1), sizeof(uint64_t), cudaMemcpyDeviceToHost,
+                        st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (last == kInvalidKey) --n_uniq;
   }
   d_uniq->len = (size_t)n_uniq;
   *out_nuniq = (int64_t)n_uniq;
@@ -302,11 +311,6 @@ __device__ __forceinline__ bool dev_pins_equal(int a, int b, const int* __restri
   return true;
 }
 
-__global__ void k_i32_to_i64(int n, const int* __restrict__ in, int64_t* __restrict__ out) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = (int64_t)in[i];
-}
-
 __global__ void k_fill_const(int n, int val, int* __restrict__ out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = val;
@@ -365,10 +369,10 @@ __global__ void k_inc_pack_csr(int64_t tot_pins, int n_segs, int n, int rank, in
                                int* __restrict__ loc_cur, uint64_t* __restrict__ loc_pairs,
                                int* __restrict__ send_cur, int* __restrict__ send_buf) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
+  int seg = dev_block_find_seg(ptr, n_segs, tot_pins, p);
+  if (seg < 0) return;
   int v = data[p];
   if (v < 0 || v >= n) return;
-  int seg = dev_upper_bound_seg(ptr, n_segs, p);
   int e = ids[seg];
   int dest = dev_block_owner(v, nranks, v0);
   if (dest == rank) {
@@ -463,8 +467,8 @@ __global__ void k_map_overflow_owned_pins(int64_t tot_pins, int n_owned, int n, 
                                           const int* __restrict__ new_len,
                                           uint64_t* __restrict__ out_keys) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
-  int i = dev_upper_bound_seg(owned_ptr, n_owned, p);
+  int i = dev_block_find_seg(owned_ptr, n_owned, tot_pins, p);
+  if (i < 0) return;
   if (new_len[i] >= 0) {
     out_keys[p] = kInvalidKey;
     return;
@@ -525,8 +529,8 @@ __global__ void k_map_hub_pins(int64_t tot_pins, int n_hubs, int n, int n_new,
                                const int* __restrict__ map, const int64_t* __restrict__ hub_ptr,
                                const int* __restrict__ hub_data, uint64_t* __restrict__ out_keys) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
-  int fi = dev_upper_bound_seg(hub_ptr, n_hubs, p);
+  int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
+  if (fi < 0) return;
   int v = hub_data[p];
   int m = (v >= 0 && v < n) ? map[v] : -1;
   out_keys[p] =
@@ -550,8 +554,8 @@ __global__ void k_hub_asm_count(int64_t tot_pins, int n_hubs, int rank,
                                 const int* __restrict__ net_owner, int* __restrict__ send_cnt,
                                 int* __restrict__ loc_cnt) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
-  int fi = dev_upper_bound_seg(hub_ptr, n_hubs, p);
+  int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
+  if (fi < 0) return;
   int dest = net_owner[hub_ids[fi]];
   if (dest == rank)
     atomicAdd(loc_cnt, 1);
@@ -565,8 +569,8 @@ __global__ void k_hub_asm_pack(int64_t tot_pins, int n_hubs, int rank,
                                int* __restrict__ loc_cur, uint64_t* __restrict__ loc_keys,
                                int* __restrict__ send_cur, int* __restrict__ send_buf) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
-  int fi = dev_upper_bound_seg(hub_ptr, n_hubs, p);
+  int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
+  if (fi < 0) return;
   int e = hub_ids[fi];
   int pin = hub_data[p];
   int dest = net_owner[e];
@@ -631,8 +635,8 @@ __global__ void k_pack_unsharded_pins(int64_t tot_pins, int n_unsh,
                                       const uint64_t* __restrict__ uniq,
                                       int* __restrict__ out_pins) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
-  int j = dev_upper_bound_seg(unsh_ptr, n_unsh, p);
+  int j = dev_block_find_seg(unsh_ptr, n_unsh, tot_pins, p);
+  if (j < 0) return;
   int64_t off = p - unsh_ptr[j];
   out_pins[p] = (int)(uint32_t)(uniq[src_start[j] + off] & 0xffffffffULL);
 }
@@ -884,6 +888,69 @@ __global__ void k_len_to_sz_sh_u32(int n, const int* __restrict__ len,
   }
 }
 
+// ---------- Replicate coarsest graph kernels ----------
+
+__global__ void k_clear_sharded_bit(int nnets, const uint32_t* __restrict__ in_sz_sh,
+                                    uint32_t* __restrict__ out_sz_sh) {
+  int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e < nnets) out_sz_sh[e] = in_sz_sh[e] & 0x7fffffffu;
+}
+
+__global__ void k_ptr_to_len_i32(int n_segs, const int64_t* __restrict__ ptr,
+                                 int* __restrict__ out_len) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n_segs) out_len[i] = (int)(ptr[i + 1] - ptr[i]);
+}
+
+__global__ void k_emit_hub_epin_keys(int64_t tot_hp, int n_hubs, int nnets, int n,
+                                     const int* __restrict__ hub_ids,
+                                     const int64_t* __restrict__ hub_ptr,
+                                     const int* __restrict__ hub_data,
+                                     int64_t* __restrict__ out_keys) {
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_hp, p);
+  if (fi < 0) return;
+  int e = hub_ids[fi];
+  int v = hub_data[p];
+  uint64_t kv = (e >= 0 && e < nnets && v >= 0 && v < n)
+                    ? (((uint64_t)(uint32_t)e << 32) | (uint32_t)v)
+                    : kInvalidKey;
+  out_keys[p] = (int64_t)kv;
+}
+
+__global__ void k_rep_mark_hub_runs(int64_t n_uniq, const uint64_t* __restrict__ uniq,
+                                    int* __restrict__ run_flag, int* __restrict__ run_sz) {
+  int64_t pos = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pos >= n_uniq) return;
+  uint32_t e = (uint32_t)(uniq[pos] >> 32);
+  if (pos > 0 && (uint32_t)(uniq[pos - 1] >> 32) == e) {
+    run_flag[pos] = 0;
+    return;
+  }
+  int64_t end = pos + 1;
+  while (end < n_uniq && (uint32_t)(uniq[end] >> 32) == e) ++end;
+  run_flag[pos] = 1;
+  run_sz[pos] = (int)(end - pos);
+}
+
+__global__ void k_rep_emit_hub_meta(int64_t n_uniq, const int* __restrict__ run_flag,
+                                    const int64_t* __restrict__ slot_ptr,
+                                    const uint64_t* __restrict__ uniq,
+                                    const int* __restrict__ run_sz, int* __restrict__ out_ids,
+                                    int* __restrict__ out_len) {
+  int64_t pos = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pos >= n_uniq || !run_flag[pos]) return;
+  int slot = (int)slot_ptr[pos];
+  out_ids[slot] = (int)(uint32_t)(uniq[pos] >> 32);
+  out_len[slot] = run_sz[pos];
+}
+
+__global__ void k_extract_low32(int64_t n, const uint64_t* __restrict__ uniq,
+                                int* __restrict__ out_pins) {
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (p < n) out_pins[p] = (int)(uint32_t)(uniq[p] & 0xffffffffULL);
+}
+
 bool compact_csr_nets(cudaStream_t st, int n_segs, const int* d_keep, const int* d_new_ids_in,
                       const int* d_new_len_in, const int64_t* d_old_ptr, const int* d_old_data,
                       gpu::DevBuf<int>* out_ids, gpu::DevBuf<int64_t>* out_ptr,
@@ -928,17 +995,12 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   if (!g) return false;
   cudaStream_t st = dc.stream;
 
-  int v_range[2] = {0, 0};
-  if (g->v0.len >= (size_t)g->rank + 2) {
-    if (cudaMemcpyAsync(v_range, g->v0.ptr + g->rank, 2 * sizeof(int), cudaMemcpyDeviceToHost,
-                        st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-      return false;
-    }
-  }
-  int v_lo = v_range[0], v_hi = v_range[1];
-  int loc = std::max(0, v_hi - v_lo);
+  int v_lo = 0, v_hi = 0, loc = 0;
+  if (!graph_v_range(st, *g, g->rank, &v_lo, &v_hi, &loc)) return false;
+  g->v_lo = v_lo;
+  g->v_hi = v_hi;
   g->loc = loc;
+  g->has_v_range = true;
 
   ScratchBuf<int> d_send_cnt, d_loc_cnt;
   if (!d_send_cnt.ensure((size_t)dc.nranks, st) || !d_loc_cnt.ensure(1, st) ||
@@ -983,7 +1045,7 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
 
   ScratchBuf<int> d_send_cur, d_loc_cur;
   ScratchBuf<uint64_t> d_loc_pairs;
-  DevBuf<int> d_send_buf;
+  DevBuf<int> d_send_buf(dc);
   if (!d_send_cur.upload(sdisp, st) || !d_loc_cur.ensure(1, st) ||
       cudaMemsetAsync(d_loc_cur.ptr, 0, sizeof(int), st) != cudaSuccess ||
       !d_send_buf.ensure((size_t)total_send) || !d_loc_pairs.ensure((size_t)loc_cnt, st)) {
@@ -1003,7 +1065,7 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   }
   if (cudaGetLastError() != cudaSuccess) return false;
 
-  DevBuf<int> d_recv_buf;
+  DevBuf<int> d_recv_buf(dc);
   std::vector<int> recv_counts;
   if (!device_alltoallv(dc, d_send_buf, send_counts, d_recv_buf, recv_counts)) return false;
   d_send_buf.reset();
@@ -1032,18 +1094,11 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   d_recv_buf.reset();
 
   int64_t n_uniq = 0;
-  if (!cub_sort_unique_u64(st, tot_pairs, d_all_pairs.ptr, &d_uniq, &n_uniq)) return false;
-  d_all_pairs.reset();
-
-  if (n_uniq > 0) {
-    uint64_t last = 0;
-    if (cudaMemcpyAsync(&last, d_uniq.ptr + (n_uniq - 1), sizeof(uint64_t), cudaMemcpyDeviceToHost,
-                        st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-      return false;
-    }
-    if (last == kInvalidKey) --n_uniq;
+  if (!cub_sort_unique_u64(st, tot_pairs, d_all_pairs.ptr, &d_uniq, &n_uniq,
+                           /*trim_invalid=*/true)) {
+    return false;
   }
+  d_all_pairs.reset();
 
   if (n_uniq <= 0) {
     std::vector<int64_t> zeros((size_t)loc + 1, 0);
@@ -1076,12 +1131,8 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
   }
   cudaStream_t st = dc.stream;
 
-  int v_range[2] = {0, 0};
-  if (cudaMemcpyAsync(v_range, d_v0_new.ptr + dc.rank, 2 * sizeof(int), cudaMemcpyDeviceToHost,
-                      st) != cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
-  }
+  int new_v_lo = 0, new_v_hi = 0, new_loc = 0;
+  if (!fetch_v_range(st, d_v0_new, dc.rank, &new_v_lo, &new_v_hi, &new_loc)) return false;
 
   DeviceDistGraph o;
   o.n = n_new;
@@ -1089,7 +1140,10 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
   o.nnets = g.nnets;
   o.rank = g.rank;
   o.nranks = g.nranks;
-  o.loc = std::max(0, v_range[1] - v_range[0]);
+  o.v_lo = new_v_lo;
+  o.v_hi = new_v_hi;
+  o.loc = new_loc;
+  o.has_v_range = true;
   o.hub_cap = g.hub_cap;
   o.tau_net = g.tau_net;
   o.unit_net_w = g.unit_net_w;
@@ -1209,18 +1263,11 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
           tot_hp, n_hubs, g.n, o.n, d_map.ptr, g.hub_ptr.ptr, g.hub_data.ptr, d_hkeys.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
       int64_t n_huniq = 0;
-      if (!cub_sort_unique_u64(st, tot_hp, d_hkeys.ptr, &d_huniq, &n_huniq)) return false;
-      d_hkeys.reset();
-
-      if (n_huniq > 0) {
-        uint64_t last = 0;
-        if (cudaMemcpyAsync(&last, d_huniq.ptr + (n_huniq - 1), sizeof(uint64_t),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-        if (last == kInvalidKey) --n_huniq;
+      if (!cub_sort_unique_u64(st, tot_hp, d_hkeys.ptr, &d_huniq, &n_huniq,
+                               /*trim_invalid=*/true)) {
+        return false;
       }
+      d_hkeys.reset();
 
       ScratchBuf<int> d_hdeg;
       if (!d_hdeg.ensure((size_t)n_hubs, st) ||
@@ -1274,7 +1321,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
 
   ScratchBuf<int> d_send_cur, d_loc_cur;
   ScratchBuf<uint64_t> d_loc_asm_keys;
-  DevBuf<int> d_send_buf;
+  DevBuf<int> d_send_buf(dc);
   if (!d_send_cur.upload(sdisp, st) || !d_loc_cur.ensure(1, st) ||
       cudaMemsetAsync(d_loc_cur.ptr, 0, sizeof(int), st) != cudaSuccess ||
       !d_send_buf.ensure((size_t)total_send) || !d_loc_asm_keys.ensure((size_t)loc_asm_cnt, st)) {
@@ -1287,7 +1334,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
-  DevBuf<int> d_recv_buf;
+  DevBuf<int> d_recv_buf(dc);
   std::vector<int> recv_counts;
   if (!device_alltoallv(dc, d_send_buf, send_counts, d_recv_buf, recv_counts)) return false;
   d_send_buf.reset();
@@ -1485,7 +1532,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   ScratchBuf<uint64_t> d_kept_hash;
   ScratchBuf<int> d_kept_w, d_kept_len, d_kept_pins;
   ScratchBuf<int64_t> d_kept_off;
-  DevBuf<int> d_ship_meta, d_ship_pins;
+  DevBuf<int> d_ship_meta(dc), d_ship_pins(dc);
   std::vector<int> send_meta_cnt((size_t)dc.nranks, 0), send_pin_cnt((size_t)dc.nranks, 0);
   int64_t kept_tot_pins = 0;
 
@@ -1549,7 +1596,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   g->owned_data.reset();
 
   // Step 3: NCCL Alltoallv of headers and pins separately
-  DevBuf<int> d_recv_meta, d_recv_pins;
+  DevBuf<int> d_recv_meta(dc), d_recv_pins(dc);
   std::vector<int> recv_meta_cnt, recv_pin_cnt;
   if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, recv_meta_cnt)) return false;
   d_ship_meta.reset();
@@ -1561,7 +1608,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   int n_cand = n_kept + n_recv;
 
   int local_owned = 0;
-  DevBuf<int> d_out_w;
+  DevBuf<int> d_out_w(dc);
   ScratchBuf<int> d_out_len;
 
   if (n_cand > 0) {
@@ -1586,7 +1633,8 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
                           cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
         return false;
       }
-      k_i32_to_i64<<<grid_for(n_kept), kBlockSize, 0, st>>>(n_kept, d_kept_w.ptr, d_cand_w.ptr);
+      k_i32_to_i64_util<<<grid_for(n_kept), kBlockSize, 0, st>>>(n_kept, d_kept_w.ptr,
+                                                                 d_cand_w.ptr);
       if (kept_tot_pins > 0 &&
           cudaMemcpyAsync(d_cand_pins.ptr, d_kept_pins.ptr, (size_t)kept_tot_pins * sizeof(int),
                           cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
@@ -1750,8 +1798,8 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   DevBuf<int> new_w, new_owner;
   DevBuf<uint32_t> new_sz_sh;
   if (total_owned > 0) {
-    DevBuf<uint32_t> d_out_sz_u32;
-    DevBuf<int> d_loc_owner;
+    DevBuf<uint32_t> d_out_sz_u32(dc);
+    DevBuf<int> d_loc_owner(dc);
     if (!d_out_sz_u32.ensure((size_t)local_owned) || !d_loc_owner.ensure((size_t)local_owned)) {
       return false;
     }
@@ -1818,6 +1866,221 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   g->g1_flat.reset();
 
   return device_build_incidence(dc, g);
+}
+
+bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& g, int max_n,
+                                   int64_t max_pins) {
+  if (g.n <= 0 || g.n > max_n || g.nnets > 2500000) return false;
+  int64_t loc_pins = (int64_t)g.owned_data.len + (int64_t)g.hub_data.len;
+  int64_t tot_pins = loc_pins;
+  if (dc.nranks > 1) {
+    if (MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+  }
+  if (tot_pins > max_pins) return false;
+
+  // Conservative HBM budget for replicated graph + device_build_incidence scratch buffers
+  int64_t est_bytes = (int64_t)g.n * 64LL + (int64_t)g.nnets * 32LL + tot_pins * 40LL;
+  size_t free_b = 0, total_b = 0;
+  int64_t loc_free = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    loc_free = (int64_t)free_b;
+  }
+  int64_t min_free = loc_free;
+  if (dc.nranks > 1) {
+    if (MPI_Allreduce(&loc_free, &min_free, 1, MPI_LONG_LONG, MPI_MIN, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+  }
+  return (min_free > 0) && (est_bytes <= min_free / 6);
+}
+
+bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
+                            const DeviceComm& self_dc, DeviceDistGraph* out) {
+  if (!out || self_dc.nranks != 1) return false;
+  cudaStream_t st = dc.stream;
+
+  DeviceDistGraph rep;
+  rep.n = g.n;
+  rep.n_orig = g.n_orig;
+  rep.nnets = g.nnets;
+  rep.rank = 0;
+  rep.nranks = 1;
+  rep.v_lo = 0;
+  rep.v_hi = g.n;
+  rep.loc = g.n;
+  rep.has_v_range = true;
+  rep.hub_cap = g.hub_cap;
+  rep.tau_net = g.tau_net;
+  rep.unit_net_w = g.unit_net_w;
+  rep.has_ghosts = false;
+
+  if (!rep.v0.upload(std::vector<int>{0, g.n})) return false;
+
+  auto copy_buf = [st](const DevBuf<int>& src, DevBuf<int>* dst) -> bool {
+    if (src.len == 0) return true;
+    return dst->ensure(src.len) && cudaMemcpyAsync(dst->ptr, src.ptr, src.len * sizeof(int),
+                                                   cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+  };
+  if (!copy_buf(g.vw, &rep.vw) || !copy_buf(g.part, &rep.part) ||
+      !copy_buf(g.comm_id, &rep.comm_id)) {
+    return false;
+  }
+  if (!g.unit_net_w && !copy_buf(g.net_w, &rep.net_w)) return false;
+
+  if (g.nnets > 0) {
+    if (!rep.net_owner.ensure((size_t)g.nnets) ||
+        cudaMemsetAsync(rep.net_owner.ptr, 0, (size_t)g.nnets * sizeof(int), st) != cudaSuccess ||
+        !rep.net_size_sharded.ensure((size_t)g.nnets)) {
+      return false;
+    }
+    k_clear_sharded_bit<<<grid_for(g.nnets), kBlockSize, 0, st>>>(g.nnets, g.net_size_sharded.ptr,
+                                                                  rep.net_size_sharded.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+
+  // Step 1: Allgather all owned small nets across ranks
+  int loc_owned = (int)g.owned_ids.len;
+  DevBuf<int> d_loc_olen(dc);
+  if (!d_loc_olen.ensure((size_t)loc_owned)) return false;
+  if (loc_owned > 0) {
+    k_ptr_to_len_i32<<<grid_for(loc_owned), kBlockSize, 0, st>>>(loc_owned, g.owned_ptr.ptr,
+                                                                 d_loc_olen.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+
+  DevBuf<int> d_all_oids, d_all_odata;
+  DevBuf<int> d_all_olen(dc);
+  if (!device_allgatherv(dc, g.owned_ids, d_all_oids) ||
+      !device_allgatherv(dc, d_loc_olen, d_all_olen) ||
+      !device_allgatherv(dc, g.owned_data, d_all_odata)) {
+    return false;
+  }
+  d_loc_olen.reset();
+  int n_owned_all = (int)d_all_oids.len;
+
+  // Step 2: Merge any sharded hub fragments across ranks into unified whole nets
+  int loc_has_hubs = (g.hub_ids.len > 0 && g.hub_data.len > 0) ? 1 : 0;
+  int any_hubs = loc_has_hubs;
+  if (dc.nranks > 1 &&
+      MPI_Allreduce(&loc_has_hubs, &any_hubs, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+    return false;
+  }
+
+  int n_hub_nets = 0;
+  int64_t tot_hub_pins = 0;
+  ScratchBuf<int> d_h_ids, d_h_len, d_h_data;
+  if (any_hubs) {
+    int64_t loc_hp = (int64_t)g.hub_data.len;
+    DevBuf<int64_t> d_loc_hkeys(dc), d_all_hkeys(dc);
+    if (!d_loc_hkeys.ensure((size_t)loc_hp)) return false;
+    if (loc_hp > 0) {
+      k_emit_hub_epin_keys<<<grid_for(loc_hp), kBlockSize, 0, st>>>(
+          loc_hp, (int)g.hub_ids.len, g.nnets, g.n, g.hub_ids.ptr, g.hub_ptr.ptr, g.hub_data.ptr,
+          d_loc_hkeys.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (!device_allgatherv(dc, d_loc_hkeys, d_all_hkeys)) return false;
+    d_loc_hkeys.reset();
+
+    if (d_all_hkeys.len > 0) {
+      ScratchBuf<uint64_t> d_uniq_h;
+      int64_t n_uniq_h = 0;
+      if (!cub_sort_unique_u64(st, (int64_t)d_all_hkeys.len,
+                               reinterpret_cast<const uint64_t*>(d_all_hkeys.ptr), &d_uniq_h,
+                               &n_uniq_h, /*trim_invalid=*/true)) {
+        return false;
+      }
+      d_all_hkeys.reset();
+      if (n_uniq_h > 0) {
+        ScratchBuf<int> d_run_flag, d_run_sz;
+        ScratchBuf<int64_t> d_slot_ptr;
+        if (!d_run_flag.ensure((size_t)n_uniq_h, st) || !d_run_sz.ensure((size_t)n_uniq_h, st)) {
+          return false;
+        }
+        k_rep_mark_hub_runs<<<grid_for(n_uniq_h), kBlockSize, 0, st>>>(
+            n_uniq_h, d_uniq_h.ptr, d_run_flag.ptr, d_run_sz.ptr);
+        int64_t n_hub64 = 0;
+        if (cudaGetLastError() != cudaSuccess ||
+            !build_csr_ptr_from_i32(st, d_run_flag.ptr, (int)n_uniq_h, &d_slot_ptr, &n_hub64)) {
+          return false;
+        }
+        n_hub_nets = (int)n_hub64;
+        tot_hub_pins = n_uniq_h;
+        if (n_hub_nets > 0) {
+          if (!d_h_ids.ensure((size_t)n_hub_nets, st) || !d_h_len.ensure((size_t)n_hub_nets, st) ||
+              !d_h_data.ensure((size_t)tot_hub_pins, st)) {
+            return false;
+          }
+          k_rep_emit_hub_meta<<<grid_for(n_uniq_h), kBlockSize, 0, st>>>(
+              n_uniq_h, d_run_flag.ptr, d_slot_ptr.ptr, d_uniq_h.ptr, d_run_sz.ptr, d_h_ids.ptr,
+              d_h_len.ptr);
+          k_extract_low32<<<grid_for(n_uniq_h), kBlockSize, 0, st>>>(n_uniq_h, d_uniq_h.ptr,
+                                                                     d_h_data.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      }
+    }
+  }
+
+  // Step 3: Concatenate owned nets + merged hubs into rep.owned_* (rep.hub_* stays empty)
+  int tot_nets = n_owned_all + n_hub_nets;
+  if (tot_nets == 0) {
+    if (!rep.owned_ptr.upload(std::vector<int64_t>{0})) return false;
+  } else if (n_hub_nets == 0) {
+    int64_t tot_pins = 0;
+    if (!build_csr_ptr_from_i32(st, d_all_olen.ptr, n_owned_all, &rep.owned_ptr, &tot_pins)) {
+      return false;
+    }
+    rep.owned_ids = std::move(d_all_oids);
+    rep.owned_data = std::move(d_all_odata);
+  } else {
+    ScratchBuf<int> d_tot_len;
+    if (!rep.owned_ids.ensure((size_t)tot_nets) || !d_tot_len.ensure((size_t)tot_nets, st)) {
+      return false;
+    }
+    if (n_owned_all > 0) {
+      if (cudaMemcpyAsync(rep.owned_ids.ptr, d_all_oids.ptr, (size_t)n_owned_all * sizeof(int),
+                          cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+          cudaMemcpyAsync(d_tot_len.ptr, d_all_olen.ptr, (size_t)n_owned_all * sizeof(int),
+                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        return false;
+      }
+    }
+    if (cudaMemcpyAsync(rep.owned_ids.ptr + n_owned_all, d_h_ids.ptr,
+                        (size_t)n_hub_nets * sizeof(int), cudaMemcpyDeviceToDevice,
+                        st) != cudaSuccess ||
+        cudaMemcpyAsync(d_tot_len.ptr + n_owned_all, d_h_len.ptr, (size_t)n_hub_nets * sizeof(int),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+    int64_t tot_pins = 0;
+    if (!build_csr_ptr_from_i32(st, d_tot_len.ptr, tot_nets, &rep.owned_ptr, &tot_pins)) {
+      return false;
+    }
+    if (tot_pins > 0) {
+      if (!rep.owned_data.ensure((size_t)tot_pins)) return false;
+      size_t o_pins = d_all_odata.len;
+      if (o_pins > 0 && cudaMemcpyAsync(rep.owned_data.ptr, d_all_odata.ptr, o_pins * sizeof(int),
+                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        return false;
+      }
+      if (tot_hub_pins > 0 && cudaMemcpyAsync(rep.owned_data.ptr + o_pins, d_h_data.ptr,
+                                              (size_t)tot_hub_pins * sizeof(int),
+                                              cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        return false;
+      }
+    }
+  }
+
+  // Ensure all writes on dc.stream are visible before building incidence on self_dc.stream
+  if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+  if (!device_build_incidence(self_dc, &rep)) return false;
+  if (cudaStreamSynchronize(self_dc.stream) != cudaSuccess) return false;
+
+  *out = std::move(rep);
+  return true;
 }
 
 }  // namespace gpu

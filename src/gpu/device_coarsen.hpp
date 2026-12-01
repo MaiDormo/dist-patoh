@@ -10,10 +10,6 @@ namespace gpu {
 struct CoarsenParams {
   int c_max = 16;
   uint64_t seed = 1;
-  bool fanout = true;
-  bool dedup = true;
-  bool majority_owner = true;
-  bool star_absorb = true;
   int pass_seed = 0;
 };
 

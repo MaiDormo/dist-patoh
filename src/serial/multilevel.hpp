@@ -57,37 +57,17 @@ struct MlParams {
   // If set, probe still records features but does not overwrite params.
   bool lock_preset = false;
   // 1 = refine every uncoarsening level. 3 = refine every third level plus
-  // the finest (multi-level window). Values <= 1 keep the historical path.
+  // Coarsening-to-uncoarsening window stride; <= 1 refines all levels.
   int refine_stride = 1;
-  // 0 = historical FM. >0 = critical-pin refinement with nets owned by this
-  // many devices. Counters for a net stay on its owner; a round sums partial
-  // gains and ships only the committed moves back.
-  int owned_gpus = 0;
-  // Added to the historical GHG base seed (0x1234). Zero keeps that base,
-  // so classic seed 0 stays reproducible. The caller also offsets sketch.seed.
   uint64_t partition_seed = 0;
-  // 0 = classic Distributed-BFM. >0 = resident-counter refinement on this
-  // many devices. Classic stays the default. Each device keeps a copy of the
-  // net counters for the level and returns only a top-K frontier.
-  int resident_gpus = 0;
-  int resident_topk = 4096;
-  // 0 = GHG on the coarsest graph. 1 = one extra multilevel bisection when
-  // that graph is still large. The nested call clears this flag, so it cannot
-  // recurse. Classic v3 leaves it at 0.
+  // Base-partitioning mode: 0 = GHG, 1 = one extra multilevel bisection.
   int init_nested = 0;
-  // 1 = sequential two-way FM with rollback at every uncoarsening level
-  // instead of Distributed-BFM. Quality yardstick, not a distributed path.
+  // Sequential two-way FM toggle and pass count.
   int refine_fm = 0;
   int refine_fm_passes = 10;
-  // 0 = off. >0 = small-group net moves on this many ranks, on every level
-  // above the relative core. Serial FM still runs at and below that core
-  // when refine_fm is set. The default path leaves this at 0.
-  int refine_groups = 0;
-  // 1 = one Lawler/Dinic/FlowCutter pass after FM on each refined level.
-  // Default 0 leaves the FM path unchanged.
+  // Optional flow refinement pass after FM.
   int refine_flow = 0;
-  // 1 = sequential Jet refiner (published bisection: negative-gain candidates,
-  // positive-gain afterburner, unconstrained apply, then a rebalancer).
+  // Sequential Jet refiner toggle.
   // Classic Distributed-BFM is the path when this and refine_fm are both 0.
   int refine_jetref = 0;
   // 1 = localized FM (many short searches, round-robin, shared partition,
@@ -210,18 +190,6 @@ struct MlStats {
   int merges_fallback = 0;
   int merges_stall = 0;
   double last_shrink = 0.0;
-  int owned_gpus_used = 0;
-  int owned_mismatches = 0;
-  int64_t owned_resident_bytes = 0;
-  int64_t owned_cross_bytes = 0;
-  // Resident path. round_bytes is frontier + move list + changed counters,
-  // summed over levels, excluding the one-time counter copy.
-  int resident_gpus_used = 0;
-  int resident_mismatches = 0;
-  int64_t resident_round_bytes = 0;
-  int64_t resident_copy_bytes = 0;
-  // Wall time of the four pipeline stages, in milliseconds. Filled by the
-  // multilevel drivers; not parsed from DIST_PATOH_TIME.
   double ms_coarsen = 0;
   double ms_contract = 0;
   double ms_init = 0;
@@ -238,10 +206,6 @@ struct MlStats {
   // fm_ranks > 1, summed over levels.
   int64_t rank_fm_proposed = 0;
   int64_t rank_fm_kept = 0;
-  int64_t group_proposed = 0;
-  int64_t group_kept = 0;
-  int64_t group_gain_conflict = 0;
-  int64_t group_lock_drop = 0;
   int64_t rank_fm_boundary = 0;
   int64_t rank_fm_frozen = 0;
   std::vector<int> sizes, depths;

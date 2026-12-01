@@ -15,7 +15,7 @@ bool gpu_set_device_for_rank(int local_rank) {
   if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return false;
   int dev = ((local_rank % count) + count) % count;
   if (cudaSetDevice(dev) != cudaSuccess) return false;
-  // Retain default stream-ordered mempool memory so transient ScratchBuf allocs avoid driver stalls
+  // Keep default mempool allocations cached across ScratchBuf deallocations
   cudaMemPool_t pool = nullptr;
   if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool != nullptr) {
     uint64_t thresh = UINT64_MAX;
@@ -33,7 +33,14 @@ bool upload_from_host(const DistGraph& h, DeviceDistGraph* d) {
   tmp.nnets = h.nnets;
   tmp.rank = h.rank;
   tmp.nranks = std::max(1, h.nranks);
-  tmp.loc = h.inc_verts();
+  if (h.v0.size() >= (size_t)h.rank + 2) {
+    tmp.v_lo = h.v0[(size_t)h.rank];
+    tmp.v_hi = h.v0[(size_t)h.rank + 1];
+    tmp.loc = std::max(0, tmp.v_hi - tmp.v_lo);
+    tmp.has_v_range = true;
+  } else {
+    tmp.loc = h.inc_verts();
+  }
   tmp.hub_cap = h.hub_cap;
   tmp.tau_net = h.tau_net;
   tmp.unit_net_w = h.unit_net_w;

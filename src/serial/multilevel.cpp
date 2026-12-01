@@ -9,9 +9,7 @@
 #include "serial/lsh_cluster.hpp"
 #include "serial/refine_flow.hpp"
 #include "serial/refine_jet_ref.hpp"
-#include "prototypes/refine_owned.hpp"
-#include "prototypes/refine_resident.hpp"
-#include "serial/init_partition.hpp"
+
 
 #include <algorithm>
 #include <chrono>
@@ -863,10 +861,6 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
             hier.back().nverts, r.cut);
   }
   // uncoarsen: project (cut unchanged) + Distributed-BFM
-  // Relative core. Serial FM stays at or below this size. A fixed 200k
-  // threshold would still be global FM on most of the benchmark set.
-  const int v0 = hier.empty() ? 0 : hier[0].nverts;
-  const int v_core = std::max(200, std::min(2000, v0 / 32));
   for (int l = (int)hier.size() - 2; l >= 0; --l) {
     const Clustering& c = clus[l];
     std::vector<int> peeled;
@@ -908,28 +902,7 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
     bool use_fm = mp.refine_fm != 0;
     if (mp.fm_sched == 1) use_fm = hier[l].nverts <= mp.fm_limit;
     else if (mp.fm_sched == 2) use_fm = hier[l].nverts > mp.fm_limit;
-    if (mp.refine_groups > 0 && hier[l].nverts > v_core) {
-      OwnedStats os = group_refine_bisection(hier[l], eps, mp.maxrounds,
-                                             mp.refine_groups);
-      st.rounds = os.rounds;
-      st.moved = os.moved;
-      st.sizes.push_back(os.proposed);
-      st.depths.push_back(os.moved);
-      if (stats) {
-        stats->group_proposed += os.proposed;
-        stats->group_kept += os.moved;
-        stats->group_gain_conflict += os.gain_conflict;
-        stats->group_lock_drop += os.lock_drop;
-      }
-      int quota = os.proposed - os.moved - os.gain_conflict;
-      if (quota < 0) quota = 0;
-      double rollback = os.proposed > 0 ? (double)quota / (double)os.proposed : 0.0;
-      std::fprintf(stderr,
-                   "[group] lv=%d n=%d core=%d P=%d rounds=%d proposed=%d "
-                   "kept=%d rollback=%.4f gain_conflict=%d lock_drop=%d\n",
-                   l, hier[l].nverts, v_core, mp.refine_groups, os.rounds,
-                   os.proposed, os.moved, rollback, os.gain_conflict, os.lock_drop);
-    } else if (mp.fm_sched != 0) {
+    if (mp.fm_sched != 0) {
       if (use_fm) {
         serial_fm_refine(hier[l], eps, mp.refine_fm_passes);
         st.rounds = 1;
@@ -950,46 +923,6 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
       st.rounds = jet_ref_refine(hier[l], eps, /*finest=*/l == 0);
     } else if (mp.refine_lfm) {
       st.rounds = lfm_refine(hier[l], eps);
-    } else if (mp.resident_gpus > 0) {
-      ResidentParams rp;
-      rp.eps = eps;
-      rp.phi = mp.phi;
-      rp.gain_floor = mp.gain_floor;
-      rp.maxrounds = mp.maxrounds;
-      rp.ngpu = mp.resident_gpus;
-      rp.topk = mp.resident_topk > 0 ? mp.resident_topk : 4096;
-      // The standalone eval_resident job checks every gain. Here the first
-      // round of each level is enough to catch a diverging kernel without
-      // making the CPU twin the thing being timed.
-      rp.verify_rounds = 1;
-      ResidentStats rs = resident_refine_bisection(hier[l], rp);
-      st.rounds = rs.rounds;
-      st.moved = rs.moved;
-      int frontier0 = rs.rounds_log.empty() ? 0 : rs.rounds_log[0].frontier_n;
-      st.sizes.push_back(frontier0);
-      st.depths.push_back(rs.moved);
-      if (stats) {
-        stats->resident_gpus_used = rs.gpus;
-        stats->resident_mismatches += rs.mismatches();
-        stats->resident_round_bytes +=
-            rs.frontier_bytes + rs.move_list_bytes + rs.changed_counter_bytes;
-        if (rs.initial_copy_bytes > stats->resident_copy_bytes)
-          stats->resident_copy_bytes = rs.initial_copy_bytes;
-      }
-    } else if (mp.owned_gpus > 0) {
-      OwnedStats os =
-          owned_refine_bisection(hier[l], eps, mp.maxrounds, mp.owned_gpus);
-      st.rounds = os.rounds;
-      st.moved = os.moved;
-      st.sizes.push_back(os.proposed);
-      st.depths.push_back(os.moved);
-      if (stats) {
-        stats->owned_gpus_used = os.gpus;
-        stats->owned_mismatches += os.mismatches;
-        if (os.resident_bytes > stats->owned_resident_bytes)
-          stats->owned_resident_bytes = os.resident_bytes;
-        stats->owned_cross_bytes += os.cross_bytes;
-      }
     } else {
       st = distributed_bfm(hier[l], eps, mp.phi, mp.maxrounds, mp.nemu_gpus, comm,
                            mp.gain_floor, jet_mode, mp.jet_keepbest, mp.jet_patience,
@@ -1213,17 +1146,8 @@ std::vector<int> direct_kway_dist(const Hypergraph& h, int k, double eps,
     };
     best_lab = rb(hm, k);
     KWayState ks0 = kway_from_topology(hm, best_lab, k);
-    if (mp.owned_gpus > 0) {
-      OwnedStats os = owned_refine(ks0, eps, 5, mp.owned_gpus);
-      if (stats) {
-        stats->owned_gpus_used = os.gpus;
-        stats->owned_mismatches += os.mismatches;
-        stats->owned_cross_bytes += os.cross_bytes;
-      }
-    } else {
-      kway_refine(ks0, eps, mp.phi, 5, mp.nemu_gpus, nullptr, mp.gain_floor,
-                  &dist_hier.back());
-    }
+    kway_refine(ks0, eps, mp.phi, 5, mp.nemu_gpus, nullptr, mp.gain_floor,
+                &dist_hier.back());
     best_lab = ks0.part;
     if (stats) stats->init_cut = kway_cut(ks0);
   }
@@ -1279,24 +1203,8 @@ std::vector<int> direct_kway_dist(const Hypergraph& h, int k, double eps,
       continue;
     }
     double tb0 = wall_sec();
-    KWayStats kst;
-    if (mp.owned_gpus > 0) {
-      OwnedStats os = owned_refine(ks, eps, mp.maxrounds, mp.owned_gpus);
-      kst.rounds = os.rounds;
-      kst.moved = os.moved;
-      kst.sizes.push_back(os.proposed);
-      kst.depths.push_back(os.moved);
-      if (stats) {
-        stats->owned_gpus_used = os.gpus;
-        stats->owned_mismatches += os.mismatches;
-        if (os.resident_bytes > stats->owned_resident_bytes)
-          stats->owned_resident_bytes = os.resident_bytes;
-        stats->owned_cross_bytes += os.cross_bytes;
-      }
-    } else {
-      kst = kway_refine(ks, eps, mp.phi, mp.maxrounds, mp.nemu_gpus, comm,
-                        mp.gain_floor, &dist_hier[l]);
-    }
+    KWayStats kst = kway_refine(ks, eps, mp.phi, mp.maxrounds, mp.nemu_gpus, comm,
+                                mp.gain_floor, &dist_hier[l]);
     double refine_ms = (wall_sec() - tb0) * 1e3;
     if (stats) {
       stats->ms_refine += refine_ms;

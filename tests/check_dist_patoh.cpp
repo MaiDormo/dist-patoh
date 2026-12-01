@@ -22,7 +22,6 @@
 #include "serial/lsh_cluster.hpp"
 #include "serial/multilevel.hpp"
 #include "serial/refine_flow.hpp"
-#include "prototypes/refine_owned.hpp"
 #include "serial/sketch.hpp"
 
 // Coverage note: synthetic generators and hand-built fixtures exercise the
@@ -1882,52 +1881,6 @@ int main(int argc, char** argv) {
                   st1.fine2coarse[1] != st1.fine2coarse[0];
     CHECK("T52 star 2 halves isolates, matches a hub-only vertex, and joins the 2-pin pair",
           iso_halve && iso_pairs && hub_matched && pass2 && locked);
-  }
-
-  // T51: two pins on each side of a cut net. A single pin has gain 0.
-  // Moving both uncuts the net when the slack can hold them.
-  {
-    std::vector<int> rows, cols;
-    for (int v = 0; v < 4; ++v) {
-      rows.push_back(v);
-      cols.push_back(0);
-    }
-    CSR a = make_csr_from_triplets(10, 1, rows, cols);
-    Hypergraph h = build_hypergraph(a);
-    h.part = {0, 0, 1, 1, 0, 0, 0, 1, 1, 1};
-    recompute_sigma(h);
-    int before = cut_size(h);
-    Hypergraph single = h;
-    owned_refine_bisection(single, 0.5, 4, 1);
-    Hypergraph grp = h;
-    OwnedStats gs = group_refine_bisection(grp, 0.5, 4, 1);
-    int w0, w1;
-    grp.part_weights(w0, w1);
-    Hypergraph tight = h;
-    OwnedStats ts = group_refine_bisection(tight, 0.05, 4, 1);
-    CHECK("T51 group move uncuts a 2-2 net when slack allows, and refuses it when it does not",
-          before == 1 && cut_size(single) == 1 && cut_size(grp) == 0 && gs.moved > 0 &&
-              gs.gain_conflict == 0 &&
-              balanced_parts(w0, w1, grp.total_weight(), 0.5) && cut_size(tight) == 1 &&
-              ts.moved == 0 && ts.gain_conflict == 0);
-  }
-
-  // T53: both sides of one cut net would cross if they moved together.
-  // The heavier side moves, the cut falls, and the gain recheck stays quiet.
-  {
-    std::vector<int> rows, cols;
-    for (int v = 0; v < 4; ++v) {
-      rows.push_back(v);
-      cols.push_back(0);
-    }
-    CSR a = make_csr_from_triplets(6, 1, rows, cols);
-    Hypergraph h = build_hypergraph(a);
-    h.part = {0, 0, 1, 1, 0, 0};
-    recompute_sigma(h);
-    int before = cut_size(h);
-    OwnedStats gs = group_refine_bisection(h, 0.5, 4, 1);
-    CHECK("T53 one-sided half-round uncuts a crossing pair with no gain conflict",
-          before == 1 && cut_size(h) == 0 && gs.moved > 0 && gs.gain_conflict == 0);
   }
 
   // T54: --star 3 packs isolates up to the cap, chunks leaves that miss a

@@ -18,7 +18,6 @@
 #include "gpu/device_refine.hpp"
 #include "gpu/device_vcycle.hpp"
 #include "mpi/mpi_dist.hpp"
-#include "mpi/mpi_fold.hpp"
 
 namespace {
 
@@ -317,8 +316,6 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   gpu::CoarsenParams cp;
   cp.c_max = 16;
   cp.seed = 42;
-  cp.dedup = true;
-  cp.majority_owner = true;
 
   DistGraph cg_host;
   if (!gpu::upload_from_host(g, &dg) || !gpu::device_coarsen_once(dc, dg, cp, &cout) ||
@@ -384,6 +381,75 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   return all_co_ok != 0 && all_ref_ok != 0;
 }
 
+bool test_replicate_parity(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag) {
+  DistGraph g_part = g;
+  g_part.part.resize((size_t)g.n);
+  for (int v = 0; v < g.n; ++v) g_part.part[(size_t)v] = (v * 3 + 1) & 1;
+
+  gpu::DeviceComm self_dc;
+  gpu::DeviceDistGraph dg, drep;
+  DistGraph hrep, g_after;
+  int ok = 1;
+  int64_t dw0 = 0, dw1 = 0, dcut = 0;
+  int64_t rw0 = 0, rw1 = 0, rcut = 0;
+  int64_t bcut = 0, bw0 = 0, bw1 = 0;
+
+  if (!gpu::init_device_comm(MPI_COMM_SELF, &self_dc) || !gpu::upload_from_host(g_part, &dg) ||
+      !gpu::device_part_weights(dc, dg, &dw0, &dw1) ||
+      !gpu::device_cut_connectivity(dc, dg, &dcut) ||
+      !gpu::device_replicate_graph(dc, dg, self_dc, &drep) ||
+      !gpu::device_part_weights(self_dc, drep, &rw0, &rw1) ||
+      !gpu::device_cut_connectivity(self_dc, drep, &rcut) || !gpu::download_to_host(drep, &hrep)) {
+    ok = 0;
+  } else {
+    if (drep.n != g.n || drep.nnets != g.nnets || drep.nranks != 1 || drep.loc != g.n ||
+        drep.hub_ids.len != 0 || dw0 != rw0 || dw1 != rw1 || dcut != rcut) {
+      ok = 0;
+    }
+    int v_lo = g.v0[(size_t)g.rank];
+    int loc = g.v0[(size_t)g.rank + 1] - v_lo;
+    for (int li = 0; li < loc && ok; ++li) {
+      int v = v_lo + li;
+      int64_t gb = g.inc_ptr[(size_t)li], ge = g.inc_ptr[(size_t)li + 1];
+      int64_t rb = hrep.inc_ptr[(size_t)v], re = hrep.inc_ptr[(size_t)v + 1];
+      if (ge - gb != re - rb) {
+        ok = 0;
+        break;
+      }
+      for (int64_t j = 0; j < ge - gb; ++j) {
+        if (g.inc_data[(size_t)(gb + j)] != hrep.inc_data[(size_t)(rb + j)]) {
+          ok = 0;
+          break;
+        }
+      }
+    }
+    // Exercise full replicated multi-seed + exact coarsest FM + broadcast path
+    if (ok && g.n <= 2048) {
+      gpu::RefineParams rp;
+      rp.eps = 0.05;
+      rp.rounds = 6;
+      rp.seed = 13;
+      if (!gpu::device_init_bisect_replicated(dc, &dg, rp, 4, false, &self_dc) ||
+          !gpu::device_part_weights(dc, dg, &bw0, &bw1) ||
+          !gpu::device_cut_connectivity(dc, dg, &bcut) || !gpu::download_to_host(dg, &g_after)) {
+        ok = 0;
+      } else {
+        double cap = (1.0 + rp.eps) * (double)(bw0 + bw1) / 2.0;
+        if ((double)bw0 > cap + 1e-6 || (double)bw1 > cap + 1e-6) ok = 0;
+        if (distributed_connectivity(g_after, 2) != bcut) ok = 0;
+      }
+    }
+  }
+  int all_ok = 0;
+  MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s replicate_fm_%s (cut=%lld rep_cut=%lld bisect_cut=%lld)\n",
+                all_ok ? "[PASS]" : "[FAIL]", tag, (long long)dcut, (long long)rcut,
+                (long long)bcut);
+  }
+  return all_ok != 0;
+}
+
 bool test_vcycle_and_kway(const gpu::DeviceComm& dc, const DistGraph& g, int k, const char* tag) {
   gpu::DeviceDistGraph dg;
   gpu::VCycleParams vp;
@@ -424,11 +490,9 @@ struct BenchCfg {
   double stack_stride = 1.5;
   bool pfanout = true;
   bool comm = true;
+  bool force_rec = false;
   int vcycles = 2;
-  bool dedup = true;
-  bool maj = true;
   bool prof = false;
-  bool compare_v1 = false;
 };
 
 std::string stem(const std::string& p) {
@@ -437,54 +501,6 @@ std::string stem(const std::string& p) {
   auto dt = b.find_last_of('.');
   if (dt != std::string::npos) b = b.substr(0, dt);
   return b;
-}
-
-RunOpts make_v1_cluster_gpu_opts(const BenchCfg& cfg) {
-  RunOpts opt;
-  opt.k = cfg.k;
-  opt.eps = cfg.eps;
-  opt.seed = cfg.seed;
-  opt.schema = "owner";
-  opt.coarsen = "agg";
-  opt.cmax_mode = "level";
-  opt.merge_frac = 0.6;
-  opt.tau_net = 64;
-  opt.hub_cap = 64;
-  opt.node_size = 0;
-  opt.node_local_rounds = 2;
-  opt.refine = "jet_par";
-  opt.twohop_dist = true;
-  opt.hub_chunk = true;
-  opt.deep_mgp = true;
-  opt.net_dedup = cfg.dedup;
-  opt.dedup_majority = cfg.maj;
-  opt.stack_stride = cfg.stack_stride;
-  opt.rebal_exscan = true;
-  opt.pfanout = cfg.pfanout;
-  opt.jet_patience = 2;
-  opt.jet_fine_rounds = 6;
-  opt.parallel_fold_seeds = true;
-  opt.min_shrink_pct = 0.04;
-  opt.band_polish_max_v = 10000;
-  opt.skip_jet_on_polish = true;
-  opt.louvain_comm = false;
-  opt.init_sssp = true;
-  opt.jet_oracle = true;
-  opt.vcycles = 1;
-  opt.det_jet = false;
-  opt.isolates = true;
-  opt.flow = true;
-  opt.rounds = 20;
-  opt.compact_stack = true;
-  opt.dist_fold = true;
-  opt.dist_fold_min_n = 65536;
-  opt.dist_fold_mode = "ml";
-  opt.dist_fold_exact = 1;
-  opt.use_cuda = 1;
-  opt.cuda_mpi = 1;
-  opt.gpu_arb = true;
-  opt.gpu_contract = true;
-  return opt;
 }
 
 int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int nranks) {
@@ -520,9 +536,9 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   vp.stack_stride = cfg.stack_stride;
   vp.pfanout = cfg.pfanout;
   vp.community_coarsen = cfg.comm;
+  vp.force_recursive = cfg.force_rec;
+  vp.prof = cfg.prof;
   vp.vcycles = cfg.vcycles;
-  vp.dedup = cfg.dedup;
-  vp.majority_owner = cfg.maj;
 
   gpu::KWayStats ks{};
   gpu::VCycleStats vs{};
@@ -555,28 +571,15 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
         ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1024.0 * 1024.0), ok ? 1 : 0);
     if (cfg.prof && cfg.k == 2) {
       for (const auto& ls : vs.level_stats) {
-        std::printf("  GPU_LVL lvl=%d n=%d->%d nnets=%d coarsen_ms=%.1f dev_mb=%.2f\n", ls.level,
-                    ls.n_in, ls.n_out, ls.nnets_out, ls.ms_coarsen,
-                    (double)ls.dev_bytes / (1024.0 * 1024.0));
+        std::printf(
+            "  GPU_LVL lvl=%d n=%d->%d nnets=%d pins=%lld max_deg=%d sh=%d "
+            "[<=1:%d 2:%d 3..8:%d 9..64:%d >64:%d] coarsen_ms=%.1f dev_mb=%.2f\n",
+            ls.level, ls.n_in, ls.n_out, ls.nnets_out, (long long)ls.inc_pins, ls.max_deg,
+            ls.net_sharded, ls.net_le1, ls.net_sz2, ls.net_3_8, ls.net_9_64, ls.net_gt64,
+            ls.ms_coarsen, (double)ls.dev_bytes / (1024.0 * 1024.0));
       }
     }
     std::fflush(stdout);
-  }
-
-  if (cfg.compare_v1) {
-    RunOpts v1_opt = make_v1_cluster_gpu_opts(cfg);
-    g.node_size = detect_local_node_size(MPI_COMM_WORLD);
-    init_topo_comms(g, g.node_size, false, false);
-    RunResult v1 = run_partition(g, v1_opt);
-    if (rank == 0) {
-      std::printf(
-          "V1_BENCH  name=%s ranks=%d k=%d n=%d coarse_n=%d cut=%d imb=%.5f balanced=%d "
-          "ms_total=%lld ms_coarsen=%lld ms_local=%lld ms_refine=%lld\n",
-          tag.c_str(), nranks, cfg.k, v1.n, v1.coarse_n, v1.cut, v1.imb, v1.balanced,
-          (long long)v1.ms_total, (long long)v1.ms_coarsen, (long long)v1.ms_local,
-          (long long)v1.ms_refine);
-      std::fflush(stdout);
-    }
   }
   return ok ? 0 : 1;
 }
@@ -623,14 +626,10 @@ int main(int argc, char** argv) {
       cfg.comm = (std::atoi(next_s().c_str()) != 0);
     else if (a == "--vcycles")
       cfg.vcycles = std::atoi(next_s().c_str());
-    else if (a == "--dedup")
-      cfg.dedup = (std::atoi(next_s().c_str()) != 0);
-    else if (a == "--maj")
-      cfg.maj = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--rec")
+      cfg.force_rec = (std::atoi(next_s().c_str()) != 0);
     else if (a == "--prof")
       cfg.prof = (std::atoi(next_s().c_str()) != 0);
-    else if (a == "--compare-v1")
-      cfg.compare_v1 = (std::atoi(next_s().c_str()) != 0);
   }
 
   int rc = 0;
@@ -664,6 +663,9 @@ int main(int argc, char** argv) {
 
       ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
       ok = test_build_incidence_parity(dc, hub, "hub512") && ok;
+
+      ok = test_replicate_parity(dc, rmat, "rmat14") && ok;
+      ok = test_replicate_parity(dc, hub, "hub512") && ok;
 
       ok = test_remap_and_dedup_parity(dc, rmat, 4, true, "rmat14_maj1") && ok;
       ok = test_remap_and_dedup_parity(dc, rmat, 4, false, "rmat14_maj0") && ok;
