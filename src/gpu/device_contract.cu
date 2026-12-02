@@ -347,20 +347,60 @@ bool compress_net_weights_gpu(cudaStream_t st, gpu::DeviceDistGraph* g) {
   return true;
 }
 
+// ---------- Shared CTA counter / slot-reservation helpers ----------
+
+__device__ __forceinline__ void dev_cta_flush_counts(int nranks, const int* sm_cnt,
+                                                     int* __restrict__ send_cnt,
+                                                     int* __restrict__ loc_cnt) {
+  int tid = threadIdx.x;
+  for (int r = tid; r < nranks; r += blockDim.x) {
+    int c = sm_cnt[r];
+    if (c > 0) atomicAdd(&send_cnt[r], c);
+  }
+  if (tid == 0) {
+    int lc = sm_cnt[nranks];
+    if (lc > 0) atomicAdd(loc_cnt, lc);
+  }
+}
+
+__device__ __forceinline__ void dev_cta_reserve_bases(int nranks, const int* sm_cnt, int* sm_base,
+                                                      int* __restrict__ send_cur,
+                                                      int* __restrict__ loc_cur) {
+  int tid = threadIdx.x;
+  for (int r = tid; r < nranks; r += blockDim.x) {
+    int c = sm_cnt[r];
+    sm_base[r] = (c > 0) ? atomicAdd(&send_cur[r], c) : 0;
+  }
+  if (tid == 0) {
+    int lc = sm_cnt[nranks];
+    sm_base[nranks] = (lc > 0) ? atomicAdd(loc_cur, lc) : 0;
+  }
+  __syncthreads();
+}
+
 // ---------- Build incidence kernels ----------
 
 __global__ void k_inc_count_pins(int64_t tot_pins, int n, int rank, int nranks,
                                  const int* __restrict__ v0, const int* __restrict__ data,
                                  int* __restrict__ send_cnt, int* __restrict__ loc_cnt) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= tot_pins) return;
-  int v = data[p];
-  if (v < 0 || v >= n) return;
-  int dest = dev_block_owner(v, nranks, v0);
-  if (dest == rank)
-    atomicAdd(loc_cnt, 1);
-  else
-    atomicAdd(&send_cnt[dest], 2);
+  extern __shared__ int sm[];
+  int tid = threadIdx.x;
+  for (int r = tid; r <= nranks; r += blockDim.x) sm[r] = 0;
+  __syncthreads();
+
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
+  if (p < tot_pins) {
+    int v = data[p];
+    if (v >= 0 && v < n) {
+      int dest = dev_block_owner(v, nranks, v0);
+      if (dest == rank)
+        atomicAdd(&sm[nranks], 1);
+      else
+        atomicAdd(&sm[dest], 2);
+    }
+  }
+  __syncthreads();
+  dev_cta_flush_counts(nranks, sm, send_cnt, loc_cnt);
 }
 
 __global__ void k_inc_pack_csr(int64_t tot_pins, int n_segs, int n, int rank, int nranks, int v_lo,
@@ -368,18 +408,31 @@ __global__ void k_inc_pack_csr(int64_t tot_pins, int n_segs, int n, int rank, in
                                const int64_t* __restrict__ ptr, const int* __restrict__ data,
                                int* __restrict__ loc_cur, uint64_t* __restrict__ loc_pairs,
                                int* __restrict__ send_cur, int* __restrict__ send_buf) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  extern __shared__ int sm[];
+  int tid = threadIdx.x;
+  int* sm_cnt = sm;
+  int* sm_base = sm + (nranks + 1);
+  for (int r = tid; r <= nranks; r += blockDim.x) sm_cnt[r] = 0;
+  __syncthreads();
+
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
   int seg = dev_block_find_seg(ptr, n_segs, tot_pins, p);
-  if (seg < 0) return;
-  int v = data[p];
-  if (v < 0 || v >= n) return;
-  int e = ids[seg];
-  int dest = dev_block_owner(v, nranks, v0);
+  int dest = -1, v = -1, e = -1, off = 0;
+  if (seg >= 0) {
+    v = data[p];
+    if (v >= 0 && v < n) {
+      e = ids[seg];
+      dest = dev_block_owner(v, nranks, v0);
+      off = (dest == rank) ? atomicAdd(&sm_cnt[nranks], 1) : atomicAdd(&sm_cnt[dest], 2);
+    }
+  }
+  __syncthreads();
+  dev_cta_reserve_bases(nranks, sm_cnt, sm_base, send_cur, loc_cur);
+
   if (dest == rank) {
-    int pos = atomicAdd(loc_cur, 1);
-    loc_pairs[pos] = ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e;
-  } else {
-    int pos = atomicAdd(&send_cur[dest], 2);
+    loc_pairs[sm_base[nranks] + off] = ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e;
+  } else if (dest >= 0) {
+    int pos = sm_base[dest] + off;
     send_buf[pos] = v;
     send_buf[pos + 1] = e;
   }
@@ -548,37 +601,61 @@ __global__ void k_extract_hub_frag_pins(int64_t n_valid, int n_hubs,
   if ((int)fi < n_hubs) atomicAdd(&frag_deg[fi], 1);
 }
 
-__global__ void k_hub_asm_count(int64_t tot_pins, int n_hubs, int rank,
+__global__ void k_hub_asm_count(int64_t tot_pins, int n_hubs, int rank, int nranks,
                                 const int* __restrict__ hub_ids,
                                 const int64_t* __restrict__ hub_ptr,
                                 const int* __restrict__ net_owner, int* __restrict__ send_cnt,
                                 int* __restrict__ loc_cnt) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  extern __shared__ int sm[];
+  int tid = threadIdx.x;
+  for (int r = tid; r <= nranks; r += blockDim.x) sm[r] = 0;
+  __syncthreads();
+
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
   int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
-  if (fi < 0) return;
-  int dest = net_owner[hub_ids[fi]];
-  if (dest == rank)
-    atomicAdd(loc_cnt, 1);
-  else
-    atomicAdd(&send_cnt[dest], 2);
+  if (fi >= 0) {
+    int dest = net_owner[hub_ids[fi]];
+    if (dest == rank)
+      atomicAdd(&sm[nranks], 1);
+    else if (dest >= 0 && dest < nranks)
+      atomicAdd(&sm[dest], 2);
+  }
+  __syncthreads();
+  dev_cta_flush_counts(nranks, sm, send_cnt, loc_cnt);
 }
 
-__global__ void k_hub_asm_pack(int64_t tot_pins, int n_hubs, int rank,
+__global__ void k_hub_asm_pack(int64_t tot_pins, int n_hubs, int rank, int nranks,
                                const int* __restrict__ hub_ids, const int64_t* __restrict__ hub_ptr,
                                const int* __restrict__ hub_data, const int* __restrict__ net_owner,
                                int* __restrict__ loc_cur, uint64_t* __restrict__ loc_keys,
                                int* __restrict__ send_cur, int* __restrict__ send_buf) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  extern __shared__ int sm[];
+  int tid = threadIdx.x;
+  int* sm_cnt = sm;
+  int* sm_base = sm + (nranks + 1);
+  for (int r = tid; r <= nranks; r += blockDim.x) sm_cnt[r] = 0;
+  __syncthreads();
+
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
   int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
-  if (fi < 0) return;
-  int e = hub_ids[fi];
-  int pin = hub_data[p];
-  int dest = net_owner[e];
+  int dest = -1, e = -1, pin = -1, off = 0;
+  if (fi >= 0) {
+    e = hub_ids[fi];
+    pin = hub_data[p];
+    dest = net_owner[e];
+    if (dest == rank) {
+      off = atomicAdd(&sm_cnt[nranks], 1);
+    } else if (dest >= 0 && dest < nranks) {
+      off = atomicAdd(&sm_cnt[dest], 2);
+    }
+  }
+  __syncthreads();
+  dev_cta_reserve_bases(nranks, sm_cnt, sm_base, send_cur, loc_cur);
+
   if (dest == rank) {
-    int pos = atomicAdd(loc_cur, 1);
-    loc_keys[pos] = ((uint64_t)(uint32_t)e << 32) | (uint32_t)pin;
-  } else {
-    int pos = atomicAdd(&send_cur[dest], 2);
+    loc_keys[sm_base[nranks] + off] = ((uint64_t)(uint32_t)e << 32) | (uint32_t)pin;
+  } else if (dest >= 0 && dest < nranks) {
+    int pos = sm_base[dest] + off;
     send_buf[pos] = e;
     send_buf[pos + 1] = pin;
   }
@@ -1014,15 +1091,16 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   int n_hubs = (int)g->hub_ids.len;
   int64_t tot_hubs = (int64_t)g->hub_data.len;
 
+  size_t sm_cnt_bytes = (size_t)(dc.nranks + 1) * sizeof(int);
   if (tot_owned > 0 && g->n > 0) {
-    k_inc_count_pins<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
+    k_inc_count_pins<<<grid_for(tot_owned), kBlockSize, sm_cnt_bytes, st>>>(
         tot_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_data.ptr, d_send_cnt.ptr,
         d_loc_cnt.ptr);
   }
   if (tot_hubs > 0 && g->n > 0) {
-    k_inc_count_pins<<<grid_for(tot_hubs), kBlockSize, 0, st>>>(tot_hubs, g->n, dc.rank, dc.nranks,
-                                                                g->v0.ptr, g->hub_data.ptr,
-                                                                d_send_cnt.ptr, d_loc_cnt.ptr);
+    k_inc_count_pins<<<grid_for(tot_hubs), kBlockSize, sm_cnt_bytes, st>>>(
+        tot_hubs, g->n, dc.rank, dc.nranks, g->v0.ptr, g->hub_data.ptr, d_send_cnt.ptr,
+        d_loc_cnt.ptr);
   }
   if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -1052,14 +1130,15 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
     return false;
   }
 
+  size_t sm_pack_bytes = (size_t)(2 * dc.nranks + 2) * sizeof(int);
   if (tot_owned > 0 && n_owned > 0 && g->n > 0) {
-    k_inc_pack_csr<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
+    k_inc_pack_csr<<<grid_for(tot_owned), kBlockSize, sm_pack_bytes, st>>>(
         tot_owned, n_owned, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->owned_ids.ptr,
         g->owned_ptr.ptr, g->owned_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr,
         d_send_buf.ptr);
   }
   if (tot_hubs > 0 && n_hubs > 0 && g->n > 0) {
-    k_inc_pack_csr<<<grid_for(tot_hubs), kBlockSize, 0, st>>>(
+    k_inc_pack_csr<<<grid_for(tot_hubs), kBlockSize, sm_pack_bytes, st>>>(
         tot_hubs, n_hubs, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->hub_ids.ptr, g->hub_ptr.ptr,
         g->hub_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr, d_send_buf.ptr);
   }
@@ -1294,10 +1373,12 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
       cudaMemsetAsync(d_loc_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
     return false;
   }
+  size_t sm_cnt_bytes = (size_t)(dc.nranks + 1) * sizeof(int);
+  size_t sm_pack_bytes = (size_t)(2 * dc.nranks + 2) * sizeof(int);
   int64_t rem_tot_hp = (int64_t)rem_hub_data.len;
   if (n_hubs > 0 && rem_tot_hp > 0) {
-    k_hub_asm_count<<<grid_for(rem_tot_hp), kBlockSize, 0, st>>>(
-        rem_tot_hp, n_hubs, dc.rank, rem_hub_ids.ptr, rem_hub_ptr.ptr, o.net_owner.ptr,
+    k_hub_asm_count<<<grid_for(rem_tot_hp), kBlockSize, sm_cnt_bytes, st>>>(
+        rem_tot_hp, n_hubs, dc.rank, dc.nranks, rem_hub_ids.ptr, rem_hub_ptr.ptr, o.net_owner.ptr,
         d_send_cnt.ptr, d_loc_cnt.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
@@ -1328,8 +1409,8 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const De
     return false;
   }
   if (n_hubs > 0 && rem_tot_hp > 0) {
-    k_hub_asm_pack<<<grid_for(rem_tot_hp), kBlockSize, 0, st>>>(
-        rem_tot_hp, n_hubs, dc.rank, rem_hub_ids.ptr, rem_hub_ptr.ptr, rem_hub_data.ptr,
+    k_hub_asm_pack<<<grid_for(rem_tot_hp), kBlockSize, sm_pack_bytes, st>>>(
+        rem_tot_hp, n_hubs, dc.rank, dc.nranks, rem_hub_ids.ptr, rem_hub_ptr.ptr, rem_hub_data.ptr,
         o.net_owner.ptr, d_loc_cur.ptr, d_loc_asm_keys.ptr, d_send_cur.ptr, d_send_buf.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }

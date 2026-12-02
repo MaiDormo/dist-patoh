@@ -98,6 +98,21 @@ __global__ void k_sum_part_weights(int loc, int v_lo, const int* __restrict__ vw
   }
 }
 
+__device__ __forceinline__ void dev_warp_accum_bin_votes(int seg, bool is0, int stride,
+                                                         int* __restrict__ dst0,
+                                                         int* __restrict__ dst1) {
+  uint32_t m0 = __ballot_sync(0xffffffffu, seg >= 0 && is0);
+  uint32_t m1 = __ballot_sync(0xffffffffu, seg >= 0 && !is0);
+  uint32_t peers = __match_any_sync(0xffffffffu, seg);
+  int lane = threadIdx.x & 31;
+  if (seg >= 0 && lane == (__ffs((int)peers) - 1)) {
+    int c0 = __popc(peers & m0);
+    int c1 = __popc(peers & m1);
+    if (c0) atomicAdd(&dst0[seg * stride], c0);
+    if (c1) atomicAdd(&dst1[seg * stride], c1);
+  }
+}
+
 __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n,
                                        const int64_t* __restrict__ owned_ptr,
                                        const int* __restrict__ owned_data,
@@ -105,13 +120,15 @@ __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n,
                                        int* __restrict__ sig1) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int i = dev_block_find_seg(owned_ptr, n_owned, tot_pins, p);
-  if (i < 0) return;
-  int v = owned_data[p];
-  if (v < 0 || v >= n) return;
-  if (part[v] == 0)
-    atomicAdd(&sig0[i], 1);
-  else
-    atomicAdd(&sig1[i], 1);
+  int seg = -1, pv = 0;
+  if (i >= 0) {
+    int v = owned_data[p];
+    if (v >= 0 && v < n) {
+      seg = i;
+      pv = part[v];
+    }
+  }
+  dev_warp_accum_bin_votes(seg, pv == 0, 1, sig0, sig1);
 }
 
 __global__ void k_sum_cut_owned(int n_owned, int nnets, bool unit_net_w,
@@ -136,15 +153,16 @@ __global__ void k_accum_hub_sig_pins(int64_t tot_pins, int n_hubs, int nnets, in
                                      const int* __restrict__ part, int* __restrict__ sh_s01) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
-  if (hi < 0) return;
-  int e = hub_ids[hi];
-  int v = hub_data[p];
-  if (e < 0 || e >= nnets || v < 0 || v >= n) return;
-  int si = (int)sh_slot_ptr[e];
-  if (part[v] == 0)
-    atomicAdd(&sh_s01[si * 2 + 0], 1);
-  else
-    atomicAdd(&sh_s01[si * 2 + 1], 1);
+  int si = -1, pv = 0;
+  if (hi >= 0) {
+    int e = hub_ids[hi];
+    int v = hub_data[p];
+    if (e >= 0 && e < nnets && v >= 0 && v < n) {
+      si = (int)sh_slot_ptr[e];
+      pv = part[v];
+    }
+  }
+  dev_warp_accum_bin_votes(si, pv == 0, 2, sh_s01, sh_s01 + 1);
 }
 
 __global__ void k_sum_cut_hubs(int S, int rank, bool unit_net_w, const int* __restrict__ net_w,

@@ -139,8 +139,37 @@ Profiling `as-Skitter` (`np=4`, `coarse_n ≈ 678–692`, `nnets ≈ 310K`, `pin
 
 ---
 
-## 6. Verification Status (Post-Final-Edit)
+## 6. Per-GPU (`deviceId 0..3`) Workload Balance, Static-`v0` Negative Experiment, & Atomic Aggregation (`v2.8`)
+
+### 6.1 Static Level-0 `v0` Skew Experiment (`src/mpi/mpi_dist.cpp`)
+Monitoring real per-GPU `nvidia-smi` high-water marks across `np=4` established that GPU 0 skew is data/tie-driven rather than runtime-induced (`nlpkkt120`: `[5235, 5293, 5335, 5379]` MiB; `soc-LiveJournal1`: `[7621, 5317, 4583, 4347]` MiB; `rmat23`: `[32631, 20259, 15295, 11487]` MiB). Testing three level-0 `v0` / tie-hash variants on `isarco1` revealed an important tradeoff:
+- **Pure `pin-prefix v0` (`row_deg + 1` + hashed ties):** Equalized level-0 upload (`[162.9, 159.1, 158.2, 157.9]` MB on `rmat20`), but gave GPU 0 `15×` fewer vertices (`34K` vs `524K`), causing GPU 0's dense clusters to contract `640×` (`lv=14` `inc=0.65M`) while migrating remaining multi-vertex nets onto GPU 3 (`inc=33.0M`), blowing `rmat23` GPU 3 up to **`69,607 MiB`** (`[29289, 22927, 28785, 69607]`, `cut=124,321`) and slowing `kway_rmat14/16` `4×–5×`.
+- **Hashed tie-breaking alone (equal `v0`):** Blew total `rmat23` HBM up to **`[48827, 20593, 32663, 38065]` MiB** (`72.11 s` vs `57.67 s`, `cut=114,264`) by breaking Rank-0 hub coarsening locality.
+- **Blended `v0` (`row_deg + avg_w`, original ties):** Flattened real graphs cleanly (`soc-LiveJournal1` `[5791, 5741, 5757, 5733]` MiB, `as-Skitter` `[3213, 3173, 3113, 2857]` MiB, `web-Google k=16` `[2295, 2295, 2293, 2299]` MiB, `nlpkkt120` `[5133, 5183, 5219, 5221]` MiB), yet still shifted `rmat23` coarsening migration to GPU 3 (`[40297, 26929, 35079, 60677]` MiB, `68.86 s`, `cut=122,626`).
+- **Decision:** Reverted `src/mpi/mpi_dist.cpp` to `df32b47` (`block_starts(n, nranks)` + co-located lower-rank ties), preserving `rmat23` `32.6 GB` max peak and best cut.
+
+### 6.2 `nsys` Per-GPU Contention Fix (`device_contract.cu`, `device_refine.cu`)
+Querying `/tmp/nsys_skitter2.sqlite` and `/tmp/nsys_soclj.sqlite` by `deviceId` exposed `2.64×–2.77×` distributed compute skew on GPU 0 (`soc-LiveJournal1`: `3,751.5` vs `1,422.1 ms`, forcing GPUs 1–3 to spin `1,452–1,917 ms` in NCCL barriers), amplified by global per-thread `atomicAdd` serialization:
+1. **`k_inc_{count_pins,pack_csr}` & `k_hub_asm_{count,pack}` (`src/gpu/device_contract.cu:352-442, 604-662`):** Added dynamic shared-memory CTA counter aggregation (`dev_cta_flush_counts`) and block-contiguous global offset reservation (`dev_cta_reserve_bases`), cutting `soc-LiveJournal1` GPU 0 `k_inc_count_pins` **`45.2×`** (`256.56 -> 5.67 ms`) and `k_inc_pack_csr` **`10.1×`** (`262.84 -> 26.08 ms`).
+2. **`k_count_owned_sig_pins` & `k_accum_hub_sig_pins` (`src/gpu/device_refine.cu:101-170`):** Added contiguous warp run-length voting (`dev_warp_accum_bin_votes` via `__ballot_sync`, `__match_any_sync`, and `__popc`), cutting GPU 0 `k_accum_hub_sig_pins` **`1.91×`** on `soc-LiveJournal1` (`291.18 -> 152.48 ms`) and **`3.82×`** on `as-Skitter` (`167.39 -> 43.77 ms`).
+
+### 6.3 Verified Unprofiled Performance After Atomic Aggregation (`np=4`, `4×` H200 NVL, `--eps 0.05 --seed 1`)
+
+| Matrix ($k$) | Baseline (`ms_total`) | Updated (`ms_total`) | Breakdown (`c / i / r`) | Cut (`km1`) | Notes |
+|---|---:|---:|---|---:|---|
+| `rmat23` (`627.3M` pins, `2`) | `57,670.3` | **`30,524.8`** | `23,071.7 / 1,606.6 / 5,340.9` | `130,658` | **`1.89×` faster (`-27.15 s`; refine `3.06×`)** |
+| `kron_g500-logn20` (`89.1M`, `2`) | `6,343.9` | **`4,144.5`** | `2,578.1 / 487.2 / 826.9` | `106,189` | **`1.53×` faster (`-2.20 s`)** |
+| `soc-LiveJournal1` (`68.0M`, `2`) | `5,419.7` | **`4,652.1`** | `3,166.7 / 300.2 / 1,044.6` | **`737,486`** | **14%–20% faster & lower cut** |
+| `as-Skitter` (`22.0M`, `2`) | `3,086–3,381` | **`2,808.3`** | `1,273.8 / 737.7 / 790.0` | `133,446` | New fastest `np=4` wall time |
+| `web-Google` (`4.82M`, `2`) | `1,330.6` | **`1,263.8`** | `718.8 / 180.1 / 359.3` | `7,534` | Faster + lower cut |
+| `web-Google` (`4.82M`, `16`) | `2,157.7` | **`2,063.7`** | `913.7 / 538.4 / 602.8` | `16,370` (`26,698`) | Faster + lower `km1` |
+| `delaunay_n23` (`50.3M`, `2`) | `1,028.9` | `1,044.7` | `793.1 / 30.6 / 217.6` | **`5,668`** | Parity |
+| `nlpkkt120` (`96.8M`, `2`) | `1,277.7` | **`1,259.2`** | `922.7 / 54.9 / 270.2` | `77,942` | Parity (`imb=0.00903`) |
+
+---
+
+## 7. Verification Status (Post-Final-Edit `v2.8`)
 
 - `cmake --build /home/elia.gatti/dist-patoh/build -j 16`: clean build (`0` warnings).
 - `/home/elia.gatti/dist-patoh/build/check_dist_patoh`: `ALL TESTS PASSED` (`58/58` `[PASS]`).
-- `mpirun -np 1 eval_gpu --test` and `mpirun -np 4 eval_gpu --test`: `22/22` `[PASS]` per run (`102` total `[PASS]` lines across the combined `check_dist_patoh` + `np=1` + `np=4` run; `np=2,3` not run for self-checks).
+- `mpirun -np 1 eval_gpu --test` and `mpirun -np 4 eval_gpu --test`: `22/22` `[PASS]` per run (`np=2,3` not run for self-checks).
