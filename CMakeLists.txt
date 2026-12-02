@@ -54,7 +54,6 @@ set(SERIAL_SOURCES
   src/serial/lsh_cluster.cpp
   src/serial/init_partition.cpp
   src/serial/bfm.cpp
-  src/serial/refine_jet_ref.cpp
   src/serial/refine_flow.cpp
   src/serial/multilevel.cpp
   src/serial/kway_fm.cpp

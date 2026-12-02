@@ -81,7 +81,6 @@ struct RunOpts {
   bool twohop_dist = false;        // distributed degree-1 hub-leaf pairing on net owner
   bool hub_chunk = false;          // HyperG-style affinity-sorted balanced chunking for residual hubs
   bool deep_mgp = false;           // Deep Multilevel interleaved bisection + MPI_Comm_split
-  int deep_split_mult = 160;       // split threshold = max(core, deep_split_mult * nranks)
   bool topo_agg = false;           // 2-level intra-node aggregation in alltoallv_ints
   bool flow_corridor = false;      // hub-capped bounded-corridor Sync Wave Push-Relabel + piercing
   int flow_corr_max_v = 20000;     // max vertices in bounded corridor
@@ -485,10 +484,6 @@ struct DistGraph {
       net_w.assign((size_t)std::max(0, m), 1);
     }
   }
-  inline void set_net_sz(int e, int sz) {
-    uint32_t s = (uint32_t)std::max(0, sz) & 0x7fffffffu;
-    net_size_sharded[(size_t)e] = (net_size_sharded[(size_t)e] & 0x80000000u) | s;
-  }
   inline void set_net_sharded(int e, bool sh) {
     if (sh) net_size_sharded[(size_t)e] |= 0x80000000u;
     else net_size_sharded[(size_t)e] &= 0x7fffffffu;
@@ -534,9 +529,6 @@ struct DistGraph {
   }
   inline bool loc_is_sharded(int id) const {
     return loc_meta.active ? loc_meta.sharded(id) : is_sharded(id);
-  }
-  inline int loc_net_own(int id) const {
-    return loc_meta.active ? loc_meta.owner(id) : net_own(id);
   }
   inline int loc_gid_of(int id) const {
     return (loc_meta.active && id >= 0 && id < loc_meta.n_loc) ? loc_meta.loc_gid[(size_t)id] : id;

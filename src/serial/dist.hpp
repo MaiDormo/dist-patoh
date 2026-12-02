@@ -10,7 +10,6 @@ struct Clustering;
 // nodes (default 2) * gpus_per_node (default 4) = gpus (default 8).
 // Tracks majority-pin vs hash net coordinators and bitmasks of shard holders.
 struct Dist {
-  int px = 1, py = 1;
   int nodes = 2;
   int gpus_per_node = 4;
   int gpus = 8;            // nodes * gpus_per_node

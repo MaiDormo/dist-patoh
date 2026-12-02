@@ -128,7 +128,7 @@ CSR gen_rmat(int n, int avg_nnz, unsigned seed) {
     cols.push_back(i);
   }
   for (int64_t e = 0; e < nedges; ++e) {
-    int r = 0, c = 0;
+    int r = 0, col = 0;
     for (int k = bits - 1; k >= 0; --k) {
       double x = u(rng);
       int rb = 0, cb = 0;
@@ -146,12 +146,12 @@ CSR gen_rmat(int n, int avg_nnz, unsigned seed) {
         cb = 1;
       }
       r |= (rb << k);
-      c |= (cb << k);
+      col |= (cb << k);
     }
     r %= n;
-    c %= n;
+    col %= n;
     rows.push_back(r);
-    cols.push_back(c);
+    cols.push_back(col);
   }
   return make_csr_from_triplets(n, n, rows, cols);
 }

@@ -67,13 +67,6 @@ struct MlParams {
   int refine_fm_passes = 10;
   // Optional flow refinement pass after FM.
   int refine_flow = 0;
-  // Sequential Jet refiner toggle.
-  // Classic Distributed-BFM is the path when this and refine_fm are both 0.
-  int refine_jetref = 0;
-  // 1 = localized FM (many short searches, round-robin, shared partition,
-  // one global rollback). Classic Distributed-BFM stays the path when
-  // refine_fm, refine_jetref and refine_lfm are all 0.
-  int refine_lfm = 0;
   // All of the following default to off. The historical paths ignore them.
   // 1 = drop vertices with no net of size >= 2 before each contraction, and
   // bin-pack them back on the way up. Cut of every other vertex is unchanged.
@@ -81,9 +74,6 @@ struct MlParams {
   // 0 = direct k-way (historical recursive_bisect_dist). 1 = real recursive
   // bisection. 2 = recursive bisection plus one final k-way refinement pass.
   int kway_style = 0;
-  // 0 = off. 1 = FM when n <= fm_limit, Jet otherwise. 2 = the reverse.
-  int fm_sched = 0;
-  int fm_limit = 0;
   // 0 = off. Otherwise merges on the first local_levels stay inside a domain.
   int domains = 0;
   // 0 natural, 1 random, 2 slashburn, 3 prepart (min-net order), 4 community
@@ -94,26 +84,7 @@ struct MlParams {
   // vertices, merged and rolled back exactly (rank_local_fm_refine). Ranks
   // are community bins with domain_order 4, contiguous slices otherwise.
   int fm_ranks = 0;
-  // After a Jet level, log the cut FM would have reached. Does not keep it.
-  int refine_diag = 0;
-  // 1 = append one LevelRow per coarsening level and per refined level.
-  int log_levels = 0;
   SketchParams sketch;
-};
-
-// One row of --level-csv. kind 0 is a coarsening level, kind 1 a refine level.
-struct LevelRow {
-  int kind = 0;
-  int level = 0;
-  int n = 0;
-  int nnets = 0;
-  long long pins = 0;
-  double shrink = 0;
-  double rating_ms = 0;
-  double contract_ms = 0;
-  int boundary = 0;
-  double refine_ms = 0;
-  int moves = 0;
 };
 
 inline void mlparams_profile_v1(MlParams& mp) {
@@ -203,13 +174,7 @@ struct MlStats {
   double ms_netmatch = 0;
   double ms_force_shrink = 0;
   double ms_dup_contract = 0;
-  // fm_ranks > 1, summed over levels.
-  int64_t rank_fm_proposed = 0;
-  int64_t rank_fm_kept = 0;
-  int64_t rank_fm_boundary = 0;
-  int64_t rank_fm_frozen = 0;
   std::vector<int> sizes, depths;
-  std::vector<LevelRow> level_rows;
   int nonempty_rounds() const {
     int n = 0;
     for (int s : sizes)

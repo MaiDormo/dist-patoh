@@ -8,8 +8,6 @@
 #include "serial/kway_fm.hpp"
 #include "serial/lsh_cluster.hpp"
 #include "serial/refine_flow.hpp"
-#include "serial/refine_jet_ref.hpp"
-
 
 #include <algorithm>
 #include <chrono>
@@ -165,8 +163,6 @@ bool coarsen_and_contract(std::vector<Hypergraph>& hier,
   const int n_before = hier.back().nverts;
   const int lv = (int)hier.size();
   const Hypergraph& parent = hier.back();
-  const int parent_nnets = parent.nnets;
-  const long long parent_pins = (long long)parent.e_pins.size();
   ActiveSplit split;
   const Hypergraph* work = &parent;
   bool peeled = false;
@@ -285,18 +281,6 @@ bool coarsen_and_contract(std::vector<Hypergraph>& hier,
     clus.push_back(std::move(stored));
     hier.push_back(std::move(g));
     dist_hier.push_back(std::move(next));
-  }
-  if (stats && mp.log_levels) {
-    LevelRow row;
-    row.kind = 0;
-    row.level = lv;
-    row.n = n_before;
-    row.nnets = parent_nnets;
-    row.pins = parent_pins;
-    row.shrink = n_before > 0 ? (double)n_after / (double)n_before : 0.0;
-    row.rating_ms = coarsen_ms;
-    row.contract_ms = contract_ms;
-    stats->level_rows.push_back(row);
   }
   log_coarsen_level(lv, n_before, n_after, stalled ? 1 : 0, step, contract_ms,
                     cmax);
@@ -884,33 +868,11 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
                 hier[l].nverts, mp.refine_stride);
       continue;
     }
-    // Boundary and the before-image are diagnostics. Counting them inside
-    // the refine timer made --level-csv runs look slower than the same
-    // refinement without the log, which skews a speed comparison.
-    int boundary = 0;
-    std::vector<int> part_before;
-    if (mp.log_levels) {
-      for (int v = 0; v < hier[l].nverts; ++v)
-        if (is_boundary(hier[l], v)) ++boundary;
-      part_before = hier[l].part;
-    }
     double tb0 = wall_sec();
     BfmStats st;
     RankFmStats rfs;
     bool ran_ranks = false;
-    bool ran_jet = false;
-    bool use_fm = mp.refine_fm != 0;
-    if (mp.fm_sched == 1) use_fm = hier[l].nverts <= mp.fm_limit;
-    else if (mp.fm_sched == 2) use_fm = hier[l].nverts > mp.fm_limit;
-    if (mp.fm_sched != 0) {
-      if (use_fm) {
-        serial_fm_refine(hier[l], eps, mp.refine_fm_passes);
-        st.rounds = 1;
-      } else {
-        st.rounds = jet_ref_refine(hier[l], eps, /*finest=*/l == 0);
-        ran_jet = true;
-      }
-    } else if (mp.refine_fm && mp.fm_ranks > 1) {
+    if (mp.refine_fm && mp.fm_ranks > 1) {
       rank_local_fm_refine(hier[l], eps, mp.fm_ranks, owners[l],
                            4 * mp.refine_fm_passes, &rfs);
       st.rounds = rfs.rounds;
@@ -918,11 +880,6 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
     } else if (mp.refine_fm) {
       serial_fm_refine(hier[l], eps, mp.refine_fm_passes);
       st.rounds = 1;
-    } else if (mp.refine_jetref) {
-      ran_jet = true;
-      st.rounds = jet_ref_refine(hier[l], eps, /*finest=*/l == 0);
-    } else if (mp.refine_lfm) {
-      st.rounds = lfm_refine(hier[l], eps);
     } else {
       st = distributed_bfm(hier[l], eps, mp.phi, mp.maxrounds, mp.nemu_gpus, comm,
                            mp.gain_floor, jet_mode, mp.jet_keepbest, mp.jet_patience,
@@ -940,36 +897,6 @@ BisectResult multilevel_bisect_dist(Hypergraph h0, double eps,
                    rfs.proposed > 0 ? 1.0 - (double)rfs.kept / (double)rfs.proposed
                                     : 0.0,
                    rfs.boundary, rfs.frozen_boundary);
-      if (stats) {
-        stats->rank_fm_proposed += rfs.proposed;
-        stats->rank_fm_kept += rfs.kept;
-        stats->rank_fm_boundary += rfs.boundary;
-        stats->rank_fm_frozen += rfs.frozen_boundary;
-      }
-    }
-    if (mp.refine_diag && ran_jet) {
-      int cut_jet = cut_size(hier[l]);
-      Hypergraph copy = hier[l];
-      serial_fm_refine(copy, eps, mp.refine_fm_passes);
-      std::fprintf(stderr, "[refine-diag] lv=%d n=%d jet_cut=%d fm_cut=%d\n", l,
-                   hier[l].nverts, cut_jet, cut_size(copy));
-    }
-    if (stats && mp.log_levels) {
-      int moves = 0;
-      if (part_before.size() == (size_t)hier[l].nverts) {
-        for (int v = 0; v < hier[l].nverts; ++v)
-          if (part_before[v] != hier[l].part[v]) ++moves;
-      }
-      LevelRow row;
-      row.kind = 1;
-      row.level = l;
-      row.n = hier[l].nverts;
-      row.nnets = hier[l].nnets;
-      row.pins = (long long)hier[l].e_pins.size();
-      row.boundary = boundary;
-      row.refine_ms = refine_ms;
-      row.moves = moves;
-      stats->level_rows.push_back(row);
     }
     if (stats) {
       stats->ms_refine += refine_ms;

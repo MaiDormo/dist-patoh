@@ -3940,8 +3940,6 @@ DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
   std::vector<int>().swap(orig_w_vec);
   std::vector<int>().swap(orig_own_vec);
 
-  std::vector<std::unordered_map<int, int>> oix_unused;
-  (void)oix_unused;
   std::unordered_map<int, int> oix, hix;
   std::vector<std::vector<int>> tmp_owned;
   for (int r = 0; r < g.nranks; ++r) {

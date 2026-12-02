@@ -240,7 +240,6 @@ struct SampledHubPins {
   bool has(int e) const {
     return e >= 0 && e < (int)map.size() && map[e] >= 0 && !lists[map[e]].empty();
   }
-  size_t size_of(int e) const { return has(e) ? lists[map[e]].size() : 0; }
   void span(int e, const int*& b, const int*& ed) const {
     const auto& v = lists[map[e]];
     b = v.data();

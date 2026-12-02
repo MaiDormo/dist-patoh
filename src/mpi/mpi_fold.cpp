@@ -1028,7 +1028,7 @@ int verify_round2_features(int rank, int nr, const Hypergraph& hm, const RunOpts
   tw.core = 16;
   tw.v_fold = 16;
   CoarsenInfo twi;
-  DistGraph ctw = coarsen_once(gtw, tw, twi);
+  coarsen_once(gtw, tw, twi);
   if (!twi.shrunk || twi.ncoarse >= 200) r2d = 0;
   RunResult rtw = run_partition(make_hub(200, 40, rank, nr, true, 64), tw);
   if (!rtw.ok || rtw.cut < 0) r2d = 0;
