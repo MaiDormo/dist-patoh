@@ -109,6 +109,19 @@ __global__ void k_fill_mod_part(int n, int k, int shift, int* __restrict__ part)
   if (v < n) part[v] = shift + ((k > 1) ? (v % k) : 0);
 }
 
+__global__ void k_remap_subcomm_owners(int nnets, int r_start, int sub_nr,
+                                       const uint32_t* __restrict__ net_size_sharded,
+                                       int* __restrict__ net_owner) {
+  int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= nnets) return;
+  if ((net_size_sharded[e] & 0x80000000u) != 0u) {
+    net_owner[e] = (sub_nr > 1) ? (e % sub_nr) : 0;
+  } else {
+    int ow = net_owner[e] - r_start;
+    net_owner[e] = (ow >= 0 && ow < sub_nr) ? ow : 0;
+  }
+}
+
 __global__ void k_prof_net_hist(int nnets, const uint32_t* __restrict__ net_size_sharded,
                                 int* __restrict__ hist6) {
   __shared__ int sm[6];
@@ -304,6 +317,99 @@ bool extract_side_subgraph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph
     return false;
   }
   return gpu::device_dedup_compact_nets(dc, out_sub, /*majority_owner=*/true);
+}
+
+// Extract vertices with g.part[v] == keep_side exclusively onto contiguous rank range
+// [r_start .. r_start + sub_nr - 1], then restrict out_sub to a self-contained sub-communicator
+// graph on ranks inside that range (releasing buffers on non-owning ranks immediately).
+bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
+                                       int keep_side, int r_start, int sub_nr,
+                                       gpu::DevBuf<int>* d_map, int* n_sub_out,
+                                       gpu::DeviceDistGraph* out_sub) {
+  cudaStream_t st = dc.stream;
+  int v_lo = 0, loc = 0;
+  if (!graph_v_range(st, g, dc.rank, &v_lo, nullptr, &loc)) return false;
+
+  ScratchBuf<int> d_flag;
+  ScratchBuf<int64_t> d_slot_ptr;
+  int64_t loc_keep64 = 0;
+  if (loc > 0) {
+    if (!d_flag.ensure((size_t)loc, st)) return false;
+    k_count_side_loc<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, keep_side, g.part.ptr,
+                                                           d_flag.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !build_csr_ptr_from_i32(st, d_flag.ptr, loc, &d_slot_ptr, &loc_keep64)) {
+      return false;
+    }
+  }
+  int loc_keep = (int)loc_keep64;
+  std::vector<int> cnts((size_t)dc.nranks, loc_keep);
+  if (dc.nranks > 1 &&
+      MPI_Allgather(&loc_keep, 1, MPI_INT, cnts.data(), 1, MPI_INT, dc.comm) != MPI_SUCCESS) {
+    return false;
+  }
+  std::vector<int> src_pref((size_t)dc.nranks + 1, 0);
+  for (int r = 0; r < dc.nranks; ++r) src_pref[(size_t)r + 1] = src_pref[(size_t)r] + cnts[(size_t)r];
+  int n_sub = src_pref[(size_t)dc.nranks];
+  if (n_sub_out) *n_sub_out = n_sub;
+
+  gpu::DevBuf<int> d_loc_map(dc), d_loc_vw(dc), d_v0_full(dc), d_vw_sub(dc);
+  if (!d_loc_map.ensure((size_t)loc) || !d_loc_vw.ensure((size_t)loc_keep)) return false;
+  if (loc > 0) {
+    k_fill_side_loc_map<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, src_pref[(size_t)dc.rank],
+                                                              d_flag.ptr, d_slot_ptr.ptr, g.vw.ptr,
+                                                              d_loc_map.ptr, d_loc_vw.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!gpu::device_allgatherv(dc, d_loc_map, *d_map) ||
+      !gpu::device_allgatherv(dc, d_loc_vw, d_vw_sub)) {
+    return false;
+  }
+  if (n_sub <= 0) {
+    if (out_sub) *out_sub = gpu::DeviceDistGraph{};
+    return true;
+  }
+
+  // Assign [0 .. n_sub) evenly across ONLY ranks [r_start .. r_start + sub_nr - 1]
+  std::vector<int> v0_full((size_t)dc.nranks + 1, 0);
+  for (int r = 0; r <= dc.nranks; ++r) {
+    if (r <= r_start) {
+      v0_full[(size_t)r] = 0;
+    } else if (r >= r_start + sub_nr) {
+      v0_full[(size_t)r] = n_sub;
+    } else {
+      v0_full[(size_t)r] = (int)(((int64_t)(r - r_start) * (int64_t)n_sub) / (int64_t)sub_nr);
+    }
+  }
+  if (!d_v0_full.upload(v0_full)) return false;
+
+  gpu::DeviceDistGraph tmp;
+  if (!gpu::device_remap_graph(dc, g, *d_map, n_sub, d_v0_full, d_vw_sub, /*fanout=*/true,
+                               /*build_inc=*/false, &tmp) ||
+      !gpu::device_dedup_compact_nets(dc, &tmp, /*majority_owner=*/true)) {
+    return false;
+  }
+
+  bool in_sub = (dc.rank >= r_start && dc.rank < r_start + sub_nr);
+  if (in_sub && out_sub) {
+    int sub_r = dc.rank - r_start;
+    std::vector<int> v0_sub((size_t)sub_nr + 1, 0);
+    for (int i = 0; i <= sub_nr; ++i) v0_sub[(size_t)i] = v0_full[(size_t)(r_start + i)];
+    if (!tmp.v0.upload(v0_sub)) return false;
+    if (tmp.nnets > 0) {
+      k_remap_subcomm_owners<<<grid_for(tmp.nnets), kBlockSize, 0, st>>>(
+          tmp.nnets, r_start, sub_nr, tmp.net_size_sharded.ptr, tmp.net_owner.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    tmp.rank = sub_r;
+    tmp.nranks = sub_nr;
+    tmp.v_lo = v0_sub[(size_t)sub_r];
+    tmp.v_hi = v0_sub[(size_t)sub_r + 1];
+    tmp.loc = tmp.v_hi - tmp.v_lo;
+    tmp.has_v_range = true;
+    *out_sub = std::move(tmp);
+  }
+  return cudaStreamSynchronize(st) == cudaSuccess;
 }
 
 bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
@@ -658,6 +764,116 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
 
   int kl = k / 2;
   int kr = k - kl;
+
+  // Deep Multilevel Sub-Tree MPI_Comm_split (deep_mgp):
+  // Split ranks proportionally into Left [0..nr_l-1] and Right [nr_l..nranks-1]
+  // sub-communicators so both halves coarsen, solve, and refine concurrently in HBM.
+  if (params.deep_mgp && dc.nranks >= 2 && kl >= 2 && kr >= 2) {
+    int nr_l = std::max(1, std::min(dc.nranks - 1, (dc.nranks * kl) / k));
+    int nr_r = dc.nranks - nr_l;
+    int my_side = (dc.rank < nr_l) ? 0 : 1;
+    int sub_nr = (my_side == 0) ? nr_l : nr_r;
+    int my_k = (my_side == 0) ? kl : kr;
+
+    gpu::DevBuf<int> d_lmap(dc), d_rmap(dc);
+    int n_left = 0, n_right = 0;
+    gpu::DeviceDistGraph g_my;
+
+    if (!extract_side_subgraph_for_subcomm(dc, *g, 0, 0, nr_l, &d_lmap, &n_left,
+                                           (my_side == 0) ? &g_my : nullptr)) {
+      return false;
+    }
+    if (cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)g->n * sizeof(int),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+    if (!extract_side_subgraph_for_subcomm(dc, *g, 1, nr_l, nr_r, &d_rmap, &n_right,
+                                           (my_side == 1) ? &g_my : nullptr)) {
+      return false;
+    }
+
+    gpu::KWayStats sub_ks{};
+    int sub_ok = 1;
+    // MPI_Comm_split is collective over ALL ranks in dc.comm whenever either branch has >1 rank
+    MPI_Comm sub_mpi = MPI_COMM_NULL;
+    if (nr_l > 1 || nr_r > 1) {
+      if (MPI_Comm_split(dc.comm, my_side, dc.rank, &sub_mpi) != MPI_SUCCESS) {
+        sub_ok = 0;
+      }
+    }
+
+    if (sub_ok && g_my.n > 0) {
+      gpu::VCycleParams sp = params;
+      sp.seed += (uint64_t)(my_side == 0 ? (shift + 1) : (shift + 1000003));
+      if (sub_nr == 1) {
+        if (!partition_kway_rec(*self_dc, self_dc, &g_my, my_k, 0, sp, max_leaf_w, &sub_ks) ||
+            cudaStreamSynchronize(self_dc->stream) != cudaSuccess) {
+          sub_ok = 0;
+        }
+      } else {
+        gpu::DeviceComm sub_dc;
+        if (sub_mpi == MPI_COMM_NULL ||
+            !gpu::init_device_comm(sub_mpi, &sub_dc, /*forced_node_size=*/0, dc.rma_counts_mode,
+                                   dc.two_tier_mode)) {
+          sub_ok = 0;
+        } else {
+          if (!partition_kway_rec(sub_dc, self_dc, &g_my, my_k, 0, sp, max_leaf_w, &sub_ks) ||
+              cudaStreamSynchronize(sub_dc.stream) != cudaSuccess) {
+            sub_ok = 0;
+          }
+        }
+        sub_dc.reset();
+      }
+    }
+    if (sub_mpi != MPI_COMM_NULL) MPI_Comm_free(&sub_mpi);
+
+    int all_ok = 0;
+    MPI_Allreduce(&sub_ok, &all_ok, 1, MPI_INT, MPI_MIN, dc.comm);
+    if (!all_ok) return false;
+
+    // Broadcast completed sub-branch labels from Left root (rank 0) and Right root (rank nr_l).
+    // Keep both DevBufs alive until cudaStreamSynchronize(st) finishes to avoid free_pool aliasing.
+    gpu::DevBuf<int> d_lpart(dc), d_rpart(dc);
+    if (n_left > 0) {
+      if (!d_lpart.ensure((size_t)n_left)) return false;
+      if (dc.rank == 0 &&
+          cudaMemcpyAsync(d_lpart.ptr, g_my.part.ptr, (size_t)n_left * sizeof(int),
+                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        return false;
+      }
+      if (!gpu::device_broadcast(dc, d_lpart, 0)) return false;
+      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(
+          g->n, 0, shift, n_left, d_bi_part.ptr, d_lmap.ptr, d_lpart.ptr, d_out_part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (n_right > 0) {
+      if (!d_rpart.ensure((size_t)n_right)) return false;
+      if (dc.rank == nr_l &&
+          cudaMemcpyAsync(d_rpart.ptr, g_my.part.ptr, (size_t)n_right * sizeof(int),
+                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        return false;
+      }
+      if (!gpu::device_broadcast(dc, d_rpart, nr_l)) return false;
+      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(
+          g->n, 1, shift + kl, n_right, d_bi_part.ptr, d_rmap.ptr, d_rpart.ptr, d_out_part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+
+    if (acc_stats) {
+      double times[3] = {sub_ks.ms_coarsen, sub_ks.ms_init, sub_ks.ms_refine};
+      MPI_Allreduce(MPI_IN_PLACE, times, 3, MPI_DOUBLE, MPI_MAX, dc.comm);
+      acc_stats->ms_coarsen += times[0];
+      acc_stats->ms_init += times[1];
+      acc_stats->ms_refine += times[2];
+      int64_t pk = sub_ks.peak_device_bytes;
+      MPI_Allreduce(MPI_IN_PLACE, &pk, 1, MPI_LONG_LONG, MPI_MAX, dc.comm);
+      acc_stats->peak_device_bytes = std::max(acc_stats->peak_device_bytes, pk);
+    }
+
+    g->part = std::move(d_out_part);
+    return true;
+  }
 
   // Left half (part == 0 -> [shift .. shift + kl - 1])
   if (kl == 1) {

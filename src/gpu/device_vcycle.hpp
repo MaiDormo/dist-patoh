@@ -21,6 +21,7 @@ struct VCycleParams {
   bool pfanout = true;
   bool community_coarsen = true;
   bool force_recursive = false;
+  bool deep_mgp = true;  // Split MPI/NCCL communicators across recursive bisection branches
   bool prof = false;
   int vcycles = 2;
   double min_shrink_pct = 0.04;

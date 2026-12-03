@@ -635,6 +635,38 @@ bool test_vcycle_and_kway(const gpu::DeviceComm& dc, const DistGraph& g, int k, 
   return all_ok != 0;
 }
 
+bool test_deep_mgp_rec(const gpu::DeviceComm& dc, const DistGraph& g, int k, const char* tag) {
+  gpu::DeviceDistGraph dg;
+  gpu::VCycleParams vp;
+  vp.fold_at = 256;
+  vp.eps = 0.05;
+  vp.seed = 11;
+  vp.force_recursive = true;
+  vp.deep_mgp = true;
+
+  gpu::KWayStats ks{};
+  DistGraph g_out;
+  int ok = 1;
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, k, vp, &ks) ||
+      !gpu::download_to_host(dg, &g_out)) {
+    ok = 0;
+  } else {
+    if (!ks.balanced || (int)g_out.part.size() != g.n) ok = 0;
+    for (int v = 0; v < g.n && ok; ++v) {
+      if (g_out.part[(size_t)v] < 0 || g_out.part[(size_t)v] >= k) ok = 0;
+    }
+    if (ok && distributed_connectivity(g_out, k) != ks.km1) ok = 0;
+  }
+  int all_ok = 0;
+  MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s deep_mgp_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d ms=%.1f)\n",
+                all_ok ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1, ks.imb,
+                (int)ks.balanced, ks.ms_total);
+  }
+  return all_ok != 0;
+}
+
 struct BenchCfg {
   std::string mtx;
   std::string name;
@@ -648,6 +680,7 @@ struct BenchCfg {
   bool pfanout = true;
   bool comm = true;
   bool force_rec = false;
+  bool deep_mgp = true;
   int vcycles = 2;
   bool prof = false;
   int node_size = 0;
@@ -697,6 +730,7 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   vp.pfanout = cfg.pfanout;
   vp.community_coarsen = cfg.comm;
   vp.force_recursive = cfg.force_rec;
+  vp.deep_mgp = cfg.deep_mgp;
   vp.prof = cfg.prof;
   vp.vcycles = cfg.vcycles;
 
@@ -788,6 +822,8 @@ int main(int argc, char** argv) {
       cfg.vcycles = std::atoi(next_s().c_str());
     else if (a == "--rec")
       cfg.force_rec = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--deep-mgp")
+      cfg.deep_mgp = (std::atoi(next_s().c_str()) != 0);
     else if (a == "--prof")
       cfg.prof = (std::atoi(next_s().c_str()) != 0);
     else if (a == "--node-size")
@@ -843,6 +879,8 @@ int main(int argc, char** argv) {
       ok = test_vcycle_and_kway(dc, rmat, 2, "rmat14") && ok;
       ok = test_vcycle_and_kway(dc, rmat, 4, "rmat14") && ok;
       ok = test_vcycle_and_kway(dc, rmat, 8, "rmat14") && ok;
+      ok = test_deep_mgp_rec(dc, rmat, 8, "rmat14") && ok;
+      ok = test_deep_mgp_rec(dc, rmat, 16, "rmat14") && ok;
 
       DistGraph rmat16 = make_rmat(16, 12, 1, rank, nranks, true, 64, &fit);
       ok = test_vcycle_and_kway(dc, rmat16, 2, "rmat16") && ok;
