@@ -192,6 +192,163 @@ bool test_device_comm(const gpu::DeviceComm& dc, int rank, int nranks) {
   return all_ok != 0;
 }
 
+bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& rmat, int rank,
+                               int nranks) {
+  auto verify_pattern = [&](const gpu::DeviceComm& test_dc, int pattern_id) -> bool {
+    // 1. int32 exchange (tests sparse, dense, self-only, and zero-sender rank cases)
+    std::vector<int64_t> sc64((size_t)nranks, 0);
+    std::vector<int> h_send32;
+    std::vector<int64_t> h_send64;
+    for (int d = 0; d < nranks; ++d) {
+      int64_t cnt = 0;
+      if (pattern_id == 0) {
+        // Sparse + large block + zero holes
+        if (!(nranks > 1 && ((rank + d) % 3 == 2))) {
+          cnt = (d == 0) ? 4096 : (23 * (rank + 1) + 7 * (d + 1));
+        }
+      } else if (pattern_id == 1) {
+        // Rank 1 sends nothing at all; others send mostly cross-node
+        if (rank != 1 && ((rank ^ d) & 1)) cnt = 13 * (rank + 2) + 5 * (d + 1);
+      } else if (pattern_id == 2) {
+        // Self-only + single sparse peer
+        if (d == rank || (nranks > 1 && d == (rank + nranks - 1) % nranks)) {
+          cnt = 11 * (rank + 1) + 3 * (d + 1);
+        }
+      } else if (pattern_id == 3) {
+        // One-way hub-sink: every rank sends ONLY to rank 0 (exercises total_mid>0, total_recv==0)
+        if (d == 0) cnt = 37 * (rank + 1);
+      } else {
+        // All-zero exchange across every rank
+        cnt = 0;
+      }
+      sc64[(size_t)d] = cnt;
+      for (int64_t i = 0; i < cnt; ++i) {
+        h_send32.push_back((int)(rank * 1000000 + d * 10000 + i));
+        h_send64.push_back((int64_t)rank * 1000000000LL + (int64_t)d * 1000000LL + i);
+      }
+    }
+
+    gpu::DevBuf<int> d_s32, d_r32_ref, d_r32_got;
+    gpu::DevBuf<int64_t> d_s64, d_r64_ref, d_r64_got;
+    std::vector<int64_t> rc32_ref, rc32_got, rc64_ref, rc64_got;
+    std::vector<int> h_r32_ref, h_r32_got;
+    std::vector<int64_t> h_r64_ref, h_r64_got;
+    if (!d_s32.upload(h_send32) || !d_s64.upload(h_send64)) return false;
+    if (!gpu::device_alltoallv(flat_dc, d_s32, sc64, d_r32_ref, rc32_ref) ||
+        !gpu::device_alltoallv(test_dc, d_s32, sc64, d_r32_got, rc32_got) ||
+        !d_r32_ref.download(h_r32_ref) || !d_r32_got.download(h_r32_got)) {
+      return false;
+    }
+    if (!gpu::device_alltoallv(flat_dc, d_s64, sc64, d_r64_ref, rc64_ref) ||
+        !gpu::device_alltoallv(test_dc, d_s64, sc64, d_r64_got, rc64_got) ||
+        !d_r64_ref.download(h_r64_ref) || !d_r64_got.download(h_r64_got)) {
+      return false;
+    }
+    return (rc32_ref == rc32_got) && (h_r32_ref == h_r32_got) && (rc64_ref == rc64_got) &&
+           (h_r64_ref == h_r64_got);
+  };
+
+  int local_ok = 1;
+  // A. Flat communicator with forced RMA count window
+  {
+    gpu::DeviceComm dc_rma;
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_rma, /*forced_node_size=*/0,
+                               /*rma_counts_mode=*/1, /*two_tier_mode=*/0)) {
+      local_ok = 0;
+    } else {
+      for (int pat = 0; pat < 5 && local_ok; ++pat) {
+        if (!verify_pattern(dc_rma, pat)) local_ok = 0;
+      }
+    }
+  }
+
+  // B. Simulated homogeneous multi-node (node_size=2) two-tier + RMA parity (when nranks >= 4 even)
+  int tested_2tier = 0;
+  if (nranks >= 4 && (nranks % 2 == 0)) {
+    tested_2tier = 1;
+    // Build a deterministic cluster map on rmat14 for exact remap+dedup comparison
+    std::vector<int> cid((size_t)rmat.n);
+    int n_new = (rmat.n + 3) / 4;
+    for (int v = 0; v < rmat.n; ++v) cid[(size_t)v] = v / 4;
+    std::vector<int> v0_new((size_t)nranks + 1, 0);
+    for (int r = 0; r < nranks; ++r) v0_new[(size_t)r + 1] = (int)(((int64_t)(r + 1) * n_new) / nranks);
+    std::vector<int> vw_new((size_t)n_new, 0);
+    for (int v = 0; v < rmat.n; ++v) vw_new[(size_t)cid[(size_t)v]] += rmat.vw[(size_t)v];
+
+    DistGraph h_ref_remap;
+    {
+      gpu::DeviceDistGraph dg_in, dg_ref;
+      gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
+      if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid) || !d_v0n.upload(v0_new) ||
+          !d_vwn.upload(vw_new) ||
+          !gpu::device_remap_graph(flat_dc, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
+                                   &dg_ref) ||
+          !gpu::device_dedup_compact_nets(flat_dc, &dg_ref, true) ||
+          !gpu::download_to_host(dg_ref, &h_ref_remap)) {
+        local_ok = 0;
+      }
+    }
+
+    for (int rma_m = 0; rma_m <= 1 && local_ok; ++rma_m) {
+      gpu::DeviceComm dc_2t;
+      if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_2t, /*forced_node_size=*/2,
+                                 /*rma_counts_mode=*/rma_m, /*two_tier_mode=*/1)) {
+        local_ok = 0;
+        break;
+      }
+      if (!dc_2t.homogeneous_nodes || dc_2t.node_size != 2 || dc_2t.num_nodes != nranks / 2 ||
+          !dc_2t.node_nccl || !dc_2t.bridge_nccl) {
+        local_ok = 0;
+        break;
+      }
+      for (int pat = 0; pat < 5 && local_ok; ++pat) {
+        if (!verify_pattern(dc_2t, pat)) local_ok = 0;
+      }
+
+      // C1. Exact bit-for-bit remap + dedup graph parity using dc_2t
+      if (local_ok) {
+        gpu::DeviceDistGraph dg_in, dg_2t;
+        gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
+        DistGraph h_2t_remap;
+        if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid) || !d_v0n.upload(v0_new) ||
+            !d_vwn.upload(vw_new) ||
+            !gpu::device_remap_graph(dc_2t, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
+                                     &dg_2t) ||
+            !gpu::device_dedup_compact_nets(dc_2t, &dg_2t, true) ||
+            !gpu::download_to_host(dg_2t, &h_2t_remap) ||
+            !graphs_equal(h_ref_remap, h_2t_remap, "comm_2tier_remap_dedup", rank, true)) {
+          local_ok = 0;
+        }
+      }
+
+      // C2. End-to-end k=4 V-cycle balance & exact connectivity under dc_2t + RMA
+      if (local_ok && rma_m == 1) {
+        gpu::DeviceDistGraph dg_2t;
+        DistGraph g_out;
+        gpu::VCycleParams vp;
+        vp.fold_at = 256;
+        vp.eps = 0.05;
+        vp.seed = 42;
+        gpu::KWayStats ks_2t{};
+        if (!gpu::upload_from_host(rmat, &dg_2t) ||
+            !gpu::device_partition_kway(dc_2t, &dg_2t, 4, vp, &ks_2t) ||
+            !gpu::download_to_host(dg_2t, &g_out) || !ks_2t.balanced ||
+            (int)g_out.part.size() != rmat.n || distributed_connectivity(g_out, 4) != ks_2t.km1) {
+          local_ok = 0;
+        }
+      }
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) {
+    std::printf("%s comm_scalable_rma_2tier (ranks=%d two_tier_tested=%d)\n",
+                all_ok ? "[PASS]" : "[FAIL]", nranks, tested_2tier);
+  }
+  return all_ok != 0;
+}
+
 bool test_build_incidence_parity(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag) {
   DistGraph cpu_g = g;
   rebuild_incidence_from_nets(cpu_g);
@@ -493,6 +650,9 @@ struct BenchCfg {
   bool force_rec = false;
   int vcycles = 2;
   bool prof = false;
+  int node_size = 0;
+  int rma_counts = -1;
+  int two_tier = -1;
 };
 
 std::string stem(const std::string& p) {
@@ -630,12 +790,18 @@ int main(int argc, char** argv) {
       cfg.force_rec = (std::atoi(next_s().c_str()) != 0);
     else if (a == "--prof")
       cfg.prof = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--node-size")
+      cfg.node_size = std::atoi(next_s().c_str());
+    else if (a == "--rma-counts")
+      cfg.rma_counts = std::atoi(next_s().c_str());
+    else if (a == "--two-tier")
+      cfg.two_tier = std::atoi(next_s().c_str());
   }
 
   int rc = 0;
   {
     gpu::DeviceComm dc;
-    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc)) {
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, cfg.node_size, cfg.rma_counts, cfg.two_tier)) {
       if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
       MPI_Finalize();
       return 1;
@@ -660,6 +826,7 @@ int main(int argc, char** argv) {
       ok = test_roundtrip(rmat_ghost, "rmat14_with_ghosts", rank) && ok;
 
       ok = test_device_comm(dc, rank, nranks) && ok;
+      ok = test_device_comm_scalable(dc, rmat, rank, nranks) && ok;
 
       ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
       ok = test_build_incidence_parity(dc, hub, "hub512") && ok;
