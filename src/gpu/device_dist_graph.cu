@@ -40,8 +40,12 @@ bool upload_from_host(const DistGraph& h, DeviceDistGraph* d) {
     tmp.loc = std::max(0, tmp.v_hi - tmp.v_lo);
     tmp.has_v_range = true;
   } else {
-    tmp.loc = h.inc_verts();
+    tmp.v_lo = 0;
+    tmp.v_hi = h.n;
+    tmp.loc = std::max(0, h.n);
+    tmp.has_v_range = true;
   }
+  tmp.has_comm_id = !h.comm_id.empty();
   tmp.hub_cap = h.hub_cap;
   tmp.tau_net = h.tau_net;
   tmp.unit_net_w = h.unit_net_w;
@@ -83,11 +87,22 @@ bool upload_from_host(const DistGraph& h, DeviceDistGraph* d) {
     }
   }
 
+  auto upload_loc_slice = [&](const std::vector<int>& src, DevBuf<int>* dst) -> bool {
+    if (src.empty()) return true;
+    if ((int)src.size() >= tmp.v_hi && tmp.v_lo >= 0) {
+      return dst->upload(src.data() + tmp.v_lo, (size_t)tmp.loc);
+    }
+    if ((int)src.size() == tmp.loc) {
+      return dst->upload(src);
+    }
+    return false;
+  };
+
   bool ok = true;
   ok = ok && tmp.v0.upload(h.v0);
-  ok = ok && tmp.vw.upload(h.vw);
-  ok = ok && tmp.part.upload(h.part);
-  ok = ok && tmp.comm_id.upload(h.comm_id);
+  ok = ok && upload_loc_slice(h.vw, &tmp.vw);
+  ok = ok && upload_loc_slice(h.part, &tmp.part);
+  ok = ok && upload_loc_slice(h.comm_id, &tmp.comm_id);
   ok = ok && tmp.owned_ids.upload(h.owned_ids);
   ok = ok && tmp.owned_ptr.upload(h.owned_ptr);
   ok = ok && tmp.owned_data.upload(h.owned_data);
@@ -134,11 +149,44 @@ bool download_to_host(const DeviceDistGraph& d, DistGraph* h, const DeviceComm* 
   std::vector<int64_t> hub_ptr;
   std::vector<int> hub_data;
 
+  std::vector<int> loc_vw, loc_part, loc_comm;
   bool ok = true;
   ok = ok && d.v0.download(tmp.v0);
-  ok = ok && d.vw.download(tmp.vw);
-  ok = ok && d.part.download(tmp.part);
-  ok = ok && d.comm_id.download(tmp.comm_id);
+  ok = ok && d.vw.download(loc_vw);
+  ok = ok && d.part.download(loc_part);
+  ok = ok && d.comm_id.download(loc_comm);
+
+  auto gather_vtx_arr = [&](const std::vector<int>& loc_in, std::vector<int>* glob_out) -> bool {
+    int loc_has = loc_in.empty() ? 0 : 1;
+    int any_has = loc_has;
+    if (dc && dc->nranks > 1) {
+      if (MPI_Allreduce(&loc_has, &any_has, 1, MPI_INT, MPI_MAX, dc->comm) != MPI_SUCCESS) {
+        return false;
+      }
+    }
+    if (!any_has) {
+      glob_out->clear();
+      return true;
+    }
+    if (!dc || dc->nranks <= 1) {
+      *glob_out = loc_in;
+      return true;
+    }
+    if ((int)tmp.v0.size() < dc->nranks + 1) return false;
+    std::vector<int> rcnt((size_t)dc->nranks, 0), rdisp((size_t)dc->nranks, 0);
+    for (int r = 0; r < dc->nranks; ++r) {
+      rdisp[(size_t)r] = tmp.v0[(size_t)r];
+      rcnt[(size_t)r] = std::max(0, tmp.v0[(size_t)r + 1] - tmp.v0[(size_t)r]);
+    }
+    glob_out->assign((size_t)d.n, 0);
+    int send_n = rcnt[(size_t)dc->rank];
+    if ((int)loc_in.size() != send_n) return false;
+    return MPI_Allgatherv(send_n > 0 ? loc_in.data() : nullptr, send_n, MPI_INT, glob_out->data(),
+                          rcnt.data(), rdisp.data(), MPI_INT, dc->comm) == MPI_SUCCESS;
+  };
+  ok = ok && gather_vtx_arr(loc_vw, &tmp.vw);
+  ok = ok && gather_vtx_arr(loc_part, &tmp.part);
+  ok = ok && gather_vtx_arr(loc_comm, &tmp.comm_id);
   ok = ok && d.owned_ids.download(tmp.owned_ids);
   ok = ok && d.owned_ptr.download(tmp.owned_ptr);
   ok = ok && d.owned_data.download(tmp.owned_data);

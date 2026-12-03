@@ -356,18 +356,22 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
 bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
                        const std::vector<int64_t>& send_counts, std::vector<int64_t>& recv_counts,
                        ElemKind kind, bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr),
-                       void* recv_ctx) {
+                       void* recv_ctx, const std::vector<int64_t>* known_recv_counts = nullptr) {
   if ((int)send_counts.size() != dc.nranks) return false;
   if (should_use_two_tier(dc)) {
     return alltoallv_two_tier(dc, d_send, send_counts, recv_counts, kind, ensure_recv, recv_ctx);
   }
 
   size_t esz = elem_bytes(kind);
-  recv_counts.assign((size_t)dc.nranks, 0);
-  if (!exchange_count_blocks_i64(dc.comm, dc.rank, dc.nranks, 1, dc.rma_counts_mode, &dc.rma_win,
-                                 &dc.rma_buf, send_counts.data(), send_counts.data(),
-                                 recv_counts.data())) {
-    return false;
+  if (known_recv_counts && (int)known_recv_counts->size() == dc.nranks) {
+    recv_counts = *known_recv_counts;
+  } else {
+    recv_counts.assign((size_t)dc.nranks, 0);
+    if (!exchange_count_blocks_i64(dc.comm, dc.rank, dc.nranks, 1, dc.rma_counts_mode, &dc.rma_win,
+                                   &dc.rma_buf, send_counts.data(), send_counts.data(),
+                                   recv_counts.data())) {
+      return false;
+    }
   }
 
   int64_t total_send = 0, total_recv = 0;
@@ -719,6 +723,22 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
                       std::vector<int64_t>& recv_counts) {
   return alltoallv_raw_i64(dc, send.ptr, send_counts, recv_counts, ElemKind::I64,
                            ensure_devbuf_cb<int64_t>, &recv);
+}
+
+bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int>& send,
+                            const std::vector<int64_t>& send_counts,
+                            const std::vector<int64_t>& recv_counts, DevBuf<int>& recv) {
+  std::vector<int64_t> rc_tmp;
+  return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::I32, ensure_devbuf_cb<int>,
+                           &recv, &recv_counts);
+}
+
+bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int64_t>& send,
+                            const std::vector<int64_t>& send_counts,
+                            const std::vector<int64_t>& recv_counts, DevBuf<int64_t>& recv) {
+  std::vector<int64_t> rc_tmp;
+  return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::I64,
+                           ensure_devbuf_cb<int64_t>, &recv, &recv_counts);
 }
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf) {

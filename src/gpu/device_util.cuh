@@ -108,6 +108,24 @@ __device__ __forceinline__ int dev_block_owner(int v, int nranks, const int* __r
   return lo;
 }
 
+// Map global vertex ID `v` to contiguous extended index in [0 .. loc + n_ghost):
+//   v in [v_lo, v_hi) -> local index (v - v_lo) in 1 cycle
+//   otherwise         -> binary search sorted `ghost_gid[0 .. n_ghost)` -> loc + pos, or -1
+__device__ __forceinline__ int dev_vtx_to_ext(int v, int v_lo, int v_hi, int loc,
+                                              const int* __restrict__ ghost_gid, int n_ghost) {
+  if (v >= v_lo && v < v_hi) return v - v_lo;
+  if (n_ghost <= 0 || !ghost_gid) return -1;
+  int lo = 0, hi = n_ghost;
+  while (lo < hi) {
+    int mid = lo + ((hi - lo) >> 1);
+    if (ghost_gid[mid] < v)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return (lo < n_ghost && ghost_gid[lo] == v) ? (loc + lo) : -1;
+}
+
 __device__ __forceinline__ int dev_upper_bound_seg(const int64_t* __restrict__ ptr, int n_segs,
                                                    int64_t pos) {
   int lo = 0, hi = n_segs;

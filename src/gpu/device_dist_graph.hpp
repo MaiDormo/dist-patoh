@@ -115,6 +115,34 @@ struct DevBuf {
   int64_t bytes() const { return static_cast<int64_t>(cap * sizeof(T)); }
 };
 
+// Sparse peer-to-peer vertex halo for remote pins appearing in a rank's net arrays.
+// Because vertices are partitioned into contiguous rank blocks [v0[r], v0[r+1]),
+// sorting `ghost_gid` ascending groups remote ghosts strictly in owner-rank order:
+//   - halo_pull:    owner packs loc_in[send_loc_idx[k]] -> alltoallv -> lands contiguously at
+//                   ext_out[loc .. loc + n_ghost) with zero receiver scatter index.
+//   - halo_push_or: receiver sends ext_flags[loc .. loc + n_ghost) -> reverse alltoallv ->
+//                   owner atomicOrs into loc_flags[send_loc_idx[k]].
+struct DeviceVertexHalo {
+  bool ready = false;
+  int loc = 0;
+  int n_ghost = 0;
+  DevBuf<int> ghost_gid;          // [n_ghost] sorted unique remote vertex GIDs
+  std::vector<int64_t> send_cnt;  // [nranks] local vertices requested by each peer
+  std::vector<int64_t> recv_cnt;  // [nranks] ghosts owned by each peer
+  DevBuf<int> send_loc_idx;       // [sum(send_cnt)] local index li in [0..loc)
+
+  int64_t device_bytes() const { return ghost_gid.bytes() + send_loc_idx.bytes(); }
+  void reset() {
+    ready = false;
+    loc = 0;
+    n_ghost = 0;
+    ghost_gid.reset();
+    send_cnt.clear();
+    recv_cnt.clear();
+    send_loc_idx.reset();
+  }
+};
+
 // GPU-resident counterpart of CPU DistGraph (one instance per MPI rank / GPU)
 struct DeviceDistGraph {
   // --- Graph dimensions & parameters ---
@@ -127,17 +155,19 @@ struct DeviceDistGraph {
   int v_hi = 0;  // cached host copy of v0[rank + 1]
   int loc = 0;   // local vertices on this rank: v_hi - v_lo
   bool has_v_range = false;
-  int hub_cap = 64;  // nets > hub_cap are sharded across ranks
-  int tau_net = 64;  // coarsening cutoff above which nets use sampled scoring
+  bool has_comm_id = false;  // global consensus: true iff comm_id [loc] is active
+  int hub_cap = 64;          // nets > hub_cap are sharded across ranks
+  int tau_net = 64;          // coarsening cutoff above which nets use sampled scoring
   bool unit_net_w = false;
   bool has_ghosts = false;
   int ghost_bins = 0;
 
-  // --- Global & vertex-level arrays ---
+  // --- Rank-local vertex arrays ([loc], zero replicated [n] arrays!) ---
   DevBuf<int> v0;       // [nranks + 1]
-  DevBuf<int> vw;       // [n]
-  DevBuf<int> part;     // [n]
-  DevBuf<int> comm_id;  // [n]
+  DevBuf<int> vw;       // [loc]
+  DevBuf<int> part;     // [loc] (empty when uninitialized)
+  DevBuf<int> comm_id;  // [loc] (empty when !has_comm_id)
+  DeviceVertexHalo vtx_halo;
 
   // --- Small whole nets (size <= hub_cap) owned by this rank ---
   DevBuf<int> owned_ids;
@@ -188,15 +218,15 @@ struct DeviceDistGraph {
   DevBuf<uint8_t> g0_flat, g1_flat;
 
   int64_t device_bytes() const {
-    return v0.bytes() + vw.bytes() + part.bytes() + comm_id.bytes() + owned_ids.bytes() +
-           owned_ptr.bytes() + owned_data.bytes() + owned_w.bytes() + owned_loc_net.bytes() +
-           hub_ids.bytes() + hub_ptr.bytes() + hub_data.bytes() + hub_w.bytes() + hub_size.bytes() +
-           hub_owner.bytes() + hub_loc_net.bytes() + inc_ptr.bytes() + inc_data.bytes() +
-           inc_loc_net.bytes() + loc_net_gid.bytes() + loc_net_w.bytes() +
-           net_send_owned_idx.bytes() + net_recv_loc_idx.bytes() + hub_send_idx.bytes() +
-           hub_recv_slot.bytes() + owned_hub_gid.bytes() + owned_hub_w.bytes() +
-           owned_hub_size.bytes() + owned_sig0.bytes() + owned_sig1.bytes() + hub_sig0.bytes() +
-           hub_sig1.bytes() + g0_flat.bytes() + g1_flat.bytes();
+    return v0.bytes() + vw.bytes() + part.bytes() + comm_id.bytes() + vtx_halo.device_bytes() +
+           owned_ids.bytes() + owned_ptr.bytes() + owned_data.bytes() + owned_w.bytes() +
+           owned_loc_net.bytes() + hub_ids.bytes() + hub_ptr.bytes() + hub_data.bytes() +
+           hub_w.bytes() + hub_size.bytes() + hub_owner.bytes() + hub_loc_net.bytes() +
+           inc_ptr.bytes() + inc_data.bytes() + inc_loc_net.bytes() + loc_net_gid.bytes() +
+           loc_net_w.bytes() + net_send_owned_idx.bytes() + net_recv_loc_idx.bytes() +
+           hub_send_idx.bytes() + hub_recv_slot.bytes() + owned_hub_gid.bytes() +
+           owned_hub_w.bytes() + owned_hub_size.bytes() + owned_sig0.bytes() + owned_sig1.bytes() +
+           hub_sig0.bytes() + hub_sig1.bytes() + g0_flat.bytes() + g1_flat.bytes();
   }
 };
 

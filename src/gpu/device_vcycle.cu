@@ -21,13 +21,13 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-__global__ void k_sum_all_vw(int loc, int v_lo, const int* __restrict__ vw,
+__global__ void k_sum_all_vw(int loc, const int* __restrict__ vw_loc,
                              unsigned long long* __restrict__ out_sum) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   int tid = threadIdx.x;
   unsigned long long w = 0ULL;
   if (li < loc) {
-    int wi = vw[v_lo + li];
+    int wi = vw_loc[li];
     w = (unsigned long long)(uint32_t)(wi > 1 ? wi : 1);
   }
   for (int off = 16; off > 0; off >>= 1) w += __shfl_down_sync(0xffffffffu, w, off);
@@ -41,72 +41,64 @@ __global__ void k_sum_all_vw(int loc, int v_lo, const int* __restrict__ vw,
   }
 }
 
-__global__ void k_compose_map(int n, int mid_n, const int* __restrict__ next_map,
-                              int* __restrict__ prev_up) {
-  int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v < n) {
-    int m = prev_up[v];
-    if (m >= 0 && m < mid_n) prev_up[v] = next_map[m];
-  }
-}
-
-__global__ void k_project_part(int fine_n, int coarse_n, const int* __restrict__ up,
-                               const int* __restrict__ coarse_part, int* __restrict__ fine_part) {
-  int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v < fine_n) {
-    int c = up[v];
-    fine_part[v] = (c >= 0 && c < coarse_n) ? coarse_part[c] : 0;
-  }
-}
-
-__global__ void k_count_side_loc(int loc, int v_lo, int keep_side, const int* __restrict__ part,
+__global__ void k_count_side_loc(int loc, int keep_side, const int* __restrict__ part_loc,
                                  int* __restrict__ side_flag) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
-  if (li < loc) side_flag[li] = (part[v_lo + li] == keep_side) ? 1 : 0;
+  if (li < loc) side_flag[li] = (part_loc[li] == keep_side) ? 1 : 0;
 }
 
-__global__ void k_fill_side_loc_map(int loc, int v_lo, int sub_base,
-                                    const int* __restrict__ side_flag,
+__global__ void k_fill_side_loc_map(int loc, int sub_base, const int* __restrict__ side_flag,
                                     const int64_t* __restrict__ slot_ptr,
-                                    const int* __restrict__ vw, int* __restrict__ loc_map,
+                                    const int* __restrict__ vw_loc, int* __restrict__ loc_map,
                                     int* __restrict__ loc_vw_sub) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li >= loc) return;
   if (side_flag[li]) {
     int slot = (int)slot_ptr[li];
     loc_map[li] = sub_base + slot;
-    int w = vw[v_lo + li];
+    int w = vw_loc[li];
     loc_vw_sub[slot] = (w > 1) ? w : 1;
   } else {
     loc_map[li] = -1;
   }
 }
 
-__global__ void k_scatter_sub_labels(int n, int keep_side, int shift, int sub_n,
-                                     const int* __restrict__ bisected_part,
-                                     const int* __restrict__ side_map,
-                                     const int* __restrict__ sub_part, int* __restrict__ out_part) {
-  int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v >= n || bisected_part[v] != keep_side) return;
-  int sv = side_map[v];
-  if (sv >= 0 && sv < sub_n) out_part[v] = shift + sub_part[sv];
+__global__ void k_scatter_sub_labels_loc(int loc, int keep_side, int shift, int sub_v_lo,
+                                         int sub_v_hi, const int* __restrict__ bisected_part,
+                                         const int* __restrict__ loc_side_map,
+                                         const int* __restrict__ sub_part_loc,
+                                         int* __restrict__ out_part) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc || bisected_part[li] != keep_side) return;
+  int sv = loc_side_map[li];
+  if (sv >= sub_v_lo && sv < sub_v_hi) out_part[li] = shift + sub_part_loc[sv - sub_v_lo];
 }
 
-__global__ void k_assign_side_const(int n, int keep_side, int label,
+__global__ void k_combine_sub_labels_loc(int loc, int keep_side, int shift,
+                                         const int* __restrict__ bisected_part,
+                                         const int* __restrict__ got_sub_part,
+                                         int* __restrict__ out_part) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc || bisected_part[li] != keep_side) return;
+  int sp = got_sub_part[li];
+  if (sp >= 0) out_part[li] = shift + sp;
+}
+
+__global__ void k_assign_side_const(int loc, int keep_side, int label,
                                     const int* __restrict__ bisected_part,
                                     int* __restrict__ out_part) {
-  int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v < n && bisected_part[v] == keep_side) out_part[v] = label;
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li < loc && bisected_part[li] == keep_side) out_part[li] = label;
 }
 
-__global__ void k_add_shift_part(int n, int shift, int* __restrict__ part) {
-  int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v < n) part[v] += shift;
+__global__ void k_add_shift_part(int loc, int shift, int* __restrict__ part_loc) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li < loc) part_loc[li] += shift;
 }
 
-__global__ void k_fill_mod_part(int n, int k, int shift, int* __restrict__ part) {
-  int v = blockIdx.x * blockDim.x + threadIdx.x;
-  if (v < n) part[v] = shift + ((k > 1) ? (v % k) : 0);
+__global__ void k_fill_mod_part(int loc, int v_lo, int k, int shift, int* __restrict__ part_loc) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li < loc) part_loc[li] = shift + ((k > 1) ? ((v_lo + li) % k) : 0);
 }
 
 __global__ void k_remap_subcomm_hub_owners(int n_hubs, int sub_nr, const int* __restrict__ hub_ids,
@@ -160,8 +152,8 @@ __global__ void k_prof_deg_max(int loc, const int64_t* __restrict__ inc_ptr,
 
 // ---------- K-way metric evaluation kernels ----------
 
-__global__ void k_sum_kway_weights(int loc, int v_lo, int k, const int* __restrict__ vw,
-                                   const int* __restrict__ part,
+__global__ void k_sum_kway_weights(int loc, int k, const int* __restrict__ vw_loc,
+                                   const int* __restrict__ part_loc,
                                    unsigned long long* __restrict__ kw) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (k <= 64) {
@@ -170,10 +162,9 @@ __global__ void k_sum_kway_weights(int loc, int v_lo, int k, const int* __restri
     if (tid < k) sm[tid] = 0ULL;
     __syncthreads();
     if (li < loc) {
-      int v = v_lo + li;
-      int p = part[v];
+      int p = part_loc[li];
       if (p < 0 || p >= k) p = 0;
-      int w = vw[v];
+      int w = vw_loc[li];
       atomicAdd(&sm[p], (unsigned long long)(uint32_t)(w > 1 ? w : 1));
     }
     __syncthreads();
@@ -181,23 +172,41 @@ __global__ void k_sum_kway_weights(int loc, int v_lo, int k, const int* __restri
     return;
   }
   if (li >= loc) return;
-  int v = v_lo + li;
-  int p = part[v];
+  int p = part_loc[li];
   if (p < 0 || p >= k) p = 0;
-  int w = vw[v];
+  int w = vw_loc[li];
   atomicAdd(&kw[p], (unsigned long long)(uint32_t)(w > 1 ? w : 1));
 }
 
-__global__ void k_kway_owned_masks(int64_t tot_pins, int n_owned, int n, int k, int W,
-                                   const int64_t* __restrict__ owned_ptr,
-                                   const int* __restrict__ owned_data, const int* __restrict__ part,
+__global__ void k_kway_owned_masks(int64_t tot_pins, int n_owned, int n, int v_lo, int v_hi,
+                                   int loc, const int* __restrict__ ghost_gid, int n_ghost, int k,
+                                   int W, const int64_t* __restrict__ owned_ptr,
+                                   const int* __restrict__ owned_data,
+                                   const int* __restrict__ part_ext,
                                    unsigned long long* __restrict__ masks) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int i = dev_block_find_seg(owned_ptr, n_owned, tot_pins, p);
   if (i < 0) return;
   int v = owned_data[p];
   if (v < 0 || v >= n) return;
-  int pr = part[v];
+  int ev = dev_vtx_to_ext(v, v_lo, v_hi, loc, ghost_gid, n_ghost);
+  if (ev < 0) return;
+  int pr = part_ext[ev];
+  if (pr < 0 || pr >= k) return;
+  atomicOr(&masks[(size_t)i * (size_t)W + (size_t)(pr >> 6)], 1ULL << (pr & 63));
+}
+
+__global__ void k_kway_hub_masks(int64_t tot_pins, int n_hubs, int v_lo, int v_hi, int k, int W,
+                                 const int64_t* __restrict__ hub_ptr,
+                                 const int* __restrict__ hub_data,
+                                 const int* __restrict__ part_loc,
+                                 unsigned long long* __restrict__ masks) {
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  int i = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
+  if (i < 0) return;
+  int v = hub_data[p];
+  if (v < v_lo || v >= v_hi) return;
+  int pr = part_loc[v - v_lo];
   if (pr < 0 || pr >= k) return;
   atomicOr(&masks[(size_t)i * (size_t)W + (size_t)(pr >> 6)], 1ULL << (pr & 63));
 }
@@ -246,15 +255,15 @@ __global__ void k_accum_own_hub_wmasks(int n_recv, int W, const int* __restrict_
 bool compute_total_vertex_weight(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
                                  int64_t* tot_out) {
   cudaStream_t st = dc.stream;
-  int v_lo = 0, loc = 0;
-  if (!graph_v_range(st, g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  int loc = 0;
+  if (!graph_v_range(st, g, dc.rank, nullptr, nullptr, &loc)) return false;
   gpu::DevBuf<int64_t> d_sum(dc);
   if (!d_sum.ensure(1) || cudaMemsetAsync(d_sum.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
   if (loc > 0) {
     k_sum_all_vw<<<grid_for(loc), kBlockSize, 0, st>>>(
-        loc, v_lo, g.vw.ptr, reinterpret_cast<unsigned long long*>(d_sum.ptr));
+        loc, g.vw.ptr, reinterpret_cast<unsigned long long*>(d_sum.ptr));
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (!gpu::device_allreduce_sum(dc, d_sum)) return false;
@@ -264,18 +273,17 @@ bool compute_total_vertex_weight(const gpu::DeviceComm& dc, const gpu::DeviceDis
 }
 
 bool extract_side_subgraph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g, int keep_side,
-                           gpu::DevBuf<int>* d_map, gpu::DeviceDistGraph* out_sub) {
+                           gpu::DevBuf<int>* d_loc_map, gpu::DeviceDistGraph* out_sub) {
   cudaStream_t st = dc.stream;
-  int v_lo = 0, loc = 0;
-  if (!graph_v_range(st, g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  int loc = 0;
+  if (!graph_v_range(st, g, dc.rank, nullptr, nullptr, &loc)) return false;
 
   ScratchBuf<int> d_flag;
   ScratchBuf<int64_t> d_slot_ptr;
   int64_t loc_keep64 = 0;
   if (loc > 0) {
     if (!d_flag.ensure((size_t)loc, st)) return false;
-    k_count_side_loc<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, keep_side, g.part.ptr,
-                                                           d_flag.ptr);
+    k_count_side_loc<<<grid_for(loc), kBlockSize, 0, st>>>(loc, keep_side, g.part.ptr, d_flag.ptr);
     if (cudaGetLastError() != cudaSuccess ||
         !build_csr_ptr_from_i32(st, d_flag.ptr, loc, &d_slot_ptr, &loc_keep64)) {
       return false;
@@ -291,47 +299,46 @@ bool extract_side_subgraph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph
   for (int r = 0; r < dc.nranks; ++r) v0_sub[(size_t)r + 1] = v0_sub[(size_t)r] + cnts[(size_t)r];
   int n_sub = v0_sub[(size_t)dc.nranks];
 
-  gpu::DevBuf<int> d_loc_map, d_loc_vw, d_v0_sub, d_vw_sub;
-  if (!d_loc_map.ensure((size_t)loc) || !d_loc_vw.ensure((size_t)loc_keep)) return false;
-  if (loc > 0) {
-    k_fill_side_loc_map<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, v0_sub[(size_t)dc.rank],
-                                                              d_flag.ptr, d_slot_ptr.ptr, g.vw.ptr,
-                                                              d_loc_map.ptr, d_loc_vw.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  if (!gpu::device_allgatherv(dc, d_loc_map, *d_map) ||
-      !gpu::device_allgatherv(dc, d_loc_vw, d_vw_sub) || !d_v0_sub.upload(v0_sub)) {
+  gpu::DevBuf<int> d_loc_vw(dc), d_v0_sub(dc);
+  if (!d_loc_map->ensure((size_t)loc) || !d_loc_vw.ensure((size_t)loc_keep) ||
+      !d_v0_sub.upload(v0_sub)) {
     return false;
+  }
+  if (loc > 0) {
+    k_fill_side_loc_map<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v0_sub[(size_t)dc.rank],
+                                                              d_flag.ptr, d_slot_ptr.ptr, g.vw.ptr,
+                                                              d_loc_map->ptr, d_loc_vw.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (n_sub <= 0) {
     out_sub->n = 0;
-    return true;
+    return cudaStreamSynchronize(st) == cudaSuccess;
   }
-  if (!gpu::device_remap_graph(dc, g, *d_map, n_sub, d_v0_sub, d_vw_sub, /*fanout=*/true,
+  if (!gpu::device_remap_graph(dc, g, *d_loc_map, n_sub, d_v0_sub, d_loc_vw, /*fanout=*/true,
                                /*build_inc=*/false, out_sub)) {
     return false;
   }
   return gpu::device_dedup_compact_nets(dc, out_sub, /*majority_owner=*/true);
 }
 
-// Extract vertices with g.part[v] == keep_side exclusively onto contiguous rank range
+// Extract vertices with g.part[li] == keep_side exclusively onto contiguous rank range
 // [r_start .. r_start + sub_nr - 1], then restrict out_sub to a self-contained sub-communicator
-// graph on ranks inside that range (releasing buffers on non-owning ranks immediately).
+// graph on ranks inside that range (zero [n] allocations or broadcasts!).
 bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
                                        int keep_side, int r_start, int sub_nr,
-                                       gpu::DevBuf<int>* d_map, int* n_sub_out,
+                                       gpu::DevBuf<int>* d_loc_map, int* n_sub_out,
+                                       std::vector<int>* v0_full_out,
                                        gpu::DeviceDistGraph* out_sub) {
   cudaStream_t st = dc.stream;
-  int v_lo = 0, loc = 0;
-  if (!graph_v_range(st, g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  int loc = 0;
+  if (!graph_v_range(st, g, dc.rank, nullptr, nullptr, &loc)) return false;
 
   ScratchBuf<int> d_flag;
   ScratchBuf<int64_t> d_slot_ptr;
   int64_t loc_keep64 = 0;
   if (loc > 0) {
     if (!d_flag.ensure((size_t)loc, st)) return false;
-    k_count_side_loc<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, keep_side, g.part.ptr,
-                                                           d_flag.ptr);
+    k_count_side_loc<<<grid_for(loc), kBlockSize, 0, st>>>(loc, keep_side, g.part.ptr, d_flag.ptr);
     if (cudaGetLastError() != cudaSuccess ||
         !build_csr_ptr_from_i32(st, d_flag.ptr, loc, &d_slot_ptr, &loc_keep64)) {
       return false;
@@ -348,21 +355,13 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
   int n_sub = src_pref[(size_t)dc.nranks];
   if (n_sub_out) *n_sub_out = n_sub;
 
-  gpu::DevBuf<int> d_loc_map(dc), d_loc_vw(dc), d_v0_full(dc), d_vw_sub(dc);
-  if (!d_loc_map.ensure((size_t)loc) || !d_loc_vw.ensure((size_t)loc_keep)) return false;
+  gpu::DevBuf<int> d_loc_vw(dc), d_src_pref(dc), d_v0_full(dc), d_sub_vw(dc);
+  if (!d_loc_map->ensure((size_t)loc) || !d_loc_vw.ensure((size_t)loc_keep)) return false;
   if (loc > 0) {
-    k_fill_side_loc_map<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, src_pref[(size_t)dc.rank],
+    k_fill_side_loc_map<<<grid_for(loc), kBlockSize, 0, st>>>(loc, src_pref[(size_t)dc.rank],
                                                               d_flag.ptr, d_slot_ptr.ptr, g.vw.ptr,
-                                                              d_loc_map.ptr, d_loc_vw.ptr);
+                                                              d_loc_map->ptr, d_loc_vw.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  if (!gpu::device_allgatherv(dc, d_loc_map, *d_map) ||
-      !gpu::device_allgatherv(dc, d_loc_vw, d_vw_sub)) {
-    return false;
-  }
-  if (n_sub <= 0) {
-    if (out_sub) *out_sub = gpu::DeviceDistGraph{};
-    return true;
   }
 
   // Assign [0 .. n_sub) evenly across ONLY ranks [r_start .. r_start + sub_nr - 1]
@@ -376,10 +375,32 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
       v0_full[(size_t)r] = (int)(((int64_t)(r - r_start) * (int64_t)n_sub) / (int64_t)sub_nr);
     }
   }
-  if (!d_v0_full.upload(v0_full)) return false;
+  if (v0_full_out) *v0_full_out = v0_full;
+  if (n_sub <= 0) {
+    if (out_sub) *out_sub = gpu::DeviceDistGraph{};
+    return cudaStreamSynchronize(st) == cudaSuccess;
+  }
+
+  // Redistribute local vertex weights from src_pref -> v0_full via sparse gather (zero [n]!)
+  int sub_v_lo = v0_full[(size_t)dc.rank];
+  int sub_v_hi = v0_full[(size_t)dc.rank + 1];
+  int sub_loc = std::max(0, sub_v_hi - sub_v_lo);
+  gpu::DevBuf<int> d_q_iota(dc);
+  if (!d_src_pref.upload(src_pref) || !d_v0_full.upload(v0_full) ||
+      !fill_iota_i32(st, sub_loc, sub_v_lo, &d_q_iota) || !d_sub_vw.ensure((size_t)sub_loc)) {
+    return false;
+  }
+  if (!gpu::device_gather_by_gid(dc, n_sub, src_pref[(size_t)dc.rank],
+                                 src_pref[(size_t)dc.rank + 1], loc_keep, d_src_pref, d_loc_vw,
+                                 d_q_iota.ptr, sub_loc, 1, d_sub_vw.ptr)) {
+    return false;
+  }
+  d_loc_vw.reset();
+  d_q_iota.reset();
+  d_src_pref.reset();
 
   gpu::DeviceDistGraph tmp;
-  if (!gpu::device_remap_graph(dc, g, *d_map, n_sub, d_v0_full, d_vw_sub, /*fanout=*/true,
+  if (!gpu::device_remap_graph(dc, g, *d_loc_map, n_sub, d_v0_full, d_sub_vw, /*fanout=*/true,
                                /*build_inc=*/false, &tmp) ||
       !gpu::device_dedup_compact_nets(dc, &tmp, /*majority_owner=*/true)) {
     return false;
@@ -405,6 +426,7 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
     tmp.has_v_range = true;
     tmp.has_net_plan = false;
     tmp.has_hub_plan = false;
+    tmp.vtx_halo.ready = false;
     *out_sub = std::move(tmp);
   }
   return cudaStreamSynchronize(st) == cudaSuccess;
@@ -419,10 +441,15 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g,
                             const gpu::RefineParams& rp, int init_seeds, double max_leaf_w) {
   cudaStream_t st = sdc.stream;
   if (g->n <= 0) return true;
-  if (!g->part.ensure((size_t)g->n)) return false;
+  int v_lo = 0, loc = 0;
+  if (!graph_v_range(st, *g, sdc.rank, &v_lo, nullptr, &loc)) return false;
+  if (!g->part.ensure((size_t)loc)) return false;
   if (k <= 1 || g->n <= k) {
-    k_fill_mod_part<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, k, shift, g->part.ptr);
-    return cudaGetLastError() == cudaSuccess;
+    if (loc > 0) {
+      k_fill_mod_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, k, shift, g->part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
   }
 
   int64_t w_cur = 0;
@@ -434,8 +461,8 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g,
     gpu::RefineParams bp = rp;
     bp.eps = std::max(0.0, rem_slack - 0.0005);
     if (!gpu::device_init_bisect(sdc, g, bp, init_seeds)) return false;
-    if (shift != 0) {
-      k_add_shift_part<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, shift, g->part.ptr);
+    if (shift != 0 && loc > 0) {
+      k_add_shift_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, shift, g->part.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
@@ -448,9 +475,9 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g,
   if (!gpu::device_init_bisect(sdc, g, bp, init_seeds)) return false;
 
   gpu::DevBuf<int> d_bi_part(sdc), d_out_part;
-  if (!d_bi_part.ensure((size_t)g->n) || !d_out_part.ensure((size_t)g->n) ||
-      cudaMemcpyAsync(d_bi_part.ptr, g->part.ptr, (size_t)g->n * sizeof(int),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+  if (!d_bi_part.ensure((size_t)loc) || !d_out_part.ensure((size_t)loc) ||
+      (loc > 0 && cudaMemcpyAsync(d_bi_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
+                                  cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
     return false;
   }
 
@@ -458,9 +485,11 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g,
   int kr = k - kl;
 
   if (kl == 1) {
-    k_assign_side_const<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, 0, shift, d_bi_part.ptr,
-                                                               d_out_part.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (loc > 0) {
+      k_assign_side_const<<<grid_for(loc), kBlockSize, 0, st>>>(loc, 0, shift, d_bi_part.ptr,
+                                                                d_out_part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
   } else {
     gpu::DevBuf<int> d_lmap;
     gpu::DeviceDistGraph g_left;
@@ -469,21 +498,26 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g,
       gpu::RefineParams lp = rp;
       lp.seed += (uint64_t)shift + 1ULL;
       if (!coarsest_kway_init_rec(sdc, &g_left, kl, 0, lp, init_seeds, max_leaf_w)) return false;
-      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(
-          g->n, 0, shift, g_left.n, d_bi_part.ptr, d_lmap.ptr, g_left.part.ptr, d_out_part.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (loc > 0) {
+        k_scatter_sub_labels_loc<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, 0, shift, g_left.v_lo, g_left.v_hi, d_bi_part.ptr, d_lmap.ptr, g_left.part.ptr,
+            d_out_part.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
   }
 
-  if (cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)g->n * sizeof(int),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+  if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)loc * sizeof(int),
+                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
     return false;
   }
 
   if (kr == 1) {
-    k_assign_side_const<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, 1, shift + kl, d_bi_part.ptr,
-                                                               d_out_part.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (loc > 0) {
+      k_assign_side_const<<<grid_for(loc), kBlockSize, 0, st>>>(loc, 1, shift + kl, d_bi_part.ptr,
+                                                                d_out_part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
   } else {
     gpu::DevBuf<int> d_rmap;
     gpu::DeviceDistGraph g_right;
@@ -492,10 +526,12 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g,
       gpu::RefineParams rp_r = rp;
       rp_r.seed += (uint64_t)shift + 1000003ULL;
       if (!coarsest_kway_init_rec(sdc, &g_right, kr, 0, rp_r, init_seeds, max_leaf_w)) return false;
-      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, 1, shift + kl, g_right.n,
-                                                                  d_bi_part.ptr, d_rmap.ptr,
-                                                                  g_right.part.ptr, d_out_part.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (loc > 0) {
+        k_scatter_sub_labels_loc<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, 1, shift + kl, g_right.v_lo, g_right.v_hi, d_bi_part.ptr, d_rmap.ptr,
+            g_right.part.ptr, d_out_part.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
   }
 
@@ -582,15 +618,24 @@ bool device_init_kway_replicated(const gpu::DeviceComm& dc, const gpu::DeviceCom
     }
   }
 
-  if (!g->part.ensure((size_t)g->n)) return false;
+  int v_lo = 0, loc = 0;
+  if (!graph_v_range(dc.stream, *g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  gpu::DevBuf<int> d_bcast_part(dc);
+  if (!d_bcast_part.ensure((size_t)g->n)) return false;
   if (dc.rank == best_rank && replicated_copy) {
     if (cudaStreamSynchronize(sdc->stream) != cudaSuccess ||
-        cudaMemcpyAsync(g->part.ptr, target_g->part.ptr, (size_t)g->n * sizeof(int),
+        cudaMemcpyAsync(d_bcast_part.ptr, target_g->part.ptr, (size_t)g->n * sizeof(int),
                         cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess) {
       return false;
     }
   }
-  if (!gpu::device_broadcast(dc, g->part, best_rank)) return false;
+  if (!gpu::device_broadcast(dc, d_bcast_part, best_rank)) return false;
+  if (!g->part.ensure((size_t)loc)) return false;
+  if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_bcast_part.ptr + v_lo, (size_t)loc * sizeof(int),
+                                 cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess) {
+    return false;
+  }
+  if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
   g->has_ghosts = false;
   g->ghost_bins = 0;
   return true;
@@ -608,6 +653,8 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     return true;
   }
   if (g->n_orig <= 0) g->n_orig = g->n;
+  int loc = 0;
+  if (!graph_v_range(st, *g, dc.rank, nullptr, nullptr, &loc)) return false;
 
   int64_t tot_w = 0;
   if (!compute_total_vertex_weight(dc, *g, &tot_w)) return false;
@@ -625,11 +672,12 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   for (int vc = 0; vc < n_vc; ++vc) {
     bool locked = (vc > 0);
     if (locked) {
-      if (!g->comm_id.ensure((size_t)g->n) ||
-          cudaMemcpyAsync(g->comm_id.ptr, g->part.ptr, (size_t)g->n * sizeof(int),
-                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      if (!g->comm_id.ensure((size_t)loc) ||
+          (loc > 0 && cudaMemcpyAsync(g->comm_id.ptr, g->part.ptr, (size_t)loc * sizeof(int),
+                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
         return false;
       }
+      g->has_comm_id = true;
     }
     gpu::VCycleStats st_vc{};
     uint64_t vc_seed = params.seed ^ ((uint64_t)vc * 0x9e3779b97f4a7c15ull);
@@ -663,16 +711,16 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
       best_w0 = w0;
       best_w1 = w1;
       if (n_vc > 1) {
-        if (!d_best_part.ensure((size_t)g->n) ||
-            cudaMemcpyAsync(d_best_part.ptr, g->part.ptr, (size_t)g->n * sizeof(int),
-                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        if (!d_best_part.ensure((size_t)loc) ||
+            (loc > 0 && cudaMemcpyAsync(d_best_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
+                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
           return false;
         }
       }
     } else {
       // Restore monotonic best partition and stop extra V-cycles if stalled
-      if (cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)g->n * sizeof(int),
-                          cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+      if ((loc > 0 && cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)loc * sizeof(int),
+                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) ||
           !gpu::device_refresh_ghosts(dc, g)) {
         return false;
       }
@@ -707,6 +755,8 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
                         double max_leaf_w, gpu::KWayStats* acc_stats) {
   cudaStream_t st = dc.stream;
   if (g->n <= 0) return true;
+  int loc = 0;
+  if (!graph_v_range(st, *g, dc.rank, nullptr, nullptr, &loc)) return false;
 
   int64_t w_cur = 0;
   if (!compute_total_vertex_weight(dc, *g, &w_cur)) return false;
@@ -728,8 +778,8 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
         acc_stats->coarse_n = bst.coarse_n;
       }
     }
-    if (shift != 0) {
-      k_add_shift_part<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, shift, g->part.ptr);
+    if (shift != 0 && loc > 0) {
+      k_add_shift_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, shift, g->part.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
@@ -754,9 +804,9 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   }
 
   gpu::DevBuf<int> d_bi_part(dc), d_out_part;
-  if (!d_bi_part.ensure((size_t)g->n) || !d_out_part.ensure((size_t)g->n) ||
-      cudaMemcpyAsync(d_bi_part.ptr, g->part.ptr, (size_t)g->n * sizeof(int),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+  if (!d_bi_part.ensure((size_t)loc) || !d_out_part.ensure((size_t)loc) ||
+      (loc > 0 && cudaMemcpyAsync(d_bi_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
+                                  cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
     return false;
   }
 
@@ -774,18 +824,19 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     int my_k = (my_side == 0) ? kl : kr;
 
     gpu::DevBuf<int> d_lmap(dc), d_rmap(dc);
+    std::vector<int> v0_left_full, v0_right_full;
     int n_left = 0, n_right = 0;
     gpu::DeviceDistGraph g_my;
 
-    if (!extract_side_subgraph_for_subcomm(dc, *g, 0, 0, nr_l, &d_lmap, &n_left,
+    if (!extract_side_subgraph_for_subcomm(dc, *g, 0, 0, nr_l, &d_lmap, &n_left, &v0_left_full,
                                            (my_side == 0) ? &g_my : nullptr)) {
       return false;
     }
-    if (cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)g->n * sizeof(int),
-                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+    if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)loc * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
       return false;
     }
-    if (!extract_side_subgraph_for_subcomm(dc, *g, 1, nr_l, nr_r, &d_rmap, &n_right,
+    if (!extract_side_subgraph_for_subcomm(dc, *g, 1, nr_l, nr_r, &d_rmap, &n_right, &v0_right_full,
                                            (my_side == 1) ? &g_my : nullptr)) {
       return false;
     }
@@ -829,32 +880,39 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     MPI_Allreduce(&sub_ok, &all_ok, 1, MPI_INT, MPI_MIN, dc.comm);
     if (!all_ok) return false;
 
-    // Broadcast completed sub-branch labels from Left root (rank 0) and Right root (rank nr_l).
-    // Keep both DevBufs alive until cudaStreamSynchronize(st) finishes to avoid free_pool aliasing.
-    gpu::DevBuf<int> d_lpart(dc), d_rpart(dc);
+    // Sparse pull of completed sub-branch labels back to local vertices (zero [n] broadcasts!)
+    gpu::DevBuf<int> d_empty, d_v0_side(dc), d_got(dc);
     if (n_left > 0) {
-      if (!d_lpart.ensure((size_t)n_left)) return false;
-      if (dc.rank == 0 &&
-          cudaMemcpyAsync(d_lpart.ptr, g_my.part.ptr, (size_t)n_left * sizeof(int),
-                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      int l_v_lo = v0_left_full[(size_t)dc.rank];
+      int l_v_hi = v0_left_full[(size_t)dc.rank + 1];
+      int l_loc = std::max(0, l_v_hi - l_v_lo);
+      if (!d_v0_side.upload(v0_left_full) || !d_got.ensure((size_t)loc) ||
+          !gpu::device_gather_by_gid(dc, n_left, l_v_lo, l_v_hi, l_loc, d_v0_side,
+                                     (my_side == 0) ? g_my.part : d_empty, d_lmap.ptr, loc, -1,
+                                     d_got.ptr)) {
         return false;
       }
-      if (!gpu::device_broadcast(dc, d_lpart, 0)) return false;
-      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(
-          g->n, 0, shift, n_left, d_bi_part.ptr, d_lmap.ptr, d_lpart.ptr, d_out_part.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (loc > 0) {
+        k_combine_sub_labels_loc<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, 0, shift, d_bi_part.ptr, d_got.ptr, d_out_part.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
     if (n_right > 0) {
-      if (!d_rpart.ensure((size_t)n_right)) return false;
-      if (dc.rank == nr_l &&
-          cudaMemcpyAsync(d_rpart.ptr, g_my.part.ptr, (size_t)n_right * sizeof(int),
-                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      int r_v_lo = v0_right_full[(size_t)dc.rank];
+      int r_v_hi = v0_right_full[(size_t)dc.rank + 1];
+      int r_loc = std::max(0, r_v_hi - r_v_lo);
+      if (!d_v0_side.upload(v0_right_full) || !d_got.ensure((size_t)loc) ||
+          !gpu::device_gather_by_gid(dc, n_right, r_v_lo, r_v_hi, r_loc, d_v0_side,
+                                     (my_side == 1) ? g_my.part : d_empty, d_rmap.ptr, loc, -1,
+                                     d_got.ptr)) {
         return false;
       }
-      if (!gpu::device_broadcast(dc, d_rpart, nr_l)) return false;
-      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(
-          g->n, 1, shift + kl, n_right, d_bi_part.ptr, d_rmap.ptr, d_rpart.ptr, d_out_part.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (loc > 0) {
+        k_combine_sub_labels_loc<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, 1, shift + kl, d_bi_part.ptr, d_got.ptr, d_out_part.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
     if (cudaStreamSynchronize(st) != cudaSuccess) return false;
 
@@ -875,9 +933,11 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
 
   // Left half (part == 0 -> [shift .. shift + kl - 1])
   if (kl == 1) {
-    k_assign_side_const<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, 0, shift, d_bi_part.ptr,
-                                                               d_out_part.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (loc > 0) {
+      k_assign_side_const<<<grid_for(loc), kBlockSize, 0, st>>>(loc, 0, shift, d_bi_part.ptr,
+                                                                d_out_part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
   } else {
     gpu::DevBuf<int> d_lmap;
     gpu::DeviceDistGraph g_left;
@@ -890,23 +950,28 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
       if (!partition_kway_rec(dc, self_dc, &g_left, kl, 0, lp, max_leaf_w, acc_stats)) {
         return false;
       }
-      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(
-          g->n, 0, shift, g_left.n, d_bi_part.ptr, d_lmap.ptr, g_left.part.ptr, d_out_part.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (loc > 0) {
+        k_scatter_sub_labels_loc<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, 0, shift, g_left.v_lo, g_left.v_hi, d_bi_part.ptr, d_lmap.ptr, g_left.part.ptr,
+            d_out_part.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
   }
 
   // Ensure g->part still holds d_bi_part before extracting right half
-  if (cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)g->n * sizeof(int),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+  if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_bi_part.ptr, (size_t)loc * sizeof(int),
+                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
     return false;
   }
 
   // Right half (part == 1 -> [shift + kl .. shift + k - 1])
   if (kr == 1) {
-    k_assign_side_const<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, 1, shift + kl, d_bi_part.ptr,
-                                                               d_out_part.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (loc > 0) {
+      k_assign_side_const<<<grid_for(loc), kBlockSize, 0, st>>>(loc, 1, shift + kl, d_bi_part.ptr,
+                                                                d_out_part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
   } else {
     gpu::DevBuf<int> d_rmap;
     gpu::DeviceDistGraph g_right;
@@ -919,10 +984,12 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
       if (!partition_kway_rec(dc, self_dc, &g_right, kr, 0, rp, max_leaf_w, acc_stats)) {
         return false;
       }
-      k_scatter_sub_labels<<<grid_for(g->n), kBlockSize, 0, st>>>(g->n, 1, shift + kl, g_right.n,
-                                                                  d_bi_part.ptr, d_rmap.ptr,
-                                                                  g_right.part.ptr, d_out_part.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (loc > 0) {
+        k_scatter_sub_labels_loc<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, 1, shift + kl, g_right.v_lo, g_right.v_hi, d_bi_part.ptr, d_rmap.ptr,
+            g_right.part.ptr, d_out_part.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
   }
   if (cudaStreamSynchronize(st) != cudaSuccess) return false;
@@ -950,7 +1017,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
 
   // Optional GPU modularity-weighted community guidance for V-cycle 1 fine levels
   if (!locked_part && params.community_coarsen && stack.back().g.n >= 4096 &&
-      stack.back().g.comm_id.len == 0) {
+      !stack.back().g.has_comm_id) {
     auto tcom0 = std::chrono::steady_clock::now();
     if (!gpu::device_detect_communities(dc, &stack.back().g, 8, vc_seed)) return false;
     ms_coarsen += ms_since(tcom0);
@@ -979,8 +1046,9 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     ms_coarsen += c_ms;
     if (!cout.shrunk || cout.ncoarse <= 0) {
       // Drop community labels when they stall contraction and retry this level
-      if (!locked_part && stack.back().g.comm_id.len > 0) {
+      if (!locked_part && stack.back().g.has_comm_id) {
         stack.back().g.comm_id.reset();
+        stack.back().g.has_comm_id = false;
         continue;
       }
       break;
@@ -1006,9 +1074,15 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
 
     if (drop_mid) {
       auto& prev_up = stack[stack.size() - 2].up;
-      k_compose_map<<<grid_for((int64_t)prev_up.len), kBlockSize, 0, st>>>(
-          (int)prev_up.len, (int)cout.coarse_of.len, cout.coarse_of.ptr, prev_up.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      const auto& mid_g = stack.back().g;
+      gpu::DevBuf<int> new_up;
+      if (!new_up.ensure(prev_up.len) ||
+          !gpu::device_gather_by_gid(dc, mid_g.n, mid_g.v_lo, mid_g.v_hi, mid_g.loc, mid_g.v0,
+                                     cout.coarse_of, prev_up.ptr, (int)prev_up.len, -1,
+                                     new_up.ptr)) {
+        return false;
+      }
+      prev_up = std::move(new_up);
       live_bytes -= stack.back().g.device_bytes();
       stack.back() = Frame{std::move(cout.coarse), {}};
       live_bytes += stack.back().g.device_bytes();
@@ -1073,9 +1147,10 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
 
     ++levels;
     // Clear community labels after early fine levels
-    if (!locked_part && stack.back().g.comm_id.len > 0 &&
+    if (!locked_part && stack.back().g.has_comm_id &&
         (levels >= 3 || (double)stack.back().g.n > (double)prev_n * 0.85)) {
       stack.back().g.comm_id.reset();
+      stack.back().g.has_comm_id = false;
     }
 
     if (stack.back().g.n <= 1024 && stack.back().g.nnets > 3000000) break;
@@ -1104,15 +1179,17 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   rp.pfanout = params.pfanout;
 
   auto ti0 = std::chrono::steady_clock::now();
-  bool do_locked = (locked_part && stack.back().g.comm_id.len == (size_t)stack.back().g.n);
+  bool do_locked = (locked_part && stack.back().g.has_comm_id);
   if (do_locked) {
-    if (!stack.back().g.part.ensure((size_t)stack.back().g.n) ||
-        cudaMemcpyAsync(stack.back().g.part.ptr, stack.back().g.comm_id.ptr,
-                        (size_t)stack.back().g.n * sizeof(int), cudaMemcpyDeviceToDevice,
-                        st) != cudaSuccess) {
+    int c_loc = stack.back().g.loc;
+    if (!stack.back().g.part.ensure((size_t)c_loc) ||
+        (c_loc > 0 && cudaMemcpyAsync(stack.back().g.part.ptr, stack.back().g.comm_id.ptr,
+                                      (size_t)c_loc * sizeof(int), cudaMemcpyDeviceToDevice,
+                                      st) != cudaSuccess)) {
       return false;
     }
     stack.back().g.comm_id.reset();
+    stack.back().g.has_comm_id = false;
     if (k == 2) {
       if (!gpu::device_init_bisect_replicated(dc, &stack.back().g, rp, params.init_seeds,
                                               /*locked_part=*/true, self_dc)) {
@@ -1127,6 +1204,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     ms_refine += ms_since(ti0);
   } else {
     stack.back().g.comm_id.reset();
+    stack.back().g.has_comm_id = false;
     if (k == 2) {
       if (!gpu::device_init_bisect_replicated(dc, &stack.back().g, rp, params.init_seeds,
                                               /*locked_part=*/false, self_dc)) {
@@ -1146,10 +1224,12 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     auto tr0 = std::chrono::steady_clock::now();
     gpu::DeviceDistGraph& fine = stack[(size_t)l].g;
     const gpu::DeviceDistGraph& coarse = stack[(size_t)l + 1].g;
-    if (!fine.part.ensure((size_t)fine.n)) return false;
-    k_project_part<<<grid_for(fine.n), kBlockSize, 0, st>>>(
-        fine.n, coarse.n, stack[(size_t)l].up.ptr, coarse.part.ptr, fine.part.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!fine.part.ensure((size_t)fine.loc) ||
+        !gpu::device_gather_by_gid(dc, coarse.n, coarse.v_lo, coarse.v_hi, coarse.loc, coarse.v0,
+                                   coarse.part, stack[(size_t)l].up.ptr, fine.loc, 0,
+                                   fine.part.ptr)) {
+      return false;
+    }
     fine.has_ghosts = false;
     fine.ghost_bins = 0;
     stack[(size_t)l].up.reset();
@@ -1173,6 +1253,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
 
   *g = std::move(stack[0].g);
   g->comm_id.reset();
+  g->has_comm_id = false;
   auto tr_fin = std::chrono::steady_clock::now();
   if (k == 2) {
     if (!gpu::device_rebalance(dc, g, rp) || !gpu::device_refresh_ghosts(dc, g)) return false;
@@ -1198,6 +1279,8 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
   if (!g || g->n <= 0) return true;
   cudaStream_t st = dc.stream;
   if (g->n_orig <= 0) g->n_orig = g->n;
+  int loc = 0;
+  if (!graph_v_range(st, *g, dc.rank, nullptr, nullptr, &loc)) return false;
 
   int64_t tot_w = 0;
   if (!compute_total_vertex_weight(dc, *g, &tot_w)) return false;
@@ -1217,11 +1300,12 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
   for (int vc = 0; vc < n_vc; ++vc) {
     bool locked = (vc > 0);
     if (locked) {
-      if (!g->comm_id.ensure((size_t)g->n) ||
-          cudaMemcpyAsync(g->comm_id.ptr, g->part.ptr, (size_t)g->n * sizeof(int),
-                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      if (!g->comm_id.ensure((size_t)loc) ||
+          (loc > 0 && cudaMemcpyAsync(g->comm_id.ptr, g->part.ptr, (size_t)loc * sizeof(int),
+                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
         return false;
       }
+      g->has_comm_id = true;
     }
     gpu::VCycleStats st_vc{};
     uint64_t vc_seed = params.seed ^ ((uint64_t)vc * 0x9e3779b97f4a7c15ull);
@@ -1244,15 +1328,15 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
       best_bal = bal;
       best_km1 = km1;
       if (n_vc > 1) {
-        if (!d_best_part.ensure((size_t)g->n) ||
-            cudaMemcpyAsync(d_best_part.ptr, g->part.ptr, (size_t)g->n * sizeof(int),
-                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        if (!d_best_part.ensure((size_t)loc) ||
+            (loc > 0 && cudaMemcpyAsync(d_best_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
+                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
           return false;
         }
       }
     } else {
-      if (cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)g->n * sizeof(int),
-                          cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)loc * sizeof(int),
+                                     cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
         return false;
       }
       g->has_ghosts = false;
@@ -1282,8 +1366,28 @@ bool device_bisect_vcycle(const DeviceComm& dc, DeviceDistGraph* g, const VCycle
 bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, int64_t* cut_out,
                          int64_t* km1_out, double* imb_out, bool* bal_out, double eps) {
   cudaStream_t st = dc.stream;
-  int v_lo = 0, loc = 0;
-  if (!graph_v_range(st, g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  int v_lo = 0, v_hi = 0, loc = 0;
+  if (!graph_v_range(st, g, dc.rank, &v_lo, &v_hi, &loc)) return false;
+
+  DevBuf<int> d_part_ext(dc);
+  DeviceVertexHalo tmp_halo;
+  const int* part_ext_ptr = g.part.ptr;
+  const int* ghost_gid_ptr = nullptr;
+  int n_ghost = 0;
+  if (dc.nranks > 1) {
+    const DeviceVertexHalo* halo = &g.vtx_halo;
+    if (!halo->ready) {
+      if (!device_halo_build(dc, g.n, v_lo, v_hi, loc, g.v0, g.owned_data.ptr,
+                             (int64_t)g.owned_data.len, &tmp_halo)) {
+        return false;
+      }
+      halo = &tmp_halo;
+    }
+    if (!device_halo_pull(dc, *halo, g.part, &d_part_ext)) return false;
+    part_ext_ptr = d_part_ext.ptr;
+    ghost_gid_ptr = halo->ghost_gid.ptr;
+    n_ghost = halo->n_ghost;
+  }
 
   DevBuf<int64_t> d_kw(dc), d_cut_km1(dc);
   if (!d_kw.ensure((size_t)k) || !d_cut_km1.ensure(2) ||
@@ -1293,7 +1397,7 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
   }
   if (loc > 0) {
     k_sum_kway_weights<<<grid_for(loc), kBlockSize, 0, st>>>(
-        loc, v_lo, k, g.vw.ptr, g.part.ptr, reinterpret_cast<unsigned long long*>(d_kw.ptr));
+        loc, k, g.vw.ptr, g.part.ptr, reinterpret_cast<unsigned long long*>(d_kw.ptr));
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
@@ -1308,8 +1412,8 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
       return false;
     }
     k_kway_owned_masks<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
-        tot_owned, n_owned, g.n, k, W, g.owned_ptr.ptr, g.owned_data.ptr, g.part.ptr,
-        reinterpret_cast<unsigned long long*>(d_masks.ptr));
+        tot_owned, n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, k, W, g.owned_ptr.ptr,
+        g.owned_data.ptr, part_ext_ptr, reinterpret_cast<unsigned long long*>(d_masks.ptr));
     k_kway_sum_masks<<<grid_for(n_owned), kBlockSize, 0, st>>>(
         n_owned, W, g.unit_net_w, g.owned_w.ptr, reinterpret_cast<unsigned long long*>(d_masks.ptr),
         reinterpret_cast<unsigned long long*>(d_cut_km1.ptr),
@@ -1342,8 +1446,8 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
         return false;
       }
       if (tot_hp > 0 && g.n > 0) {
-        k_kway_owned_masks<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
-            tot_hp, n_hubs, g.n, k, W, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr,
+        k_kway_hub_masks<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
+            tot_hp, n_hubs, v_lo, v_hi, k, W, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr,
             reinterpret_cast<unsigned long long*>(d_loc_hmasks.ptr));
         if (cudaGetLastError() != cudaSuccess) return false;
       }

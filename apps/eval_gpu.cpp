@@ -286,12 +286,17 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
     std::vector<int> vw_new((size_t)n_new, 0);
     for (int v = 0; v < rmat.n; ++v) vw_new[(size_t)cid[(size_t)v]] += rmat.vw[(size_t)v];
 
+    int r_vlo = rmat.v0[(size_t)rank], r_vhi = rmat.v0[(size_t)rank + 1];
+    int n_vlo = v0_new[(size_t)rank], n_vhi = v0_new[(size_t)rank + 1];
+    std::vector<int> cid_loc(cid.begin() + r_vlo, cid.begin() + r_vhi);
+    std::vector<int> vw_new_loc(vw_new.begin() + n_vlo, vw_new.begin() + n_vhi);
+
     DistGraph h_ref_remap;
     {
       gpu::DeviceDistGraph dg_in, dg_ref;
       gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
-      if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid) || !d_v0n.upload(v0_new) ||
-          !d_vwn.upload(vw_new) ||
+      if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid_loc) || !d_v0n.upload(v0_new) ||
+          !d_vwn.upload(vw_new_loc) ||
           !gpu::device_remap_graph(flat_dc, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
                                    &dg_ref) ||
           !gpu::device_dedup_compact_nets(flat_dc, &dg_ref, true) ||
@@ -321,8 +326,8 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
         gpu::DeviceDistGraph dg_in, dg_2t;
         gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
         DistGraph h_2t_remap;
-        if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid) || !d_v0n.upload(v0_new) ||
-            !d_vwn.upload(vw_new) ||
+        if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid_loc) ||
+            !d_v0n.upload(v0_new) || !d_vwn.upload(vw_new_loc) ||
             !gpu::device_remap_graph(dc_2t, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
                                      &dg_2t) ||
             !gpu::device_dedup_compact_nets(dc_2t, &dg_2t, true) ||
@@ -356,6 +361,193 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
   if (rank == 0) {
     std::printf("%s comm_scalable_rma_2tier (ranks=%d two_tier_tested=%d)\n",
                 all_ok ? "[PASS]" : "[FAIL]", nranks, tested_2tier);
+  }
+  return all_ok != 0;
+}
+
+bool test_vertex_halo(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag) {
+  gpu::DeviceDistGraph dg;
+  int ok = 1;
+  int v_lo = g.v0[(size_t)g.rank];
+  int v_hi = g.v0[(size_t)g.rank + 1];
+  int loc = std::max(0, v_hi - v_lo);
+
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_ensure_net_plans(dc, &dg)) {
+    ok = 0;
+  } else {
+    // 1. Verify strictly rank-local vertex array sizes (zero [n] allocations!)
+    if ((int)dg.vw.len != loc || dg.loc != loc || !dg.vtx_halo.ready) ok = 0;
+
+    // 2. Verify halo_pull (int, uint32_t, int64_t) bit-exactness across all ghosts
+    std::vector<int> h_loc_i((size_t)loc);
+    std::vector<uint32_t> h_loc_u((size_t)loc);
+    std::vector<int64_t> h_loc_64((size_t)loc);
+    for (int li = 0; li < loc; ++li) {
+      int gv = v_lo + li;
+      h_loc_i[(size_t)li] = gv * 3 - 7;
+      h_loc_u[(size_t)li] = (uint32_t)gv * 2654435761u ^ 0xa5a55a5au;
+      h_loc_64[(size_t)li] = (int64_t)gv * 1000003LL + 42LL;
+    }
+    gpu::DevBuf<int> d_loc_i(dc), d_ext_i(dc);
+    gpu::DevBuf<uint32_t> d_loc_u(dc), d_ext_u(dc);
+    gpu::DevBuf<int64_t> d_loc_64(dc), d_ext_64(dc);
+    std::vector<int> h_ghost_gid, h_ext_i;
+    std::vector<uint32_t> h_ext_u;
+    std::vector<int64_t> h_ext_64;
+    if (!d_loc_i.upload(h_loc_i) || !d_loc_u.upload(h_loc_u) || !d_loc_64.upload(h_loc_64) ||
+        !gpu::device_halo_pull(dc, dg.vtx_halo, d_loc_i, &d_ext_i) ||
+        !gpu::device_halo_pull(dc, dg.vtx_halo, d_loc_u, &d_ext_u) ||
+        !gpu::device_halo_pull(dc, dg.vtx_halo, d_loc_64, &d_ext_64) ||
+        !dg.vtx_halo.ghost_gid.download(h_ghost_gid) || !d_ext_i.download(h_ext_i) ||
+        !d_ext_u.download(h_ext_u) || !d_ext_64.download(h_ext_64)) {
+      ok = 0;
+    } else {
+      int ng = dg.vtx_halo.n_ghost;
+      if ((int)h_ghost_gid.size() != ng || (int)h_ext_i.size() != loc + ng ||
+          (int)h_ext_u.size() != loc + ng || (int)h_ext_64.size() != loc + ng) {
+        ok = 0;
+      }
+      for (int li = 0; li < loc && ok; ++li) {
+        if (h_ext_i[(size_t)li] != h_loc_i[(size_t)li] ||
+            h_ext_u[(size_t)li] != h_loc_u[(size_t)li] ||
+            h_ext_64[(size_t)li] != h_loc_64[(size_t)li]) {
+          ok = 0;
+        }
+      }
+      for (int gi = 0; gi < ng && ok; ++gi) {
+        int gv = h_ghost_gid[(size_t)gi];
+        if (gi > 0 && gv <= h_ghost_gid[(size_t)gi - 1]) ok = 0;  // strictly sorted
+        if (gv >= v_lo && gv < v_hi) ok = 0;                      // strictly remote
+        if (h_ext_i[(size_t)(loc + gi)] != gv * 3 - 7 ||
+            h_ext_u[(size_t)(loc + gi)] != ((uint32_t)gv * 2654435761u ^ 0xa5a55a5au) ||
+            h_ext_64[(size_t)(loc + gi)] != ((int64_t)gv * 1000003LL + 42LL)) {
+          ok = 0;
+        }
+      }
+
+      // 3. Verify halo_push_or bit-exact OR-reduction parity across all peers
+      std::vector<uint32_t> h_flags_ext((size_t)(loc + ng), 0u);
+      uint32_t my_bit = 1u << (dc.rank & 31);
+      for (int li = 0; li < loc; ++li) {
+        if (((v_lo + li) % 5) == 0) h_flags_ext[(size_t)li] = my_bit;
+      }
+      for (int gi = 0; gi < ng; ++gi) {
+        if ((h_ghost_gid[(size_t)gi] % 3) == 0) h_flags_ext[(size_t)(loc + gi)] = my_bit;
+      }
+      gpu::DevBuf<uint32_t> d_flags_ext(dc), d_flags_loc(dc);
+      std::vector<uint32_t> h_flags_loc;
+      if (!d_flags_ext.upload(h_flags_ext) ||
+          !gpu::device_halo_push_or(dc, dg.vtx_halo, d_flags_ext, &d_flags_loc) ||
+          !d_flags_loc.download(h_flags_loc) || (int)h_flags_loc.size() != loc) {
+        ok = 0;
+      } else {
+        // Compute reference global OR on host for verification
+        std::vector<uint32_t> ref_or((size_t)g.n, 0u);
+        for (int li = 0; li < loc; ++li) ref_or[(size_t)(v_lo + li)] |= h_flags_ext[(size_t)li];
+        for (int gi = 0; gi < ng; ++gi) {
+          ref_or[(size_t)h_ghost_gid[(size_t)gi]] |= h_flags_ext[(size_t)(loc + gi)];
+        }
+        if (dc.nranks > 1) {
+          MPI_Allreduce(MPI_IN_PLACE, ref_or.data(), g.n, MPI_UINT32_T, MPI_BOR, dc.comm);
+        }
+        for (int li = 0; li < loc && ok; ++li) {
+          if (h_flags_loc[(size_t)li] != ref_or[(size_t)(v_lo + li)]) ok = 0;
+        }
+      }
+    }
+
+    // 4. Verify device_gather_by_gid / i64 with duplicates, sentinels, and empty-rank v0 edge case
+    std::vector<int> h_q;
+    int n_q = (dc.rank == 0 && dc.nranks > 2) ? 0 : std::min(g.n, 257);
+    h_q.resize((size_t)n_q);
+    for (int i = 0; i < n_q; ++i) {
+      if (i % 19 == 0)
+        h_q[(size_t)i] = -1;
+      else if (i % 23 == 0)
+        h_q[(size_t)i] = g.n + 3;
+      else
+        h_q[(size_t)i] = (int)(((uint64_t)(i + 1) * 1000003ULL + (uint64_t)dc.rank * 97ULL) %
+                               (uint64_t)g.n);
+    }
+    gpu::DevBuf<int> d_q(dc), d_out_i(dc);
+    gpu::DevBuf<int64_t> d_out_64(dc);
+    std::vector<int> h_out_i;
+    std::vector<int64_t> h_out_64;
+    if (!d_q.upload(h_q) || !d_out_i.ensure((size_t)n_q) || !d_out_64.ensure((size_t)n_q) ||
+        !gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, dg.v0, d_loc_i, d_q.ptr, n_q, -999,
+                                   d_out_i.ptr) ||
+        !gpu::device_gather_by_gid_i64(dc, g.n, v_lo, v_hi, loc, dg.v0, d_loc_64, d_q.ptr, n_q,
+                                       -777LL, d_out_64.ptr) ||
+        !d_out_i.download(h_out_i) || !d_out_64.download(h_out_64)) {
+      ok = 0;
+    } else {
+      for (int i = 0; i < n_q && ok; ++i) {
+        int q = h_q[(size_t)i];
+        int exp_i = (q >= 0 && q < g.n) ? (q * 3 - 7) : -999;
+        int64_t exp_64 = (q >= 0 && q < g.n) ? ((int64_t)q * 1000003LL + 42LL) : -777LL;
+        if (h_out_i[(size_t)i] != exp_i || h_out_64[(size_t)i] != exp_64) ok = 0;
+      }
+    }
+
+    // 5. Empty-rank target v0 edge case (e.g., deep_mgp right-branch v0 = {0, 0, ..., n/2, n})
+    int m_sub = 64;
+    std::vector<int> v0_skew((size_t)dc.nranks + 1, 0);
+    int r_half = dc.nranks / 2;
+    for (int r = 0; r <= dc.nranks; ++r) {
+      if (r <= r_half)
+        v0_skew[(size_t)r] = 0;
+      else
+        v0_skew[(size_t)r] = (int)(((int64_t)(r - r_half) * m_sub) / std::max(1, dc.nranks - r_half));
+    }
+    int slo = v0_skew[(size_t)dc.rank], shi = v0_skew[(size_t)dc.rank + 1];
+    int sloc = std::max(0, shi - slo);
+    std::vector<int> h_sv((size_t)sloc), h_sq(m_sub);
+    for (int i = 0; i < sloc; ++i) h_sv[(size_t)i] = (slo + i) * 11 + 5;
+    for (int i = 0; i < m_sub; ++i) h_sq[(size_t)i] = (i * 7 + dc.rank) % m_sub;
+    gpu::DevBuf<int> d_v0s(dc), d_sv(dc), d_sq(dc), d_so(dc);
+    std::vector<int> h_so;
+    if (!d_v0s.upload(v0_skew) || !d_sv.upload(h_sv) || !d_sq.upload(h_sq) ||
+        !d_so.ensure((size_t)m_sub) ||
+        !gpu::device_gather_by_gid(dc, m_sub, slo, shi, sloc, d_v0s, d_sv, d_sq.ptr, m_sub, -1,
+                                   d_so.ptr) ||
+        !d_so.download(h_so)) {
+      ok = 0;
+    } else {
+      for (int i = 0; i < m_sub && ok; ++i) {
+        if (h_so[(size_t)i] != h_sq[(size_t)i] * 11 + 5) ok = 0;
+      }
+    }
+
+    // 6. Verify device_gather_sorted_unique / i64 on sorted unique remote ghost GIDs
+    int ng = dg.vtx_halo.n_ghost;
+    gpu::DevBuf<int> d_su_i(dc);
+    gpu::DevBuf<int64_t> d_su_64(dc);
+    std::vector<int> h_su_i;
+    std::vector<int64_t> h_su_64;
+    if (!d_su_i.ensure((size_t)ng) || !d_su_64.ensure((size_t)ng) ||
+        !gpu::device_gather_sorted_unique(dc, g.n, v_lo, v_hi, loc, dg.v0, d_loc_i,
+                                          dg.vtx_halo.ghost_gid.ptr, ng, -999, d_su_i.ptr) ||
+        !gpu::device_gather_sorted_unique_i64(dc, g.n, v_lo, v_hi, loc, dg.v0, d_loc_64,
+                                              dg.vtx_halo.ghost_gid.ptr, ng, -777LL, d_su_64.ptr) ||
+        !d_su_i.download(h_su_i) || !d_su_64.download(h_su_64) ||
+        (int)h_su_i.size() != ng || (int)h_su_64.size() != ng) {
+      ok = 0;
+    } else {
+      for (int gi = 0; gi < ng && ok; ++gi) {
+        int gv = h_ghost_gid[(size_t)gi];
+        if (h_su_i[(size_t)gi] != gv * 3 - 7 ||
+            h_su_64[(size_t)gi] != ((int64_t)gv * 1000003LL + 42LL)) {
+          ok = 0;
+        }
+      }
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, dc.comm);
+  if (g.rank == 0) {
+    std::printf("%s vertex_halo_%s (loc=%d ghosts=%d)\n", all_ok ? "[PASS]" : "[FAIL]", tag, loc,
+                dg.vtx_halo.n_ghost);
   }
   return all_ok != 0;
 }
@@ -475,13 +667,18 @@ bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, 
   DistGraph cpu_rem = remap_graph(g, map, n_new, v0_new, vw_new, true);
 
   gpu::DeviceDistGraph dg, dg_rem;
-  gpu::DevBuf<int> d_map, d_v0_new, d_vw_new;
+  gpu::DevBuf<int> d_map_loc, d_v0_new, d_vw_new_loc;
   DistGraph gpu_rem;
   int rem_ok = 1;
-  if (!gpu::upload_from_host(g, &dg) || !d_map.upload(map) || !d_v0_new.upload(v0_new) ||
-      !d_vw_new.upload(vw_new) ||
-      !gpu::device_remap_graph(dc, dg, d_map, n_new, d_v0_new, d_vw_new, g.fanout, true, &dg_rem) ||
-      !gpu::download_to_host(dg_rem, &gpu_rem, &dc)) {
+  int v_lo = g.v0[(size_t)g.rank], v_hi = g.v0[(size_t)g.rank + 1];
+  int new_v_lo = v0_new[(size_t)g.rank], new_v_hi = v0_new[(size_t)g.rank + 1];
+  std::vector<int> map_loc(map.begin() + v_lo, map.begin() + v_hi);
+  std::vector<int> vw_new_loc(vw_new.begin() + new_v_lo, vw_new.begin() + new_v_hi);
+  if (!gpu::upload_from_host(g, &dg) || !d_map_loc.upload(map_loc) || !d_v0_new.upload(v0_new) ||
+      !d_vw_new_loc.upload(vw_new_loc) ||
+      !gpu::device_remap_graph(dc, dg, d_map_loc, n_new, d_v0_new, d_vw_new_loc, g.fanout, true,
+                               &dg_rem) ||
+      (int)dg_rem.vw.len != dg_rem.loc || !gpu::download_to_host(dg_rem, &gpu_rem, &dc)) {
     rem_ok = 0;
   } else {
     if (cpu_rem.n != gpu_rem.n || cpu_rem.nnets != gpu_rem.nnets ||
@@ -524,7 +721,8 @@ bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, 
   gpu::DeviceDistGraph dg_dd;
   DistGraph gpu_dd;
   int dd_ok = 1;
-  if (!gpu::device_remap_graph(dc, dg, d_map, n_new, d_v0_new, d_vw_new, g.fanout, false, &dg_dd) ||
+  if (!gpu::device_remap_graph(dc, dg, d_map_loc, n_new, d_v0_new, d_vw_new_loc, g.fanout, false,
+                               &dg_dd) ||
       !gpu::device_dedup_compact_nets(dc, &dg_dd, majority_owner) ||
       !gpu::download_to_host(dg_dd, &gpu_dd, &dc)) {
     dd_ok = 0;
@@ -994,6 +1192,8 @@ int main(int argc, char** argv) {
       ok = test_device_comm_scalable(dc, rmat, rank, nranks) && ok;
       ok = test_local_net_plans(dc, rmat, "rmat14") && ok;
       ok = test_local_net_plans(dc, hub, "hub512_weighted") && ok;
+      ok = test_vertex_halo(dc, rmat, "rmat14") && ok;
+      ok = test_vertex_halo(dc, hub, "hub512_weighted") && ok;
 
       ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
       ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

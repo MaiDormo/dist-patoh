@@ -15,7 +15,7 @@ struct CoarsenParams {
 
 struct CoarsenOutput {
   DeviceDistGraph coarse;
-  DevBuf<int> coarse_of;  // [fine.n], maps fine vertex v -> coarse vertex ID
+  DevBuf<int> coarse_of;  // [fine.loc], maps local fine vertex li -> coarse vertex ID
   int ncoarse = 0;
   bool shrunk = false;
 };
