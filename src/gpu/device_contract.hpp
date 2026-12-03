@@ -18,8 +18,6 @@ bool device_halo_build(const DeviceComm& dc, int n, int v_lo, int v_hi, int loc,
 bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
                       const DevBuf<int>& d_loc_in, DevBuf<int>* d_ext_out);
 bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
-                      const DevBuf<uint32_t>& d_loc_in, DevBuf<uint32_t>* d_ext_out);
-bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
                       const DevBuf<int64_t>& d_loc_in, DevBuf<int64_t>* d_ext_out);
 
 // Reverse halo bitwise-OR reduction: ORs local `d_ext_flags[0..loc)` and remote ghost flags

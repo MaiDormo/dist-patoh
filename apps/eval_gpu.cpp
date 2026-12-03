@@ -378,38 +378,32 @@ bool test_vertex_halo(const gpu::DeviceComm& dc, const DistGraph& g, const char*
     // 1. Verify strictly rank-local vertex array sizes (zero [n] allocations!)
     if ((int)dg.vw.len != loc || dg.loc != loc || !dg.vtx_halo.ready) ok = 0;
 
-    // 2. Verify halo_pull (int, uint32_t, int64_t) bit-exactness across all ghosts
+    // 2. Verify halo_pull (int, int64_t) bit-exactness across all ghosts
     std::vector<int> h_loc_i((size_t)loc);
-    std::vector<uint32_t> h_loc_u((size_t)loc);
     std::vector<int64_t> h_loc_64((size_t)loc);
     for (int li = 0; li < loc; ++li) {
       int gv = v_lo + li;
       h_loc_i[(size_t)li] = gv * 3 - 7;
-      h_loc_u[(size_t)li] = (uint32_t)gv * 2654435761u ^ 0xa5a55a5au;
       h_loc_64[(size_t)li] = (int64_t)gv * 1000003LL + 42LL;
     }
     gpu::DevBuf<int> d_loc_i(dc), d_ext_i(dc);
-    gpu::DevBuf<uint32_t> d_loc_u(dc), d_ext_u(dc);
     gpu::DevBuf<int64_t> d_loc_64(dc), d_ext_64(dc);
     std::vector<int> h_ghost_gid, h_ext_i;
-    std::vector<uint32_t> h_ext_u;
     std::vector<int64_t> h_ext_64;
-    if (!d_loc_i.upload(h_loc_i) || !d_loc_u.upload(h_loc_u) || !d_loc_64.upload(h_loc_64) ||
+    if (!d_loc_i.upload(h_loc_i) || !d_loc_64.upload(h_loc_64) ||
         !gpu::device_halo_pull(dc, dg.vtx_halo, d_loc_i, &d_ext_i) ||
-        !gpu::device_halo_pull(dc, dg.vtx_halo, d_loc_u, &d_ext_u) ||
         !gpu::device_halo_pull(dc, dg.vtx_halo, d_loc_64, &d_ext_64) ||
         !dg.vtx_halo.ghost_gid.download(h_ghost_gid) || !d_ext_i.download(h_ext_i) ||
-        !d_ext_u.download(h_ext_u) || !d_ext_64.download(h_ext_64)) {
+        !d_ext_64.download(h_ext_64)) {
       ok = 0;
     } else {
       int ng = dg.vtx_halo.n_ghost;
       if ((int)h_ghost_gid.size() != ng || (int)h_ext_i.size() != loc + ng ||
-          (int)h_ext_u.size() != loc + ng || (int)h_ext_64.size() != loc + ng) {
+          (int)h_ext_64.size() != loc + ng) {
         ok = 0;
       }
       for (int li = 0; li < loc && ok; ++li) {
         if (h_ext_i[(size_t)li] != h_loc_i[(size_t)li] ||
-            h_ext_u[(size_t)li] != h_loc_u[(size_t)li] ||
             h_ext_64[(size_t)li] != h_loc_64[(size_t)li]) {
           ok = 0;
         }
@@ -419,7 +413,6 @@ bool test_vertex_halo(const gpu::DeviceComm& dc, const DistGraph& g, const char*
         if (gi > 0 && gv <= h_ghost_gid[(size_t)gi - 1]) ok = 0;  // strictly sorted
         if (gv >= v_lo && gv < v_hi) ok = 0;                      // strictly remote
         if (h_ext_i[(size_t)(loc + gi)] != gv * 3 - 7 ||
-            h_ext_u[(size_t)(loc + gi)] != ((uint32_t)gv * 2654435761u ^ 0xa5a55a5au) ||
             h_ext_64[(size_t)(loc + gi)] != ((int64_t)gv * 1000003LL + 42LL)) {
           ok = 0;
         }

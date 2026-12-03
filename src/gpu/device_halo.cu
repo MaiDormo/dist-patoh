@@ -1,0 +1,408 @@
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <vector>
+
+#include "gpu/device_contract.hpp"
+#include "gpu/device_util.cuh"
+
+namespace {
+
+using namespace gpu::detail;
+
+__global__ void k_sorted_gid_rank_counts(int nranks, int n_gids, const int* __restrict__ v0,
+                                         const int* __restrict__ sorted_gids,
+                                         int* __restrict__ out_cnt) {
+  int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= nranks) return;
+  int lo_v = v0[r];
+  int hi_v = v0[r + 1];
+  if (lo_v >= hi_v || n_gids <= 0) {
+    out_cnt[r] = 0;
+    return;
+  }
+  int a = dev_lower_bound_i32(sorted_gids, n_gids, lo_v);
+  int b = dev_lower_bound_i32(sorted_gids, n_gids, hi_v);
+  out_cnt[r] = (b > a) ? (b - a) : 0;
+}
+
+__global__ void k_gid_to_loc_idx(int n_req, int v_lo, int v_hi, const int* __restrict__ req_gids,
+                                 int* __restrict__ out_loc_idx) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_req) return;
+  int g = req_gids[i];
+  out_loc_idx[i] = (g >= v_lo && g < v_hi) ? (g - v_lo) : -1;
+}
+
+template <typename T>
+__global__ void k_gather_typed(int n, const int* __restrict__ idx, const T* __restrict__ src,
+                               T* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int li = idx[i];
+  dst[i] = (li >= 0) ? src[li] : T(0);
+}
+
+__global__ void k_scatter_or_u32_from_i32(int n, const int* __restrict__ idx,
+                                          const int* __restrict__ src, uint32_t* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int li = idx[i];
+  uint32_t val = (uint32_t)src[i];
+  if (li >= 0 && val != 0u) atomicOr(&dst[li], val);
+}
+
+template <typename T>
+__global__ void k_reply_by_gid(int n_req, int v_lo, int v_hi, const int* __restrict__ req_gids,
+                               const T* __restrict__ target_loc, T default_val,
+                               T* __restrict__ out_vals) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_req) return;
+  int g = req_gids[i];
+  out_vals[i] = (g >= v_lo && g < v_hi) ? target_loc[g - v_lo] : default_val;
+}
+
+template <typename T>
+__global__ void k_gather_by_gid_local(int n_q, int target_v_lo, int target_v_hi,
+                                      const T* __restrict__ target_loc,
+                                      const int* __restrict__ query_gid, T default_val,
+                                      T* __restrict__ out_vals) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_q) return;
+  int q = query_gid[i];
+  out_vals[i] = (q >= target_v_lo && q < target_v_hi) ? target_loc[q - target_v_lo] : default_val;
+}
+
+template <typename T>
+__global__ void k_gather_by_gid_ext(int n_q, int target_n, int target_v_lo, int target_v_hi,
+                                    const T* __restrict__ target_loc,
+                                    const int* __restrict__ rem_gid, const T* __restrict__ rem_vals,
+                                    int n_rem, const int* __restrict__ query_gid, T default_val,
+                                    T* __restrict__ out_vals) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_q) return;
+  int q = query_gid[i];
+  if (q >= target_v_lo && q < target_v_hi) {
+    out_vals[i] = target_loc[q - target_v_lo];
+    return;
+  }
+  if (q >= 0 && q < target_n && n_rem > 0 && rem_gid) {
+    int pos = dev_lower_bound_i32(rem_gid, n_rem, q);
+    if (pos < n_rem && rem_gid[pos] == q) {
+      out_vals[i] = rem_vals[pos];
+      return;
+    }
+  }
+  out_vals[i] = default_val;
+}
+
+bool compute_sorted_owner_counts(cudaStream_t st, int nranks, int n_uniq,
+                                 const gpu::DevBuf<int>& d_v0, const int* d_uniq_gid,
+                                 std::vector<int64_t>* out_cnt) {
+  out_cnt->assign((size_t)nranks, 0);
+  if (n_uniq <= 0) return true;
+  ScratchBuf<int> d_rcnt;
+  if (!d_rcnt.ensure((size_t)nranks, st)) return false;
+  k_sorted_gid_rank_counts<<<grid_for(nranks), kBlockSize, 0, st>>>(nranks, n_uniq, d_v0.ptr,
+                                                                    d_uniq_gid, d_rcnt.ptr);
+  std::vector<int> h_rcnt;
+  if (cudaGetLastError() != cudaSuccess || !d_rcnt.download(h_rcnt)) return false;
+  for (int r = 0; r < nranks; ++r) (*out_cnt)[(size_t)r] = (int64_t)h_rcnt[(size_t)r];
+  return true;
+}
+
+template <typename T>
+bool gather_reply_and_recv(const gpu::DeviceComm& dc, int target_n, int target_v_lo,
+                           int target_v_hi, const gpu::DevBuf<T>& d_target_loc,
+                           const int* d_uniq_gid, int n_uniq, const std::vector<int64_t>& req_sc,
+                           T default_val, gpu::DevBuf<T>* d_rep_recv) {
+  cudaStream_t st = dc.stream;
+  gpu::DevBuf<int> d_req_send(dc), d_req_recv(dc);
+  if (n_uniq > 0 && target_n > 0) {
+    if (!d_req_send.ensure((size_t)n_uniq) ||
+        cudaMemcpyAsync(d_req_send.ptr, d_uniq_gid, (size_t)n_uniq * sizeof(int),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  std::vector<int64_t> req_rc;
+  if (!gpu::device_alltoallv(dc, d_req_send, req_sc, d_req_recv, req_rc)) return false;
+  d_req_send.reset();
+
+  int n_in = (int)d_req_recv.len;
+  gpu::DevBuf<T> d_rep_send(dc);
+  if (n_in > 0) {
+    if (!d_rep_send.ensure((size_t)n_in)) return false;
+    k_reply_by_gid<T><<<grid_for(n_in), kBlockSize, 0, st>>>(
+        n_in, target_v_lo, target_v_hi, d_req_recv.ptr, d_target_loc.ptr, default_val,
+        d_rep_send.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  d_req_recv.reset();
+  return gpu::device_alltoallv_known(dc, d_rep_send, req_rc, req_sc, *d_rep_recv);
+}
+
+template <typename T>
+bool gather_by_gid_impl(const gpu::DeviceComm& dc, int target_n, int target_v_lo, int target_v_hi,
+                        int target_loc, const gpu::DevBuf<int>& d_target_v0,
+                        const gpu::DevBuf<T>& d_target_loc, const int* d_query_gid, int n_queries,
+                        T default_val, T* d_out_vals) {
+  if (target_loc > 0 && d_target_loc.len < (size_t)target_loc) return false;
+  cudaStream_t st = dc.stream;
+  if (dc.nranks <= 1) {
+    if (n_queries > 0) {
+      k_gather_by_gid_local<T><<<grid_for(n_queries), kBlockSize, 0, st>>>(
+          n_queries, target_v_lo, target_v_hi, d_target_loc.ptr, d_query_gid, default_val,
+          d_out_vals);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+  }
+
+  ScratchBuf<int> d_uniq_q;
+  int n_uq = 0;
+  if (n_queries > 0 && target_n > 0) {
+    if (!extract_unique_remote_gids(st, target_n, target_v_lo, target_v_hi, d_query_gid,
+                                    (int64_t)n_queries, &d_uniq_q, &n_uq)) {
+      return false;
+    }
+  }
+  std::vector<int64_t> req_sc;
+  if (!compute_sorted_owner_counts(st, dc.nranks, n_uq, d_target_v0, d_uniq_q.ptr, &req_sc)) {
+    return false;
+  }
+
+  gpu::DevBuf<T> d_rep_recv(dc);
+  if (!gather_reply_and_recv<T>(dc, target_n, target_v_lo, target_v_hi, d_target_loc,
+                                d_uniq_q.ptr, n_uq, req_sc, default_val, &d_rep_recv)) {
+    return false;
+  }
+
+  if (n_queries > 0) {
+    k_gather_by_gid_ext<T><<<grid_for(n_queries), kBlockSize, 0, st>>>(
+        n_queries, target_n, target_v_lo, target_v_hi, d_target_loc.ptr, d_uniq_q.ptr,
+        d_rep_recv.ptr, n_uq, d_query_gid, default_val, d_out_vals);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+template <typename T>
+bool gather_sorted_unique_impl(const gpu::DeviceComm& dc, int target_n, int target_v_lo,
+                               int target_v_hi, int target_loc, const gpu::DevBuf<int>& d_target_v0,
+                               const gpu::DevBuf<T>& d_target_loc, const int* d_uniq_gid,
+                               int n_uniq, T default_val, T* d_out_vals) {
+  if (target_loc > 0 && d_target_loc.len < (size_t)target_loc) return false;
+  cudaStream_t st = dc.stream;
+  if (dc.nranks <= 1) {
+    if (n_uniq > 0) {
+      k_gather_by_gid_local<T><<<grid_for(n_uniq), kBlockSize, 0, st>>>(
+          n_uniq, target_v_lo, target_v_hi, d_target_loc.ptr, d_uniq_gid, default_val, d_out_vals);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+  }
+
+  std::vector<int64_t> req_sc;
+  if (!compute_sorted_owner_counts(st, dc.nranks, (target_n > 0) ? n_uniq : 0, d_target_v0,
+                                   d_uniq_gid, &req_sc)) {
+    return false;
+  }
+
+  gpu::DevBuf<T> d_rep_recv(dc);
+  if (!gather_reply_and_recv<T>(dc, target_n, target_v_lo, target_v_hi, d_target_loc, d_uniq_gid,
+                                n_uniq, req_sc, default_val, &d_rep_recv)) {
+    return false;
+  }
+
+  if (n_uniq > 0 && d_rep_recv.len == (size_t)n_uniq) {
+    if (cudaMemcpyAsync(d_out_vals, d_rep_recv.ptr, (size_t)n_uniq * sizeof(T),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+template <typename T>
+bool halo_pull_typed(const gpu::DeviceComm& dc, const gpu::DeviceVertexHalo& halo,
+                     const gpu::DevBuf<T>& d_loc_in, gpu::DevBuf<T>* d_ext_out) {
+  if (!d_ext_out || !halo.ready) return false;
+  cudaStream_t st = dc.stream;
+  int loc = halo.loc;
+  int ng = halo.n_ghost;
+  if (!d_ext_out->ensure((size_t)(loc + ng))) return false;
+  if (loc > 0 && d_loc_in.len >= (size_t)loc) {
+    if (cudaMemcpyAsync(d_ext_out->ptr, d_loc_in.ptr, (size_t)loc * sizeof(T),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (dc.nranks <= 1) return true;
+
+  int n_send = (int)halo.send_loc_idx.len;
+  gpu::DevBuf<T> d_send(dc), d_recv(dc);
+  if (n_send > 0) {
+    if (!d_send.ensure((size_t)n_send)) return false;
+    k_gather_typed<T><<<grid_for(n_send), kBlockSize, 0, st>>>(n_send, halo.send_loc_idx.ptr,
+                                                               d_loc_in.ptr, d_send.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!gpu::device_alltoallv_known(dc, d_send, halo.send_cnt, halo.recv_cnt, d_recv)) return false;
+  if (ng > 0 && d_recv.len == (size_t)ng) {
+    if (cudaMemcpyAsync(d_ext_out->ptr + loc, d_recv.ptr, (size_t)ng * sizeof(T),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+}  // namespace
+
+namespace gpu {
+
+bool device_halo_build(const DeviceComm& dc, int n, int v_lo, int v_hi, int loc,
+                       const DevBuf<int>& d_v0, const int* d_pins_a, int64_t n_pins_a,
+                       DeviceVertexHalo* out, const int* d_pins_b, int64_t n_pins_b) {
+  if (!out) return false;
+  out->reset();
+  out->loc = loc;
+  if (dc.nranks <= 1) {
+    out->n_ghost = 0;
+    out->send_cnt.assign(1, 0);
+    out->recv_cnt.assign(1, 0);
+    out->ready = true;
+    return true;
+  }
+
+  cudaStream_t st = dc.stream;
+  ScratchBuf<int> d_uniq;
+  int n_ghost = 0;
+  if (!extract_unique_remote_gids(st, n, v_lo, v_hi, d_pins_a, n_pins_a, &d_uniq, &n_ghost,
+                                  d_pins_b, n_pins_b)) {
+    return false;
+  }
+  out->n_ghost = n_ghost;
+  if (n_ghost > 0) {
+    if (!out->ghost_gid.ensure((size_t)n_ghost) ||
+        cudaMemcpyAsync(out->ghost_gid.ptr, d_uniq.ptr, (size_t)n_ghost * sizeof(int),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (!compute_sorted_owner_counts(st, dc.nranks, n_ghost, d_v0, out->ghost_gid.ptr,
+                                   &out->recv_cnt)) {
+    return false;
+  }
+
+  // Exchange sorted ghost_gid lists to their owners -> owners get send_cnt & send_loc_idx
+  DevBuf<int> d_req_send(dc), d_req_recv(dc);
+  if (n_ghost > 0) {
+    if (!d_req_send.ensure((size_t)n_ghost) ||
+        cudaMemcpyAsync(d_req_send.ptr, out->ghost_gid.ptr, (size_t)n_ghost * sizeof(int),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (!device_alltoallv(dc, d_req_send, out->recv_cnt, d_req_recv, out->send_cnt)) return false;
+  d_req_send.reset();
+
+  int n_send = (int)d_req_recv.len;
+  if (n_send > 0) {
+    if (!out->send_loc_idx.ensure((size_t)n_send)) return false;
+    k_gid_to_loc_idx<<<grid_for(n_send), kBlockSize, 0, st>>>(n_send, v_lo, v_hi, d_req_recv.ptr,
+                                                              out->send_loc_idx.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  } else {
+    out->send_loc_idx.reset();
+  }
+  if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+  out->ready = true;
+  return true;
+}
+
+bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                      const DevBuf<int>& d_loc_in, DevBuf<int>* d_ext_out) {
+  return halo_pull_typed<int>(dc, halo, d_loc_in, d_ext_out);
+}
+
+bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                      const DevBuf<int64_t>& d_loc_in, DevBuf<int64_t>* d_ext_out) {
+  return halo_pull_typed<int64_t>(dc, halo, d_loc_in, d_ext_out);
+}
+
+bool device_halo_push_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                         const DevBuf<uint32_t>& d_ext_flags, DevBuf<uint32_t>* d_loc_flags) {
+  if (!d_loc_flags || !halo.ready) return false;
+  cudaStream_t st = dc.stream;
+  int loc = halo.loc;
+  int ng = halo.n_ghost;
+  if (!d_loc_flags->ensure((size_t)loc)) return false;
+  if (loc > 0 && d_ext_flags.len >= (size_t)loc) {
+    if (cudaMemcpyAsync(d_loc_flags->ptr, d_ext_flags.ptr, (size_t)loc * sizeof(uint32_t),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  } else if (loc > 0) {
+    if (cudaMemsetAsync(d_loc_flags->ptr, 0, (size_t)loc * sizeof(uint32_t), st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (dc.nranks <= 1) return true;
+
+  DevBuf<int> d_send(dc), d_recv(dc);
+  if (ng > 0 && d_ext_flags.len >= (size_t)(loc + ng)) {
+    if (!d_send.ensure((size_t)ng) ||
+        cudaMemcpyAsync(d_send.ptr, d_ext_flags.ptr + loc, (size_t)ng * sizeof(uint32_t),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (!device_alltoallv_known(dc, d_send, halo.recv_cnt, halo.send_cnt, d_recv)) return false;
+  int n_recv = (int)d_recv.len;
+  if (n_recv > 0 && halo.send_loc_idx.len == (size_t)n_recv && loc > 0) {
+    k_scatter_or_u32_from_i32<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+        n_recv, halo.send_loc_idx.ptr, d_recv.ptr, d_loc_flags->ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+bool device_gather_by_gid(const DeviceComm& dc, int target_n, int target_v_lo, int target_v_hi,
+                          int target_loc, const DevBuf<int>& d_target_v0,
+                          const DevBuf<int>& d_target_loc, const int* d_query_gid, int n_queries,
+                          int default_val, int* d_out_vals) {
+  return gather_by_gid_impl<int>(dc, target_n, target_v_lo, target_v_hi, target_loc, d_target_v0,
+                                 d_target_loc, d_query_gid, n_queries, default_val, d_out_vals);
+}
+
+bool device_gather_by_gid_i64(const DeviceComm& dc, int target_n, int target_v_lo, int target_v_hi,
+                              int target_loc, const DevBuf<int>& d_target_v0,
+                              const DevBuf<int64_t>& d_target_loc, const int* d_query_gid,
+                              int n_queries, int64_t default_val, int64_t* d_out_vals) {
+  return gather_by_gid_impl<int64_t>(dc, target_n, target_v_lo, target_v_hi, target_loc,
+                                     d_target_v0, d_target_loc, d_query_gid, n_queries, default_val,
+                                     d_out_vals);
+}
+
+bool device_gather_sorted_unique(const DeviceComm& dc, int target_n, int target_v_lo,
+                                 int target_v_hi, int target_loc, const DevBuf<int>& d_target_v0,
+                                 const DevBuf<int>& d_target_loc, const int* d_uniq_gid, int n_uniq,
+                                 int default_val, int* d_out_vals) {
+  return gather_sorted_unique_impl<int>(dc, target_n, target_v_lo, target_v_hi, target_loc,
+                                        d_target_v0, d_target_loc, d_uniq_gid, n_uniq, default_val,
+                                        d_out_vals);
+}
+
+bool device_gather_sorted_unique_i64(const DeviceComm& dc, int target_n, int target_v_lo,
+                                     int target_v_hi, int target_loc,
+                                     const DevBuf<int>& d_target_v0,
+                                     const DevBuf<int64_t>& d_target_loc, const int* d_uniq_gid,
+                                     int n_uniq, int64_t default_val, int64_t* d_out_vals) {
+  return gather_sorted_unique_impl<int64_t>(dc, target_n, target_v_lo, target_v_hi, target_loc,
+                                            d_target_v0, d_target_loc, d_uniq_gid, n_uniq,
+                                            default_val, d_out_vals);
+}
+
+}  // namespace gpu

@@ -142,11 +142,9 @@ bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int64_t>& send,
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf);
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int64_t>& buf);
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<double>& buf);
-bool device_allreduce_max(const DeviceComm& dc, DevBuf<uint32_t>& buf);
 
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int>& recv);
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv);
-bool device_allgatherv(const DeviceComm& dc, const DevBuf<uint32_t>& send, DevBuf<uint32_t>& recv);
 
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root);
 

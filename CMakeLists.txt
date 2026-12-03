@@ -200,10 +200,17 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     src/mpi/mpi_cuda_kernels.cu
     src/gpu/device_dist_graph.cu
     src/gpu/device_comm.cu
+    src/gpu/device_util.cu
+    src/gpu/device_halo.cu
+    src/gpu/device_net_plan.cu
     src/gpu/device_contract.cu
+    src/gpu/device_dedup.cu
+    src/gpu/device_community.cu
     src/gpu/device_coarsen.cu
     src/gpu/device_coarsest_gpu.cu
     src/gpu/device_refine.cu
+    src/gpu/device_refine_kway.cu
+    src/gpu/device_init_bisect.cu
     src/gpu/device_vcycle.cu)
   set_property(TARGET eval_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
   target_link_libraries(eval_gpu OpenMP::OpenMP_CXX MPI::MPI_CXX CUDA::cudart)

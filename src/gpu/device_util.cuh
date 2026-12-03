@@ -232,7 +232,7 @@ inline bool graph_v_range(cudaStream_t st, const DeviceDistGraph& g, int rank, i
   return fetch_v_range(st, g.v0, rank, v_lo, v_hi, loc);
 }
 
-// Shared CUB / array utilities defined in device_contract.cu
+// Shared CUB / array utilities defined in device_util.cu
 bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n, DevBuf<int64_t>* out_ptr,
                             int64_t* total_out);
 bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n,
@@ -247,6 +247,17 @@ bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
                             ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
                             ScratchBuf<int>* d_vals_out);
 bool fill_iota_i32(cudaStream_t st, int n, int offset, DevBuf<int>* out);
+bool fill_const_i32(cudaStream_t st, int n, int val, int* d_out);
+bool i32_to_i64_arr(cudaStream_t st, int n, const int* d_in, int64_t* d_out);
+bool shift_i64_arr(cudaStream_t st, int n, int64_t base, const int64_t* d_in, int64_t* d_out);
+bool gather_i32(cudaStream_t st, int n, const int* d_idx, const int* d_src, int* d_dst);
+bool scatter_i32(cudaStream_t st, int n, const int* d_idx, const int* d_src, int* d_dst);
+bool lookup_sorted_i32(cudaStream_t st, int64_t count, int n_table, const int* d_table,
+                       const int* d_keys, int* d_out_idx);
+bool count_hi32_and_extract_lo32(cudaStream_t st, int64_t n, int nranks, const uint64_t* d_pairs,
+                                 std::vector<int64_t>* out_cnt, int* d_out_lo);
+bool order_by_owner_i32(cudaStream_t st, int n, int nranks, const int* d_owner,
+                        ScratchBuf<int>* d_order, std::vector<int64_t>* out_cnt);
 bool pack_subset_pins(cudaStream_t st, int64_t tot_out_pins, int n_keep, const int* d_src_idx,
                       const int64_t* d_old_ptr, const int* d_old_data, const int64_t* d_new_ptr,
                       int* d_out_data);
@@ -254,6 +265,71 @@ bool compute_rank_pin_counts(cudaStream_t st, int nranks, int rank,
                              const std::vector<int>& rank_net_cnt,
                              const std::vector<int>& ship_net_disp, const int64_t* d_ship_off,
                              std::vector<int>* send_pin_cnt);
+bool extract_unique_remote_gids(cudaStream_t st, int n, int v_lo, int v_hi, const int* d_pins_a,
+                                int64_t n_pins_a, ScratchBuf<int>* out_uniq, int* out_n,
+                                const int* d_pins_b = nullptr, int64_t n_pins_b = 0);
+bool compress_net_weights_gpu(const DeviceComm& dc, DeviceDistGraph* g);
+bool extract_hub_runs_from_keys(cudaStream_t st, int64_t n_uniq, const uint64_t* d_uniq,
+                                DevBuf<int>* out_ids, DevBuf<int64_t>* out_ptr,
+                                DevBuf<int>* out_data);
+
+// Shared CUDA device / CTA primitives shared across contraction/net-plan modules
+__device__ __forceinline__ int dev_lower_bound_i32(const int* __restrict__ arr, int n, int key) {
+  int lo = 0, hi = n;
+  while (lo < hi) {
+    int mid = lo + ((hi - lo) >> 1);
+    if (arr[mid] < key)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+__device__ __forceinline__ int dev_lookup_u64_hi32(const uint64_t* __restrict__ pairs, int n,
+                                                   uint32_t key_hi, int fallback) {
+  int lo = 0, hi = n;
+  while (lo < hi) {
+    int mid = lo + ((hi - lo) >> 1);
+    if ((uint32_t)(pairs[mid] >> 32) < key_hi)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < n && (uint32_t)(pairs[lo] >> 32) == key_hi) {
+    return (int)(uint32_t)(pairs[lo] & 0xffffffffULL);
+  }
+  return fallback;
+}
+
+__device__ __forceinline__ void dev_cta_flush_counts(int nranks, const int* sm_cnt,
+                                                     int* __restrict__ send_cnt,
+                                                     int* __restrict__ loc_cnt) {
+  int tid = threadIdx.x;
+  for (int r = tid; r < nranks; r += blockDim.x) {
+    int c = sm_cnt[r];
+    if (c > 0) atomicAdd(&send_cnt[r], c);
+  }
+  if (tid == 0) {
+    int lc = sm_cnt[nranks];
+    if (lc > 0) atomicAdd(loc_cnt, lc);
+  }
+}
+
+__device__ __forceinline__ void dev_cta_reserve_bases(int nranks, const int* sm_cnt, int* sm_base,
+                                                      int* __restrict__ send_cur,
+                                                      int* __restrict__ loc_cur) {
+  int tid = threadIdx.x;
+  for (int r = tid; r < nranks; r += blockDim.x) {
+    int c = sm_cnt[r];
+    sm_base[r] = (c > 0) ? atomicAdd(&send_cur[r], c) : 0;
+  }
+  if (tid == 0) {
+    int lc = sm_cnt[nranks];
+    sm_base[nranks] = (lc > 0) ? atomicAdd(loc_cur, lc) : 0;
+  }
+  __syncthreads();
+}
 
 }  // namespace detail
 }  // namespace gpu

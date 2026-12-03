@@ -11,7 +11,7 @@
 
 namespace {
 
-enum class ElemKind { I32, U32, I64, F64 };
+enum class ElemKind { I32, I64, F64 };
 
 size_t elem_bytes(ElemKind k) {
   return (k == ElemKind::I64 || k == ElemKind::F64) ? sizeof(int64_t) : sizeof(int);
@@ -20,7 +20,6 @@ size_t elem_bytes(ElemKind k) {
 ncclDataType_t to_nccl_type(ElemKind k) {
   if (k == ElemKind::I64) return ncclInt64;
   if (k == ElemKind::F64) return ncclFloat64;
-  if (k == ElemKind::U32) return ncclUint32;
   return ncclInt32;
 }
 
@@ -753,20 +752,12 @@ bool device_allreduce_sum(const DeviceComm& dc, DevBuf<double>& buf) {
   return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::F64, ncclSum);
 }
 
-bool device_allreduce_max(const DeviceComm& dc, DevBuf<uint32_t>& buf) {
-  return allreduce_raw(dc, buf.ptr, buf.len, ElemKind::U32, ncclMax);
-}
-
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int>& recv) {
   return allgatherv_raw(dc, send.ptr, send.len, ElemKind::I32, ensure_devbuf_cb<int>, &recv);
 }
 
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv) {
   return allgatherv_raw(dc, send.ptr, send.len, ElemKind::I64, ensure_devbuf_cb<int64_t>, &recv);
-}
-
-bool device_allgatherv(const DeviceComm& dc, const DevBuf<uint32_t>& send, DevBuf<uint32_t>& recv) {
-  return allgatherv_raw(dc, send.ptr, send.len, ElemKind::U32, ensure_devbuf_cb<uint32_t>, &recv);
 }
 
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root) {
