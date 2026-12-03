@@ -5,14 +5,18 @@
 
 namespace gpu {
 
+// Build (or reuse cached) dense rank-local net table (`loc_net_gid`, `loc_net_w`,
+// `inc_loc_net`, `owned_loc_net`, `hub_loc_net`) and sparse boundary-net / sharded-hub
+// `alltoallv` exchange plans. Zero `[nnets]` arrays or `O(nnets)` collectives.
+bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g);
+
 // Rebuild local vertex-to-net CSR incidence (`inc_ptr`, `inc_data`) from owned
-// + hub nets on GPU. Returns sorted, deduplicated global net IDs per local
-// vertex `li in [0, loc)`.
+// + hub nets on GPU, then build rank-local net tables and sparse exchange plans.
 bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g);
 
 // Coarsen / contract hypergraph through vertex map `d_map` [g.n], assemble
-// sharded hub nets whose global size drops to <= hub_cap, prune inactive nets,
-// sync `net_size_sharded`, and optionally rebuild incidence.
+// sharded hub nets (unsharding those <= hub_cap and re-sharding surviving hubs
+// strictly by coarse vertex owner), prune inactive nets, and optionally rebuild incidence.
 bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g, const DevBuf<int>& d_map,
                         int n_new, const DevBuf<int>& d_v0_new, const DevBuf<int>& d_vw_new,
                         bool fanout, bool build_inc, DeviceDistGraph* out);

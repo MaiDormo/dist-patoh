@@ -61,10 +61,21 @@ bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int r
   ok = vec_eq(a.vw, b.vw, "vw", tag, rank) && ok;
   ok = vec_eq(a.part, b.part, "part", tag, rank) && ok;
   ok = vec_eq(a.comm_id, b.comm_id, "comm_id", tag, rank) && ok;
-  ok = vec_eq(a.net_size_sharded, b.net_size_sharded, "net_size_sharded", tag, rank) && ok;
-  ok = vec_eq(a.net_w, b.net_w, "net_w", tag, rank) && ok;
+  chk(a.net_size_sharded.size() == b.net_size_sharded.size(), "net_size_sharded.size");
   for (int e = 0; e < a.nnets && ok; ++e) {
-    if (a.net_own(e) != b.net_own(e)) {
+    uint32_t pa = a.net_size_sharded[(size_t)e], pb = b.net_size_sharded[(size_t)e];
+    uint32_t sza = pa & 0x7fffffffu, szb = pb & 0x7fffffffu;
+    bool dead_both = (sza <= 1u && szb <= 1u && (pa & 0x80000000u) == 0u && (pb & 0x80000000u) == 0u);
+    if (dead_both) continue;
+    if (pa != pb) {
+      std::fprintf(stderr, "[FAIL] %s rank=%d net_size_sharded(%d): %u vs %u\n", tag, rank, e, pa,
+                   pb);
+      ok = false;
+    } else if (!a.unit_net_w && a.net_wt(e) != b.net_wt(e)) {
+      std::fprintf(stderr, "[FAIL] %s rank=%d net_wt(%d): %d vs %d\n", tag, rank, e, a.net_wt(e),
+                   b.net_wt(e));
+      ok = false;
+    } else if (a.net_own(e) != b.net_own(e)) {
       std::fprintf(stderr, "[FAIL] %s rank=%d net_own(%d): %d vs %d\n", tag, rank, e, a.net_own(e),
                    b.net_own(e));
       ok = false;
@@ -102,11 +113,11 @@ bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int r
   return ok;
 }
 
-bool test_roundtrip(const DistGraph& g, const char* tag, int rank) {
+bool test_roundtrip(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag, int rank) {
   int local_ok = 1;
   gpu::DeviceDistGraph dg;
   DistGraph roundtrip;
-  if (!gpu::upload_from_host(g, &dg) || !gpu::download_to_host(dg, &roundtrip) ||
+  if (!gpu::upload_from_host(g, &dg) || !gpu::download_to_host(dg, &roundtrip, &dc) ||
       !graphs_equal(g, roundtrip, tag, rank)) {
     local_ok = 0;
   }
@@ -284,7 +295,7 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
           !gpu::device_remap_graph(flat_dc, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
                                    &dg_ref) ||
           !gpu::device_dedup_compact_nets(flat_dc, &dg_ref, true) ||
-          !gpu::download_to_host(dg_ref, &h_ref_remap)) {
+          !gpu::download_to_host(dg_ref, &h_ref_remap, &flat_dc)) {
         local_ok = 0;
       }
     }
@@ -315,7 +326,7 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
             !gpu::device_remap_graph(dc_2t, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
                                      &dg_2t) ||
             !gpu::device_dedup_compact_nets(dc_2t, &dg_2t, true) ||
-            !gpu::download_to_host(dg_2t, &h_2t_remap) ||
+            !gpu::download_to_host(dg_2t, &h_2t_remap, &dc_2t) ||
             !graphs_equal(h_ref_remap, h_2t_remap, "comm_2tier_remap_dedup", rank, true)) {
           local_ok = 0;
         }
@@ -332,7 +343,7 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
         gpu::KWayStats ks_2t{};
         if (!gpu::upload_from_host(rmat, &dg_2t) ||
             !gpu::device_partition_kway(dc_2t, &dg_2t, 4, vp, &ks_2t) ||
-            !gpu::download_to_host(dg_2t, &g_out) || !ks_2t.balanced ||
+            !gpu::download_to_host(dg_2t, &g_out, &dc_2t) || !ks_2t.balanced ||
             (int)g_out.part.size() != rmat.n || distributed_connectivity(g_out, 4) != ks_2t.km1) {
           local_ok = 0;
         }
@@ -361,7 +372,7 @@ bool test_build_incidence_parity(const gpu::DeviceComm& dc, const DistGraph& g, 
   } else {
     dg.inc_ptr.reset();
     dg.inc_data.reset();
-    if (!gpu::device_build_incidence(dc, &dg) || !gpu::download_to_host(dg, &gpu_g) ||
+    if (!gpu::device_build_incidence(dc, &dg) || !gpu::download_to_host(dg, &gpu_g, &dc) ||
         !vec_eq(cpu_g.inc_ptr, gpu_g.inc_ptr, "inc_ptr", tag, g.rank) ||
         !vec_eq(cpu_g.inc_data, gpu_g.inc_data, "inc_data", tag, g.rank)) {
       local_ok = 0;
@@ -403,6 +414,58 @@ OwnedMultiset collect_owned_multiset(const DistGraph& g) {
   return out;
 }
 
+// Gather global sharded-hub net multiset (sorted unique pins -> summed weight) across all ranks.
+OwnedMultiset collect_global_hub_multiset(const DistGraph& g, MPI_Comm comm) {
+  std::vector<int> sbuf;
+  for (size_t i = 0; i < g.hub_ids.size(); ++i) {
+    int e = g.hub_ids[i];
+    int w = g.net_wt(e);
+    for (int v : g.hub_pins[i]) {
+      sbuf.push_back(e);
+      sbuf.push_back(w);
+      sbuf.push_back(v);
+    }
+  }
+  int nr = 1;
+  MPI_Comm_size(comm, &nr);
+  int loc_sz = (int)sbuf.size();
+  std::vector<int> rcnt((size_t)nr, 0), rdisp((size_t)nr, 0);
+  MPI_Allgather(&loc_sz, 1, MPI_INT, rcnt.data(), 1, MPI_INT, comm);
+  int tot = 0;
+  for (int r = 0; r < nr; ++r) {
+    rdisp[(size_t)r] = tot;
+    tot += rcnt[(size_t)r];
+  }
+  std::vector<int> rbuf((size_t)tot);
+  MPI_Allgatherv(sbuf.data(), loc_sz, MPI_INT, rbuf.data(), rcnt.data(), rdisp.data(), MPI_INT,
+                 comm);
+  std::map<int, std::pair<int, std::vector<int>>> by_id;
+  for (int i = 0; i < tot; i += 3) {
+    auto& entry = by_id[rbuf[(size_t)i]];
+    entry.first = rbuf[(size_t)i + 1];
+    entry.second.push_back(rbuf[(size_t)i + 2]);
+  }
+  OwnedMultiset out;
+  for (auto& kv : by_id) {
+    auto& pins = kv.second.second;
+    std::sort(pins.begin(), pins.end());
+    pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+    out[pins] = std::min<int64_t>(1000000000LL, out[pins] + kv.second.first);
+  }
+  return out;
+}
+
+bool check_hub_pins_strictly_local(const DistGraph& g) {
+  int v_lo = g.v0[(size_t)g.rank];
+  int v_hi = g.v0[(size_t)g.rank + 1];
+  for (const auto& hp : g.hub_pins) {
+    for (int v : hp) {
+      if (v < v_lo || v >= v_hi) return false;
+    }
+  }
+  return true;
+}
+
 bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, int divisor,
                                  bool majority_owner, const char* tag) {
   std::vector<int> map, v0_new, vw_new;
@@ -418,9 +481,34 @@ bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, 
   if (!gpu::upload_from_host(g, &dg) || !d_map.upload(map) || !d_v0_new.upload(v0_new) ||
       !d_vw_new.upload(vw_new) ||
       !gpu::device_remap_graph(dc, dg, d_map, n_new, d_v0_new, d_vw_new, g.fanout, true, &dg_rem) ||
-      !gpu::download_to_host(dg_rem, &gpu_rem) ||
-      !graphs_equal(cpu_rem, gpu_rem, tag, g.rank, false)) {
+      !gpu::download_to_host(dg_rem, &gpu_rem, &dc)) {
     rem_ok = 0;
+  } else {
+    if (cpu_rem.n != gpu_rem.n || cpu_rem.nnets != gpu_rem.nnets ||
+        cpu_rem.unit_net_w != gpu_rem.unit_net_w || cpu_rem.v0 != gpu_rem.v0 ||
+        cpu_rem.vw != gpu_rem.vw ||
+        cpu_rem.net_size_sharded.size() != gpu_rem.net_size_sharded.size()) {
+      rem_ok = 0;
+    }
+    for (int e = 0; e < cpu_rem.nnets && rem_ok; ++e) {
+      uint32_t pa = cpu_rem.net_size_sharded[(size_t)e], pb = gpu_rem.net_size_sharded[(size_t)e];
+      uint32_t sza = pa & 0x7fffffffu, szb = pb & 0x7fffffffu;
+      if (sza <= 1u && szb <= 1u && (pa & 0x80000000u) == 0u && (pb & 0x80000000u) == 0u) continue;
+      if (pa != pb) rem_ok = 0;
+    }
+    if (rem_ok && collect_owned_multiset(cpu_rem) != collect_owned_multiset(gpu_rem)) rem_ok = 0;
+    if (rem_ok && !check_hub_pins_strictly_local(gpu_rem)) rem_ok = 0;
+    if (rem_ok &&
+        collect_global_hub_multiset(cpu_rem, dc.comm) !=
+            collect_global_hub_multiset(gpu_rem, dc.comm)) {
+      rem_ok = 0;
+    }
+    DistGraph gpu_inc_ref = gpu_rem;
+    rebuild_incidence_from_nets(gpu_inc_ref);
+    if (rem_ok &&
+        (gpu_rem.inc_ptr != gpu_inc_ref.inc_ptr || gpu_rem.inc_data != gpu_inc_ref.inc_data)) {
+      rem_ok = 0;
+    }
   }
   int all_rem_ok = 0;
   MPI_Allreduce(&rem_ok, &all_rem_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -438,7 +526,7 @@ bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, 
   int dd_ok = 1;
   if (!gpu::device_remap_graph(dc, dg, d_map, n_new, d_v0_new, d_vw_new, g.fanout, false, &dg_dd) ||
       !gpu::device_dedup_compact_nets(dc, &dg_dd, majority_owner) ||
-      !gpu::download_to_host(dg_dd, &gpu_dd)) {
+      !gpu::download_to_host(dg_dd, &gpu_dd, &dc)) {
     dd_ok = 0;
   } else {
     if (cpu_dd.n != gpu_dd.n || cpu_dd.nnets != gpu_dd.nnets ||
@@ -447,7 +535,10 @@ bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, 
       dd_ok = 0;
     }
     if (dd_ok && collect_owned_multiset(cpu_dd) != collect_owned_multiset(gpu_dd)) dd_ok = 0;
-    if (dd_ok && (cpu_dd.hub_ids != gpu_dd.hub_ids || cpu_dd.hub_pins != gpu_dd.hub_pins)) {
+    if (dd_ok && !check_hub_pins_strictly_local(gpu_dd)) dd_ok = 0;
+    if (dd_ok &&
+        collect_global_hub_multiset(cpu_dd, dc.comm) !=
+            collect_global_hub_multiset(gpu_dd, dc.comm)) {
       dd_ok = 0;
     }
     DistGraph gpu_inc_ref = gpu_dd;
@@ -476,7 +567,7 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
 
   DistGraph cg_host;
   if (!gpu::upload_from_host(g, &dg) || !gpu::device_coarsen_once(dc, dg, cp, &cout) ||
-      !cout.shrunk || cout.ncoarse >= g.n || !gpu::download_to_host(cout.coarse, &cg_host)) {
+      !cout.shrunk || cout.ncoarse >= g.n || !gpu::download_to_host(cout.coarse, &cg_host, &dc)) {
     local_ok = 0;
   } else {
     int64_t vw_fine = 0, vw_coarse = 0;
@@ -514,14 +605,15 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   rp.seed = 42;
   if (!gpu::upload_from_host(rg, &drg) || !gpu::device_refresh_ghosts(dc, &drg, 2) ||
       !gpu::device_part_weights(dc, drg, &gw0, &gw1) ||
-      !gpu::device_cut_connectivity(dc, drg, &gcut) || !gpu::download_to_host(drg, &gpu_ref) ||
+      !gpu::device_cut_connectivity(dc, drg, &gcut) ||
+      !gpu::download_to_host(drg, &gpu_ref, &dc) ||
       !graphs_equal(cpu_ref, gpu_ref, tag, g.rank) || gw0 != cpu_pw[0] || gw1 != cpu_pw[1] ||
       gcut != cpu_cut) {
     ref_ok = 0;
   } else if (!gpu::device_rebalance(dc, &drg, rp) || !gpu::device_jet_refine(dc, &drg, rp) ||
              !gpu::device_part_weights(dc, drg, &rw0, &rw1) ||
              !gpu::device_cut_connectivity(dc, drg, &rcut) ||
-             !gpu::download_to_host(drg, &gpu_ref)) {
+             !gpu::download_to_host(drg, &gpu_ref, &dc)) {
     ref_ok = 0;
   } else {
     double cap = (1.0 + rp.eps) * (double)(rw0 + rw1) / 2.0;
@@ -556,7 +648,8 @@ bool test_replicate_parity(const gpu::DeviceComm& dc, const DistGraph& g, const 
       !gpu::device_cut_connectivity(dc, dg, &dcut) ||
       !gpu::device_replicate_graph(dc, dg, self_dc, &drep) ||
       !gpu::device_part_weights(self_dc, drep, &rw0, &rw1) ||
-      !gpu::device_cut_connectivity(self_dc, drep, &rcut) || !gpu::download_to_host(drep, &hrep)) {
+      !gpu::device_cut_connectivity(self_dc, drep, &rcut) ||
+      !gpu::download_to_host(drep, &hrep, &self_dc)) {
     ok = 0;
   } else {
     if (drep.n != g.n || drep.nnets != g.nnets || drep.nranks != 1 || drep.loc != g.n ||
@@ -588,7 +681,8 @@ bool test_replicate_parity(const gpu::DeviceComm& dc, const DistGraph& g, const 
       rp.seed = 13;
       if (!gpu::device_init_bisect_replicated(dc, &dg, rp, 4, false, &self_dc) ||
           !gpu::device_part_weights(dc, dg, &bw0, &bw1) ||
-          !gpu::device_cut_connectivity(dc, dg, &bcut) || !gpu::download_to_host(dg, &g_after)) {
+          !gpu::device_cut_connectivity(dc, dg, &bcut) ||
+          !gpu::download_to_host(dg, &g_after, &dc)) {
         ok = 0;
       } else {
         double cap = (1.0 + rp.eps) * (double)(bw0 + bw1) / 2.0;
@@ -618,7 +712,7 @@ bool test_vcycle_and_kway(const gpu::DeviceComm& dc, const DistGraph& g, int k, 
   DistGraph g_out;
   int ok = 1;
   if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, k, vp, &ks) ||
-      !gpu::download_to_host(dg, &g_out)) {
+      !gpu::download_to_host(dg, &g_out, &dc)) {
     ok = 0;
   } else {
     if (!ks.balanced || (int)g_out.part.size() != g.n) ok = 0;
@@ -648,7 +742,7 @@ bool test_deep_mgp_rec(const gpu::DeviceComm& dc, const DistGraph& g, int k, con
   DistGraph g_out;
   int ok = 1;
   if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, k, vp, &ks) ||
-      !gpu::download_to_host(dg, &g_out)) {
+      !gpu::download_to_host(dg, &g_out, &dc)) {
     ok = 0;
   } else {
     if (!ks.balanced || (int)g_out.part.size() != g.n) ok = 0;
@@ -663,6 +757,41 @@ bool test_deep_mgp_rec(const gpu::DeviceComm& dc, const DistGraph& g, int k, con
     std::printf("%s deep_mgp_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d ms=%.1f)\n",
                 all_ok ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1, ks.imb,
                 (int)ks.balanced, ks.ms_total);
+  }
+  return all_ok != 0;
+}
+
+bool test_local_net_plans(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag) {
+  int local_ok = 1;
+  DistGraph gp = g;
+  gp.part.resize((size_t)gp.n);
+  int loc_nets = 0;
+  for (int k : {4, 16, 128}) {
+    for (int v = 0; v < gp.n; ++v) gp.part[(size_t)v] = (v * 17 + 3) % k;
+    int cpu_km1 = distributed_connectivity(gp, k);
+    gpu::DeviceDistGraph dg;
+    int64_t c0 = 0, km1_unplanned = 0, c1 = 0, km1_planned = 0;
+    double imb0 = 0, imb1 = 0;
+    bool bal0 = false, bal1 = false;
+    if (!gpu::upload_from_host(gp, &dg) ||
+        !gpu::device_kway_metrics(dc, dg, k, &c0, &km1_unplanned, &imb0, &bal0, 0.05) ||
+        !gpu::device_ensure_net_plans(dc, &dg) ||
+        !gpu::device_kway_metrics(dc, dg, k, &c1, &km1_planned, &imb1, &bal1, 0.05)) {
+      local_ok = 0;
+      break;
+    }
+    loc_nets = dg.n_loc_nets;
+    if (!dg.has_net_plan || !dg.has_hub_plan || dg.n_loc_nets > dg.nnets ||
+        km1_unplanned != cpu_km1 || km1_planned != cpu_km1 || c0 != c1) {
+      local_ok = 0;
+      break;
+    }
+  }
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s local_net_plans_%s (n_loc_nets=%d / nnets=%d)\n",
+                all_ok ? "[PASS]" : "[FAIL]", tag, loc_nets, g.nnets);
   }
   return all_ok != 0;
 }
@@ -849,20 +978,22 @@ int main(int argc, char** argv) {
       bool ok = true;
       int fit = 1;
       DistGraph rmat = make_rmat(14, 12, 1, rank, nranks, true, 64, &fit);
-      ok = test_roundtrip(rmat, "rmat14_unit", rank) && ok;
+      ok = test_roundtrip(dc, rmat, "rmat14_unit", rank) && ok;
 
       DistGraph hub = make_hub(512, 8, rank, nranks, true, 64);
       apply_weights(hub, 7, true);
-      ok = test_roundtrip(hub, "hub512_weighted", rank) && ok;
+      ok = test_roundtrip(dc, hub, "hub512_weighted", rank) && ok;
 
       DistGraph rmat_ghost = rmat;
       rmat_ghost.part.resize((size_t)rmat_ghost.n);
       for (int v = 0; v < rmat_ghost.n; ++v) rmat_ghost.part[(size_t)v] = v & 1;
       refresh_ghosts(rmat_ghost, 2, true);
-      ok = test_roundtrip(rmat_ghost, "rmat14_with_ghosts", rank) && ok;
+      ok = test_roundtrip(dc, rmat_ghost, "rmat14_with_ghosts", rank) && ok;
 
       ok = test_device_comm(dc, rank, nranks) && ok;
       ok = test_device_comm_scalable(dc, rmat, rank, nranks) && ok;
+      ok = test_local_net_plans(dc, rmat, "rmat14") && ok;
+      ok = test_local_net_plans(dc, hub, "hub512_weighted") && ok;
 
       ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
       ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

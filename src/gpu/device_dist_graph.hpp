@@ -134,27 +134,53 @@ struct DeviceDistGraph {
   int ghost_bins = 0;
 
   // --- Global & vertex-level arrays ---
-  DevBuf<int> v0;                     // [nranks + 1]
-  DevBuf<int> vw;                     // [n]
-  DevBuf<int> part;                   // [n]
-  DevBuf<int> comm_id;                // [n]
-  DevBuf<uint32_t> net_size_sharded;  // [nnets] low 31 bits = size, bit 31 = sharded
-  DevBuf<int> net_owner;              // [nnets]
-  DevBuf<int> net_w;                  // [nnets] (empty when unit_net_w == true)
+  DevBuf<int> v0;       // [nranks + 1]
+  DevBuf<int> vw;       // [n]
+  DevBuf<int> part;     // [n]
+  DevBuf<int> comm_id;  // [n]
 
   // --- Small whole nets (size <= hub_cap) owned by this rank ---
   DevBuf<int> owned_ids;
   DevBuf<int64_t> owned_ptr;
   DevBuf<int> owned_data;
+  DevBuf<int> owned_w;        // [n_owned] (empty when unit_net_w == true)
+  DevBuf<int> owned_loc_net;  // [n_owned] -> dense local net idx in [0..n_loc_nets)
 
-  // --- Sharded hub nets (size > hub_cap), flattened from DistGraph::hub_pins ---
+  // --- Sharded hub nets (size > hub_cap), strictly local pins v in [v_lo, v_hi) ---
   DevBuf<int> hub_ids;
   DevBuf<int64_t> hub_ptr;
   DevBuf<int> hub_data;
+  DevBuf<int> hub_w;        // [n_hubs] (empty when unit_net_w == true)
+  DevBuf<int> hub_size;     // [n_hubs] global pin count (> hub_cap)
+  DevBuf<int> hub_owner;    // [n_hubs] owning rank of sharded hub
+  DevBuf<int> hub_loc_net;  // [n_hubs] -> dense local net idx in [0..n_loc_nets)
 
-  // --- Local vertex incidence CSR (maps local vertex li -> global net IDs) ---
+  // --- Local vertex incidence CSR & dense rank-local net table (zero [nnets] arrays) ---
   DevBuf<int64_t> inc_ptr;
-  DevBuf<int> inc_data;
+  DevBuf<int> inc_data;       // global net IDs incident to local vertices
+  DevBuf<int> inc_loc_net;    // [inc_data.len] -> dense local net idx in [0..n_loc_nets)
+  int n_loc_nets = 0;         // unique nets touched by this rank (inc U owned U hub)
+  DevBuf<int> loc_net_gid;    // [n_loc_nets] sorted unique global net IDs
+  DevBuf<int> loc_net_w;      // [n_loc_nets] net weights (empty when unit_net_w == true)
+
+  // --- Precomputed sparse boundary-net push plan (owned -> remote ranks with >=1 pin) ---
+  bool has_net_plan = false;
+  std::vector<int64_t> net_send_cnt;  // [nranks]
+  std::vector<int64_t> net_recv_cnt;  // [nranks]
+  DevBuf<int> net_send_owned_idx;     // [sum(net_send_cnt)] -> index into owned_*
+  DevBuf<int> net_recv_loc_idx;       // [sum(net_recv_cnt)] -> index into [0..n_loc_nets)
+
+  // --- Precomputed sparse sharded-hub reduction plan (touching ranks <-> hub_owner) ---
+  bool has_hub_plan = false;
+  bool any_sharded_hubs = false;      // global consensus: true iff any rank has hub_ids.len > 0
+  int n_owned_hubs = 0;               // distinct sharded hubs owned by this rank (~S / P)
+  std::vector<int64_t> hub_send_cnt;  // [nranks]
+  std::vector<int64_t> hub_recv_cnt;  // [nranks]
+  DevBuf<int> hub_send_idx;           // [sum(hub_send_cnt)] -> index into hub_*
+  DevBuf<int> hub_recv_slot;          // [sum(hub_recv_cnt)] -> index into [0..n_owned_hubs)
+  DevBuf<int> owned_hub_gid;          // [n_owned_hubs]
+  DevBuf<int> owned_hub_w;            // [n_owned_hubs] (empty when unit_net_w == true)
+  DevBuf<int> owned_hub_size;         // [n_owned_hubs]
 
   // --- Refinement ghost/sigma partition counts (populated during uncoarsening/refine) ---
   DevBuf<int> owned_sig0, owned_sig1;
@@ -162,16 +188,22 @@ struct DeviceDistGraph {
   DevBuf<uint8_t> g0_flat, g1_flat;
 
   int64_t device_bytes() const {
-    return v0.bytes() + vw.bytes() + part.bytes() + comm_id.bytes() + net_size_sharded.bytes() +
-           net_owner.bytes() + net_w.bytes() + owned_ids.bytes() + owned_ptr.bytes() +
-           owned_data.bytes() + hub_ids.bytes() + hub_ptr.bytes() + hub_data.bytes() +
-           inc_ptr.bytes() + inc_data.bytes() + owned_sig0.bytes() + owned_sig1.bytes() +
-           hub_sig0.bytes() + hub_sig1.bytes() + g0_flat.bytes() + g1_flat.bytes();
+    return v0.bytes() + vw.bytes() + part.bytes() + comm_id.bytes() + owned_ids.bytes() +
+           owned_ptr.bytes() + owned_data.bytes() + owned_w.bytes() + owned_loc_net.bytes() +
+           hub_ids.bytes() + hub_ptr.bytes() + hub_data.bytes() + hub_w.bytes() + hub_size.bytes() +
+           hub_owner.bytes() + hub_loc_net.bytes() + inc_ptr.bytes() + inc_data.bytes() +
+           inc_loc_net.bytes() + loc_net_gid.bytes() + loc_net_w.bytes() +
+           net_send_owned_idx.bytes() + net_recv_loc_idx.bytes() + hub_send_idx.bytes() +
+           hub_recv_slot.bytes() + owned_hub_gid.bytes() + owned_hub_w.bytes() +
+           owned_hub_size.bytes() + owned_sig0.bytes() + owned_sig1.bytes() + hub_sig0.bytes() +
+           hub_sig1.bytes() + g0_flat.bytes() + g1_flat.bytes();
   }
 };
 
-// Host <-> GPU transfers (used for initial Level-0 ingestion and parity checks)
+// Host <-> GPU transfers (used for initial Level-0 ingestion and parity checks).
+// Passing optional `dc` in `download_to_host` reconstructs full global host net metadata across
+// ranks for CPU parity verification.
 bool upload_from_host(const DistGraph& h, DeviceDistGraph* d);
-bool download_to_host(const DeviceDistGraph& d, DistGraph* h);
+bool download_to_host(const DeviceDistGraph& d, DistGraph* h, const DeviceComm* dc = nullptr);
 
 }  // namespace gpu

@@ -41,7 +41,7 @@ __device__ __forceinline__ bool is_better_part(bool bal_a, int64_t cut_a, int64_
 // ---------- Compact GPU View Prep Kernels ----------
 
 __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
-                                      const int* __restrict__ net_w,
+                                      const int* __restrict__ owned_w,
                                       const int* __restrict__ owned_ids,
                                       const int64_t* __restrict__ owned_ptr,
                                       const int* __restrict__ owned_data, int* __restrict__ e_w_out,
@@ -58,7 +58,7 @@ __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
     inv_sz_m1[ni] = 0.0f;
     return;
   }
-  int w = (unit_net_w || !net_w || e < 0 || e >= nnets) ? 1 : net_w[e];
+  int w = (unit_net_w || !owned_w) ? 1 : owned_w[ni];
   if (w < 1) w = 1;
   e_w_out[ni] = w;
   if (e >= 0 && e < nnets) eid_to_idx[e] = ni;
@@ -75,6 +75,18 @@ __global__ void k_remap_inc_to_idx(int64_t len, int nnets, const int* __restrict
   int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= len) return;
   int e = inc_data[i];
+  v_nets[i] = (e >= 0 && e < nnets) ? eid_to_idx[e] : -1;
+}
+
+__global__ void k_remap_inc_loc_to_idx(int64_t len, int n_loc_nets, int nnets,
+                                       const int* __restrict__ inc_loc_net,
+                                       const int* __restrict__ loc_net_gid,
+                                       const int* __restrict__ eid_to_idx,
+                                       int* __restrict__ v_nets) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= len) return;
+  int le = inc_loc_net[i];
+  int e = (le >= 0 && le < n_loc_nets) ? loc_net_gid[le] : -1;
   v_nets[i] = (e >= 0 && e < nnets) ? eid_to_idx[e] : -1;
 }
 
@@ -1457,10 +1469,11 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     return false;
   }
 
+  size_t inc_len = (rep->inc_data.len > 0) ? rep->inc_data.len : rep->inc_loc_net.len;
   int m_alloc = std::max(1, m);
   if (!d_ew.ensure((size_t)m_alloc, st) || !d_inv_sz_m1.ensure((size_t)m_alloc, st) ||
       !d_eid_to_idx.ensure((size_t)std::max(1, rep->nnets), st) ||
-      !d_v_nets.ensure((size_t)std::max<size_t>(1, rep->inc_data.len), st)) {
+      !d_v_nets.ensure((size_t)std::max<size_t>(1, inc_len), st)) {
     return false;
   }
   if (rep->nnets > 0 && cudaMemsetAsync(d_eid_to_idx.ptr, 0xff, (size_t)rep->nnets * sizeof(int),
@@ -1469,13 +1482,18 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   }
   if (m > 0) {
     k_prepare_coarse_nets<<<grid_for(m), kBlockSize, 0, st>>>(
-        m, n, rep->nnets, rep->unit_net_w, rep->net_w.ptr, rep->owned_ids.ptr, rep->owned_ptr.ptr,
+        m, n, rep->nnets, rep->unit_net_w, rep->owned_w.ptr, rep->owned_ids.ptr, rep->owned_ptr.ptr,
         rep->owned_data.ptr, d_ew.ptr, d_eid_to_idx.ptr, d_inv_sz_m1.ptr, d_spec_den.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (rep->inc_data.len > 0) {
     k_remap_inc_to_idx<<<grid_for((int64_t)rep->inc_data.len), kBlockSize, 0, st>>>(
         (int64_t)rep->inc_data.len, rep->nnets, rep->inc_data.ptr, d_eid_to_idx.ptr, d_v_nets.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  } else if (rep->inc_loc_net.len > 0) {
+    k_remap_inc_loc_to_idx<<<grid_for((int64_t)rep->inc_loc_net.len), kBlockSize, 0, st>>>(
+        (int64_t)rep->inc_loc_net.len, rep->n_loc_nets, rep->nnets, rep->inc_loc_net.ptr,
+        rep->loc_net_gid.ptr, d_eid_to_idx.ptr, d_v_nets.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   d_eid_to_idx.reset();

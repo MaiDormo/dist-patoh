@@ -219,6 +219,9 @@ bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n, DevBuf<
                             int64_t* total_out);
 bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n,
                             ScratchBuf<int64_t>* out_ptr, int64_t* total_out);
+bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
+                         ScratchBuf<int>* d_uniq, int64_t* out_nuniq,
+                         bool trim_negative = false);
 bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
                          ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
                          bool trim_invalid = false);
@@ -233,9 +236,6 @@ bool compute_rank_pin_counts(cudaStream_t st, int nranks, int rank,
                              const std::vector<int>& rank_net_cnt,
                              const std::vector<int>& ship_net_disp, const int64_t* d_ship_off,
                              std::vector<int>* send_pin_cnt);
-bool build_sharded_net_slots(cudaStream_t st, int nnets, const uint32_t* d_net_size_sharded,
-                             int* out_S, ScratchBuf<int64_t>* out_slot_ptr,
-                             ScratchBuf<int>* out_sh_ids);
 
 }  // namespace detail
 }  // namespace gpu

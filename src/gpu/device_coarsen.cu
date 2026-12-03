@@ -101,8 +101,8 @@ __global__ void k_count_small_ship(int n_owned, int n, int rank, int nranks, int
 }
 
 __global__ void k_fill_small_ship(int n_owned, int n, int rank, int nranks, int max_small,
-                                  bool unit_net_w, const int* __restrict__ net_w,
-                                  const int* __restrict__ v0, const int* __restrict__ owned_ids,
+                                  bool unit_net_w, const int* __restrict__ owned_w,
+                                  const int* __restrict__ v0,
                                   const int64_t* __restrict__ owned_ptr,
                                   const int* __restrict__ owned_data, int* __restrict__ loc_cur,
                                   int* __restrict__ loc_meta, int* __restrict__ loc_len,
@@ -111,11 +111,10 @@ __global__ void k_fill_small_ship(int n_owned, int n, int rank, int nranks, int 
                                   int* __restrict__ ship_src) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
-  int net_id = owned_ids[i];
   int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
   int len = (int)(e - b);
   if (len < 2 || len > max_small) return;
-  int w = (unit_net_w || !net_w) ? 1 : net_w[net_id];
+  int w = (unit_net_w || !owned_w) ? 1 : owned_w[i];
   if (w < 1) w = 1;
   int prev_r = -1;
   for (int64_t p = b; p < e; ++p) {
@@ -439,17 +438,16 @@ __global__ void k_propose_root_cta(
 // Fallback anchor proposal over large owned nets for unmatched local roots
 __global__ void k_anchor_large_owned(
     int n_owned, int n, int v_lo, int v_hi, int c_max, int min_sz, uint64_t seed, int round_id,
-    bool unit_net_w, const int* __restrict__ net_w, const int* __restrict__ owned_ids,
-    const int64_t* __restrict__ owned_ptr, const int* __restrict__ owned_data,
-    const int* __restrict__ parent, const int* __restrict__ weight, const int* __restrict__ comm_id,
-    int* __restrict__ out_target, int64_t* __restrict__ out_score) {
+    bool unit_net_w, const int* __restrict__ owned_w, const int64_t* __restrict__ owned_ptr,
+    const int* __restrict__ owned_data, const int* __restrict__ parent,
+    const int* __restrict__ weight, const int* __restrict__ comm_id, int* __restrict__ out_target,
+    int64_t* __restrict__ out_score) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
   int len = (int)(e - b);
   if (len <= min_sz) return;
-  int net_id = owned_ids[i];
-  int w = (unit_net_w || !net_w) ? 1 : net_w[net_id];
+  int w = (unit_net_w || !owned_w) ? 1 : owned_w[i];
   if (w < 1) w = 1;
 
   int a0 = -1, a1 = -1;
@@ -511,25 +509,22 @@ __global__ void k_hub_local_anchors(int n_hubs, int n, uint64_t seed, int round_
   }
 }
 
-__global__ void k_hub_count_send(int n_hubs, int nnets, int nranks, const int* __restrict__ hub_ids,
-                                 const int* __restrict__ net_owner, int* __restrict__ send_cnt) {
+__global__ void k_hub_count_send(int n_hubs, int nranks, const int* __restrict__ hub_owner,
+                                 int* __restrict__ send_cnt) {
   int hi = blockIdx.x * blockDim.x + threadIdx.x;
   if (hi >= n_hubs) return;
-  int e = hub_ids[hi];
-  if (e < 0 || e >= nnets) return;
-  int o = net_owner[e];
+  int o = hub_owner[hi];
   if (o >= 0 && o < nranks) atomicAdd(&send_cnt[o], 3);
 }
 
-__global__ void k_hub_pack_send(int n_hubs, int nnets, int nranks, const int* __restrict__ hub_ids,
-                                const int* __restrict__ net_owner, const int* __restrict__ loc_a0,
+__global__ void k_hub_pack_send(int n_hubs, int nranks, const int* __restrict__ hub_ids,
+                                const int* __restrict__ hub_owner, const int* __restrict__ loc_a0,
                                 const int* __restrict__ loc_a1, int* __restrict__ send_cur,
                                 int* __restrict__ send_buf) {
   int hi = blockIdx.x * blockDim.x + threadIdx.x;
   if (hi >= n_hubs) return;
   int e = hub_ids[hi];
-  if (e < 0 || e >= nnets) return;
-  int o = net_owner[e];
+  int o = hub_owner[hi];
   if (o < 0 || o >= nranks) return;
   int pos = atomicAdd(&send_cur[o], 3);
   send_buf[pos + 0] = e;
@@ -600,9 +595,8 @@ __global__ void k_hub_lookup_global(int n_hubs, int n_glob, const int* __restric
 }
 
 __global__ void k_hub_apply_anchors(
-    int64_t tot_pins, int n_hubs, int n, int nnets, int v_lo, int v_hi, int c_max, uint64_t seed,
-    int round_id, bool unit_net_w, const int* __restrict__ net_w,
-    const uint32_t* __restrict__ net_size_sharded, const int* __restrict__ hub_ids,
+    int64_t tot_pins, int n_hubs, int n, int v_lo, int v_hi, int c_max, uint64_t seed, int round_id,
+    bool unit_net_w, const int* __restrict__ hub_w, const int* __restrict__ hub_size,
     const int64_t* __restrict__ hub_ptr, const int* __restrict__ hub_data,
     const int* __restrict__ hub_a0, const int* __restrict__ hub_a1, const int* __restrict__ parent,
     const int* __restrict__ weight, const int* __restrict__ comm_id, int* __restrict__ out_target,
@@ -625,10 +619,9 @@ __global__ void k_hub_apply_anchors(
   if ((int64_t)weight[r] + (int64_t)weight[t] > (int64_t)c_max) return;
   if (comm_id && comm_id[r] != comm_id[t]) return;
 
-  int e = hub_ids[hi];
-  int w = (unit_net_w || !net_w || e < 0 || e >= nnets) ? 1 : net_w[e];
+  int w = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
   if (w < 1) w = 1;
-  int sz = (e >= 0 && e < nnets) ? (int)(net_size_sharded[e] & 0x7fffffffu) : 2;
+  int sz = hub_size ? hub_size[hi] : 2;
   int denom = (sz > 1) ? (sz - 1) : 1;
   int64_t add = (1024LL * (int64_t)w) / (int64_t)denom;
   if (add < 1) add = 1;
@@ -873,10 +866,9 @@ bool build_local_small_nets(const gpu::DeviceComm& dc, const gpu::DeviceDistGrap
   }
   if (n_owned > 0 && g.n > 0) {
     k_fill_small_ship<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-        n_owned, g.n, dc.rank, dc.nranks, max_small, g.unit_net_w, g.net_w.ptr, g.v0.ptr,
-        g.owned_ids.ptr, g.owned_ptr.ptr, g.owned_data.ptr, d_loc_cur.ptr, d_loc_meta.ptr,
-        d_loc_len.ptr, d_loc_src.ptr, d_ship_cur.ptr, d_ship_meta.ptr, d_ship_len.ptr,
-        d_ship_src.ptr);
+        n_owned, g.n, dc.rank, dc.nranks, max_small, g.unit_net_w, g.owned_w.ptr, g.v0.ptr,
+        g.owned_ptr.ptr, g.owned_data.ptr, d_loc_cur.ptr, d_loc_meta.ptr, d_loc_len.ptr,
+        d_loc_src.ptr, d_ship_cur.ptr, d_ship_meta.ptr, d_ship_len.ptr, d_ship_src.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
@@ -1023,8 +1015,8 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
       return false;
     }
     if (n_hubs > 0) {
-      k_hub_count_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
-          n_hubs, g.nnets, dc.nranks, g.hub_ids.ptr, g.net_owner.ptr, d_scnt.ptr);
+      k_hub_count_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(n_hubs, dc.nranks, g.hub_owner.ptr,
+                                                                d_scnt.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     std::vector<int> send_cnt;
@@ -1040,8 +1032,8 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
     if (!d_scur.upload(sdisp, st) || !d_sbuf.ensure((size_t)tot_send)) return false;
     if (n_hubs > 0 && tot_send > 0) {
       k_hub_pack_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
-          n_hubs, g.nnets, dc.nranks, g.hub_ids.ptr, g.net_owner.ptr, d_loc_a0.ptr, d_loc_a1.ptr,
-          d_scur.ptr, d_sbuf.ptr);
+          n_hubs, dc.nranks, g.hub_ids.ptr, g.hub_owner.ptr, d_loc_a0.ptr, d_loc_a1.ptr, d_scur.ptr,
+          d_sbuf.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     std::vector<int> rcnt;
@@ -1105,10 +1097,10 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   int64_t tot_hp = (int64_t)g.hub_data.len;
   if (n_hubs > 0 && tot_hp > 0 && loc > 0 && d_hub_a0.len == (size_t)n_hubs) {
     k_hub_apply_anchors<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
-        tot_hp, n_hubs, g.n, g.nnets, v_lo, v_hi, c_max, seed, round_id, g.unit_net_w, g.net_w.ptr,
-        g.net_size_sharded.ptr, g.hub_ids.ptr, g.hub_ptr.ptr, g.hub_data.ptr, d_hub_a0.ptr,
-        d_hub_a1.ptr, d_parent.ptr, d_weight.ptr,
-        g.comm_id.len == (size_t)g.n ? g.comm_id.ptr : nullptr, d_target->ptr, d_score->ptr);
+        tot_hp, n_hubs, g.n, v_lo, v_hi, c_max, seed, round_id, g.unit_net_w, g.hub_w.ptr,
+        g.hub_size.ptr, g.hub_ptr.ptr, g.hub_data.ptr, d_hub_a0.ptr, d_hub_a1.ptr, d_parent.ptr,
+        d_weight.ptr, g.comm_id.len == (size_t)g.n ? g.comm_id.ptr : nullptr, d_target->ptr,
+        d_score->ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;
@@ -1563,9 +1555,9 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       int max_small = std::min(g.tau_net, std::max(64, g.n / 4));
       k_anchor_large_owned<<<grid_for((int64_t)g.owned_ids.len), kBlockSize, 0, st>>>(
           (int)g.owned_ids.len, g.n, v_lo, v_hi, params.c_max, max_small, params.seed, round_id,
-          g.unit_net_w, g.net_w.ptr, g.owned_ids.ptr, g.owned_ptr.ptr, g.owned_data.ptr,
-          d_parent.ptr, d_weight.ptr, g.comm_id.len == (size_t)g.n ? g.comm_id.ptr : nullptr,
-          d_target.ptr, d_score.ptr);
+          g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, g.owned_data.ptr, d_parent.ptr,
+          d_weight.ptr, g.comm_id.len == (size_t)g.n ? g.comm_id.ptr : nullptr, d_target.ptr,
+          d_score.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     if (!propose_hub_anchors(dc, g, v_lo, v_hi, loc, params.c_max, params.seed, round_id, d_parent,
