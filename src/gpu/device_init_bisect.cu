@@ -334,6 +334,7 @@ bool find_peripheral_seed_gpu(const DeviceComm& dc, DeviceDistGraph* g, int r0, 
     int glob_added = loc_added;
     unsigned long long glob_kv = loc_kv;
     if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
       MPI_Allreduce(&loc_added, &glob_added, 1, MPI_INT, MPI_SUM, dc.comm);
       MPI_Allreduce(&loc_kv, &glob_kv, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, dc.comm);
     }
@@ -774,9 +775,12 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
 
   int64_t loc_key[3] = {bal ? 0LL : 1LL, cut, std::abs(w0 - w1)};
   std::vector<int64_t> all_keys((size_t)dc.nranks * 3, 0);
-  if (MPI_Allgather(loc_key, 3, MPI_LONG_LONG, all_keys.data(), 3, MPI_LONG_LONG, dc.comm) !=
-      MPI_SUCCESS) {
-    return false;
+  {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(loc_key, 3, MPI_LONG_LONG, all_keys.data(), 3, MPI_LONG_LONG, dc.comm) !=
+        MPI_SUCCESS) {
+      return false;
+    }
   }
 
   int best_rank = 0;

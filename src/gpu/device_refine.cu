@@ -852,7 +852,10 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
     return false;
   }
   int glob_act = loc_act_cnt;
-  if (dc.nranks > 1) MPI_Allreduce(&loc_act_cnt, &glob_act, 1, MPI_INT, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_act_cnt, &glob_act, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
   if (glob_act == 0) return true;
 
   // Fused (gain, prio) single-halo-pull exchange for active candidates (zero [n])
@@ -916,7 +919,10 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   g->ghost_bins = 0;
 
   int glob_moved = loc_moved;
-  if (dc.nranks > 1) MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
   if (moved_out) *moved_out = glob_moved;
   return true;
 }
@@ -1119,6 +1125,7 @@ bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_l
   long long loc_bw_ll[64], glob_bw[64];
   for (int b = 0; b < 64; ++b) loc_bw_ll[b] = (long long)loc_bw[b];
   if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
     MPI_Allreduce(loc_bw_ll, glob_bw, 64, MPI_LONG_LONG, MPI_SUM, dc.comm);
   } else {
     std::copy(loc_bw_ll, loc_bw_ll + 64, glob_bw);
@@ -1141,7 +1148,10 @@ bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_l
   int64_t crit_need = found ? std::max<int64_t>(0, excess_w - before_w) : 0;
   long long my_crit_w = loc_bw_ll[cutoff_b];
   long long crit_off = 0;
-  if (dc.nranks > 1) MPI_Exscan(&my_crit_w, &crit_off, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Exscan(&my_crit_w, &crit_off, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
+  }
   if (dc.rank == 0) crit_off = 0;
   int64_t crit_budget = std::max<int64_t>(0, crit_need - (int64_t)crit_off);
 
@@ -1202,7 +1212,10 @@ bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_l
   g->ghost_bins = 0;
 
   int glob_moved = loc_moved;
-  if (dc.nranks > 1) MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
   if (moved_out) *moved_out = glob_moved;
   return true;
 }
@@ -1327,9 +1340,11 @@ bool device_cut_connectivity(const DeviceComm& dc, const DeviceDistGraph& g, int
     int n_hubs = (int)g.hub_ids.len;
     int loc_has_h = (n_hubs > 0 && g.hub_data.len > 0) ? 1 : 0;
     int any_h = loc_has_h;
-    if (dc.nranks > 1 &&
-        MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-      return false;
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+        return false;
+      }
     }
     if (any_h) {
       ScratchBuf<int> d_loc_s0, d_loc_s1;

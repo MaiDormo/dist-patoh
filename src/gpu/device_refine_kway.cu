@@ -861,7 +861,10 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
     return false;
   }
   int glob_act = loc_act_cnt;
-  if (dc.nranks > 1) MPI_Allreduce(&loc_act_cnt, &glob_act, 1, MPI_INT, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_act_cnt, &glob_act, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
   if (glob_act == 0) return true;
 
   DevBuf<int64_t> d_loc_cgp(dc), d_cgp_ext(dc);
@@ -923,7 +926,10 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
   *masks_valid = false;
 
   int glob_moved = loc_moved;
-  if (dc.nranks > 1) MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
   if (moved_out) *moved_out = glob_moved;
   return true;
 }

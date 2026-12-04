@@ -555,9 +555,12 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
 
   // Step 5: Compute contiguous owned net IDs [0..total_owned) + surviving hub IDs
   std::vector<int> owned_cnts((size_t)dc.nranks, local_owned);
-  if (dc.nranks > 1 && MPI_Allgather(&local_owned, 1, MPI_INT, owned_cnts.data(), 1, MPI_INT,
-                                     dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(&local_owned, 1, MPI_INT, owned_cnts.data(), 1, MPI_INT, dc.comm) !=
+        MPI_SUCCESS) {
+      return false;
+    }
   }
   int owned_base = 0, total_owned = 0;
   for (int r = 0; r < dc.nranks; ++r) {
@@ -581,9 +584,11 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   int n_hubs = (int)g->hub_ids.len;
   int loc_has_h = (n_hubs > 0 && g->hub_data.len > 0) ? 1 : 0;
   int any_h = loc_has_h;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
 
   int total_hubs = 0;
@@ -615,9 +620,12 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
       }
       int n_my_hubs = (int)n_my_h64;
       std::vector<int> hub_cnts((size_t)dc.nranks, n_my_hubs);
-      if (MPI_Allgather(&n_my_hubs, 1, MPI_INT, hub_cnts.data(), 1, MPI_INT, dc.comm) !=
-          MPI_SUCCESS) {
-        return false;
+      {
+        gpu::ScopedMpiCtrlProf _mp(dc);
+        if (MPI_Allgather(&n_my_hubs, 1, MPI_INT, hub_cnts.data(), 1, MPI_INT, dc.comm) !=
+            MPI_SUCCESS) {
+          return false;
+        }
       }
       int hub_base = 0;
       for (int r = 0; r < dc.nranks; ++r) {
@@ -679,9 +687,11 @@ bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& 
   if (g.n <= 0 || g.n > max_n || g.nnets > 2500000) return false;
   int64_t loc_pins = (int64_t)g.owned_data.len + (int64_t)g.hub_data.len;
   int64_t tot_pins = loc_pins;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
   if (tot_pins > max_pins) return false;
 
@@ -689,9 +699,11 @@ bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& 
   size_t free_b = 0, total_b = 0;
   int64_t loc_free = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) ? (int64_t)free_b : 0;
   int64_t min_free = loc_free;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&loc_free, &min_free, 1, MPI_LONG_LONG, MPI_MIN, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_free, &min_free, 1, MPI_LONG_LONG, MPI_MIN, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
   return (min_free > 0) && (est_bytes <= min_free / 6);
 }
@@ -720,9 +732,11 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
   auto gather_loc_to_rep = [&](const DevBuf<int>& src, DevBuf<int>* dst) -> bool {
     int loc_has = (src.len > 0) ? 1 : 0;
     int any_has = loc_has;
-    if (dc.nranks > 1 &&
-        MPI_Allreduce(&loc_has, &any_has, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-      return false;
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allreduce(&loc_has, &any_has, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+        return false;
+      }
     }
     if (!any_has) {
       dst->reset();
@@ -765,9 +779,11 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
   // Step 2: Merge sharded hub fragments across ranks into unified whole nets
   int loc_has_hubs = (g.hub_ids.len > 0 && g.hub_data.len > 0) ? 1 : 0;
   int any_hubs = loc_has_hubs;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&loc_has_hubs, &any_hubs, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_has_hubs, &any_hubs, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
 
   int n_hub_nets = 0;

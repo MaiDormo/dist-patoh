@@ -67,7 +67,7 @@ set(COMMON_SOURCES
 )
 
 # ---------------------------------------------------------------------------
-# Core Tests, Benchmarks & Main Distributed MPI+CUDA Partitioner
+# Core Tests, Benchmarks & Pure-GPU Distributed Partitioner
 # ---------------------------------------------------------------------------
 add_executable(check_dist_patoh tests/check_dist_patoh.cpp ${COMMON_SOURCES})
 target_link_libraries(check_dist_patoh OpenMP::OpenMP_CXX)
@@ -76,7 +76,7 @@ target_compile_options(check_dist_patoh PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall 
 add_executable(bench_dist_patoh apps/bench_dist_patoh.cpp ${COMMON_SOURCES})
 target_link_libraries(bench_dist_patoh OpenMP::OpenMP_CXX)
 
-option(USE_CUDA "Build CUDA kernels for distributed and prototype targets" OFF)
+option(USE_CUDA "Build the pure-GPU NCCL engine (eval_gpu)" ON)
 option(DIST_PATOH_USE_NCCL "Enable NCCL collectives when NCCL headers and library are found" ON)
 set(DIST_PATOH_CUDA_ARCHES "80;89;90" CACHE STRING
     "CUDA SM architectures (Ampere 80, Ada 89, Hopper 90)")
@@ -153,43 +153,9 @@ function(dist_patoh_attach_nccl tgt def_name)
 endfunction()
 
 find_package(MPI REQUIRED COMPONENTS CXX)
-set(DIST_MPI_SOURCES
-  apps/eval_dist_mpi.cpp
-  ${COMMON_SOURCES}
-  src/mpi/mpi_dist.cpp
-  src/mpi/mpi_coarsen.cpp
-  src/mpi/mpi_spectral.cpp
-  src/mpi/mpi_jet_par.cpp
-  src/mpi/mpi_whfc_flow.cpp
-  src/mpi/mpi_refine.cpp
-  src/mpi/mpi_fold.cpp
-)
 
-foreach(mpi_tgt IN ITEMS eval_dist_mpi eval_dist_mpi_bench)
-  add_executable(${mpi_tgt} ${DIST_MPI_SOURCES})
-  target_link_libraries(${mpi_tgt} OpenMP::OpenMP_CXX MPI::MPI_CXX)
-  target_compile_options(${mpi_tgt} PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
-    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
-  if(mpi_tgt STREQUAL "eval_dist_mpi_bench")
-    target_compile_definitions(${mpi_tgt} PRIVATE DIST_BENCHMARK=1)
-  endif()
-  if(USE_CUDA AND CUDAToolkit_FOUND)
-    set_property(TARGET ${mpi_tgt} PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-    target_sources(${mpi_tgt} PRIVATE src/mpi/mpi_cuda_kernels.cu)
-    target_link_libraries(${mpi_tgt} CUDA::cudart)
-    target_compile_definitions(${mpi_tgt} PRIVATE DIST_MPI_CUDA)
-    dist_patoh_attach_nccl(${mpi_tgt} DIST_MPI_NCCL)
-  else()
-    target_sources(${mpi_tgt} PRIVATE src/mpi/mpi_cuda_kernels_stub.cpp)
-  endif()
-endforeach()
-if(USE_CUDA AND CUDAToolkit_FOUND)
-  message(STATUS "eval_dist_mpi binds one rank to one GPU")
-elseif(USE_CUDA)
-  message(WARNING "CUDAToolkit not found; eval_dist_mpi will not bind a GPU")
-endif()
-
+# Host DistGraph loader/slice helpers used only to ingest Level-0 onto the GPU.
+# The multilevel V-cycle itself lives entirely in src/gpu/ (eval_gpu).
 if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   add_executable(eval_gpu
     apps/eval_gpu.cpp
@@ -219,6 +185,9 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
   target_compile_definitions(eval_gpu PRIVATE DIST_MPI_CUDA)
   dist_patoh_attach_nccl(eval_gpu DIST_MPI_NCCL)
+  message(STATUS "eval_gpu: pure-GPU NCCL engine (one rank per GPU)")
+elseif(USE_CUDA)
+  message(WARNING "USE_CUDA=ON but CUDAToolkit/NCCL not found; eval_gpu will not be built")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -263,15 +232,12 @@ target_link_libraries(score_part OpenMP::OpenMP_CXX)
 include(CTest)
 if(BUILD_TESTING)
   add_test(NAME serial_check_dist_patoh COMMAND check_dist_patoh)
-  foreach(NP 1 2 4 8)
-    add_test(NAME mpi_self_check_np${NP}
-      COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
-              $<TARGET_FILE:eval_dist_mpi> --self-check)
-    if(ENABLE_ASAN)
-      set_tests_properties(mpi_self_check_np${NP} PROPERTIES
-        ENVIRONMENT "OMP_NUM_THREADS=1;ASAN_OPTIONS=detect_leaks=0;OMPI_MCA_memory=^patcher")
-    else()
-      set_tests_properties(mpi_self_check_np${NP} PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
-    endif()
-  endforeach()
+  if(TARGET eval_gpu)
+    foreach(NP 1 2 4)
+      add_test(NAME gpu_self_check_np${NP}
+        COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
+                $<TARGET_FILE:eval_gpu>)
+      set_tests_properties(gpu_self_check_np${NP} PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
+    endforeach()
+  endif()
 endif()
