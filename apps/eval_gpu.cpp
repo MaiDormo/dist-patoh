@@ -987,6 +987,105 @@ bool test_local_net_plans(const gpu::DeviceComm& dc, const DistGraph& g, const c
   return all_ok != 0;
 }
 
+bool test_prof_telemetry(const gpu::DeviceComm& dc, const DistGraph& g, int nranks) {
+  gpu::DeviceDistGraph dg;
+  gpu::VCycleParams vp;
+  vp.fold_at = 256;
+  vp.eps = 0.05;
+  vp.seed = 31;
+  vp.prof = true;
+  vp.vcycles = 1;
+
+  int ok = 1;
+  gpu::VCycleStats vs{};
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_bisect_vcycle(dc, &dg, vp, &vs) ||
+      vs.level_stats.empty() || vs.input_skew.loc_sum != g.n || vs.input_skew.inc_sum <= 0 ||
+      (nranks > 1 && (vs.comm_prof_max.a2a_calls <= 0 || vs.comm_prof_max.allreduce_calls <= 0))) {
+    ok = 0;
+  }
+
+  gpu::KWayStats ks4{}, ks8{};
+  if (ok) {
+    if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, 4, vp, &ks4) ||
+        ks4.level_stats.empty() || ks4.input_skew.loc_sum != g.n) {
+      ok = 0;
+    }
+  }
+  if (ok && nranks >= 2) {
+    vp.force_recursive = true;
+    vp.deep_mgp = true;
+    if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, 8, vp, &ks8) ||
+        ks8.deep_splits.empty() || ks8.level_stats.empty()) {
+      ok = 0;
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s prof_telemetry (k2_lvls=%zu k4_lvls=%zu k8_splits=%zu a2a=%lld)\n",
+                all_ok ? "[PASS]" : "[FAIL]", vs.level_stats.size(), ks4.level_stats.size(),
+                ks8.deep_splits.size(), (long long)vs.comm_prof_max.a2a_calls);
+  }
+  return all_ok != 0;
+}
+
+void print_prof_telemetry(const gpu::KWayStats& ks, int nranks) {
+  const auto& sk = ks.input_skew;
+  int rdiv = std::max(1, nranks);
+  std::printf(
+      "  GPU_SKEW loc=[%lld..%lld avg=%lld] inc_pins=[%lld..%lld avg=%lld] "
+      "owned_pins=[%lld..%lld avg=%lld] hub_pins=[%lld..%lld avg=%lld]\n",
+      (long long)sk.loc_min, (long long)sk.loc_max, (long long)(sk.loc_sum / rdiv),
+      (long long)sk.inc_min, (long long)sk.inc_max, (long long)(sk.inc_sum / rdiv),
+      (long long)sk.owned_min, (long long)sk.owned_max, (long long)(sk.owned_sum / rdiv),
+      (long long)sk.hub_min, (long long)sk.hub_max, (long long)(sk.hub_sum / rdiv));
+
+  const auto& cp0 = ks.comm_prof_self;
+  const auto& cpm = ks.comm_prof_max;
+  double comm_self_ms =
+      cp0.ms_nccl_a2a + cp0.ms_nccl_other + cp0.ms_mpi_counts + cp0.ms_mpi_ctrl + cp0.ms_a2a_pack;
+  double comm_max_ms =
+      cpm.ms_nccl_a2a + cpm.ms_nccl_other + cpm.ms_mpi_counts + cpm.ms_mpi_ctrl + cpm.ms_a2a_pack;
+  std::printf(
+      "  GPU_PHASES comm_det=%.1f coarsen=%.1f init=%.1f refine=%.1f "
+      "(finest_ref=%.1f final_rebal=%.1f) comm_self=%.1f comm_max=%.1f\n",
+      ks.ms_comm_det, ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.ms_refine_finest,
+      ks.ms_final_rebal, comm_self_ms, comm_max_ms);
+
+  auto print_cp = [](const char* who, const gpu::CommProf& c) {
+    std::printf(
+        "  GPU_COMM (%s) nccl_a2a=%.1f nccl_other=%.1f mpi_cnts=%.1f mpi_ctrl=%.1f "
+        "a2a_pack=%.1f a2a=%lld(known=%lld) ar=%lld agv=%lld bc=%lld mpi_calls=%lld "
+        "sent_mb=%.2f recv_mb=%.2f\n",
+        who, c.ms_nccl_a2a, c.ms_nccl_other, c.ms_mpi_counts, c.ms_mpi_ctrl, c.ms_a2a_pack,
+        (long long)c.a2a_calls, (long long)c.a2a_known_calls, (long long)c.allreduce_calls,
+        (long long)c.allgatherv_calls, (long long)c.bcast_calls, (long long)c.mpi_ctrl_calls,
+        (double)c.a2a_bytes_sent / (1024.0 * 1024.0),
+        (double)c.a2a_bytes_recv / (1024.0 * 1024.0));
+  };
+  print_cp("r0", cp0);
+  if (nranks > 1) print_cp("max", cpm);
+
+  for (const auto& ds : ks.deep_splits) {
+    std::printf(
+        "  GPU_DEEP_SPLIT depth=%d k=%d(%d+%d) ranks=%d+%d n=%d|%d ms_left=%.1f ms_right=%.1f\n",
+        ds.depth, ds.k, ds.kl, ds.kr, ds.nr_l, ds.nr_r, ds.n_left, ds.n_right, ds.ms_left,
+        ds.ms_right);
+  }
+  for (const auto& ls : ks.level_stats) {
+    std::printf(
+        "  GPU_LVL vc=%d lvl=%d kept=%d n=%d->%d nnets=%d pins=%lld [%lld..%lld] "
+        "own_max=%lld hub_max=%lld max_deg=%d sh=%d [<=1:%d 2:%d 3..8:%d 9..64:%d >64:%d] "
+        "c_ms=%.1f r_ms=%.1f dev_mb=%.2f\n",
+        ls.vcycle, ls.level, ls.kept, ls.n_in, ls.n_out, ls.nnets_out, (long long)ls.inc_pins,
+        (long long)ls.inc_pins_min, (long long)ls.inc_pins_max, (long long)ls.owned_pins_max,
+        (long long)ls.hub_pins_max, ls.max_deg, ls.net_sharded, ls.net_le1, ls.net_sz2, ls.net_3_8,
+        ls.net_9_64, ls.net_gt64, ls.ms_coarsen, ls.ms_refine,
+        (double)ls.dev_bytes / (1024.0 * 1024.0));
+  }
+}
+
 struct BenchCfg {
   std::string mtx;
   std::string name;
@@ -1069,8 +1168,15 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     ks.ms_coarsen = vs.ms_coarsen;
     ks.ms_init = vs.ms_init;
     ks.ms_refine = vs.ms_refine;
+    ks.ms_comm_det = vs.ms_comm_det;
+    ks.ms_refine_finest = vs.ms_refine_finest;
+    ks.ms_final_rebal = vs.ms_final_rebal;
     ks.ms_total = vs.ms_total;
     ks.peak_device_bytes = vs.peak_device_bytes;
+    ks.input_skew = vs.input_skew;
+    ks.comm_prof_self = vs.comm_prof_self;
+    ks.comm_prof_max = vs.comm_prof_max;
+    ks.level_stats = std::move(vs.level_stats);
   } else {
     ok = gpu::device_partition_kway(dc, &dg, cfg.k, vp, &ks);
   }
@@ -1083,16 +1189,7 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
         tag.c_str(), nranks, cfg.k, g.n, g.nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
         ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
         ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1024.0 * 1024.0), ok ? 1 : 0);
-    if (cfg.prof && cfg.k == 2) {
-      for (const auto& ls : vs.level_stats) {
-        std::printf(
-            "  GPU_LVL lvl=%d n=%d->%d nnets=%d pins=%lld max_deg=%d sh=%d "
-            "[<=1:%d 2:%d 3..8:%d 9..64:%d >64:%d] coarsen_ms=%.1f dev_mb=%.2f\n",
-            ls.level, ls.n_in, ls.n_out, ls.nnets_out, (long long)ls.inc_pins, ls.max_deg,
-            ls.net_sharded, ls.net_le1, ls.net_sz2, ls.net_3_8, ls.net_9_64, ls.net_gt64,
-            ls.ms_coarsen, (double)ls.dev_bytes / (1024.0 * 1024.0));
-      }
-    }
+    if (cfg.prof) print_prof_telemetry(ks, nranks);
     std::fflush(stdout);
   }
   return ok ? 0 : 1;
@@ -1205,6 +1302,7 @@ int main(int argc, char** argv) {
       ok = test_vcycle_and_kway(dc, rmat, 8, "rmat14") && ok;
       ok = test_deep_mgp_rec(dc, rmat, 8, "rmat14") && ok;
       ok = test_deep_mgp_rec(dc, rmat, 16, "rmat14") && ok;
+      ok = test_prof_telemetry(dc, rmat, nranks) && ok;
 
       DistGraph rmat16 = make_rmat(16, 12, 1, rank, nranks, true, 64, &fit);
       ok = test_vcycle_and_kway(dc, rmat16, 2, "rmat16") && ok;

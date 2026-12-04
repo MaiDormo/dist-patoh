@@ -2,9 +2,9 @@
   "version": 3,
   "configurePresets": [
     {
-      "name": "local-mpi",
-      "displayName": "Local CPU + MPI Release",
-      "binaryDir": "${sourceDir}/build/local-mpi",
+      "name": "local-serial",
+      "displayName": "Local serial tools (no GPU)",
+      "binaryDir": "${sourceDir}/build/local-serial",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
@@ -13,18 +13,8 @@
       }
     },
     {
-      "name": "local-asan",
-      "displayName": "Local CPU + MPI ASan/UBSan",
-      "binaryDir": "${sourceDir}/build/local-asan",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "USE_CUDA": "OFF",
-        "ENABLE_ASAN": "ON"
-      }
-    },
-    {
       "name": "cluster-cuda",
-      "displayName": "Cluster Multi-GPU + MPI + CUDA",
+      "displayName": "Pure-GPU Multi-GPU + MPI + CUDA + NCCL",
       "binaryDir": "${sourceDir}/build/cluster-cuda",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -34,12 +24,11 @@
     }
   ],
   "buildPresets": [
-    { "name": "local-mpi", "configurePreset": "local-mpi" },
-    { "name": "local-asan", "configurePreset": "local-asan" },
+    { "name": "local-serial", "configurePreset": "local-serial" },
     { "name": "cluster-cuda", "configurePreset": "cluster-cuda" }
   ],
   "testPresets": [
-    { "name": "local-mpi", "configurePreset": "local-mpi", "output": { "outputOnFailure": true } },
-    { "name": "local-asan", "configurePreset": "local-asan", "output": { "outputOnFailure": true } }
+    { "name": "local-serial", "configurePreset": "local-serial", "output": { "outputOnFailure": true } },
+    { "name": "cluster-cuda", "configurePreset": "cluster-cuda", "output": { "outputOnFailure": true } }
   ]
 }

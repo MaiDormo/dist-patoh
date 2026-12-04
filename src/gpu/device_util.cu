@@ -562,9 +562,11 @@ bool compress_net_weights_gpu(const DeviceComm& dc, DeviceDistGraph* g) {
     return false;
   }
   int glob_non_unit = non_unit;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&non_unit, &glob_non_unit, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&non_unit, &glob_non_unit, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
   if (!glob_non_unit) {
     g->unit_net_w = true;

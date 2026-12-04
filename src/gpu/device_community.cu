@@ -567,7 +567,10 @@ bool device_detect_communities(const DeviceComm& dc, DeviceDistGraph* g, int swe
   if (!build_local_small_nets(dc, *g, v_lo, v_hi, loc, &sn)) return false;
 
   int any_nets = (sn.n_nets > 0) ? 1 : 0;
-  if (dc.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, &any_nets, 1, MPI_INT, MPI_MAX, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(MPI_IN_PLACE, &any_nets, 1, MPI_INT, MPI_MAX, dc.comm);
+  }
   if (!any_nets) return true;
 
   ScratchBuf<int64_t> d_loc_deg;

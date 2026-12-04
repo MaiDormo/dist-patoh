@@ -1,0 +1,42 @@
+CompileFlags:
+  CompilationDatabase: build-lsp
+  Add:
+    - -I/opt/cuda/include
+
+---
+# nvcc flags and --options-file are not understood by clang. Parse .cu with
+# clang's CUDA frontend and the includes CMake put in the response file.
+If:
+  PathMatch:
+    - .*\.cu
+    - .*\.cuh
+CompileFlags:
+  Compiler: /usr/bin/clang++
+  Remove:
+    - -forward-unknown-to-host-compiler
+    - --generate-code*
+    - --options-file
+    - '*includes_CUDA.rsp'
+    - -Xcompiler*
+    - -x
+    - cu
+  Add:
+    - --cuda-path=/opt/cuda
+    - --cuda-gpu-arch=sm_80
+    - -isystem/opt/cuda/targets/x86_64-linux/include
+    - -isystem/opt/cuda/targets/x86_64-linux/include/cccl
+    - -I/home/elia/university/dist-patoh/src
+    - -x
+    - cuda
+
+---
+If:
+  PathMatch:
+    - .*/src/gpu/.*
+    - src/gpu/.*
+CompileFlags:
+  Add:
+    - -std=c++17
+    - -I/home/elia/university/dist-patoh/src
+    - -include
+    - stddef.h

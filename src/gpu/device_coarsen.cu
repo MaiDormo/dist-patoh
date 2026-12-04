@@ -803,7 +803,10 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
                          ScratchBuf<int64_t>* d_score) {
   int n_hubs = (int)g.hub_ids.len;
   int any_hubs = (n_hubs > 0) ? 1 : 0;
-  if (dc.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, &any_hubs, 1, MPI_INT, MPI_MAX, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(MPI_IN_PLACE, &any_hubs, 1, MPI_INT, MPI_MAX, dc.comm);
+  }
   if (!any_hubs) return true;
 
   cudaStream_t st = dc.stream;
@@ -1014,7 +1017,10 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   d_conf_recv.reset();
 
   int got_all = got_loc;
-  if (dc.nranks > 1) MPI_Allreduce(&got_loc, &got_all, 1, MPI_INT, MPI_SUM, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&got_loc, &got_all, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
 
   // Maintain flat-root invariant in 1 sparse gather hop (zero [n] Allgatherv!):
   // Before the round every parent[x] was a root; after the round targets remained roots, so
@@ -1056,7 +1062,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   if (!has_comm) {
     int lc = (g.comm_id.len > 0) ? 1 : 0;
     int ac = lc;
-    if (dc.nranks > 1) MPI_Allreduce(&lc, &ac, 1, MPI_INT, MPI_MAX, dc.comm);
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(&lc, &ac, 1, MPI_INT, MPI_MAX, dc.comm);
+    }
     has_comm = (ac != 0);
   }
   const int* loc_comm_ptr = (has_comm && g.comm_id.len == (size_t)loc) ? g.comm_id.ptr : nullptr;
@@ -1336,7 +1345,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       }
     }
     int any_iso = (loc >= 2 && n_iso >= 2) ? 1 : 0;
-    if (dc.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, &any_iso, 1, MPI_INT, MPI_MAX, dc.comm);
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(MPI_IN_PLACE, &any_iso, 1, MPI_INT, MPI_MAX, dc.comm);
+    }
     if (any_iso) {
       // 1-hop flat-root compression so any remote vertex pointing at a paired root updates
       DevBuf<int> d_p_flat(dc);
@@ -1364,9 +1376,12 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   }
   int loc_roots = (int)loc_roots64;
   std::vector<int> root_cnts((size_t)dc.nranks, loc_roots);
-  if (dc.nranks > 1 &&
-      MPI_Allgather(&loc_roots, 1, MPI_INT, root_cnts.data(), 1, MPI_INT, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(&loc_roots, 1, MPI_INT, root_cnts.data(), 1, MPI_INT, dc.comm) !=
+        MPI_SUCCESS) {
+      return false;
+    }
   }
   std::vector<int> v0_new((size_t)dc.nranks + 1, 0);
   for (int r = 0; r < dc.nranks; ++r)

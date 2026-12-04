@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,104 @@ using namespace gpu::detail;
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool compute_rank_skew(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
+                       gpu::RankSkewStat* out) {
+  if (!out) return false;
+  gpu::ScopedProfToggle _pt(dc, false);
+  int loc = 0;
+  if (!graph_v_range(dc.stream, g, dc.rank, nullptr, nullptr, &loc)) return false;
+  int64_t inc_len = (int64_t)((g.inc_loc_net.len > 0) ? g.inc_loc_net.len : g.inc_data.len);
+  long long v4[4] = {(long long)loc, (long long)inc_len, (long long)g.owned_data.len,
+                     (long long)g.hub_data.len};
+  long long mn[4] = {v4[0], v4[1], v4[2], v4[3]};
+  long long mx[4] = {v4[0], v4[1], v4[2], v4[3]};
+  long long sm[4] = {v4[0], v4[1], v4[2], v4[3]};
+  if (dc.nranks > 1) {
+    if (MPI_Allreduce(v4, mn, 4, MPI_LONG_LONG, MPI_MIN, dc.comm) != MPI_SUCCESS ||
+        MPI_Allreduce(v4, mx, 4, MPI_LONG_LONG, MPI_MAX, dc.comm) != MPI_SUCCESS ||
+        MPI_Allreduce(v4, sm, 4, MPI_LONG_LONG, MPI_SUM, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+  }
+  out->loc_min = (int64_t)mn[0];
+  out->loc_max = (int64_t)mx[0];
+  out->loc_sum = (int64_t)sm[0];
+  out->inc_min = (int64_t)mn[1];
+  out->inc_max = (int64_t)mx[1];
+  out->inc_sum = (int64_t)sm[1];
+  out->owned_min = (int64_t)mn[2];
+  out->owned_max = (int64_t)mx[2];
+  out->owned_sum = (int64_t)sm[2];
+  out->hub_min = (int64_t)mn[3];
+  out->hub_max = (int64_t)mx[3];
+  out->hub_sum = (int64_t)sm[3];
+  return true;
+}
+
+bool gather_comm_prof(const gpu::DeviceComm& dc, const gpu::CommProf& self_p,
+                      gpu::CommProf* out_self, gpu::CommProf* out_max) {
+  if (out_self) *out_self = self_p;
+  if (!out_max) return true;
+  *out_max = self_p;
+  if (dc.nranks <= 1) return true;
+  double d5[5] = {self_p.ms_nccl_a2a, self_p.ms_nccl_other, self_p.ms_mpi_counts,
+                  self_p.ms_mpi_ctrl, self_p.ms_a2a_pack};
+  long long i8[8] = {(long long)self_p.a2a_calls,       (long long)self_p.a2a_known_calls,
+                     (long long)self_p.allreduce_calls, (long long)self_p.allgatherv_calls,
+                     (long long)self_p.bcast_calls,     (long long)self_p.mpi_ctrl_calls,
+                     (long long)self_p.a2a_bytes_sent,  (long long)self_p.a2a_bytes_recv};
+  if (MPI_Allreduce(MPI_IN_PLACE, d5, 5, MPI_DOUBLE, MPI_MAX, dc.comm) != MPI_SUCCESS ||
+      MPI_Allreduce(MPI_IN_PLACE, i8, 8, MPI_LONG_LONG, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+    return false;
+  }
+  out_max->ms_nccl_a2a = d5[0];
+  out_max->ms_nccl_other = d5[1];
+  out_max->ms_mpi_counts = d5[2];
+  out_max->ms_mpi_ctrl = d5[3];
+  out_max->ms_a2a_pack = d5[4];
+  out_max->a2a_calls = (int64_t)i8[0];
+  out_max->a2a_known_calls = (int64_t)i8[1];
+  out_max->allreduce_calls = (int64_t)i8[2];
+  out_max->allgatherv_calls = (int64_t)i8[3];
+  out_max->bcast_calls = (int64_t)i8[4];
+  out_max->mpi_ctrl_calls = (int64_t)i8[5];
+  out_max->a2a_bytes_sent = (int64_t)i8[6];
+  out_max->a2a_bytes_recv = (int64_t)i8[7];
+  return true;
+}
+
+bool collect_sub_deep_splits(const gpu::DeviceComm& dc, int nr_l, int my_side,
+                             const std::vector<gpu::DeepSplitStat>& sub_splits,
+                             std::vector<gpu::DeepSplitStat>* out_all) {
+  static_assert(std::is_trivially_copyable<gpu::DeepSplitStat>::value, "POD required");
+  if (!out_all || dc.nranks <= 1) return true;
+  if (dc.rank == 0) {
+    out_all->insert(out_all->end(), sub_splits.begin(), sub_splits.end());
+    int r_cnt = 0;
+    if (MPI_Recv(&r_cnt, 1, MPI_INT, nr_l, 9101, dc.comm, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+      return false;
+    }
+    if (r_cnt > 0) {
+      size_t old_sz = out_all->size();
+      out_all->resize(old_sz + (size_t)r_cnt);
+      if (MPI_Recv(out_all->data() + old_sz, (int)((size_t)r_cnt * sizeof(gpu::DeepSplitStat)),
+                   MPI_BYTE, nr_l, 9102, dc.comm, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+        return false;
+      }
+    }
+  } else if (my_side == 1 && dc.rank == nr_l) {
+    int r_cnt = (int)sub_splits.size();
+    if (MPI_Send(&r_cnt, 1, MPI_INT, 0, 9101, dc.comm) != MPI_SUCCESS) return false;
+    if (r_cnt > 0) {
+      if (MPI_Send(sub_splits.data(), (int)((size_t)r_cnt * sizeof(gpu::DeepSplitStat)), MPI_BYTE, 0,
+                   9102, dc.comm) != MPI_SUCCESS) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 __global__ void k_sum_all_vw(int loc, const int* __restrict__ vw_loc,
@@ -291,9 +390,11 @@ bool extract_side_subgraph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph
   }
   int loc_keep = (int)loc_keep64;
   std::vector<int> cnts((size_t)dc.nranks, loc_keep);
-  if (dc.nranks > 1 &&
-      MPI_Allgather(&loc_keep, 1, MPI_INT, cnts.data(), 1, MPI_INT, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(&loc_keep, 1, MPI_INT, cnts.data(), 1, MPI_INT, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
   std::vector<int> v0_sub((size_t)dc.nranks + 1, 0);
   for (int r = 0; r < dc.nranks; ++r) v0_sub[(size_t)r + 1] = v0_sub[(size_t)r] + cnts[(size_t)r];
@@ -346,9 +447,11 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
   }
   int loc_keep = (int)loc_keep64;
   std::vector<int> cnts((size_t)dc.nranks, loc_keep);
-  if (dc.nranks > 1 &&
-      MPI_Allgather(&loc_keep, 1, MPI_INT, cnts.data(), 1, MPI_INT, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(&loc_keep, 1, MPI_INT, cnts.data(), 1, MPI_INT, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
   std::vector<int> src_pref((size_t)dc.nranks + 1, 0);
   for (int r = 0; r < dc.nranks; ++r) src_pref[(size_t)r + 1] = src_pref[(size_t)r] + cnts[(size_t)r];
@@ -434,7 +537,7 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
 
 bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                        gpu::DeviceDistGraph* g, int k, const gpu::VCycleParams& params,
-                       int64_t tot_w, int glob_cap, bool locked_part, uint64_t vc_seed,
+                       int64_t tot_w, int glob_cap, bool locked_part, uint64_t vc_seed, int vc_idx,
                        gpu::VCycleStats* out);
 
 bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, gpu::DeviceDistGraph* g, int k, int shift,
@@ -605,9 +708,12 @@ bool device_init_kway_replicated(const gpu::DeviceComm& dc, const gpu::DeviceCom
 
   int64_t loc_key[3] = {bal ? 0LL : 1LL, km1, (int64_t)(imb * 1e9)};
   std::vector<int64_t> all_keys((size_t)dc.nranks * 3, 0);
-  if (MPI_Allgather(loc_key, 3, MPI_LONG_LONG, all_keys.data(), 3, MPI_LONG_LONG, dc.comm) !=
-      MPI_SUCCESS) {
-    return false;
+  {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(loc_key, 3, MPI_LONG_LONG, all_keys.data(), 3, MPI_LONG_LONG, dc.comm) !=
+        MPI_SUCCESS) {
+      return false;
+    }
   }
   int best_rank = 0;
   for (int r = 1; r < dc.nranks; ++r) {
@@ -641,9 +747,27 @@ bool device_init_kway_replicated(const gpu::DeviceComm& dc, const gpu::DeviceCom
   return true;
 }
 
+template <typename DstStats>
+void accum_vcycle_phase_stats(const gpu::VCycleStats& src, bool append_levels, DstStats* dst) {
+  dst->ms_coarsen += src.ms_coarsen;
+  dst->ms_init += src.ms_init;
+  dst->ms_refine += src.ms_refine;
+  dst->ms_comm_det += src.ms_comm_det;
+  dst->ms_refine_finest += src.ms_refine_finest;
+  dst->ms_final_rebal += src.ms_final_rebal;
+  dst->peak_device_bytes = std::max(dst->peak_device_bytes, src.peak_device_bytes);
+  if (dst->coarse_n == 0 || (src.coarse_n > 0 && src.coarse_n < dst->coarse_n)) {
+    dst->coarse_n = src.coarse_n;
+  }
+  if (append_levels) {
+    dst->level_stats.insert(dst->level_stats.end(), src.level_stats.begin(),
+                            src.level_stats.end());
+  }
+}
+
 bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                         gpu::DeviceDistGraph* g, const gpu::VCycleParams& params,
-                        gpu::VCycleStats* stats) {
+                        gpu::VCycleStats* stats, bool record_levels = true) {
   if (!g) return false;
   auto t_all0 = std::chrono::steady_clock::now();
   cudaStream_t st = dc.stream;
@@ -681,7 +805,7 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     }
     gpu::VCycleStats st_vc{};
     uint64_t vc_seed = params.seed ^ ((uint64_t)vc * 0x9e3779b97f4a7c15ull);
-    if (!run_single_vcycle(dc, self_dc, g, /*k=*/2, params, tot_w, glob_cap, locked, vc_seed,
+    if (!run_single_vcycle(dc, self_dc, g, /*k=*/2, params, tot_w, glob_cap, locked, vc_seed, vc,
                            &st_vc)) {
       return false;
     }
@@ -694,15 +818,12 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     double cap = (1.0 + params.eps) * (double)(w0 + w1) / 2.0;
     bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
 
-    acc.ms_coarsen += st_vc.ms_coarsen;
-    acc.ms_init += st_vc.ms_init;
-    acc.ms_refine += st_vc.ms_refine;
-    acc.peak_device_bytes = std::max(acc.peak_device_bytes, st_vc.peak_device_bytes);
+    bool want_lvls = record_levels && (params.prof || vc == 0);
+    accum_vcycle_phase_stats(st_vc, want_lvls, &acc);
     if (vc == 0) {
       acc.levels = st_vc.levels;
       acc.kept_frames = st_vc.kept_frames;
       acc.coarse_n = st_vc.coarse_n;
-      acc.level_stats = std::move(st_vc.level_stats);
     }
 
     if (vc == 0 || (bal && !best_bal) || (bal == best_bal && cut < best_cut)) {
@@ -729,8 +850,10 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   }
 
   int64_t glob_peak = acc.peak_device_bytes;
-  if (dc.nranks > 1)
+  if (dc.nranks > 1) {
+    gpu::ScopedProfToggle _pt(dc, false);
     MPI_Allreduce(&acc.peak_device_bytes, &glob_peak, 1, MPI_LONG_LONG, MPI_MAX, dc.comm);
+  }
 
   if (stats) {
     stats->levels = acc.levels;
@@ -743,6 +866,9 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     stats->ms_coarsen = acc.ms_coarsen;
     stats->ms_init = acc.ms_init;
     stats->ms_refine = acc.ms_refine;
+    stats->ms_comm_det = acc.ms_comm_det;
+    stats->ms_refine_finest = acc.ms_refine_finest;
+    stats->ms_final_rebal = acc.ms_final_rebal;
     stats->ms_total = ms_since(t_all0);
     stats->peak_device_bytes = glob_peak;
     stats->level_stats = std::move(acc.level_stats);
@@ -752,7 +878,7 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
 
 bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                         gpu::DeviceDistGraph* g, int k, int shift, const gpu::VCycleParams& params,
-                        double max_leaf_w, gpu::KWayStats* acc_stats) {
+                        double max_leaf_w, gpu::KWayStats* acc_stats, int depth = 0) {
   cudaStream_t st = dc.stream;
   if (g->n <= 0) return true;
   int loc = 0;
@@ -768,16 +894,8 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     bp.eps = std::max(0.0, rem_slack - 0.0005);
     if (g->n < 65536) bp.vcycles = 1;
     gpu::VCycleStats bst;
-    if (!bisect_vcycle_impl(dc, self_dc, g, bp, &bst)) return false;
-    if (acc_stats) {
-      acc_stats->ms_coarsen += bst.ms_coarsen;
-      acc_stats->ms_init += bst.ms_init;
-      acc_stats->ms_refine += bst.ms_refine;
-      acc_stats->peak_device_bytes = std::max(acc_stats->peak_device_bytes, bst.peak_device_bytes);
-      if (acc_stats->coarse_n == 0 || bst.coarse_n < acc_stats->coarse_n) {
-        acc_stats->coarse_n = bst.coarse_n;
-      }
-    }
+    if (!bisect_vcycle_impl(dc, self_dc, g, bp, &bst, depth == 0)) return false;
+    if (acc_stats) accum_vcycle_phase_stats(bst, depth == 0 && params.prof, acc_stats);
     if (shift != 0 && loc > 0) {
       k_add_shift_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, shift, g->part.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
@@ -792,16 +910,8 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   bp.eps = split_eps;
   if (g->n < 65536) bp.vcycles = 1;
   gpu::VCycleStats bst;
-  if (!bisect_vcycle_impl(dc, self_dc, g, bp, &bst)) return false;
-  if (acc_stats) {
-    acc_stats->ms_coarsen += bst.ms_coarsen;
-    acc_stats->ms_init += bst.ms_init;
-    acc_stats->ms_refine += bst.ms_refine;
-    acc_stats->peak_device_bytes = std::max(acc_stats->peak_device_bytes, bst.peak_device_bytes);
-    if (acc_stats->coarse_n == 0 || bst.coarse_n < acc_stats->coarse_n) {
-      acc_stats->coarse_n = bst.coarse_n;
-    }
-  }
+  if (!bisect_vcycle_impl(dc, self_dc, g, bp, &bst, depth == 0)) return false;
+  if (acc_stats) accum_vcycle_phase_stats(bst, depth == 0 && params.prof, acc_stats);
 
   gpu::DevBuf<int> d_bi_part(dc), d_out_part;
   if (!d_bi_part.ensure((size_t)loc) || !d_out_part.ensure((size_t)loc) ||
@@ -846,16 +956,19 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     // MPI_Comm_split is collective over ALL ranks in dc.comm whenever either branch has >1 rank
     MPI_Comm sub_mpi = MPI_COMM_NULL;
     if (nr_l > 1 || nr_r > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
       if (MPI_Comm_split(dc.comm, my_side, dc.rank, &sub_mpi) != MPI_SUCCESS) {
         sub_ok = 0;
       }
     }
 
+    auto tsub0 = std::chrono::steady_clock::now();
     if (sub_ok && g_my.n > 0) {
       gpu::VCycleParams sp = params;
       sp.seed += (uint64_t)(my_side == 0 ? (shift + 1) : (shift + 1000003));
       if (sub_nr == 1) {
-        if (!partition_kway_rec(*self_dc, self_dc, &g_my, my_k, 0, sp, max_leaf_w, &sub_ks) ||
+        if (!partition_kway_rec(*self_dc, self_dc, &g_my, my_k, 0, sp, max_leaf_w, &sub_ks,
+                                depth + 1) ||
             cudaStreamSynchronize(self_dc->stream) != cudaSuccess) {
           sub_ok = 0;
         }
@@ -866,18 +979,25 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
                                    dc.two_tier_mode)) {
           sub_ok = 0;
         } else {
-          if (!partition_kway_rec(sub_dc, self_dc, &g_my, my_k, 0, sp, max_leaf_w, &sub_ks) ||
+          sub_dc.prof_enabled = params.prof;
+          if (!partition_kway_rec(sub_dc, self_dc, &g_my, my_k, 0, sp, max_leaf_w, &sub_ks,
+                                  depth + 1) ||
               cudaStreamSynchronize(sub_dc.stream) != cudaSuccess) {
             sub_ok = 0;
           }
+          if (params.prof) dc.prof.add(sub_dc.prof);
         }
         sub_dc.reset();
       }
     }
+    double my_sub_ms = ms_since(tsub0);
     if (sub_mpi != MPI_COMM_NULL) MPI_Comm_free(&sub_mpi);
 
     int all_ok = 0;
-    MPI_Allreduce(&sub_ok, &all_ok, 1, MPI_INT, MPI_MIN, dc.comm);
+    {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(&sub_ok, &all_ok, 1, MPI_INT, MPI_MIN, dc.comm);
+    }
     if (!all_ok) return false;
 
     // Sparse pull of completed sub-branch labels back to local vertices (zero [n] broadcasts!)
@@ -917,14 +1037,34 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     if (cudaStreamSynchronize(st) != cudaSuccess) return false;
 
     if (acc_stats) {
-      double times[3] = {sub_ks.ms_coarsen, sub_ks.ms_init, sub_ks.ms_refine};
-      MPI_Allreduce(MPI_IN_PLACE, times, 3, MPI_DOUBLE, MPI_MAX, dc.comm);
+      gpu::ScopedProfToggle _pt(dc, false);
+      double times[5] = {sub_ks.ms_coarsen, sub_ks.ms_init, sub_ks.ms_refine,
+                         (my_side == 0) ? my_sub_ms : 0.0, (my_side == 1) ? my_sub_ms : 0.0};
+      MPI_Allreduce(MPI_IN_PLACE, times, 5, MPI_DOUBLE, MPI_MAX, dc.comm);
       acc_stats->ms_coarsen += times[0];
       acc_stats->ms_init += times[1];
       acc_stats->ms_refine += times[2];
       int64_t pk = sub_ks.peak_device_bytes;
       MPI_Allreduce(MPI_IN_PLACE, &pk, 1, MPI_LONG_LONG, MPI_MAX, dc.comm);
       acc_stats->peak_device_bytes = std::max(acc_stats->peak_device_bytes, pk);
+      if (params.prof) {
+        gpu::DeepSplitStat ds;
+        ds.depth = depth;
+        ds.k = k;
+        ds.kl = kl;
+        ds.kr = kr;
+        ds.nr_l = nr_l;
+        ds.nr_r = nr_r;
+        ds.n_left = n_left;
+        ds.n_right = n_right;
+        ds.ms_left = times[3];
+        ds.ms_right = times[4];
+        acc_stats->deep_splits.push_back(ds);
+        if (!collect_sub_deep_splits(dc, nr_l, my_side, sub_ks.deep_splits,
+                                     &acc_stats->deep_splits)) {
+          return false;
+        }
+      }
     }
 
     g->part = std::move(d_out_part);
@@ -947,7 +1087,7 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     if (g_left.n > 0) {
       gpu::VCycleParams lp = params;
       lp.seed += (uint64_t)shift + 1ULL;
-      if (!partition_kway_rec(dc, self_dc, &g_left, kl, 0, lp, max_leaf_w, acc_stats)) {
+      if (!partition_kway_rec(dc, self_dc, &g_left, kl, 0, lp, max_leaf_w, acc_stats, depth + 1)) {
         return false;
       }
       if (loc > 0) {
@@ -981,7 +1121,8 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     if (g_right.n > 0) {
       gpu::VCycleParams rp = params;
       rp.seed += (uint64_t)shift + 1000003ULL;
-      if (!partition_kway_rec(dc, self_dc, &g_right, kr, 0, rp, max_leaf_w, acc_stats)) {
+      if (!partition_kway_rec(dc, self_dc, &g_right, kr, 0, rp, max_leaf_w, acc_stats,
+                              depth + 1)) {
         return false;
       }
       if (loc > 0) {
@@ -1000,7 +1141,7 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
 bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                        gpu::DeviceDistGraph* g, int k, const gpu::VCycleParams& params,
                        int64_t tot_w, int glob_cap, bool locked_part, uint64_t vc_seed,
-                       gpu::VCycleStats* out) {
+                       int vc_idx, gpu::VCycleStats* out) {
   cudaStream_t st = dc.stream;
 
   struct Frame {
@@ -1008,11 +1149,14 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     gpu::DevBuf<int> up;
   };
   std::vector<Frame> stack;
+  std::vector<int> frame_lstat_idx;
   stack.push_back(Frame{std::move(*g), {}});
+  frame_lstat_idx.push_back(-1);
 
   int64_t live_bytes = stack.back().g.device_bytes();
   int64_t peak_bytes = live_bytes;
   double ms_coarsen = 0.0, ms_init = 0.0, ms_refine = 0.0;
+  double ms_comm_det = 0.0, ms_refine_finest = 0.0;
   std::vector<gpu::LevelStat> lstats;
 
   // Optional GPU modularity-weighted community guidance for V-cycle 1 fine levels
@@ -1020,7 +1164,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       !stack.back().g.has_comm_id) {
     auto tcom0 = std::chrono::steady_clock::now();
     if (!gpu::device_detect_communities(dc, &stack.back().g, 8, vc_seed)) return false;
-    ms_coarsen += ms_since(tcom0);
+    ms_comm_det = ms_since(tcom0);
+    ms_coarsen += ms_comm_det;
   }
 
   // --- Phase 1: GPU-Resident Coarsening Hierarchy ---
@@ -1062,7 +1207,10 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       int prev_kept_n = stack[stack.size() - 2].g.n;
       int cur_n = stack.back().g.n;
       int64_t b2[2] = {stack[stack.size() - 2].g.device_bytes(), stack.back().g.device_bytes()};
-      if (dc.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, b2, 2, MPI_LONG_LONG, MPI_MAX, dc.comm);
+      if (dc.nranks > 1) {
+        gpu::ScopedMpiCtrlProf _mp(dc);
+        MPI_Allreduce(MPI_IN_PLACE, b2, 2, MPI_LONG_LONG, MPI_MAX, dc.comm);
+      }
       if (b2[1] > (128LL << 20)) {
         bool bytes_dropped = ((double)b2[0] >= (double)b2[1] * 1.45);
         bool verts_dropped_big = ((double)prev_kept_n >= (double)cur_n * 2.2);
@@ -1094,21 +1242,41 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
 
     gpu::LevelStat ls;
+    ls.vcycle = vc_idx;
     ls.level = levels;
+    ls.kept = 1;
     ls.n_in = prev_n;
     ls.n_out = stack.back().g.n;
     ls.nnets_out = stack.back().g.nnets;
     ls.ms_coarsen = c_ms;
     ls.dev_bytes = stack.back().g.device_bytes();
     if (params.prof) {
+      gpu::ScopedProfToggle _pt(dc, false);
       const auto& cg = stack.back().g;
       int loc_cg = 0;
       graph_v_range(st, cg, dc.rank, nullptr, nullptr, &loc_cg);
       int64_t loc_pins =
           (int64_t)((cg.inc_loc_net.len > 0) ? cg.inc_loc_net.len : cg.inc_data.len);
       int64_t tot_pins = loc_pins;
-      if (dc.nranks > 1) MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
+      int64_t pins_min = loc_pins, pins_max = loc_pins;
+      int64_t own_max = (int64_t)cg.owned_data.len, hub_max = (int64_t)cg.hub_data.len;
+      if (dc.nranks > 1) {
+        long long s3[3] = {(long long)loc_pins, (long long)cg.owned_data.len,
+                           (long long)cg.hub_data.len};
+        long long mn_p = s3[0], mx3[3] = {s3[0], s3[1], s3[2]};
+        MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
+        MPI_Allreduce(&s3[0], &mn_p, 1, MPI_LONG_LONG, MPI_MIN, dc.comm);
+        MPI_Allreduce(s3, mx3, 3, MPI_LONG_LONG, MPI_MAX, dc.comm);
+        pins_min = (int64_t)mn_p;
+        pins_max = (int64_t)mx3[0];
+        own_max = (int64_t)mx3[1];
+        hub_max = (int64_t)mx3[2];
+      }
       ls.inc_pins = tot_pins;
+      ls.inc_pins_min = pins_min;
+      ls.inc_pins_max = pins_max;
+      ls.owned_pins_max = own_max;
+      ls.hub_pins_max = hub_max;
       ScratchBuf<int> d_hist7;
       if (d_hist7.ensure(7, st) && cudaMemsetAsync(d_hist7.ptr, 0, 7 * sizeof(int), st) == cudaSuccess) {
         if (cg.owned_ids.len > 0) {
@@ -1143,7 +1311,14 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
         }
       }
     }
+    int ls_idx = (int)lstats.size();
     lstats.push_back(ls);
+    if (drop_mid) {
+      if (frame_lstat_idx.back() >= 0) lstats[(size_t)frame_lstat_idx.back()].kept = 0;
+      frame_lstat_idx.back() = ls_idx;
+    } else {
+      frame_lstat_idx.push_back(ls_idx);
+    }
 
     ++levels;
     // Clear community labels after early fine levels
@@ -1248,7 +1423,14 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     } else {
       if (!gpu::device_kway_jet_refine(dc, &fine, k, lrp)) return false;
     }
-    ms_refine += ms_since(tr0);
+    double r_ms = ms_since(tr0);
+    ms_refine += r_ms;
+    int ls_idx = frame_lstat_idx[(size_t)l];
+    if (ls_idx >= 0) {
+      lstats[(size_t)ls_idx].ms_refine += r_ms;
+    } else {
+      ms_refine_finest += r_ms;
+    }
   }
 
   *g = std::move(stack[0].g);
@@ -1260,7 +1442,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   } else {
     if (!gpu::device_kway_rebalance(dc, g, k, rp)) return false;
   }
-  ms_refine += ms_since(tr_fin);
+  double rebal_ms = ms_since(tr_fin);
+  ms_refine += rebal_ms;
 
   out->levels = levels;
   out->kept_frames = kept_frames;
@@ -1268,6 +1451,9 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   out->ms_coarsen = ms_coarsen;
   out->ms_init = ms_init;
   out->ms_refine = ms_refine;
+  out->ms_comm_det = ms_comm_det;
+  out->ms_refine_finest = ms_refine_finest;
+  out->ms_final_rebal = rebal_ms;
   out->peak_device_bytes = peak_bytes;
   out->level_stats = std::move(lstats);
   return true;
@@ -1309,7 +1495,8 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
     }
     gpu::VCycleStats st_vc{};
     uint64_t vc_seed = params.seed ^ ((uint64_t)vc * 0x9e3779b97f4a7c15ull);
-    if (!run_single_vcycle(dc, self_dc, g, k, params, tot_w, glob_cap, locked, vc_seed, &st_vc)) {
+    if (!run_single_vcycle(dc, self_dc, g, k, params, tot_w, glob_cap, locked, vc_seed, vc,
+                           &st_vc)) {
       return false;
     }
 
@@ -1318,11 +1505,8 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
     bool bal = false;
     if (!gpu::device_kway_metrics(dc, *g, k, &cut, &km1, &imb, &bal, params.eps)) return false;
 
-    ks->ms_coarsen += st_vc.ms_coarsen;
-    ks->ms_init += st_vc.ms_init;
-    ks->ms_refine += st_vc.ms_refine;
-    peak_bytes = std::max(peak_bytes, st_vc.peak_device_bytes);
-    if (vc == 0) ks->coarse_n = st_vc.coarse_n;
+    accum_vcycle_phase_stats(st_vc, params.prof || vc == 0, ks);
+    peak_bytes = ks->peak_device_bytes;
 
     if (vc == 0 || (bal && !best_bal) || (bal == best_bal && km1 < best_km1)) {
       best_bal = bal;
@@ -1346,7 +1530,10 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
   }
 
   int64_t glob_peak = peak_bytes;
-  if (dc.nranks > 1) MPI_Allreduce(&peak_bytes, &glob_peak, 1, MPI_LONG_LONG, MPI_MAX, dc.comm);
+  if (dc.nranks > 1) {
+    gpu::ScopedProfToggle _pt(dc, false);
+    MPI_Allreduce(&peak_bytes, &glob_peak, 1, MPI_LONG_LONG, MPI_MAX, dc.comm);
+  }
   ks->peak_device_bytes = glob_peak;
   return true;
 }
@@ -1358,9 +1545,24 @@ namespace gpu {
 bool device_bisect_vcycle(const DeviceComm& dc, DeviceDistGraph* g, const VCycleParams& params,
                           VCycleStats* stats) {
   if (!g || !device_ensure_net_plans(dc, g)) return false;
+  ScopedProfToggle _pt(dc, params.prof);
+  RankSkewStat skew;
+  if (params.prof) {
+    dc.reset_prof();
+    if (!compute_rank_skew(dc, *g, &skew)) return false;
+  }
   DeviceComm self_dc;
   if (!init_device_comm(MPI_COMM_SELF, &self_dc)) return false;
-  return bisect_vcycle_impl(dc, &self_dc, g, params, stats);
+  self_dc.prof_enabled = params.prof;
+  if (!bisect_vcycle_impl(dc, &self_dc, g, params, stats)) return false;
+  if (params.prof && stats) {
+    dc.prof.add(self_dc.prof);
+    stats->input_skew = skew;
+    if (!gather_comm_prof(dc, dc.prof, &stats->comm_prof_self, &stats->comm_prof_max)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, int64_t* cut_out,
@@ -1616,8 +1818,16 @@ bool device_partition_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
   if (!device_ensure_net_plans(dc, g)) return false;
   auto t0 = std::chrono::steady_clock::now();
 
+  ScopedProfToggle _pt(dc, params.prof);
+  RankSkewStat skew;
+  if (params.prof) {
+    dc.reset_prof();
+    if (!compute_rank_skew(dc, *g, &skew)) return false;
+  }
+
   DeviceComm self_dc;
   if (!init_device_comm(MPI_COMM_SELF, &self_dc)) return false;
+  self_dc.prof_enabled = params.prof;
 
   KWayStats ks;
   ks.k = k;
@@ -1629,7 +1839,11 @@ bool device_partition_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
     ks.ms_coarsen = vst.ms_coarsen;
     ks.ms_init = vst.ms_init;
     ks.ms_refine = vst.ms_refine;
+    ks.ms_comm_det = vst.ms_comm_det;
+    ks.ms_refine_finest = vst.ms_refine_finest;
+    ks.ms_final_rebal = vst.ms_final_rebal;
     ks.peak_device_bytes = vst.peak_device_bytes;
+    ks.level_stats = std::move(vst.level_stats);
   } else if (k <= 64 && !params.force_recursive) {
     if (!kway_direct_vcycle_impl(dc, &self_dc, g, k, params, &ks)) return false;
   } else {
@@ -1643,7 +1857,12 @@ bool device_partition_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
     return false;
   }
   ks.ms_total = ms_since(t0);
-  if (stats) *stats = ks;
+  if (params.prof) {
+    dc.prof.add(self_dc.prof);
+    ks.input_skew = skew;
+    if (!gather_comm_prof(dc, dc.prof, &ks.comm_prof_self, &ks.comm_prof_max)) return false;
+  }
+  if (stats) *stats = std::move(ks);
   return true;
 }
 

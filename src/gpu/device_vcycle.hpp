@@ -28,14 +28,41 @@ struct VCycleParams {
   uint64_t seed = 1;
 };
 
+struct RankSkewStat {
+  int64_t loc_min = 0, loc_max = 0, loc_sum = 0;
+  int64_t inc_min = 0, inc_max = 0, inc_sum = 0;
+  int64_t owned_min = 0, owned_max = 0, owned_sum = 0;
+  int64_t hub_min = 0, hub_max = 0, hub_sum = 0;
+};
+
+struct DeepSplitStat {
+  int depth = 0;
+  int k = 0;
+  int kl = 0;
+  int kr = 0;
+  int nr_l = 0;
+  int nr_r = 0;
+  int n_left = 0;
+  int n_right = 0;
+  double ms_left = 0.0;
+  double ms_right = 0.0;
+};
+
 struct LevelStat {
+  int vcycle = 0;
   int level = 0;
+  int kept = 1;
   int n_in = 0;
   int n_out = 0;
   int nnets_out = 0;
   double ms_coarsen = 0.0;
+  double ms_refine = 0.0;
   int64_t dev_bytes = 0;
   int64_t inc_pins = 0;
+  int64_t inc_pins_min = 0;
+  int64_t inc_pins_max = 0;
+  int64_t owned_pins_max = 0;
+  int64_t hub_pins_max = 0;
   int max_deg = 0;
   int net_le1 = 0;
   int net_sz2 = 0;
@@ -56,8 +83,14 @@ struct VCycleStats {
   double ms_coarsen = 0.0;
   double ms_init = 0.0;
   double ms_refine = 0.0;
+  double ms_comm_det = 0.0;
+  double ms_refine_finest = 0.0;
+  double ms_final_rebal = 0.0;
   double ms_total = 0.0;
   int64_t peak_device_bytes = 0;
+  RankSkewStat input_skew;
+  CommProf comm_prof_self;
+  CommProf comm_prof_max;
   std::vector<LevelStat> level_stats;
 };
 
@@ -71,8 +104,16 @@ struct KWayStats {
   double ms_coarsen = 0.0;
   double ms_init = 0.0;
   double ms_refine = 0.0;
+  double ms_comm_det = 0.0;
+  double ms_refine_finest = 0.0;
+  double ms_final_rebal = 0.0;
   double ms_total = 0.0;
   int64_t peak_device_bytes = 0;
+  RankSkewStat input_skew;
+  CommProf comm_prof_self;
+  CommProf comm_prof_max;
+  std::vector<LevelStat> level_stats;
+  std::vector<DeepSplitStat> deep_splits;
 };
 
 // Execute multilevel GPU bisection V-cycle (coarsening, coarsest solve, uncoarsening + Jet refinement).

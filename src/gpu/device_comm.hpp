@@ -4,6 +4,8 @@
 #include <mpi.h>
 #include <nccl.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -14,6 +16,55 @@ namespace gpu {
 
 struct DeviceComm;
 void device_comm_destroy(DeviceComm* dc);
+
+// Optional per-rank communication and synchronization breakdown (populated when prof_enabled=true).
+struct CommProf {
+  double ms_nccl_a2a = 0.0;
+  double ms_nccl_other = 0.0;
+  double ms_mpi_counts = 0.0;
+  double ms_mpi_ctrl = 0.0;
+  double ms_a2a_pack = 0.0;
+  int64_t a2a_calls = 0;
+  int64_t a2a_known_calls = 0;
+  int64_t allreduce_calls = 0;
+  int64_t allgatherv_calls = 0;
+  int64_t bcast_calls = 0;
+  int64_t mpi_ctrl_calls = 0;
+  int64_t a2a_bytes_sent = 0;
+  int64_t a2a_bytes_recv = 0;
+
+  void add(const CommProf& o) {
+    ms_nccl_a2a += o.ms_nccl_a2a;
+    ms_nccl_other += o.ms_nccl_other;
+    ms_mpi_counts += o.ms_mpi_counts;
+    ms_mpi_ctrl += o.ms_mpi_ctrl;
+    ms_a2a_pack += o.ms_a2a_pack;
+    a2a_calls += o.a2a_calls;
+    a2a_known_calls += o.a2a_known_calls;
+    allreduce_calls += o.allreduce_calls;
+    allgatherv_calls += o.allgatherv_calls;
+    bcast_calls += o.bcast_calls;
+    mpi_ctrl_calls += o.mpi_ctrl_calls;
+    a2a_bytes_sent += o.a2a_bytes_sent;
+    a2a_bytes_recv += o.a2a_bytes_recv;
+  }
+
+  void max_with(const CommProf& o) {
+    ms_nccl_a2a = std::max(ms_nccl_a2a, o.ms_nccl_a2a);
+    ms_nccl_other = std::max(ms_nccl_other, o.ms_nccl_other);
+    ms_mpi_counts = std::max(ms_mpi_counts, o.ms_mpi_counts);
+    ms_mpi_ctrl = std::max(ms_mpi_ctrl, o.ms_mpi_ctrl);
+    ms_a2a_pack = std::max(ms_a2a_pack, o.ms_a2a_pack);
+    a2a_calls = std::max(a2a_calls, o.a2a_calls);
+    a2a_known_calls = std::max(a2a_known_calls, o.a2a_known_calls);
+    allreduce_calls = std::max(allreduce_calls, o.allreduce_calls);
+    allgatherv_calls = std::max(allgatherv_calls, o.allgatherv_calls);
+    bcast_calls = std::max(bcast_calls, o.bcast_calls);
+    mpi_ctrl_calls = std::max(mpi_ctrl_calls, o.mpi_ctrl_calls);
+    a2a_bytes_sent = std::max(a2a_bytes_sent, o.a2a_bytes_sent);
+    a2a_bytes_recv = std::max(a2a_bytes_recv, o.a2a_bytes_recv);
+  }
+};
 
 // Move-only RAII wrapper owning an MPI communicator, CUDA stream, NCCL
 // communicators (flat + optional homogeneous two-tier node/bridge), RMA count
@@ -48,6 +99,11 @@ struct DeviceComm {
 
   mutable std::vector<std::pair<void*, size_t>> free_pool;
 
+  mutable bool prof_enabled = false;
+  mutable CommProf prof;
+
+  void reset_prof() const { prof = CommProf{}; }
+
   DeviceComm() = default;
   ~DeviceComm() { reset(); }
 
@@ -75,7 +131,9 @@ struct DeviceComm {
         rma_buf(std::exchange(other.rma_buf, nullptr)),
         rma_bridge_win(std::exchange(other.rma_bridge_win, MPI_WIN_NULL)),
         rma_bridge_buf(std::exchange(other.rma_bridge_buf, nullptr)),
-        free_pool(std::move(other.free_pool)) {}
+        free_pool(std::move(other.free_pool)),
+        prof_enabled(std::exchange(other.prof_enabled, false)),
+        prof(std::exchange(other.prof, CommProf{})) {}
 
   DeviceComm& operator=(DeviceComm&& other) noexcept {
     if (this != &other) {
@@ -101,6 +159,8 @@ struct DeviceComm {
       rma_bridge_win = std::exchange(other.rma_bridge_win, MPI_WIN_NULL);
       rma_bridge_buf = std::exchange(other.rma_bridge_buf, nullptr);
       free_pool = std::move(other.free_pool);
+      prof_enabled = std::exchange(other.prof_enabled, false);
+      prof = std::exchange(other.prof, CommProf{});
     }
     return *this;
   }
@@ -147,5 +207,31 @@ bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv);
 
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root);
+
+// Zero-overhead RAII timer when dc.prof_enabled is false; measures host MPI control/barrier wait.
+struct ScopedMpiCtrlProf {
+  const DeviceComm& dc;
+  std::chrono::steady_clock::time_point t0;
+  bool active;
+  explicit ScopedMpiCtrlProf(const DeviceComm& d) : dc(d), active(d.prof_enabled) {
+    if (active) t0 = std::chrono::steady_clock::now();
+  }
+  ~ScopedMpiCtrlProf() {
+    if (active) {
+      dc.prof.ms_mpi_ctrl +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      dc.prof.mpi_ctrl_calls += 1;
+    }
+  }
+};
+
+struct ScopedProfToggle {
+  const DeviceComm& dc;
+  bool prev;
+  ScopedProfToggle(const DeviceComm& d, bool enable) : dc(d), prev(d.prof_enabled) {
+    dc.prof_enabled = enable;
+  }
+  ~ScopedProfToggle() { dc.prof_enabled = prev; }
+};
 
 }  // namespace gpu

@@ -14,8 +14,6 @@
 
 #include "serial/hypergraph.hpp"
 
-struct GpuJetGraph;
-
 struct TopoComms {
   MPI_Comm parent = MPI_COMM_NULL;
   MPI_Comm node_comm = MPI_COMM_NULL;
@@ -30,188 +28,7 @@ struct TopoComms {
   ~TopoComms();
 };
 
-struct RunOpts {
-  // --- Core Problem ---
-  int k = 2;
-  double eps = 0.05;
-  uint64_t seed = 1;
-  int v_fold = 320;
-  int core = 320;
-  int nseeds = 64;
-  int rounds = 20;
-  int frontier = 64;
-  int tau_net = 64;    // largest net scored exactly during coarsening
-  int hub_cap = 64;    // largest net stored whole on one rank; above this, shard
-  int node_size = 0;   // 0: auto-detect via MPI_Comm_split_type(SHARED); >0: explicit/simulated node size
-  int bins = 2;
-  double localize_mb = 1.5;
 
-  // --- Coarsening ---
-  bool fallback = true;
-  bool hub_fallback = false;  // pack hub-only vertices with isolates (power-law safety net)
-  bool stall_fallback = false; // pack all remaining roots only when a level stalls
-  bool isolates = true;
-  bool flow = true;
-  bool slack_filter = true;
-  bool fanout = true;
-  bool random_weights = false;
-  bool scale_hubs = false;
-  double merge_frac = 0;           // 0 = no limit on rated joins
-  std::string cmax_mode = "fixed"; // fixed | level
-  std::string coarsen = "heavy";   // heavy | lsh | ldh | match | agg | lp
-  std::string schema = "central";  // central | owner | net | twostage
-  int score_buckets = 1;           // owner/twostage: global score-order buckets
-  bool star_absorb = false;        // owner: sinks absorb many sources up to c_max
-  bool spoke_contract = false;     // pre-contract degree-1 hub leaves
-  int locality_boost = 0;          // per-mille score boost for same-node targets
-  int central_below = 0;           // switch to rank-0 matching below this |V|
-  int hub_vote = 0;                // 1 = local capped voting on hub nets
-  int hub_anchor_k = 0;            // >0 = global K anchors per hub, agreed by Allreduce
-  int hub_sample = 256;            // pins sampled per hub for voting
-  int node_local_rounds = 2;       // twostage: pair inside a node first
-
-  // --- Refinement ---
-  std::string refine = "impulse";  // impulse | fm | hybrid | jet_par
-  std::string seam = "full";       // full | column | seam
-
-  // --- Topology / Multi-Node & Architectural Extensions ---
-  int eff_res = 0;                 // >0: K Rademacher probes for Jacobi effective-resistance weighting
-  double eff_res_alpha = 4.0;      // resistance stretch penalty multiplier
-  int eff_res_iters = 6;           // Jacobi smoothing iterations (no global orthogonalization)
-  bool twohop_dist = false;        // distributed degree-1 hub-leaf pairing on net owner
-  bool hub_chunk = false;          // HyperG-style affinity-sorted balanced chunking for residual hubs
-  bool deep_mgp = false;           // Deep Multilevel interleaved bisection + MPI_Comm_split
-  bool topo_agg = false;           // 2-level intra-node aggregation in alltoallv_ints
-  bool flow_corridor = false;      // hub-capped bounded-corridor Sync Wave Push-Relabel + piercing
-  int flow_corr_max_v = 20000;     // max vertices in bounded corridor
-  int flow_corr_tau = 64;          // skip BFS expansion across nets larger than this
-  int vcycles = 1;                 // >1: iterated cut-preserving V-cycles
-  int overlay = 0;                 // >1: K-SpecPart connected-tuple consensus super-hypergraph
-  bool kway_vol_polish = false;    // post-RB mid/coarse direct k-way volume+connectivity polish
-  int64_t sim_hbm_mb = 0;          // >0: simulated per-GPU HBM cap (triggers host-RAM stack offloading)
-  bool preserve_part = false;      // internal: forbid cross-part merges during iterated V-cycles
-
-  // --- Round 2 Structural & Multi-Node Extensions ---
-  bool net_dedup = false;          // lossless parallel-hyperedge merge + nnets compaction
-  bool det_jet = false;            // deterministic conflict-free prefix-exact all-net Jet refinement
-  bool eject_chain = false;        // balanced zero-sum boundary swap/ejection chains
-  bool topo_dedup = false;         // node-leader deduplicated 2-level collectives + delta/FOR wire compression
-  double topo_alpha = 1.0;         // asymmetric inter-node SOED weight (>= 1.0) in k-way polish
-  bool topo_map = false;           // quotient part-to-node slot optimizer reducing inter-node SOED
-  bool twin_contract = false;      // distributed structural twin vertex contraction
-  int minhash_chunk = 0;           // >0: K-hash weighted MinHash affinity inside --hub-chunk
-
-  // --- Runtime, Scalability & CUDA Controls ---
-  int flow_corr_max_n = 0;          // >0: run whfc_corridor_flow_refine only when fine.n <= flow_corr_max_n
-  int polish_max_n = -1;            // >=0: gate serial_polish to fine.n <= polish_max_n (when localize_mb allows)
-  int jet_patience = 0;             // >0: early-stop jet_par_refine after K non-improving greedy/stall rounds
-  int jet_fine_rounds = 0;          // >0: cap jet_par_refine rounds on large fine levels (g.n > core * 32)
-  bool parallel_fold_seeds = false; // distribute fold_solve nseeds across all g.nranks
-  int64_t fold_flow_max_pins = -1;  // >=0: skip serial flow_refine above this pin count in fold_solve/polish
-#ifdef DIST_BENCHMARK
-  bool profile_levels = false;      // compile-time benchmark default: zero per-level telemetry
-#else
-  bool profile_levels = true;       // emit per-level LEVEL telemetry rows via if-constexpr path
-#endif
-  double min_shrink_pct = 0.0;      // >0: stop coarsen tail after 2 consecutive levels shrink < min_shrink_pct (level >= 4)
-  int band_polish_max_v = 0;        // >0: use sparse boundary-band FM polish up to this many band vertices
-  bool skip_jet_on_polish = false;  // skip jet_par_refine when serial/band FM polish runs on a level
-  int use_cuda = -1;                // -1: auto (when DIST_MPI_CUDA + device), 0: force CPU, 1: enable CUDA
-  int gpu_persist = -1;             // -1: auto (on when NVLink P2P + CUDA), 0: off, 1: force pinned/GPU parent persistence
-  int cuda_mpi = -1;                // -1: auto (on when NVLink P2P + CUDA-aware MPI), 0: off, 1: force device collectives
-  bool local_net_ids = false;       // 3-zone rank-local net ID table (owned + remote small + sharded hubs)
-  bool jet_oracle = false;          // boundary-restricted Jet move ordering & rebalance fragility oracle
-  bool louvain_comm = false;        // parallel bipartite Louvain community-restricted coarsening (Mt-KaHyPar style)
-  double louvain_penalty = 0.0;     // 0.0: hard same-community wall; >0: cross-community score multiplier (e.g. 0.25)
-  int louvain_delay = 0;            // >=0: compute Louvain communities at this coarsening level (0 = finest)
-  bool init_sssp = false;           // include 2-source farthest-pair weighted SSSP seeds in fold initial partitioning
-  int gpu_hub_sample = 0;           // >0: sample up to K pins per sharded hub net (<= n/4) for distributed GPU coarsening
-  bool gpu_deep = false;            // continue distributed coarsening on GPUs via hub sampling when small nets stall
-  bool compact_stack = true;        // compact inactive V-cycle stack frames (flat CSR + drop inc/g0/g1/slot_idx)
-  bool dist_fold = false;           // distributed coarsest bisection across ranks/GPUs instead of Rank-0 gather_graph
-  int dist_fold_min_n = 32768;      // use distributed coarsest bisection above this vertex count
-  std::string dist_fold_mode = "ml";    // ml | wave | gggp (distributed coarsest strategy)
-  int dist_fold_exact = 1;          // dist-fold coarsening: exact 2-hop heavy-edge rating over owned nets <= tau_net
-  bool dist_net_meta = false;       // sharded net directory (home shard + sparse open-addressed cache)
-
-  // Coarsening dedup, stack compaction, rebalance & Jet gain tuning
-  bool dedup_majority = false;      // route dedup nets to majority_owner(pins) + sparse hub remap sync
-  double stack_stride = 1.0;        // geometric milestone stack retention stride (>1.0 drops intermediate frames)
-  bool rebal_exscan = false;        // zero-allgatherv critical-bucket MPI_Exscan rebalancing (Dist-Jet Alg 4)
-  bool pfanout = false;             // zero-RAM probabilistic fanout (cap=8 LUT) on early Jet rounds
-
-  // GPU-resident coarsening arbitration, CUB contraction & multilevel handoff
-  bool gpu_arb = false;             // GPU-resident owner_pair_round (local-first + seeker/target + k_apply_pair)
-  bool gpu_contract = false;        // GPU/parallel fused remap + radix-sort dedup + GPU incidence rebuild
-  int64_t gpu_fold_handoff_pins = 0; // hand off distributed ml coarsest to single-node fold_solve <= this pin count
-
-  // Direct k-way swap polish & RMA count exchange
-  bool shp_kway = false;            // SHP O(k^2*B) gain-histogram pairwise k-way swap matching
-  int rma_a2a = -1;                 // -1 auto (nr >= 32), 0 off, 1 force MPI_Win/MPI_Put count exchange
-};
-
-struct DistLevelRow {
-  char phase[16] = {};
-  int level = 0;
-  int n = 0;
-  int64_t pins = 0;
-  int cut_nets = -1;
-  int64_t band_pins = 0;
-  int64_t band_bytes = 0;
-  int cut = -1;
-  int proj_cut = -1;
-  double ms = 0;
-  int n_out = 0;
-  int max_cluster_w = 0;
-  int heavy_root = -1;
-  int rated_merges = 0;
-  int fallback_merges = 0;
-  int hub_only = 0;
-  int unmatched_connected = 0;
-  int intra_node_merges = 0;
-  int inter_node_merges = 0;
-};
-
-struct RunResult {
-  int cut = -1;
-  int64_t comm_vol = -1;
-  int64_t inter_node_soed = -1;
-  double imb = 1;
-  int balanced = 0;
-  int n = 0;
-  int coarse_n = 0;
-  int64_t ms_total = 0, ms_coarsen = 0, ms_fold = 0, ms_local = 0, ms_refine = 0;
-  int64_t max_pins = 0;
-  int64_t max_net_stored = 0;
-  int64_t peak_bytes = 0;
-  int64_t peak_rss_bytes = 0;
-  int64_t peak_device_bytes = 0;
-  int64_t offload_bytes = 0;
-  int64_t band_bytes = 0;
-  int64_t ghost_msgs = 0;
-  int64_t ints_sent = 0;
-  int64_t comm_ints = 0;
-  int64_t intra_node_ints = 0;
-  int64_t inter_node_ints = 0;
-  int64_t total_inter_node_ints = 0;
-  int64_t inter_node_bytes = 0;
-  int64_t intra_node_msgs = 0;
-  int64_t inter_node_msgs = 0;
-  int64_t total_inter_node_msgs = 0;
-  int64_t alltoall_rounds = 0;
-  int64_t bins_thread = 0;
-  int64_t bins_warp = 0;
-  int64_t bins_cta = 0;
-  int64_t max_cta_pins = 0;
-  int64_t migrate = 0;
-  double seam_frac = 0;
-  int hub_whole = 0;
-  int fit = 1;
-  uint64_t hash = 0;
-  int ok = 0;
-  std::vector<int> part;
-  std::vector<DistLevelRow> levels;
-};
 
 struct LocalNetSlotIndex {
   bool use_local = false;
@@ -240,11 +57,11 @@ struct DistNetDir {
   std::vector<int> home_own32;
   std::vector<int> home_w;
   uint32_t cap = 0;
-  std::vector<int> c_key;
-  std::vector<uint32_t> c_sz_sh;
-  std::vector<uint16_t> c_own16;
+  std::vector<int> c_key; // cache keys
+  std::vector<uint32_t> c_sz_sh; // cache packed sizes + sharded flags
+  std::vector<uint16_t> c_own16; // cache net owners
   std::vector<int> c_own32;
-  std::vector<int> c_w;
+  std::vector<int> c_w; // cache weights
 
   static inline uint32_t mix32(uint32_t x) {
     x ^= x >> 16;
@@ -396,9 +213,6 @@ struct DistGraph {
   MPI_Comm comm = MPI_COMM_WORLD;
   std::shared_ptr<TopoComms> topo;
   std::shared_ptr<const LocalNetSlotIndex> slot_idx;  // cached inverse of inc; reset when inc changes
-  std::shared_ptr<GpuJetGraph> gpu_jet;               // persistent per-level GPU CSR cache (when HBM allows)
-  int64_t gpu_jet_nnets = -1;
-  int64_t gpu_jet_inc_len = -1;
   int tau_net = 64;
   int hub_cap = 64;
   int node_size = 4;
@@ -555,9 +369,6 @@ struct DistGraph {
   }
   void clear_inc_and_ghosts() {
     slot_idx.reset();
-    gpu_jet.reset();
-    gpu_jet_nnets = -1;
-    gpu_jet_inc_len = -1;
     loc_meta.clear();
     std::vector<int64_t>().swap(inc_ptr);
     std::vector<int>().swap(inc_data);
@@ -594,20 +405,11 @@ struct DistGraph {
 std::vector<int> block_starts(int n, int nranks);
 int block_owner(const DistGraph& g, int v);
 int64_t pin_bytes(const DistGraph& g);
-int64_t device_level_bytes(const DistGraph& g);
-int64_t current_vmhwm_bytes();
 void note_peak(DistGraph& g);
 void trim_host_heap();
 void enable_dist_net_meta(DistGraph& g);
 void rebuild_local_net_meta(DistGraph& g);
-void enable_local_net_ids(DistGraph& g);
 int detect_local_node_size(MPI_Comm comm);
-bool dist_mpi_cuda_aware();
-bool resolve_cuda_mpi_mode(MPI_Comm comm, int cuda_mpi_opt, bool require_cuda);
-bool resolve_gpu_persist_mode(MPI_Comm comm, int gpu_persist_opt, bool require_cuda);
-void collect_global_sharded_hubs(const DistGraph& g, std::vector<int>& shard_nets,
-                                 std::vector<int>& net_to_sh);
-void print_dist_mem_audit(const DistGraph& g, const char* tag);
 struct NetMsg {
   int key = 0;
   std::vector<int> dest_ranks;
@@ -617,26 +419,13 @@ struct NetMsg {
 void init_topo_comms(DistGraph& g, int node_size, bool topo_agg, bool topo_dedup = false);
 void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
                     std::vector<std::vector<int>>& recv);
-// Two-tier / device-native flat MPI_Alltoallv: routes intra-node via node_comm
-// (NVLink P2P / NCCL) and inter-node via RDMA when cuda_mpi=1, else host MPI_Alltoallv.
-bool alltoallv_device_counts_and_exchange(
-    DistGraph& g, const std::vector<int>& sc, const std::vector<int>& h_sb,
-    bool send_on_device, std::vector<int>& out_rc, std::vector<int>& out_h_rb,
-    bool want_recv_on_device, int** out_d_rb);
 void alltoallv_net_multicast(DistGraph& g, const std::vector<NetMsg>& msgs,
                              std::vector<std::vector<int>>& recv);
 
 /// Gather variable-length int vectors across `g.comm` into `all`.
 /// When `track_comm` is true, adds total received ints to `g.comm_ints`.
-void allgatherv_ints(DistGraph& g, const std::vector<int>& local, std::vector<int>& all,
-                     bool track_comm = true);
-
 /// Stateless communicator overload (for sub-comms without DistGraph metrics).
 void allgatherv_ints_comm(MPI_Comm comm, const std::vector<int>& local, std::vector<int>& all);
-
-/// Gather variable-length int buffers onto rank 0 of `comm`.
-void gatherv_ints_root(MPI_Comm comm, const std::vector<int>& local,
-                       std::vector<int>& all_on_root);
 
 /// Rebuild local vertex incidence lists (`g.inc`) from `g.owned_pins` and `g.hub_pins`.
 void rebuild_incidence_from_nets(DistGraph& g);
@@ -656,13 +445,7 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
 // One sharded hub, or one vertex of the given degree (size-2 nets), or both.
 DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout,
                    int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
-DistGraph make_random(int n, int avg, uint64_t seed, int rank, int nranks,
-                      bool fanout, int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
-
 void apply_weights(DistGraph& g, uint64_t seed, bool random_weights);
-int64_t total_weight(const DistGraph& g);
-int c_max_of(int64_t total_w);
-
 // Rewrite pins through map (-1 drops). New vertex blocks are v0_new.
 // vw_new is replicated, size n_new.
 DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new,
@@ -672,81 +455,8 @@ DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new
 // Losslessly merge parallel hyperedges with identical coarse pin sets and compact nnets.
 void dedup_compact_nets(DistGraph& g, bool majority_owner = false);
 
-// Extract induced sub-hypergraph for vertices with side[v] == bit onto sub_comm.
-// Renumbers vertices and non-empty surviving nets densely inside sub_comm.
-DistGraph extract_subhypergraph_comm(const DistGraph& g, MPI_Comm sub_comm,
-                                     const std::vector<int>& side, int bit,
-                                     std::vector<int>& out_sub_to_orig);
-
 void refresh_ghosts(DistGraph& g, int bins, bool slack_filter);
-int ghost_gain(const DistGraph& g, int v);
 
-/// Host-memory compact representation of an inactive DistGraph stack frame.
-/// Flattens owned/hub pin arrays into CSR and drops rebuildable incidence/ghost caches.
-struct CompactDistGraph {
-  int n = 0;
-  int n_orig = 0;
-  int nnets = 0;
-  int rank = 0;
-  int nranks = 0;
-  MPI_Comm comm = MPI_COMM_WORLD;
-  std::shared_ptr<TopoComms> topo;
-  int tau_net = 64;
-  int hub_cap = 64;
-  int node_size = 4;
-  bool topo_agg = false;
-  bool topo_dedup = false;
-  bool cuda_mpi = false;
-  bool gpu_contract = false;
-  bool local_net_ids = false;
-  int rma_a2a = -1;
-  bool fanout = true;
-  bool dist_net_meta = false;
-  bool unit_vw = false;
-  bool unit_net_w = false;
-  int64_t ints_sent = 0;
-  int64_t comm_ints = 0;
-  int64_t intra_node_ints = 0;
-  int64_t inter_node_ints = 0;
-  int64_t inter_node_bytes = 0;
-  int64_t intra_node_msgs = 0;
-  int64_t inter_node_msgs = 0;
-  int64_t alltoall_rounds = 0;
-  int64_t ghost_msgs = 0;
-  int64_t peak_bytes = 0;
-  std::vector<int> v0;
-  std::vector<int> vw;
-  std::vector<int> net_w;
-  std::vector<uint32_t> net_size_sharded;
-  std::vector<uint16_t> net_owner16;
-  std::vector<int> net_owner32;
-  DistNetDir net_dir;
-  int owned_id_base = -1;
-  int owned_id_count = 0;
-  std::vector<int> owned_ids;
-  std::vector<uint32_t> owned_off32;
-  std::vector<int64_t> owned_off;
-  std::vector<int> owned_data;
-  std::vector<int> hub_ids;
-  std::vector<uint32_t> hub_off32;
-  std::vector<int64_t> hub_off;
-  std::vector<int> hub_data;
-};
-
-/// Flatten `g` into compact host CSR and release incidence/ghost caches.
-CompactDistGraph compact_dist_graph(DistGraph&& g);
-
-/// Restore a compacted DistGraph frame and rebuild local incidence cleanly.
-DistGraph restore_dist_graph(CompactDistGraph&& cg);
 int64_t global_pins(const DistGraph& g);
-void band_of(const DistGraph& g, int& cut_nets, int64_t& band_pins, int64_t& band_bytes);
 int distributed_connectivity(const DistGraph& g, int k);
-int64_t distributed_comm_volume(const DistGraph& g, int k);
-int64_t distributed_inter_node_volume(const DistGraph& g, int k, int node_size);
-void bipartite_bin_stats(const DistGraph& g, int64_t& bins_thread, int64_t& bins_warp,
-                         int64_t& bins_cta, int64_t& max_cta_pins);
 void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k);
-bool weights_balanced(const std::vector<int64_t>& w, int64_t total, int k, double eps);
-uint64_t hash_part(const std::vector<int>& part);
-void storage_stats(const DistGraph& g, int64_t& max_pins, int64_t& max_net_stored,
-                   int& hub_whole);

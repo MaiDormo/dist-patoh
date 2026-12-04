@@ -556,9 +556,11 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
   int n_hubs = (int)g.hub_ids.len;
   int loc_has_h = (n_hubs > 0 && g.hub_data.len > 0) ? 1 : 0;
   int any_h = loc_has_h;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
 
   DevBuf<int> unsh_ids, unsh_data, unsh_w;
@@ -793,9 +795,11 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
     // Re-shard surviving hubs from hub_owner -> owner(coarse_pin) across all ranks
     int loc_surv_sh = (n_sh > 0 && tot_sh_pins > 0) ? 1 : 0;
     int any_surv_sh = loc_surv_sh;
-    if (dc.nranks > 1 &&
-        MPI_Allreduce(&loc_surv_sh, &any_surv_sh, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-      return false;
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allreduce(&loc_surv_sh, &any_surv_sh, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+        return false;
+      }
     }
     if (any_surv_sh && dc.nranks <= 1) {
       if (n_sh > 0 && tot_sh_pins > 0) {

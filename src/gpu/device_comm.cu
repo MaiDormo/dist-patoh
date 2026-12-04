@@ -2,6 +2,7 @@
 #include <nccl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -10,6 +11,10 @@
 #include "gpu/device_comm.hpp"
 
 namespace {
+
+inline double elapsed_ms(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
 
 enum class ElemKind { I32, I64, F64 };
 
@@ -240,9 +245,14 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
 
   // Trade local S x M count blocks across node_comm (small intra-node host Alltoall)
   std::vector<int64_t> mid_cnt((size_t)S * (size_t)M, 0);
-  if (MPI_Alltoall(s1_sub_cnt.data(), M, MPI_INT64_T, mid_cnt.data(), M, MPI_INT64_T,
-                   dc.node_comm) != MPI_SUCCESS) {
-    return false;
+  {
+    auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (MPI_Alltoall(s1_sub_cnt.data(), M, MPI_INT64_T, mid_cnt.data(), M, MPI_INT64_T,
+                     dc.node_comm) != MPI_SUCCESS) {
+      return false;
+    }
+    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
   }
 
   std::vector<int64_t> s1_rc((size_t)S, 0);
@@ -269,18 +279,31 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
   gpu::DevBuf<char> d_s1_send(dc), d_s1_recv(dc), d_s2_send(dc);
   gpu::DevBuf<int64_t> d_t1_dst(dc), d_t1_src(dc), d_t2_dst(dc), d_t2_src(dc);
   if (total_send > 0) {
+    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
+    auto tp0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     if (!d_s1_send.ensure((size_t)total_send * esz) ||
         !launch_gather_chunks(dc, kind, total_send, t1_dst_ptr, t1_src_off, d_send,
                               d_s1_send.ptr, &d_t1_dst, &d_t1_src)) {
       return false;
     }
+    if (dc.prof_enabled) {
+      cudaStreamSynchronize(dc.stream);
+      dc.prof.ms_a2a_pack += elapsed_ms(tp0);
+    }
   }
   if (total_mid > 0 && !d_s1_recv.ensure((size_t)total_mid * esz)) return false;
 
   if (total_send > 0 || total_mid > 0) {
+    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     if (!nccl_p2p_exchange(dc.node_nccl, dc.stream, lr, S, kind, d_s1_send.ptr, s1_sc, s1_sdisp,
                            d_s1_recv.ptr, s1_rc, s1_rdisp)) {
       return false;
+    }
+    if (dc.prof_enabled) {
+      cudaStreamSynchronize(dc.stream);
+      dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
     }
   }
 
@@ -311,10 +334,15 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
 
   // Trade M x S count blocks across bridge_comm (RMA window or Alltoall)
   recv_counts.assign((size_t)dc.nranks, 0);
-  if (!exchange_count_blocks_i64(dc.bridge_comm, nr, M, S, dc.rma_counts_mode, &dc.rma_bridge_win,
-                                 &dc.rma_bridge_buf, s2_sub_cnt.data(), bridge_sc.data(),
-                                 recv_counts.data())) {
-    return false;
+  {
+    auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (!exchange_count_blocks_i64(dc.bridge_comm, nr, M, S, dc.rma_counts_mode,
+                                   &dc.rma_bridge_win, &dc.rma_bridge_buf, s2_sub_cnt.data(),
+                                   bridge_sc.data(), recv_counts.data())) {
+      return false;
+    }
+    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
   }
 
   std::vector<int64_t> bridge_rc((size_t)M, 0);
@@ -332,24 +360,39 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
   }
 
   if (total_mid > 0) {
+    auto tp0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     if (!d_s2_send.ensure((size_t)total_mid * esz) ||
         !launch_gather_chunks(dc, kind, total_mid, t2_dst_ptr, t2_src_off, d_s1_recv.ptr,
                               d_s2_send.ptr, &d_t2_dst, &d_t2_src)) {
       return false;
     }
+    if (dc.prof_enabled) {
+      cudaStreamSynchronize(dc.stream);
+      dc.prof.ms_a2a_pack += elapsed_ms(tp0);
+    }
   }
 
   void* d_recv = nullptr;
   if (!ensure_recv(recv_ctx, (size_t)total_recv, &d_recv)) return false;
+  if (dc.prof_enabled) {
+    dc.prof.a2a_calls += 1;
+    dc.prof.a2a_bytes_sent += total_send * (int64_t)esz;
+    dc.prof.a2a_bytes_recv += total_recv * (int64_t)esz;
+  }
   if (total_mid == 0 && total_recv == 0) {
     return cudaStreamSynchronize(dc.stream) == cudaSuccess;
   }
 
+  auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
   if (!nccl_p2p_exchange(dc.bridge_nccl, dc.stream, nr, M, kind, d_s2_send.ptr, bridge_sc,
                          bridge_sdisp, d_recv, bridge_rc, bridge_rdisp)) {
     return false;
   }
-  return cudaStreamSynchronize(dc.stream) == cudaSuccess;
+  bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
+  if (dc.prof_enabled) dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
+  return ok;
 }
 
 bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
@@ -366,11 +409,14 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
     recv_counts = *known_recv_counts;
   } else {
     recv_counts.assign((size_t)dc.nranks, 0);
+    auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     if (!exchange_count_blocks_i64(dc.comm, dc.rank, dc.nranks, 1, dc.rma_counts_mode, &dc.rma_win,
                                    &dc.rma_buf, send_counts.data(), send_counts.data(),
                                    recv_counts.data())) {
       return false;
     }
+    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
   }
 
   int64_t total_send = 0, total_recv = 0;
@@ -382,6 +428,14 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
 
   void* d_recv = nullptr;
   if (!ensure_recv(recv_ctx, (size_t)total_recv, &d_recv)) return false;
+  if (dc.prof_enabled) {
+    dc.prof.a2a_calls += 1;
+    if (known_recv_counts && (int)known_recv_counts->size() == dc.nranks) {
+      dc.prof.a2a_known_calls += 1;
+    }
+    dc.prof.a2a_bytes_sent += total_send * (int64_t)esz;
+    dc.prof.a2a_bytes_recv += total_recv * (int64_t)esz;
+  }
   if (total_send == 0 && total_recv == 0) return true;
 
   if (dc.nranks == 1) {
@@ -391,19 +445,34 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
   }
 
   if (!dc.nccl_comm) return false;
+  if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
+  auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
   if (!nccl_p2p_exchange(dc.nccl_comm, dc.stream, dc.rank, dc.nranks, kind, d_send, send_counts,
                          sdisp, d_recv, recv_counts, rdisp)) {
     return false;
   }
-  return cudaStreamSynchronize(dc.stream) == cudaSuccess;
+  bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
+  if (dc.prof_enabled) dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
+  return ok;
 }
 
 bool allreduce_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKind kind,
                    ncclRedOp_t op) {
   if (count == 0 || dc.nranks <= 1) return true;
   if (!d_buf || !dc.nccl_comm) return false;
-  return ncclAllReduce(d_buf, d_buf, count, to_nccl_type(kind), op, dc.nccl_comm, dc.stream) ==
-         ncclSuccess;
+  if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
+  auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+  bool ok =
+      (ncclAllReduce(d_buf, d_buf, count, to_nccl_type(kind), op, dc.nccl_comm, dc.stream) ==
+       ncclSuccess);
+  if (dc.prof_enabled) {
+    if (ok) ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
+    dc.prof.ms_nccl_other += elapsed_ms(tn0);
+    dc.prof.allreduce_calls += 1;
+  }
+  return ok;
 }
 
 bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_count, ElemKind kind,
@@ -414,9 +483,13 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
   std::vector<int64_t> rc((size_t)dc.nranks, 0);
   if (dc.nranks == 1) {
     rc[0] = sc;
-  } else if (MPI_Allgather(&sc, 1, MPI_INT64_T, rc.data(), 1, MPI_INT64_T, dc.comm) !=
-             MPI_SUCCESS) {
-    return false;
+  } else {
+    auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (MPI_Allgather(&sc, 1, MPI_INT64_T, rc.data(), 1, MPI_INT64_T, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
   }
   int64_t total = 0;
   std::vector<int64_t> rdisp;
@@ -424,6 +497,7 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
 
   void* d_recv = nullptr;
   if (!ensure_recv(recv_ctx, (size_t)total, &d_recv)) return false;
+  if (dc.prof_enabled) dc.prof.allgatherv_calls += 1;
   if (total == 0) return true;
 
   if (dc.nranks == 1) {
@@ -433,6 +507,9 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
   }
 
   if (!dc.nccl_comm) return false;
+  if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
+  auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
   ncclDataType_t dtype = to_nccl_type(kind);
   const char* sbytes = static_cast<const char*>(d_send);
   char* rbytes = static_cast<char*>(d_recv);
@@ -457,7 +534,9 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
     }
   }
   if (ncclGroupEnd() != ncclSuccess || !n_ok) return false;
-  return cudaStreamSynchronize(dc.stream) == cudaSuccess;
+  bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
+  if (dc.prof_enabled) dc.prof.ms_nccl_other += elapsed_ms(tn0);
+  return ok;
 }
 
 bool init_nccl_for_comm(MPI_Comm comm, int rank, int nranks, cudaStream_t stream,
@@ -763,8 +842,17 @@ bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root) {
   if (buf.len == 0 || dc.nranks <= 1) return true;
   if (!buf.ptr || !dc.nccl_comm || root < 0 || root >= dc.nranks) return false;
-  return ncclBroadcast(buf.ptr, buf.ptr, buf.len, ncclInt32, root, dc.nccl_comm, dc.stream) ==
-         ncclSuccess;
+  if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
+  auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+  bool ok = (ncclBroadcast(buf.ptr, buf.ptr, buf.len, ncclInt32, root, dc.nccl_comm, dc.stream) ==
+             ncclSuccess);
+  if (dc.prof_enabled) {
+    if (ok) ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
+    dc.prof.ms_nccl_other += elapsed_ms(tn0);
+    dc.prof.bcast_calls += 1;
+  }
+  return ok;
 }
 
 }  // namespace gpu

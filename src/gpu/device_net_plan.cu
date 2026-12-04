@@ -360,9 +360,11 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
   // Step C: Build sharded-hub reduction plan when any rank has sharded hubs
   int loc_has_h = (n_hubs > 0) ? 1 : 0;
   int any_h = loc_has_h;
-  if (dc.nranks > 1 &&
-      MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
-    return false;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_has_h, &any_h, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
   }
   g->any_sharded_hubs = (any_h != 0);
   if (!any_h) {
