@@ -1,4 +1,6 @@
 #include <mpi.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -6,7 +8,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,18 +22,122 @@
 #include "gpu/device_contract.hpp"
 #include "gpu/device_dist_graph.hpp"
 #include "gpu/device_refine.hpp"
+#include "gpu/device_refine_fm.hpp"
 #include "gpu/device_vcycle.hpp"
 #include "mpi/mpi_dist.hpp"
+#include "serial/init_partition.hpp"
+#include "serial/multilevel.hpp"
 
 namespace {
 
-int get_local_node_rank() {
+int get_local_node_rank(int* local_size = nullptr, MPI_Comm* shm_out = nullptr) {
   MPI_Comm shm_comm = MPI_COMM_NULL;
   MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shm_comm);
   int local_rank = 0;
   MPI_Comm_rank(shm_comm, &local_rank);
-  MPI_Comm_free(&shm_comm);
+  if (local_size) MPI_Comm_size(shm_comm, local_size);
+  if (shm_out) {
+    *shm_out = shm_comm;
+  } else {
+    MPI_Comm_free(&shm_comm);
+  }
   return local_rank;
+}
+
+// One rank per GPU is a hard requirement: device_dist_graph.cu binds ranks
+// with `local_rank % device_count`.  Comparing device *counts* against the
+// number of local ranks would wrongly skip a per-rank `CUDA_VISIBLE_DEVICES`
+// layout (each rank then sees count 1).  Instead, bind the device exactly as
+// the engine will and require the bound physical devices to be distinct by
+// UUID, which covers both layouts and both failure modes (more ranks than
+// GPUs, or several ranks pinned to the same GPU).
+struct LocalDeviceCheck {
+  int skip = 0;
+  int fail = 0;
+  char detail[256] = {0};
+};
+
+LocalDeviceCheck check_local_devices(int local_rank, MPI_Comm shm) {
+  LocalDeviceCheck r;
+  int dev_count = 0;
+  const cudaError_t err = cudaGetDeviceCount(&dev_count);
+  int bound = 0;
+  if (err == cudaSuccess && dev_count > 0) {
+    bound = gpu::gpu_set_device_for_rank(local_rank) ? 1 : 0;
+  }
+
+  // A rank that cannot bind must not leave its peers waiting in the UUID
+  // exchange below: take one node-wide vote first, then either everyone
+  // gathers UUIDs or no one does.
+  int all_bound = 0;
+  MPI_Allreduce(&bound, &all_bound, 1, MPI_INT, MPI_MIN, shm);
+  if (!all_bound) {
+    if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver) {
+      r.skip = 1;
+      std::snprintf(r.detail, sizeof(r.detail), "no usable CUDA device (%s)",
+                    cudaGetErrorString(err));
+    } else if (err != cudaSuccess) {
+      r.fail = 1;
+      std::snprintf(r.detail, sizeof(r.detail), "cudaGetDeviceCount: %s",
+                    cudaGetErrorString(err));
+    } else if (dev_count <= 0) {
+      r.fail = 1;
+      std::snprintf(r.detail, sizeof(r.detail), "cudaGetDeviceCount reported no devices");
+    } else {
+      r.fail = 1;
+      std::snprintf(r.detail, sizeof(r.detail), "failed to bind CUDA device");
+    }
+  } else {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    const int props_ok = (cudaGetDevice(&dev) == cudaSuccess &&
+                          cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+                             ? 1
+                             : 0;
+    int all_props = 0;
+    MPI_Allreduce(&props_ok, &all_props, 1, MPI_INT, MPI_MIN, shm);
+    if (!all_props) {
+      if (!props_ok) {
+        r.fail = 1;
+        std::snprintf(r.detail, sizeof(r.detail), "cudaGetDeviceProperties failed");
+      }
+    } else {
+      // A CUDA UUID is 16 raw bytes; send it in a fixed-size slot so every
+      // rank contributes identically regardless of how many devices it sees.
+      static constexpr int kSlot = 16;
+      char uuid[kSlot];
+      std::memcpy(uuid, prop.uuid.bytes, sizeof(uuid));
+      int lsize = 1;
+      MPI_Comm_size(shm, &lsize);
+      std::vector<char> all((size_t)lsize * kSlot, 0);
+      if (MPI_Allgather(uuid, kSlot, MPI_CHAR, all.data(), kSlot, MPI_CHAR, shm) != MPI_SUCCESS) {
+        r.fail = 1;
+        std::snprintf(r.detail, sizeof(r.detail), "MPI_Allgather of CUDA UUIDs failed");
+      } else {
+        for (int i = 0; i < lsize && !r.skip; ++i) {
+          for (int j = i + 1; j < lsize; ++j) {
+            if (std::memcmp(&all[(size_t)i * kSlot], &all[(size_t)j * kSlot], kSlot) == 0) {
+              r.skip = 1;
+              std::snprintf(r.detail, sizeof(r.detail),
+                            "%d local MPI rank(s) bind the same CUDA device; use at most one "
+                            "rank per GPU",
+                            lsize);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Propagate the verdict to every rank in this shared-memory domain so the
+  // caller can print one message and the whole job exits consistently.
+  int loc[2] = {r.skip, r.fail};
+  int all[2] = {0, 0};
+  MPI_Allreduce(loc, all, 2, MPI_INT, MPI_MAX, shm);
+  r.skip = all[0];
+  r.fail = all[1];
+  return r;
 }
 
 template <typename T>
@@ -111,6 +221,19 @@ bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int r
   ok = vec_eq(a.hub_sig0, b.hub_sig0, "hub_sig0", tag, rank) && ok;
   ok = vec_eq(a.hub_sig1, b.hub_sig1, "hub_sig1", tag, rank) && ok;
   return ok;
+}
+
+// The synthetic builders allocate unit net weights.  Give them small
+// non-unit weights so the weighted cut/km1 and coarsening paths are exercised
+// end to end (roundtrip, remap, and partition quality).
+void apply_net_weights(DistGraph& g, uint64_t seed, int max_w = 5) {
+  if (g.nnets <= 0 || g.net_dir.active) return;
+  if (g.net_w.size() != (size_t)g.nnets) g.net_w.assign((size_t)g.nnets, 1);
+  for (int e = 0; e < g.nnets; ++e) {
+    uint64_t x = (uint64_t)(uint32_t)e * 0x9e3779b97f4a7c15ull ^ seed;
+    g.net_w[(size_t)e] = 1 + (int)((x >> 33) % (uint64_t)std::max(1, max_w));
+  }
+  g.unit_net_w = false;
 }
 
 bool test_roundtrip(const gpu::DeviceComm& dc, const DistGraph& g, const char* tag, int rank) {
@@ -651,6 +774,693 @@ bool check_hub_pins_strictly_local(const DistGraph& g) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Host-side oracles.  The GPU tests below must not only be self-consistent:
+// they also have to produce a partition whose quality is in the same league
+// as the serial reference implementation.  Everything here works on a
+// gathered copy, so the GPU-side data path is still the one under test.
+// ---------------------------------------------------------------------------
+
+struct GatheredGraph {
+  int n = 0;
+  int nnets = 0;
+  std::vector<int> v0;
+  std::vector<int> vw;
+  std::vector<int> net_w;
+  std::vector<std::vector<int>> pins;
+};
+
+bool gather_ints_root(MPI_Comm comm, const std::vector<int>& local, int root,
+                      std::vector<int>* out) {
+  int nr = 1, rk = 0;
+  MPI_Comm_size(comm, &nr);
+  MPI_Comm_rank(comm, &rk);
+  const int loc = (int)local.size();
+  long long loc64 = loc, total64 = 0;
+  if (MPI_Allreduce(&loc64, &total64, 1, MPI_LONG_LONG, MPI_SUM, comm) != MPI_SUCCESS) {
+    return false;
+  }
+  // All ranks see the same overflow decision, so no rank can skip the
+  // following collectives and deadlock the others.
+  if (total64 > (long long)std::numeric_limits<int>::max()) return false;
+  std::vector<int> cnt((size_t)nr, 0), disp((size_t)nr, 0);
+  if (MPI_Gather(&loc, 1, MPI_INT, cnt.data(), 1, MPI_INT, root, comm) != MPI_SUCCESS) {
+    return false;
+  }
+  if (rk == root) {
+    long long off = 0;
+    for (int r = 0; r < nr; ++r) {
+      disp[(size_t)r] = (int)off;
+      off += cnt[(size_t)r];
+    }
+    out->assign((size_t)total64, 0);
+  }
+  const int* send = local.empty() ? nullptr : local.data();
+  int* recv = (rk == root && total64 > 0) ? out->data() : nullptr;
+  return MPI_Gatherv(send, loc, MPI_INT, recv, cnt.data(), disp.data(), MPI_INT, root, comm) ==
+         MPI_SUCCESS;
+}
+
+// DistGraph keeps vw either as a rank-local slice or as the global vector
+// depending on the loader.  Both are valid; normalize to the local slice.
+bool local_vertex_weights(const DistGraph& g, std::vector<int>* local) {
+  const int v_lo = g.v0[(size_t)g.rank];
+  const int v_hi = g.v0[(size_t)g.rank + 1];
+  const int loc = std::max(0, v_hi - v_lo);
+  if (g.vw.empty()) {
+    local->assign((size_t)loc, 1);
+  } else if ((int)g.vw.size() == loc) {
+    *local = g.vw;
+  } else if ((int)g.vw.size() == g.n && v_lo >= 0 && v_hi <= g.n) {
+    local->assign(g.vw.begin() + v_lo, g.vw.begin() + v_hi);
+  } else {
+    return false;
+  }
+  for (int w : *local) {
+    if (w <= 0) return false;
+  }
+  return true;
+}
+
+// Gather one distributed graph into CSR form on `root`.  Small owned nets are
+// present in full on their owner; sharded hub nets are the union of every
+// rank's local pins.  A (net, weight, pin) triple therefore reconstructs the
+// global graph exactly once after the per-net union below.
+bool gather_graph_root(const DistGraph& g, int root, GatheredGraph* out, std::string* why) {
+  int rk = 0;
+  MPI_Comm_rank(g.comm, &rk);
+  int local_ok = 1;
+  if (g.rank < 0 || g.rank + 1 >= (int)g.v0.size() || g.n < 0 || g.nnets < 0) local_ok = 0;
+  if (local_ok && g.hub_pins.size() != g.hub_ids.size()) local_ok = 0;
+  if (local_ok && !g.owned_ids.empty() &&
+      g.owned_ptr.size() != g.owned_ids.size() + 1) {
+    local_ok = 0;
+  }
+  if (local_ok && !g.unit_net_w && !g.net_dir.active &&
+      (int)g.net_w.size() < g.nnets) {
+    local_ok = 0;
+  }
+
+  std::vector<int> loc_vw;
+  if (local_ok && !local_vertex_weights(g, &loc_vw)) local_ok = 0;
+
+  std::vector<int> payload;
+  if (local_ok) {
+    size_t npins = g.owned_data.size();
+    for (const auto& hp : g.hub_pins) npins += hp.size();
+    if (npins > (size_t)std::numeric_limits<int>::max() / 3u) local_ok = 0;
+    if (local_ok) payload.reserve(npins * 3u);
+  }
+  if (local_ok) {
+    auto add_net = [&](int e, const int* pins, size_t len) {
+      if (e < 0 || e >= g.nnets) {
+        local_ok = 0;
+        return;
+      }
+      const int w = g.net_wt(e);
+      if (w <= 0) {
+        local_ok = 0;
+        return;
+      }
+      for (size_t j = 0; j < len; ++j) {
+        const int v = pins[j];
+        if (v < 0 || v >= g.n) {
+          local_ok = 0;
+          return;
+        }
+        payload.push_back(e);
+        payload.push_back(w);
+        payload.push_back(v);
+      }
+    };
+    for (size_t i = 0; i < g.owned_ids.size() && local_ok; ++i) {
+      auto sp = g.owned_span((int)i);
+      add_net(g.owned_ids[i], sp.data(), sp.size());
+    }
+    for (size_t i = 0; i < g.hub_ids.size() && local_ok; ++i) {
+      const auto& hp = g.hub_pins[i];
+      add_net(g.hub_ids[i], hp.data(), hp.size());
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, g.comm);
+  if (!all_ok) {
+    if (rk == root && why) *why = "rank-local graph arrays are inconsistent";
+    return false;
+  }
+
+  std::vector<int> all_vw, all_payload;
+  if (!gather_ints_root(g.comm, loc_vw, root, &all_vw) ||
+      !gather_ints_root(g.comm, payload, root, &all_payload)) {
+    if (rk == root && why) *why = "MPI_Gatherv failed";
+    return false;
+  }
+  if (rk != root) return true;
+
+  if ((int)all_vw.size() != g.n) {
+    if (why) *why = "vertex-weight gather has the wrong length";
+    return false;
+  }
+  if (all_payload.size() % 3u != 0u) {
+    if (why) *why = "net payload is not a multiple of three";
+    return false;
+  }
+
+  out->n = g.n;
+  out->nnets = g.nnets;
+  out->v0 = g.v0;
+  out->vw = std::move(all_vw);
+  out->pins.assign((size_t)g.nnets, {});
+  out->net_w.assign((size_t)g.nnets, 1);
+  std::vector<char> have_w((size_t)g.nnets, 0);
+  for (size_t i = 0; i + 2 < all_payload.size(); i += 3) {
+    const int e = all_payload[i];
+    const int w = all_payload[i + 1];
+    const int v = all_payload[i + 2];
+    if (e < 0 || e >= g.nnets || v < 0 || v >= g.n || w <= 0) {
+      if (why) *why = "gathered pin tuple is out of range";
+      return false;
+    }
+    if (!have_w[(size_t)e]) {
+      out->net_w[(size_t)e] = w;
+      have_w[(size_t)e] = 1;
+    } else if (out->net_w[(size_t)e] != w) {
+      if (why) *why = "ranks disagree on a net weight";
+      return false;
+    }
+    out->pins[(size_t)e].push_back(v);
+  }
+  for (auto& p : out->pins) {
+    std::sort(p.begin(), p.end());
+    p.erase(std::unique(p.begin(), p.end()), p.end());
+  }
+  return true;
+}
+
+struct CutScore {
+  int64_t cut_net = 0;  // sum of weights of nets touching >1 part
+  int64_t conn = 0;     // sum over cut nets of weight * (parts - 1)
+  bool valid = false;
+};
+
+CutScore score_partition(const GatheredGraph& g, const std::vector<int>& part, int k) {
+  CutScore s;
+  if (k < 2 || (int)part.size() != g.n) return s;
+  for (int p : part) {
+    if (p < 0 || p >= k) return s;
+  }
+  std::vector<int> seen((size_t)k, 0);
+  int stamp = 1;
+  for (int e = 0; e < g.nnets; ++e) {
+    int lambda = 0;
+    for (int v : g.pins[(size_t)e]) {
+      const int p = part[(size_t)v];
+      if (seen[(size_t)p] != stamp) {
+        seen[(size_t)p] = stamp;
+        ++lambda;
+      }
+    }
+    ++stamp;
+    if (stamp == (1 << 30)) {
+      std::fill(seen.begin(), seen.end(), 0);
+      stamp = 1;
+    }
+    if (lambda > 1) {
+      const int64_t w = g.net_w[(size_t)e];
+      s.cut_net += w;
+      s.conn += (int64_t)(lambda - 1) * w;
+    }
+  }
+  s.valid = true;
+  return s;
+}
+
+bool partition_is_balanced(const GatheredGraph& g, const std::vector<int>& part, int k,
+                           double eps) {
+  if (k < 2 || (int)part.size() != g.n) return false;
+  std::vector<int64_t> pw((size_t)k, 0);
+  for (int v = 0; v < g.n; ++v) {
+    const int p = part[(size_t)v];
+    if (p < 0 || p >= k) return false;
+    // Vertex weights are validated positive by gather_graph_root, so this is
+    // the exact same sum device_kway_metrics forms on the GPU.
+    pw[(size_t)p] += g.vw[(size_t)v];
+  }
+  int64_t total = 0;
+  for (int64_t w : pw) total += w;
+  if (total <= 0) return false;
+  const double avg = (double)total / (double)k;
+  for (int64_t w : pw) {
+    if ((double)w > (1.0 + eps) * avg + 1e-6) return false;
+  }
+  return true;
+}
+
+// Deterministic serial reference.  This is the same implementation exercised
+// by tests/check_dist_patoh.cpp, run once on rank 0 with adaptive quality
+// settings.  The GPU must not be materially worse than it.
+bool serial_reference_partition(const GatheredGraph& g, int k, double eps,
+                                std::vector<int>* part, CutScore* score, bool* balanced,
+                                std::string* why) {
+  if (g.n <= 0 || g.nnets < 0) return false;
+  Hypergraph h = build_hypergraph_csr(g.n, g.vw, g.pins, g.net_w);
+  MlParams mp;
+  mlparams_profile_adaptive(mp);
+  mp.coarsen_to = 200;
+  mp.coarsen_frac = 0.05;
+  mp.nemu_gpus = 8;
+  mp.nodes = 2;
+  mp.nseeds = 64;
+  mp.phi = 0.25;
+  mp.maxrounds = 30;
+  mp.kway_style = 2;
+
+  std::vector<int> p;
+  if (k == 2) {
+    BisectResult br = multilevel_bisect_dist(h, eps, mp, nullptr, nullptr);
+    p = std::move(br.part);
+  } else {
+    p = recursive_bisect_dist(h, k, eps, mp, nullptr, RecurObjective::Connectivity, nullptr);
+  }
+  if ((int)p.size() != g.n) {
+    if (why) *why = "serial reference returned the wrong number of labels";
+    return false;
+  }
+  CutScore s = score_partition(g, p, k);
+  if (!s.valid) {
+    if (why) *why = "serial reference returned invalid labels";
+    return false;
+  }
+  *balanced = partition_is_balanced(g, p, k, eps);
+  *score = s;
+  *part = std::move(p);
+  return true;
+}
+
+bool serial_reference_cached(const GatheredGraph& g, int k, double eps, CutScore* score,
+                             bool* balanced, std::string* why) {
+  auto mix64 = [](uint64_t x) -> uint64_t {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  };
+  uint64_t h0 = 0x9e3779b97f4a7c15ULL;
+  uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+  auto feed = [&](uint64_t v) {
+    h0 = mix64(h0 ^ v);
+    h1 = mix64((h1 * 0x94d049bb133111ebULL) ^ (v + 0x517cc1b727220a95ULL));
+  };
+  uint64_t eps_bits = 0;
+  std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
+  feed(0x5245465f7631ULL);  // version + fixed params (coarsen_to=200, nseeds=64, maxrounds=30)
+  feed((uint64_t)g.n);
+  feed((uint64_t)g.nnets);
+  feed((uint64_t)k);
+  feed(eps_bits);
+  for (int w : g.vw) feed((uint64_t)(uint32_t)w);
+  for (int e = 0; e < g.nnets; ++e) {
+    feed((uint64_t)(uint32_t)g.net_w[(size_t)e]);
+    feed((uint64_t)g.pins[(size_t)e].size());
+    for (int v : g.pins[(size_t)e]) feed((uint64_t)(uint32_t)v);
+  }
+
+  struct CachedRef {
+    CutScore score;
+    bool balanced = false;
+  };
+  const std::pair<uint64_t, uint64_t> key(h0, h1);
+  static std::map<std::pair<uint64_t, uint64_t>, CachedRef> mem_cache;
+  auto it = mem_cache.find(key);
+  if (it != mem_cache.end()) {
+    *score = it->second.score;
+    *balanced = it->second.balanced;
+    return true;
+  }
+
+  const char* cache_dir = std::getenv("DIST_PATOH_REF_CACHE_DIR");
+  std::string cache_path;
+  if (cache_dir && *cache_dir) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "/%016llx_%016llx.txt", (unsigned long long)h0,
+                  (unsigned long long)h1);
+    cache_path = std::string(cache_dir) + name;
+    std::ifstream in(cache_path);
+    int valid_i = 0, bal_i = 0;
+    long long c_conn = 0, c_cut = 0;
+    if (in >> valid_i >> bal_i >> c_conn >> c_cut && valid_i == 1) {
+      CachedRef entry;
+      entry.score.valid = true;
+      entry.score.conn = (int64_t)c_conn;
+      entry.score.cut_net = (int64_t)c_cut;
+      entry.balanced = (bal_i != 0);
+      mem_cache[key] = entry;
+      *score = entry.score;
+      *balanced = entry.balanced;
+      return true;
+    }
+  }
+
+  std::vector<int> ref_part;
+  if (!serial_reference_partition(g, k, eps, &ref_part, score, balanced, why)) return false;
+
+  CachedRef entry;
+  entry.score = *score;
+  entry.balanced = *balanced;
+  mem_cache[key] = entry;
+
+  if (!cache_path.empty()) {
+    ::mkdir(cache_dir, 0755);
+    std::string tmp_path = cache_path + ".tmp." + std::to_string((long long)::getpid());
+    std::ofstream out(tmp_path);
+    if (out) {
+      out << 1 << ' ' << (*balanced ? 1 : 0) << ' ' << (long long)score->conn << ' '
+          << (long long)score->cut_net << '\n';
+      out.close();
+      if (out) std::rename(tmp_path.c_str(), cache_path.c_str());
+    }
+  }
+  return true;
+}
+
+struct NaiveBaseline {
+  int64_t conn = 0;
+  int64_t cut_net = 0;
+  bool balanced = false;
+  bool valid = false;
+  const char* name = "";
+};
+
+// A partitioner that cannot beat deterministic vertex-order/round-robin/LPT
+// assignments is broken, regardless of what the serial reference does.
+NaiveBaseline naive_baseline(const GatheredGraph& g, int k, double eps) {
+  NaiveBaseline best;
+  if (k < 2 || g.n <= 0) return best;
+  std::vector<int> block((size_t)g.n, 0), rr((size_t)g.n, 0), lpt((size_t)g.n, 0);
+  for (int v = 0; v < g.n; ++v) {
+    block[(size_t)v] = (int)std::min<int64_t>((int64_t)k - 1, (int64_t)v * k / g.n);
+    rr[(size_t)v] = v % k;
+  }
+  std::vector<int> ord((size_t)g.n);
+  std::iota(ord.begin(), ord.end(), 0);
+  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+    if (g.vw[(size_t)a] != g.vw[(size_t)b]) return g.vw[(size_t)a] > g.vw[(size_t)b];
+    return a < b;
+  });
+  std::vector<int64_t> pw((size_t)k, 0);
+  for (int v : ord) {
+    const int p = (int)(std::min_element(pw.begin(), pw.end()) - pw.begin());
+    lpt[(size_t)v] = p;
+    pw[(size_t)p] += std::max(1, g.vw[(size_t)v]);
+  }
+
+  auto consider = [&](const std::vector<int>& p, const char* name) {
+    CutScore cs = score_partition(g, p, k);
+    if (!cs.valid) return;
+    const bool bal = partition_is_balanced(g, p, k, eps);
+    const bool better = !best.valid || (bal && !best.balanced) ||
+                        (bal == best.balanced && cs.conn < best.conn);
+    if (better) {
+      best.conn = cs.conn;
+      best.cut_net = cs.cut_net;
+      best.balanced = bal;
+      best.valid = true;
+      best.name = name;
+    }
+  };
+  consider(block, "block");
+  consider(rr, "round_robin");
+  consider(lpt, "lpt");
+  return best;
+}
+
+// Quality gate shared by every k-way/deep-MGP test.  `part`, `gpu_conn` and
+// `gpu_cut` are the already-downloaded GPU result; the fine graph is gathered
+// only on rank 0, so the reference runs exactly once per configuration.
+// The allowed ratio over the serial reference is configurable with
+// DIST_PATOH_QUALITY_SLACK (default 1.5, the repo's usual tolerance).
+double quality_slack() {
+  const char* s = std::getenv("DIST_PATOH_QUALITY_SLACK");
+  const double v = (s && *s) ? std::atof(s) : 1.5;
+  return (v >= 1.0 && v <= 100.0) ? v : 1.5;
+}
+
+bool check_cut_quality(const DistGraph& fine, const std::vector<int>& part, int k,
+                       int64_t gpu_conn, int64_t gpu_cut, const char* tag, double eps,
+                       const std::vector<int>* part_b = nullptr, int64_t b_conn = 0,
+                       int64_t b_cut = 0) {
+  int rk = 0;
+  MPI_Comm_rank(fine.comm, &rk);
+  GatheredGraph gg;
+  std::string why;
+  int root_ok = gather_graph_root(fine, 0, &gg, &why) ? 1 : 0;
+  MPI_Bcast(&root_ok, 1, MPI_INT, 0, fine.comm);
+  if (!root_ok) {
+    if (rk == 0) {
+      std::fprintf(stderr, "[FAIL] quality_%s: graph gather failed (%s)\n", tag, why.c_str());
+    }
+    return false;
+  }
+
+  int ok = 1;
+  if (rk == 0) {
+    CutScore ref;
+    bool ref_bal = false;
+    std::string ref_why;
+    const bool ref_ok = serial_reference_cached(gg, k, eps, &ref, &ref_bal, &ref_why);
+    if (!ref_ok) {
+      std::fprintf(stderr, "[FAIL] quality_%s k=%d: serial reference failed (%s)\n", tag, k,
+                   ref_why.c_str());
+      ok = 0;
+    }
+
+    const NaiveBaseline nb = naive_baseline(gg, k, eps);
+    if (!nb.valid) {
+      std::fprintf(stderr, "[FAIL] quality_%s k=%d: no valid naive baseline\n", tag, k);
+      ok = 0;
+    }
+
+    auto verify_one = [&](const char* which, const std::vector<int>& p, int64_t conn, int64_t cut) {
+      const CutScore gpu_score = score_partition(gg, p, k);
+      if (!gpu_score.valid || gpu_score.conn != conn || gpu_score.cut_net != cut) {
+        std::fprintf(stderr,
+                     "[FAIL] quality_%s%s k=%d: downloaded partition does not reproduce GPU "
+                     "metrics (host conn=%lld cut=%lld, gpu conn=%lld cut=%lld)\n",
+                     tag, which, k, (long long)gpu_score.conn, (long long)gpu_score.cut_net,
+                     (long long)conn, (long long)cut);
+        ok = 0;
+      }
+      if (!partition_is_balanced(gg, p, k, eps)) {
+        std::fprintf(stderr,
+                     "[FAIL] quality_%s%s k=%d: downloaded partition exceeds the %.3f balance cap\n",
+                     tag, which, k, eps);
+        ok = 0;
+      }
+      if (nb.valid) {
+        const int64_t naive_lim = nb.conn + std::max<int64_t>(4, nb.conn / 10);
+        if (conn > naive_lim) {
+          std::fprintf(stderr,
+                       "[FAIL] quality_%s%s k=%d: gpu conn=%lld worse than naive %s=%lld "
+                       "(limit=%lld)\n",
+                       tag, which, k, (long long)conn, nb.name, (long long)nb.conn,
+                       (long long)naive_lim);
+          ok = 0;
+        }
+      }
+      if (ref_ok && ref_bal) {
+        const double slack = quality_slack();
+        const int64_t ref_lim =
+            (ref.conn < 8) ? ref.conn + 4 : (int64_t)std::ceil(slack * (double)ref.conn);
+        if (conn > ref_lim) {
+          std::fprintf(stderr,
+                       "[FAIL] quality_%s%s k=%d: gpu conn=%lld exceeds %.2fx serial "
+                       "reference=%lld (limit=%lld); gpu cut=%lld serial cut=%lld\n",
+                       tag, which, k, (long long)conn, slack, (long long)ref.conn,
+                       (long long)ref_lim, (long long)cut, (long long)ref.cut_net);
+          ok = 0;
+        }
+      } else if (ref_ok && which[0] == '\0') {
+        std::printf(
+            "  [WARN] quality_%s k=%d: serial reference is unbalanced; relying on the naive "
+            "baseline\n",
+            tag, k);
+      }
+    };
+
+    verify_one("", part, gpu_conn, gpu_cut);
+    if (part_b) verify_one("_run2", *part_b, b_conn, b_cut);
+
+    std::printf(
+        "  %s quality_%s k=%d gpu_conn=%lld gpu_cut=%lld ref_conn=%lld ref_cut=%lld "
+        "ref_bal=%d naive=%s:%lld gpu/ref=%.2f\n",
+        ok ? "[PASS]" : "[FAIL]", tag, k, (long long)gpu_conn, (long long)gpu_cut,
+        (long long)ref.conn, (long long)ref.cut_net, (int)(ref_ok && ref_bal), nb.name,
+        (long long)nb.conn, ref.conn > 0 ? (double)gpu_conn / (double)ref.conn : 0.0);
+  }
+  MPI_Bcast(&ok, 1, MPI_INT, 0, fine.comm);
+  return ok != 0;
+}
+
+// Independent coarsening oracle: reconstruct the expected coarse graph from
+// the fine graph plus `coarse_of`, then compare it with what the GPU produced.
+// This checks the c_max cap (a single vertex heavier than the cap is allowed to
+// stay a singleton), exact cluster weights, net-weight preservation after
+// dedup, and that every coarse vertex is reachable.
+bool check_coarsen_invariants(const DistGraph& fine, const gpu::CoarsenOutput& cout,
+                              const std::vector<int>& map_loc, const DistGraph& coarse,
+                              int c_max, const char* tag) {
+  int rk = 0;
+  MPI_Comm_rank(fine.comm, &rk);
+
+  // A rank must not list the same net twice: duplicate ids can hide a failed
+  // dedup from the multiset comparison below (two identical entries simply
+  // sum to the same expected weight).
+  int local_ids_ok = 1;
+  {
+    std::vector<char> seen((size_t)std::max(0, coarse.nnets), 0);
+    auto mark = [&](const std::vector<int>& ids) {
+      for (int e : ids) {
+        if (e < 0 || e >= coarse.nnets || seen[(size_t)e]) {
+          local_ids_ok = 0;
+          return;
+        }
+        seen[(size_t)e] = 1;
+      }
+    };
+    mark(coarse.owned_ids);
+    if (local_ids_ok) mark(coarse.hub_ids);
+  }
+  int all_ids_ok = 0;
+  MPI_Allreduce(&local_ids_ok, &all_ids_ok, 1, MPI_INT, MPI_MIN, fine.comm);
+  if (!all_ids_ok) {
+    if (rk == 0) {
+      std::fprintf(stderr, "[FAIL] coarsen_exact_%s: duplicate or out-of-range coarse net id\n",
+                   tag);
+    }
+    return false;
+  }
+
+  std::vector<int> map;
+  int map_ok = gather_ints_root(fine.comm, map_loc, 0, &map) ? 1 : 0;
+  int all_map_ok = 0;
+  MPI_Allreduce(&map_ok, &all_map_ok, 1, MPI_INT, MPI_MIN, fine.comm);
+  if (!all_map_ok) {
+    if (rk == 0) std::fprintf(stderr, "[FAIL] coarsen_exact_%s: map gather failed\n", tag);
+    return false;
+  }
+
+  GatheredGraph fg, cg;
+  std::string fwhy, cwhy;
+  const bool f_ok = gather_graph_root(fine, 0, &fg, &fwhy);
+  const bool c_ok = gather_graph_root(coarse, 0, &cg, &cwhy);
+  int root_ok = (f_ok && c_ok) ? 1 : 0;
+  MPI_Bcast(&root_ok, 1, MPI_INT, 0, fine.comm);
+  if (!root_ok) {
+    if (rk == 0) {
+      std::fprintf(stderr, "[FAIL] coarsen_exact_%s: graph gather failed (%s%s)\n", tag,
+                   fwhy.c_str(), cwhy.c_str());
+    }
+    return false;
+  }
+
+  int ok = 1;
+  if (rk == 0) {
+    std::string err;
+    auto fail = [&](const std::string& s) {
+      if (ok) err = s;
+      ok = 0;
+    };
+    const int ncoarse = cout.ncoarse;
+    if ((int)map.size() != fine.n) fail("coarse_of length != n");
+    if (ncoarse <= 0 || ncoarse > fine.n) fail("invalid ncoarse");
+    if (cg.n != ncoarse) fail("downloaded coarse.n != ncoarse");
+    if (cg.v0.size() != (size_t)fine.nranks + 1 || cg.v0.front() != 0 ||
+        cg.v0.back() != ncoarse) {
+      fail("coarse.v0 is not a partition of [0,ncoarse)");
+    }
+    if ((int)cg.vw.size() != ncoarse) fail("coarse.vw length != ncoarse");
+
+    // Everything below indexes map/cg.vw; only run it after the structural
+    // checks above have passed, otherwise a bad GPU result could turn a test
+    // failure into an out-of-bounds read.
+    std::vector<int64_t> exp_vw;
+    if (ok) {
+      exp_vw.assign((size_t)ncoarse, 0);
+      std::vector<int> exp_cnt((size_t)ncoarse, 0);
+      for (int v = 0; v < fine.n && ok; ++v) {
+        const int c = map[(size_t)v];
+        if (c < 0 || c >= ncoarse) {
+          fail("coarse_of value out of range");
+          break;
+        }
+        exp_vw[(size_t)c] += std::max(1, fg.vw[(size_t)v]);
+        ++exp_cnt[(size_t)c];
+      }
+      for (int c = 0; c < ncoarse && ok; ++c) {
+        if (exp_vw[(size_t)c] <= 0) fail("empty coarse cluster");
+        // A single vertex heavier than c_max cannot be merged; the cap applies
+        // to the clusters the coarsener actually forms.
+        if (exp_cnt[(size_t)c] > 1 && exp_vw[(size_t)c] > c_max) {
+          fail("multi-vertex cluster exceeds c_max");
+        }
+        if (cg.vw[(size_t)c] != exp_vw[(size_t)c]) fail("cluster weight mismatch");
+      }
+
+      std::map<std::vector<int>, int64_t> expected, actual;
+      for (int e = 0; e < fine.nnets; ++e) {
+        const auto& fp = fg.pins[(size_t)e];
+        if (fp.size() <= 1) continue;
+        std::vector<int> key;
+        key.reserve(fp.size());
+        for (int v : fp) key.push_back(map[(size_t)v]);
+        std::sort(key.begin(), key.end());
+        key.erase(std::unique(key.begin(), key.end()), key.end());
+        if (key.size() <= 1) continue;
+        expected[key] += fg.net_w[(size_t)e];
+      }
+      for (int e = 0; e < cg.nnets; ++e) {
+        const auto& cp = cg.pins[(size_t)e];
+        if (cp.size() <= 1) continue;
+        actual[cp] += cg.net_w[(size_t)e];
+      }
+      if (expected != actual) {
+        fail("coarse net multiset or net weights changed");
+        int shown = 0;
+        for (const auto& kv : expected) {
+          auto it = actual.find(kv.first);
+          if (it == actual.end()) {
+            std::fprintf(stderr,
+                         "[FAIL] coarsen_exact_%s: missing coarse net (%zu pins, w=%lld)\n", tag,
+                         kv.first.size(), (long long)kv.second);
+          } else if (it->second != kv.second) {
+            std::fprintf(stderr, "[FAIL] coarsen_exact_%s: coarse net weight %lld != %lld\n", tag,
+                         (long long)it->second, (long long)kv.second);
+          } else {
+            continue;
+          }
+          if (++shown == 3) break;
+        }
+        for (const auto& kv : actual) {
+          if (expected.find(kv.first) == expected.end()) {
+            std::fprintf(stderr,
+                         "[FAIL] coarsen_exact_%s: unexpected coarse net (%zu pins, w=%lld)\n",
+                         tag, kv.first.size(), (long long)kv.second);
+            if (++shown == 3) break;
+          }
+        }
+      }
+    }
+    if (!ok) std::fprintf(stderr, "[FAIL] coarsen_exact_%s: %s\n", tag, err.c_str());
+    std::printf(
+        "  %s coarsen_exact_%s n=%d->%d nets=%d->%d max_cluster_w=%lld\n",
+        ok ? "[PASS]" : "[FAIL]", tag, fine.n, ncoarse, fine.nnets, cg.nnets,
+        (long long)(exp_vw.empty() ? 0
+                                   : *std::max_element(exp_vw.begin(), exp_vw.end())));
+  }
+  MPI_Bcast(&ok, 1, MPI_INT, 0, fine.comm);
+  return ok != 0;
+}
+
 bool test_remap_and_dedup_parity(const gpu::DeviceComm& dc, const DistGraph& g, int divisor,
                                  bool majority_owner, const char* tag) {
   std::vector<int> map, v0_new, vw_new;
@@ -757,10 +1567,14 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   cp.seed = 42;
 
   DistGraph cg_host;
+  std::vector<int> map_loc;
   if (!gpu::upload_from_host(g, &dg) || !gpu::device_coarsen_once(dc, dg, cp, &cout) ||
-      !cout.shrunk || cout.ncoarse >= g.n || !gpu::download_to_host(cout.coarse, &cg_host, &dc)) {
+      !cout.shrunk || cout.ncoarse >= g.n || !gpu::download_to_host(cout.coarse, &cg_host, &dc) ||
+      !cout.coarse_of.download(map_loc)) {
     local_ok = 0;
   } else {
+    const int loc = g.v0[(size_t)g.rank + 1] - g.v0[(size_t)g.rank];
+    if ((int)map_loc.size() != std::max(0, loc)) local_ok = 0;
     int64_t vw_fine = 0, vw_coarse = 0;
     for (int w : g.vw) vw_fine += std::max(1, w);
     for (int w : cg_host.vw) vw_coarse += std::max(1, w);
@@ -769,11 +1583,18 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
     rebuild_incidence_from_nets(inc_ref);
     if (cg_host.inc_ptr != inc_ref.inc_ptr || cg_host.inc_data != inc_ref.inc_data) local_ok = 0;
   }
-  int all_co_ok = 0;
-  MPI_Allreduce(&local_ok, &all_co_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  int all_co_basic = 0;
+  MPI_Allreduce(&local_ok, &all_co_basic, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+  bool exact_ok = true;
+  if (all_co_basic) {
+    exact_ok = check_coarsen_invariants(g, cout, map_loc, cg_host, cp.c_max, tag);
+  }
+  const int all_co_ok = all_co_basic && exact_ok ? 1 : 0;
   if (g.rank == 0) {
-    std::printf("%s coarsen_%s (n=%d->%d nnets=%d->%d)\n", all_co_ok ? "[PASS]" : "[FAIL]", tag,
-                g.n, cout.ncoarse, g.nnets, cg_host.nnets);
+    std::printf("%s coarsen_%s (n=%d->%d nnets=%d->%d exact=%d)\n",
+                all_co_ok ? "[PASS]" : "[FAIL]", tag, g.n, cout.ncoarse, g.nnets,
+                cg_host.nnets, (int)exact_ok);
   }
 
   DistGraph rg = g;
@@ -811,12 +1632,71 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
     if ((double)rw0 > cap + 1e-6 || (double)rw1 > cap + 1e-6) ref_ok = 0;
     if (distributed_connectivity(gpu_ref, 2) != rcut) ref_ok = 0;
   }
+
+  // Test hub-aware multi-pocket localized FM monotonicity, parity, and determinism
+  int fm_ok = ref_ok;
+  int64_t fw0 = 0, fw1 = 0, fcut = 0;
+  if (fm_ok) {
+    gpu::DeviceDistGraph drg2;
+    DistGraph gpu_fm, gpu_fm2;
+    if (!gpu::upload_from_host(gpu_ref, &drg2) ||
+        !gpu::device_localized_fm_bisect(dc, &drg, rp) ||
+        !gpu::device_part_weights(dc, drg, &fw0, &fw1) ||
+        !gpu::device_cut_connectivity(dc, drg, &fcut) ||
+        !gpu::download_to_host(drg, &gpu_fm, &dc) ||
+        !gpu::device_localized_fm_bisect(dc, &drg2, rp) ||
+        !gpu::download_to_host(drg2, &gpu_fm2, &dc)) {
+      fm_ok = 0;
+    } else {
+      double cap = (1.0 + rp.eps) * (double)(fw0 + fw1) / 2.0;
+      if ((double)fw0 > cap + 1e-6 || (double)fw1 > cap + 1e-6) fm_ok = 0;
+      if (fcut > rcut) fm_ok = 0;
+      if (distributed_connectivity(gpu_fm, 2) != fcut) fm_ok = 0;
+      if (gpu_fm.part != gpu_fm2.part) fm_ok = 0;
+    }
+  }
+  // Test direct k-way (k=4) localized FM monotonicity, balance, and determinism
+  int fm4_ok = fm_ok;
+  int64_t km1_before = 0, km1_after = 0;
+  if (fm4_ok) {
+    DistGraph rg4 = g;
+    rg4.part.resize((size_t)rg4.n);
+    for (int v = 0; v < rg4.n; ++v) rg4.part[(size_t)v] = (v * 7 + 3) % 4;
+    gpu::DeviceDistGraph dr4a, dr4b;
+    DistGraph h4_jet, h4_fm1, h4_fm2;
+    if (!gpu::upload_from_host(rg4, &dr4a) ||
+        !gpu::device_kway_rebalance(dc, &dr4a, 4, rp) ||
+        !gpu::device_kway_jet_refine(dc, &dr4a, 4, rp) ||
+        !gpu::download_to_host(dr4a, &h4_jet, &dc) ||
+        !gpu::upload_from_host(h4_jet, &dr4b) ||
+        !gpu::device_localized_fm_kway(dc, &dr4a, 4, rp) ||
+        !gpu::download_to_host(dr4a, &h4_fm1, &dc) ||
+        !gpu::device_localized_fm_kway(dc, &dr4b, 4, rp) ||
+        !gpu::download_to_host(dr4b, &h4_fm2, &dc)) {
+      fm4_ok = 0;
+    } else {
+      km1_before = distributed_connectivity(h4_jet, 4);
+      km1_after = distributed_connectivity(h4_fm1, 4);
+      std::vector<int64_t> pw4;
+      part_weight_vec(h4_fm1, pw4, 4);
+      int64_t tw4 = 0, mx4 = 0;
+      for (int p = 0; p < 4; ++p) {
+        tw4 += pw4[(size_t)p];
+        mx4 = std::max(mx4, pw4[(size_t)p]);
+      }
+      double cap4 = (1.0 + rp.eps) * (double)tw4 / 4.0;
+      if ((double)mx4 > cap4 + 1e-6) fm4_ok = 0;
+      if (km1_after > km1_before) fm4_ok = 0;
+      if (h4_fm1.part != h4_fm2.part) fm4_ok = 0;
+    }
+  }
   int all_ref_ok = 0;
-  MPI_Allreduce(&ref_ok, &all_ref_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  int both_ok = (ref_ok && fm_ok && fm4_ok) ? 1 : 0;
+  MPI_Allreduce(&both_ok, &all_ref_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (g.rank == 0) {
-    std::printf("%s ghosts_rebal_jet_%s (cut %lld->%lld w=[%lld,%lld])\n",
+    std::printf("%s ghosts_rebal_jet_fm_%s (k2 %lld->%lld->%lld k4 %lld->%lld)\n",
                 all_ref_ok ? "[PASS]" : "[FAIL]", tag, (long long)gcut, (long long)rcut,
-                (long long)rw0, (long long)rw1);
+                (long long)fcut, (long long)km1_before, (long long)km1_after);
   }
   return all_co_ok != 0 && all_ref_ok != 0;
 }
@@ -911,13 +1791,19 @@ bool test_vcycle_and_kway(const gpu::DeviceComm& dc, const DistGraph& g, int k, 
   }
   int all_ok = 0;
   MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  int quality_ok = 0;
+  if (all_ok) {
+    quality_ok = check_cut_quality(g, g_out.part, k, ks.km1, ks.cut, tag, vp.eps) ? 1 : 0;
+  }
+  const int combined = all_ok && quality_ok ? 1 : 0;
   if (g.rank == 0) {
     std::printf(
-        "%s kway_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d ms=%.1f [c=%.1f i=%.1f r=%.1f])\n",
-        all_ok ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1, ks.imb,
-        (int)ks.balanced, ks.ms_total, ks.ms_coarsen, ks.ms_init, ks.ms_refine);
+        "%s kway_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d quality=%d ms=%.1f "
+        "[c=%.1f i=%.1f r=%.1f])\n",
+        combined ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1, ks.imb,
+        (int)ks.balanced, quality_ok, ks.ms_total, ks.ms_coarsen, ks.ms_init, ks.ms_refine);
   }
-  return all_ok != 0;
+  return combined != 0;
 }
 
 bool test_deep_mgp_rec(const gpu::DeviceComm& dc, const DistGraph& g, int k, const char* tag) {
@@ -944,10 +1830,151 @@ bool test_deep_mgp_rec(const gpu::DeviceComm& dc, const DistGraph& g, int k, con
   }
   int all_ok = 0;
   MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  int quality_ok = 0;
+  if (all_ok) {
+    quality_ok = check_cut_quality(g, g_out.part, k, ks.km1, ks.cut, tag, vp.eps) ? 1 : 0;
+  }
+  const int combined = all_ok && quality_ok ? 1 : 0;
   if (g.rank == 0) {
-    std::printf("%s deep_mgp_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d ms=%.1f)\n",
-                all_ok ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1, ks.imb,
-                (int)ks.balanced, ks.ms_total);
+    std::printf("%s deep_mgp_%s (k=%d cut=%lld km1=%lld imb=%.4f bal=%d quality=%d ms=%.1f)\n",
+                combined ? "[PASS]" : "[FAIL]", tag, k, (long long)ks.cut, (long long)ks.km1,
+                ks.imb, (int)ks.balanced, quality_ok, ks.ms_total);
+  }
+  return combined != 0;
+}
+
+struct PartitionOutcome {
+  DistGraph g;
+  gpu::KWayStats ks{};
+};
+
+bool run_partition_to_host(const gpu::DeviceComm& dc, const DistGraph& g, int k,
+                           const gpu::VCycleParams& vp, PartitionOutcome* out) {
+  auto agree = [&](bool local) {
+    int l = local ? 1 : 0, all = 0;
+    MPI_Allreduce(&l, &all, 1, MPI_INT, MPI_MIN, dc.comm);
+    return all != 0;
+  };
+  gpu::DeviceDistGraph dg;
+  if (!agree(gpu::upload_from_host(g, &dg))) return false;
+  gpu::KWayStats ks{};
+  if (!agree(gpu::device_partition_kway(dc, &dg, k, vp, &ks))) return false;
+  if (!agree(gpu::download_to_host(dg, &out->g, &dc))) return false;
+  out->ks = ks;
+  return true;
+}
+
+// Same seed, same input, fresh upload: verify that repeated runs suffer no leaked
+// device state, both reproduce valid balanced partitions within the quality bar,
+// and run-to-run connectivity remains bounded (allowing expected GPU FP-atomic and
+// symmetric part-relabeling variation).
+bool test_partition_determinism(const gpu::DeviceComm& dc, const DistGraph& g, int k, bool deep_mgp,
+                                const char* tag) {
+  gpu::VCycleParams vp;
+  vp.fold_at = 256;
+  vp.eps = 0.05;
+  vp.seed = 23;
+  vp.deep_mgp = deep_mgp;
+  vp.force_recursive = deep_mgp;
+
+  PartitionOutcome a, b;
+  const bool a_ok = run_partition_to_host(dc, g, k, vp, &a);
+  const bool b_ok = run_partition_to_host(dc, g, k, vp, &b);
+  int local_ok = (a_ok && b_ok) ? 1 : 0;
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  int quality_ok = 0;
+  if (all_ok) {
+    quality_ok = check_cut_quality(g, a.g.part, k, a.ks.km1, a.ks.cut, tag, vp.eps, &b.g.part,
+                                   b.ks.km1, b.ks.cut)
+                     ? 1
+                     : 0;
+  }
+
+  int local_stable = 0;
+  if (all_ok) {
+    const int64_t lo_km1 = std::max<int64_t>(8, std::min(a.ks.km1, b.ks.km1));
+    const int64_t hi_km1 = std::max(a.ks.km1, b.ks.km1);
+    const bool within_band = (hi_km1 <= (int64_t)std::ceil(1.35 * (double)lo_km1));
+    local_stable = ((int)a.g.part.size() == g.n && (int)b.g.part.size() == g.n && a.ks.balanced &&
+                    b.ks.balanced && within_band)
+                       ? 1
+                       : 0;
+  }
+  int all_stable = 0;
+  MPI_Allreduce(&local_stable, &all_stable, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  const int combined = all_ok && quality_ok && all_stable ? 1 : 0;
+  if (g.rank == 0) {
+    int diff = 0;
+    if (all_ok && (int)a.g.part.size() == g.n && (int)b.g.part.size() == g.n) {
+      for (int v = 0; v < g.n; ++v) {
+        if (a.g.part[(size_t)v] != b.g.part[(size_t)v]) ++diff;
+      }
+    }
+    std::printf(
+        "%s repeatability_%s (k=%d deep=%d diff=%d cut=%lld/%lld km1=%lld/%lld quality=%d)\n",
+        combined ? "[PASS]" : "[FAIL]", tag, k, (int)deep_mgp, diff, (long long)a.ks.cut,
+        (long long)b.ks.cut, (long long)a.ks.km1, (long long)b.ks.km1, quality_ok);
+  }
+  return combined != 0;
+}
+
+// Strict bitwise determinism test for community detection + multi-level coarsening
+// (covers small-net canonical ordering, hub-anchor atomicMax, arbitration tie-break,
+// Tier-3 exact overflow, top-2 sink retry, and deterministic isolated-root fallback).
+bool test_coarsen_bitwise_determinism(const gpu::DeviceComm& dc, const DistGraph& g,
+                                      const char* tag) {
+  auto run_once = [&](std::vector<int>* comm_out, std::vector<int>* lvl_n,
+                      std::vector<int>* lvl_nnets, std::vector<std::vector<int>>* lvl_cof,
+                      std::vector<std::vector<int>>* lvl_vw) -> bool {
+    gpu::DeviceDistGraph cur;
+    if (!gpu::upload_from_host(g, &cur)) return false;
+    if (cur.n >= 4096) {
+      if (!gpu::device_detect_communities(dc, &cur, 8, 42ULL)) return false;
+      if (cur.has_comm_id) {
+        if (!cur.comm_id.download(*comm_out)) return false;
+      }
+    }
+    int64_t tot_w = g.n;
+    for (int lvl = 0; lvl < 4 && cur.n > 64; ++lvl) {
+      gpu::CoarsenParams cp;
+      int denom = std::max(cur.n / 2, 64);
+      cp.c_max = std::max(2, (int)std::min<int64_t>(256, std::max<int64_t>(8, (int64_t)(2.5 * (double)tot_w / (double)denom))));
+      cp.seed = 42ULL;
+      cp.pass_seed = lvl;
+      gpu::CoarsenOutput co;
+      if (!gpu::device_coarsen_once(dc, cur, cp, &co)) return false;
+      if (!co.shrunk) break;
+      lvl_n->push_back(co.ncoarse);
+      lvl_nnets->push_back(co.coarse.nnets);
+      std::vector<int> cof, vw;
+      if (!co.coarse_of.download(cof) || !co.coarse.vw.download(vw)) return false;
+      lvl_cof->push_back(std::move(cof));
+      lvl_vw->push_back(std::move(vw));
+      cur = std::move(co.coarse);
+      if (lvl == 1 && cur.has_comm_id) {
+        cur.comm_id.reset();
+        cur.has_comm_id = false;
+      }
+    }
+    return true;
+  };
+
+  std::vector<int> comm_a, comm_b, na, nb, ma, mb;
+  std::vector<std::vector<int>> cofa, cofb, vwa, vwb;
+  bool ok_a = run_once(&comm_a, &na, &ma, &cofa, &vwa);
+  bool ok_b = run_once(&comm_b, &nb, &mb, &cofb, &vwb);
+
+  int loc_ok = (ok_a && ok_b && comm_a == comm_b && na == nb && ma == mb && cofa == cofb &&
+                vwa == vwb && !na.empty())
+                   ? 1
+                   : 0;
+  int all_ok = 0;
+  MPI_Allreduce(&loc_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (g.rank == 0) {
+    std::printf("%s coarsen_bitwise_det_%s (lvls=%zu/%zu final_n=%d/%d exact=%d)\n",
+                all_ok ? "[PASS]" : "[FAIL]", tag, na.size(), nb.size(),
+                na.empty() ? -1 : na.back(), nb.empty() ? -1 : nb.back(), all_ok);
   }
   return all_ok != 0;
 }
@@ -1102,6 +2129,7 @@ struct BenchCfg {
   bool deep_mgp = true;
   int vcycles = 2;
   bool prof = false;
+  bool determinism = false;
   int node_size = 0;
   int rma_counts = -1;
   int two_tier = -1;
@@ -1181,6 +2209,15 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     ok = gpu::device_partition_kway(dc, &dg, cfg.k, vp, &ks);
   }
 
+  if (!ok) {
+    std::fprintf(stderr, "[eval_gpu r%d/%d] partitioning failed (OOM or GPU error)\n", rank,
+                 nranks);
+    std::fflush(stderr);
+    if (nranks > 1) {
+      std::fflush(stdout);
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
   if (rank == 0) {
     std::printf(
         "GPU_BENCH name=%s ranks=%d k=%d n=%d nnets=%d pins=%lld load_ms=%.1f upload_ms=%.1f "
@@ -1188,7 +2225,7 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
         "coarse_n=%d cut=%lld km1=%lld imb=%.5f balanced=%d peak_dev_mb=%.2f ok=%d\n",
         tag.c_str(), nranks, cfg.k, g.n, g.nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
         ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
-        ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1024.0 * 1024.0), ok ? 1 : 0);
+        ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1048576.0), ok ? 1 : 0);
     if (cfg.prof) print_prof_telemetry(ks, nranks);
     std::fflush(stdout);
   }
@@ -1203,10 +2240,41 @@ int main(int argc, char** argv) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
-  if (!gpu::gpu_set_device_for_rank(get_local_node_rank())) {
-    if (rank == 0) std::fprintf(stderr, "[FAIL] failed to bind CUDA device\n");
+  // One rank per GPU is a hard requirement (see check_local_devices).  CTest
+  // treats 77 as SKIP, so a host where local ranks cannot bind distinct GPUs
+  // does not report a spurious failure for np=3/8.  The decision is taken
+  // collectively so every rank exits with the same code.
+  int local_size = 1;
+  MPI_Comm shm = MPI_COMM_NULL;
+  const int local_rank = get_local_node_rank(&local_size, &shm);
+  const LocalDeviceCheck dcheck = check_local_devices(local_rank, shm);
+  int shm_rank = 0;
+  MPI_Comm_rank(shm, &shm_rank);
+  if (dcheck.skip && shm_rank == 0) {
+    std::printf("[SKIP] %s\n", dcheck.detail[0] ? dcheck.detail
+                                                : "local ranks cannot bind distinct CUDA devices");
+    std::fflush(stdout);
+  }
+  if (dcheck.fail) {
+    std::fprintf(stderr, "[FAIL] rank %d: %s\n", rank,
+                 dcheck.detail[0] ? dcheck.detail : "CUDA device setup failed on a peer rank");
+  }
+  int any_fail = 0, any_skip = 0;
+  MPI_Allreduce(&dcheck.fail, &any_fail, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&dcheck.skip, &any_skip, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Comm_free(&shm);
+  if (any_fail) {
+    if (rank == 0) std::fprintf(stderr, "[FAIL] CUDA device setup failed on at least one rank\n");
     MPI_Finalize();
     return 1;
+  }
+  if (any_skip) {
+    if (rank == 0 && !dcheck.skip) {
+      std::printf("[SKIP] at least one node cannot map local MPI ranks to distinct CUDA devices\n");
+      std::fflush(stdout);
+    }
+    MPI_Finalize();
+    return 77;
   }
 
   BenchCfg cfg;
@@ -1243,6 +2311,8 @@ int main(int argc, char** argv) {
       cfg.deep_mgp = (std::atoi(next_s().c_str()) != 0);
     else if (a == "--prof")
       cfg.prof = (std::atoi(next_s().c_str()) != 0);
+    else if (a == "--determinism")
+      cfg.determinism = true;
     else if (a == "--node-size")
       cfg.node_size = std::atoi(next_s().c_str());
     else if (a == "--rma-counts")
@@ -1262,6 +2332,20 @@ int main(int argc, char** argv) {
 
     if (!cfg.mtx.empty() || cfg.synth_scale > 0) {
       rc = run_bench_mode(dc, cfg, rank, nranks);
+    } else if (cfg.determinism) {
+      bool ok = true;
+      int fit = 1;
+      DistGraph rmat = make_rmat(14, 12, 1, rank, nranks, true, 64, &fit);
+      ok = test_coarsen_bitwise_determinism(dc, rmat, "rmat14") && ok;
+      ok = test_partition_determinism(dc, rmat, 2, false, "rmat14") && ok;
+      ok = test_partition_determinism(dc, rmat, 4, false, "rmat14") && ok;
+      ok = test_partition_determinism(dc, rmat, 8, true, "rmat14") && ok;
+
+      DistGraph hub = make_hub(1024, 16, rank, nranks, true, 64);
+      ok = test_coarsen_bitwise_determinism(dc, hub, "hub1024") && ok;
+      ok = test_partition_determinism(dc, hub, 2, false, "hub1024") && ok;
+      ok = test_partition_determinism(dc, hub, 4, false, "hub1024") && ok;
+      rc = ok ? 0 : 1;
     } else {
       bool ok = true;
       int fit = 1;
@@ -1306,6 +2390,15 @@ int main(int argc, char** argv) {
 
       DistGraph rmat16 = make_rmat(16, 12, 1, rank, nranks, true, 64, &fit);
       ok = test_vcycle_and_kway(dc, rmat16, 2, "rmat16") && ok;
+
+      // Weighted variant: non-unit vertex and net weights exercise the weighted
+      // balance and km1 paths, including net-weight summation during dedup.
+      DistGraph rmat_w = make_rmat(12, 12, 5, rank, nranks, true, 64, &fit);
+      apply_weights(rmat_w, 7, true);
+      apply_net_weights(rmat_w, 9);
+      ok = test_roundtrip(dc, rmat_w, "rmat12_weighted", rank) && ok;
+      ok = test_coarsen_and_refine(dc, rmat_w, "rmat12_weighted") && ok;
+      ok = test_vcycle_and_kway(dc, rmat_w, 4, "rmat12_weighted") && ok;
       rc = ok ? 0 : 1;
     }
   }

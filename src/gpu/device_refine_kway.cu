@@ -206,6 +206,43 @@ __global__ void k_kway_sum_km1_arr(int n, bool unit_net_w, const int* __restrict
   atomicAdd(out_km1, (unsigned long long)w * (unsigned long long)(parts - 1));
 }
 
+__device__ __forceinline__ void dev_accum_net_conn(int k, uint64_t from_bit, uint64_t full_mask,
+                                                   uint64_t h, uint64_t one, int64_t w,
+                                                   int64_t* sm_conn_wid, int64_t* l_tot,
+                                                   int64_t* l_save, uint64_t* l_adj) {
+  if (one & from_bit) *l_save += w;
+  uint64_t other_mask = full_mask & ~from_bit;
+  uint64_t cand = h & other_mask;
+  *l_adj |= cand;
+  if (cand == 0ULL) {
+    *l_tot += w;
+    return;
+  }
+  if (cand == other_mask) {
+    // Net spans every part != from: (+w to sm_conn[p]) cancels (+w to l_tot) bit-for-bit.
+    return;
+  }
+  int c_cnt = __popcll((unsigned long long)cand);
+  if (c_cnt <= ((k - 1) >> 1)) {
+    *l_tot += w;
+    while (cand) {
+      int tp = __ffsll((long long)cand) - 1;
+      cand &= (cand - 1ULL);
+      atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]),
+                static_cast<unsigned long long>(w));
+    }
+  } else {
+    // Complement mask: skipping l_tot += w and adding -w to missing parts is bit-exact.
+    uint64_t miss = other_mask & ~cand;
+    unsigned long long neg_w = static_cast<unsigned long long>(-w);
+    while (miss) {
+      int tp = __ffsll((long long)miss) - 1;
+      miss &= (miss - 1ULL);
+      atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), neg_w);
+    }
+  }
+}
+
 __global__ void k_kway_eval_gains_warp(
     int loc, int v_lo, int n_loc_nets, int k, bool unit_net_w, bool strict_cap, double wave_cap,
     uint64_t wave_seed, const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
@@ -227,6 +264,7 @@ __global__ void k_kway_eval_gains_warp(
   int from = part[li];
   if (from < 0 || from >= k) from = 0;
   uint64_t from_bit = 1ULL << from;
+  uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
 
   int64_t l_tot = 0, l_save = 0;
@@ -238,16 +276,7 @@ __global__ void k_kway_eval_gains_warp(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    l_tot += w;
-    if (one & from_bit) l_save += w;
-    uint64_t cand = h & ~from_bit;
-    l_adj |= cand;
-    while (cand) {
-      int tp = __ffsll((long long)cand) - 1;
-      cand &= (cand - 1ULL);
-      atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn[wid][tp]),
-                static_cast<unsigned long long>(w));
-    }
+    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj);
   }
   __syncwarp();
 
@@ -391,13 +420,14 @@ __global__ void k_kway_apply_wave_moves(int loc, const int* __restrict__ loc_act
 }
 
 __global__ void k_kway_rebal_eval_warp(
-    int loc, int n_loc_nets, int k, int over_p, int single_target, int min_p, uint64_t under_mask,
-    double cap, bool unit_net_w, const int64_t* __restrict__ inc_ptr,
-    const int* __restrict__ inc_loc_net, const int* __restrict__ loc_net_w,
-    const int* __restrict__ vw_loc, const int* __restrict__ part_loc,
-    const int64_t* __restrict__ loc_net_has, const int64_t* __restrict__ loc_net_two,
-    const int64_t* __restrict__ pw, int* __restrict__ out_gains, int* __restrict__ out_targets,
-    int* __restrict__ out_bucket, unsigned long long* __restrict__ loc_bw) {
+    int loc, int n_loc_nets, int k, uint64_t eval_over_mask, bool batch_hist, int single_target,
+    int min_p, uint64_t under_mask, double cap, bool unit_net_w,
+    const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
+    const int* __restrict__ loc_net_w, const int* __restrict__ vw_loc,
+    const int* __restrict__ part_loc, const int64_t* __restrict__ loc_net_has,
+    const int64_t* __restrict__ loc_net_two, const int64_t* __restrict__ pw,
+    int* __restrict__ out_gains, int* __restrict__ out_targets, int* __restrict__ out_bucket,
+    unsigned long long* __restrict__ loc_bw) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -405,11 +435,11 @@ __global__ void k_kway_rebal_eval_warp(
   if (li >= loc) return;
 
   int from = part_loc[li];
-  if (from != over_p) {
+  if (from < 0 || from >= k || !(eval_over_mask & (1ULL << from))) {
     if (lane == 0) {
       out_bucket[li] = -1;
       out_gains[li] = 0;
-      out_targets[li] = from;
+      out_targets[li] = (from >= 0 && from < k) ? from : 0;
     }
     return;
   }
@@ -419,8 +449,10 @@ __global__ void k_kway_rebal_eval_warp(
   __syncwarp();
 
   uint64_t from_bit = 1ULL << from;
+  uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
   int64_t l_tot = 0, l_save = 0;
+  uint64_t l_adj = 0ULL;
   for (int64_t j = nb + lane; j < ne; j += 32) {
     int le = inc_loc_net[j];
     if (le < 0 || le >= n_loc_nets) continue;
@@ -428,16 +460,9 @@ __global__ void k_kway_rebal_eval_warp(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    l_tot += w;
-    if (one & from_bit) l_save += w;
-    uint64_t cand = h & ~from_bit;
-    while (cand) {
-      int tp = __ffsll((long long)cand) - 1;
-      cand &= (cand - 1ULL);
-      atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn[wid][tp]),
-                static_cast<unsigned long long>(w));
-    }
+    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj);
   }
+  (void)l_adj;
   __syncwarp();
 
   for (int off = 16; off > 0; off >>= 1) {
@@ -454,7 +479,8 @@ __global__ void k_kway_rebal_eval_warp(
       out_gains[li] = gi;
       out_targets[li] = single_target;
       out_bucket[li] = b;
-      atomicAdd(&loc_bw[b], (unsigned long long)(uint32_t)wv);
+      int h_idx = batch_hist ? (from * 64 + b) : b;
+      atomicAdd(&loc_bw[h_idx], (unsigned long long)(uint32_t)wv);
     }
     return;
   }
@@ -465,7 +491,7 @@ __global__ void k_kway_rebal_eval_warp(
   int64_t best_pw = INT64_MAX;
   for (int step = 0; step < 2; ++step) {
     int p = lane + step * 32;
-    if (p < k && p != over_p && (under_mask & (1ULL << p))) {
+    if (p < k && p != from && (under_mask & (1ULL << p))) {
       int64_t pwp = pw[p];
       int fit = ((double)(pwp + wv) <= cap + 1e-6) ? 1 : 0;
       int64_t g = base_g + sm_conn[wid][p];
@@ -507,9 +533,194 @@ __global__ void k_kway_rebal_eval_warp(
     out_gains[li] = gi;
     out_targets[li] = best_p;
     out_bucket[li] = b;
-    atomicAdd(&loc_bw[b], (unsigned long long)(uint32_t)wv);
+    int h_idx = batch_hist ? (from * 64 + b) : b;
+    atomicAdd(&loc_bw[h_idx], (unsigned long long)(uint32_t)wv);
   }
 }
+
+__global__ void k_rebal_mark_strict_and_crit(
+    int loc, int k, const int* __restrict__ part_loc, const int* __restrict__ bucket,
+    const int* __restrict__ cutoff_b, const int64_t* __restrict__ crit_budget,
+    uint8_t* __restrict__ cand_chosen, uint8_t* __restrict__ crit_mask, int* __restrict__ crit_cnt) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc) return;
+  int b = bucket[li];
+  if (b < 0) {
+    cand_chosen[li] = 0;
+    crit_mask[li] = 0;
+    return;
+  }
+  int from = part_loc[li];
+  int cb = (from >= 0 && from < k) ? cutoff_b[from] : -1;
+  if (cb >= 0 && b < cb) {
+    cand_chosen[li] = 1;
+    crit_mask[li] = 0;
+  } else if (cb >= 0 && b == cb && crit_budget[from] > 0) {
+    cand_chosen[li] = 0;
+    crit_mask[li] = 1;
+    atomicAdd(crit_cnt, 1);
+  } else {
+    cand_chosen[li] = 0;
+    crit_mask[li] = 0;
+  }
+}
+
+__global__ void k_rebal_accum_target_bw(int loc, int k, const uint8_t* __restrict__ cand_chosen,
+                                        const int* __restrict__ targets,
+                                        const int* __restrict__ bucket,
+                                        const int* __restrict__ vw_loc,
+                                        unsigned long long* __restrict__ loc_tbw) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc || !cand_chosen[li]) return;
+  int t = targets[li];
+  int b = bucket[li];
+  if (t < 0 || t >= k || b < 0 || b >= 64) return;
+  int w = vw_loc[li];
+  atomicAdd(&loc_tbw[t * 64 + b], (unsigned long long)(uint32_t)(w > 1 ? w : 1));
+}
+
+__global__ void k_rebal_split_tcap_buckets(
+    int loc, int k, const uint8_t* __restrict__ cand_chosen, const int* __restrict__ targets,
+    const int* __restrict__ bucket, const int* __restrict__ t_cutoff_b,
+    const int64_t* __restrict__ t_crit_budget, uint8_t* __restrict__ tcrit_mask,
+    int* __restrict__ n_tcrit, int* __restrict__ loc_part, int* __restrict__ moved_cnt) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc) return;
+  if (!cand_chosen[li]) {
+    tcrit_mask[li] = 0;
+    return;
+  }
+  int t = targets[li];
+  int b = bucket[li];
+  if (t < 0 || t >= k || b < 0) {
+    tcrit_mask[li] = 0;
+    return;
+  }
+  int tcb = t_cutoff_b[t];
+  if (b < tcb) {
+    tcrit_mask[li] = 0;
+    loc_part[li] = t;
+    atomicAdd(moved_cnt, 1);
+  } else if (b == tcb && t_crit_budget[t] > 0) {
+    tcrit_mask[li] = 1;
+    atomicAdd(n_tcrit, 1);
+  } else {
+    tcrit_mask[li] = 0;
+  }
+}
+
+__global__ void k_rebal_pack_masked_gains(int loc, int v_lo, const uint8_t* __restrict__ mask,
+                                          const int* __restrict__ gains, int* __restrict__ cur,
+                                          uint64_t* __restrict__ keys, int* __restrict__ vals) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc || !mask[li]) return;
+  int pos = atomicAdd(cur, 1);
+  int64_t loss = -(int64_t)gains[li];
+  int64_t clamped = loss + 1000000000LL;
+  uint32_t lkey = (clamped < 0) ? 0u : (clamped > 2000000000LL ? 2000000000u : (uint32_t)clamped);
+  keys[pos] = ((uint64_t)lkey << 32) | (uint32_t)(v_lo + li);
+  vals[pos] = li;
+}
+
+__global__ void k_rebal_pack_group_keys(int n_sel, int k, const int* __restrict__ sv1,
+                                        const int* __restrict__ group_of_li,
+                                        uint64_t* __restrict__ keys2) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_sel) return;
+  int grp = group_of_li[sv1[i]];
+  if (grp < 0 || grp >= k) grp = 0;
+  keys2[i] = ((uint64_t)(uint32_t)grp << 32) | (uint32_t)i;
+}
+
+__global__ void k_rebal_seg_starts_and_w(int n_sel, int k, const uint64_t* __restrict__ sk2,
+                                         const int* __restrict__ sv2,
+                                         const int* __restrict__ vw_loc,
+                                         int* __restrict__ seg_start, int* __restrict__ w_arr) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_sel) return;
+  int grp = (int)(uint32_t)(sk2[i] >> 32);
+  if (i == 0 || (int)(uint32_t)(sk2[i - 1] >> 32) != grp) {
+    if (grp >= 0 && grp < k) seg_start[grp] = i;
+  }
+  int w = vw_loc[sv2[i]];
+  w_arr[i] = (w > 1) ? w : 1;
+}
+
+__global__ void k_rebal_accept_segmented(int n_sel, int k, bool inclusive_le,
+                                         const uint64_t* __restrict__ sk2,
+                                         const int* __restrict__ sv2,
+                                         const int* __restrict__ w_arr,
+                                         const int64_t* __restrict__ w_pref,
+                                         const int* __restrict__ seg_start,
+                                         const int64_t* __restrict__ group_budget,
+                                         uint8_t* __restrict__ out_accept) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_sel) return;
+  int grp = (int)(uint32_t)(sk2[i] >> 32);
+  if (grp < 0 || grp >= k) return;
+  int64_t base = w_pref[seg_start[grp]];
+  int64_t w_in_grp = w_pref[i] - base;
+  int64_t budget = group_budget[grp];
+  bool ok = inclusive_le ? (w_in_grp + (int64_t)w_arr[i] <= budget) : (w_in_grp < budget);
+  if (ok) out_accept[sv2[i]] = 1;
+}
+
+__global__ void k_rebal_apply_mask_moves(int loc, const uint8_t* __restrict__ mask,
+                                         const int* __restrict__ targets, int* __restrict__ loc_part,
+                                         int* __restrict__ moved_cnt) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc || !mask[li]) return;
+  loc_part[li] = targets[li];
+  atomicAdd(moved_cnt, 1);
+}
+
+bool select_segmented_prefix_by_group(cudaStream_t st, int loc, int v_lo, int k, int n_sel,
+                                      const uint8_t* d_sel_mask, const int* d_group_of_li,
+                                      const int* d_gains, const int* d_vw,
+                                      const int64_t* d_group_budget, bool inclusive_le,
+                                      uint8_t* d_out_accept) {
+  if (n_sel <= 0 || loc <= 0) return true;
+  ScratchBuf<int> d_cur, d_v1, d_sv1, d_sv2, d_seg_start, d_w_arr;
+  ScratchBuf<uint64_t> d_k1, d_sk1, d_k2, d_sk2;
+  ScratchBuf<int64_t> d_w_pref;
+  if (!d_cur.ensure(1, st) || cudaMemsetAsync(d_cur.ptr, 0, sizeof(int), st) != cudaSuccess ||
+      !d_k1.ensure((size_t)n_sel, st) || !d_v1.ensure((size_t)n_sel, st) ||
+      !d_k2.ensure((size_t)n_sel, st) || !d_seg_start.ensure((size_t)k, st) ||
+      cudaMemsetAsync(d_seg_start.ptr, 0, (size_t)k * sizeof(int), st) != cudaSuccess ||
+      !d_w_arr.ensure((size_t)n_sel, st)) {
+    return false;
+  }
+  k_rebal_pack_masked_gains<<<grid_for(loc), kBlockSize, 0, st>>>(
+      loc, v_lo, d_sel_mask, d_gains, d_cur.ptr, d_k1.ptr, d_v1.ptr);
+  if (cudaGetLastError() != cudaSuccess ||
+      !cub_sort_pairs_u64_i32(st, n_sel, d_k1.ptr, &d_sk1, d_v1.ptr, &d_sv1)) {
+    return false;
+  }
+  k_rebal_pack_group_keys<<<grid_for(n_sel), kBlockSize, 0, st>>>(n_sel, k, d_sv1.ptr,
+                                                                  d_group_of_li, d_k2.ptr);
+  if (cudaGetLastError() != cudaSuccess ||
+      !cub_sort_pairs_u64_i32(st, n_sel, d_k2.ptr, &d_sk2, d_sv1.ptr, &d_sv2)) {
+    return false;
+  }
+  k_rebal_seg_starts_and_w<<<grid_for(n_sel), kBlockSize, 0, st>>>(
+      n_sel, k, d_sk2.ptr, d_sv2.ptr, d_vw, d_seg_start.ptr, d_w_arr.ptr);
+  if (cudaGetLastError() != cudaSuccess ||
+      !build_csr_ptr_from_i32(st, d_w_arr.ptr, n_sel, &d_w_pref, nullptr)) {
+    return false;
+  }
+  k_rebal_accept_segmented<<<grid_for(n_sel), kBlockSize, 0, st>>>(
+      n_sel, k, inclusive_le, d_sk2.ptr, d_sv2.ptr, d_w_arr.ptr, d_w_pref.ptr, d_seg_start.ptr,
+      d_group_budget, d_out_accept);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+struct KWayWork {
+  ScratchBuf<int> d_gains, d_targets, d_bucket, d_loc_active, d_act_cnt, d_moved_cnt;
+  ScratchBuf<int> d_cutoff_b, d_n_sel;
+  ScratchBuf<uint8_t> d_bnd, d_cand_chosen, d_sel_mask;
+  ScratchBuf<unsigned long long> d_loc_bw;
+  ScratchBuf<int64_t> d_crit_budget;
+};
 
 bool compute_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
                      std::vector<int64_t>* h_pw) {
@@ -600,7 +811,9 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
           n_send, g.net_send_owned_idx.ptr, d_owned_has.ptr, d_owned_two.ptr, d_send_ht.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht)) return false;
+    if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht, &g.net_fwd_2t_plan, 2)) {
+      return false;
+    }
     int n_recv = (int)(d_recv_ht.len / 2);
     if (n_recv > 0 && n_loc_nets > 0 && g.net_recv_loc_idx.len == (size_t)n_recv) {
       k_scatter_boundary_kway_masks<<<grid_for(n_recv), kBlockSize, 0, st>>>(
@@ -668,7 +881,9 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
             (int)tot_send, g.hub_send_idx.ptr, d_loc_h.ptr, d_loc_t.ptr, d_send_ht.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht)) return false;
+      if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht, &g.hub_fwd_2t_plan, 2)) {
+        return false;
+      }
 
       int n_own_h = g.n_owned_hubs;
       int n_recv = (int)(d_recv_ht.len / 2);
@@ -692,7 +907,7 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
             n_recv, g.hub_recv_slot.ptr, d_own_hub_has.ptr, d_own_hub_two.ptr, d_reply_ht.ptr);
       }
       if (cudaGetLastError() != cudaSuccess ||
-          !device_alltoallv_known(dc, d_reply_ht, rc2, sc2, d_back_ht)) {
+          !device_alltoallv_known(dc, d_reply_ht, rc2, sc2, d_back_ht, &g.hub_rev_2t_plan, 2)) {
         return false;
       }
       if (n_hubs > 0 && n_loc_nets > 0 && d_back_ht.len == (size_t)n_hubs * 2) {
@@ -733,7 +948,7 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
 
 bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double eps,
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two, bool* masks_valid,
-                         int* moved_out, const int* owned_ext = nullptr) {
+                         KWayWork* work, int* moved_out, const int* owned_ext = nullptr) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   int v_lo = 0, loc = 0;
@@ -748,29 +963,64 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
   double cap = (1.0 + eps) * (double)tot_w / (double)k;
   int64_t floor_cap = std::max<int64_t>(1, (int64_t)std::floor(cap));
 
+  enum RebalMode { kBatch = 0, kSinglePart = 1, kForceSingle = 2 };
+  RebalMode mode = kBatch;
   int total_moved = 0;
   int64_t prev_tot_excess = std::numeric_limits<int64_t>::max();
-  bool force_single = false;
   int max_iters = 2 * k + 4;
 
+  std::vector<unsigned long long> h_loc_bw((size_t)k * 64, 0ULL);
+  std::vector<long long> loc_bw_ll((size_t)k * 64, 0LL), glob_bw_ll((size_t)k * 64, 0LL);
+  std::vector<int> h_cutoff_b((size_t)k, -1);
+  std::vector<int64_t> h_over_excess((size_t)k, 0), h_under_slack((size_t)k, 0),
+      h_crit_need((size_t)k, 0), h_crit_budget((size_t)k, 0);
+  std::vector<long long> h_my_crit_w((size_t)k, 0), h_crit_off((size_t)k, 0);
+
   for (int iter = 0; iter < max_iters; ++iter) {
-    int over_p = 0, min_p = 0;
+    int over_p = 0, min_p = 0, n_over = 0;
     int64_t tot_excess = 0;
-    uint64_t under_mask = 0ULL;
+    uint64_t over_mask = 0ULL, under_mask = 0ULL, under_mask_strict = 0ULL;
     for (int p = 0; p < k; ++p) {
       if (h_pw[(size_t)p] > h_pw[(size_t)over_p]) over_p = p;
       if (h_pw[(size_t)p] < h_pw[(size_t)min_p]) min_p = p;
+      h_over_excess[(size_t)p] = 0;
+      h_under_slack[(size_t)p] = 0;
       if ((double)h_pw[(size_t)p] > cap + 1e-6) {
-        tot_excess += std::max<int64_t>(1, h_pw[(size_t)p] - floor_cap);
+        int64_t ex = std::max<int64_t>(1, h_pw[(size_t)p] - floor_cap);
+        over_mask |= (1ULL << p);
+        h_over_excess[(size_t)p] = ex;
+        tot_excess += ex;
+        ++n_over;
       } else if ((double)h_pw[(size_t)p] < cap - 1e-6) {
         under_mask |= (1ULL << p);
+        if (h_pw[(size_t)p] < floor_cap) {
+          under_mask_strict |= (1ULL << p);
+          h_under_slack[(size_t)p] = floor_cap - h_pw[(size_t)p];
+        }
       }
     }
-    if ((double)h_pw[(size_t)over_p] <= cap + 1e-6) break;
-    if (under_mask == 0ULL) under_mask = (1ULL << min_p);
+    if (n_over == 0) break;
 
-    if (iter > 0 && tot_excess >= prev_tot_excess) force_single = true;
+    if (mode == kBatch) {
+      if (iter >= 2 || n_over < 4 || (iter > 0 && tot_excess >= prev_tot_excess)) {
+        mode = kSinglePart;
+        prev_tot_excess = std::numeric_limits<int64_t>::max();
+      }
+    } else if (iter > 0 && tot_excess >= prev_tot_excess) {
+      mode = kForceSingle;
+    }
     prev_tot_excess = tot_excess;
+
+    bool do_batch = (mode == kBatch);
+    if (do_batch) {
+      under_mask = under_mask_strict;
+      if (under_mask == 0ULL) {
+        under_mask = (1ULL << min_p);
+        h_under_slack[(size_t)min_p] = std::max<int64_t>(1, floor_cap - h_pw[(size_t)min_p]);
+      }
+    } else if (under_mask == 0ULL) {
+      under_mask = (1ULL << min_p);
+    }
 
     if (!(*masks_valid)) {
       if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext)) {
@@ -779,39 +1029,280 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
       *masks_valid = true;
     }
 
-    int64_t excess = std::max<int64_t>(1, h_pw[(size_t)over_p] - floor_cap);
-    int single_target = force_single ? min_p : -1;
-    if (force_single) {
-      int64_t min_slack = std::max<int64_t>(1, floor_cap - h_pw[(size_t)min_p]);
-      excess = std::min(excess, min_slack);
+    if (!do_batch) {
+      int64_t excess = std::max<int64_t>(1, h_pw[(size_t)over_p] - floor_cap);
+      int single_target = (mode == kForceSingle) ? min_p : -1;
+      if (mode == kForceSingle) {
+        int64_t min_slack = std::max<int64_t>(1, floor_cap - h_pw[(size_t)min_p]);
+        excess = std::min(excess, min_slack);
+      }
+      if (!work->d_gains.ensure((size_t)loc, st) || !work->d_targets.ensure((size_t)loc, st) ||
+          !work->d_bucket.ensure((size_t)loc, st) || !work->d_loc_bw.ensure(64, st) ||
+          cudaMemsetAsync(work->d_loc_bw.ptr, 0, 64 * sizeof(unsigned long long), st) !=
+              cudaSuccess) {
+        return false;
+      }
+      if (loc > 0) {
+        int wblocks = (loc + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
+        k_kway_rebal_eval_warp<<<wblocks, kEvalWarpThreads, 0, st>>>(
+            loc, g->n_loc_nets, k, (1ULL << over_p), /*batch_hist=*/false, single_target, min_p,
+            under_mask, cap, g->unit_net_w, g->inc_ptr.ptr, g->inc_loc_net.ptr, g->loc_net_w.ptr,
+            g->vw.ptr, g->part.ptr, d_net_has->ptr, d_net_two->ptr, d_pw.ptr, work->d_gains.ptr,
+            work->d_targets.ptr, work->d_bucket.ptr, work->d_loc_bw.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      int glob_moved = 0;
+      if (!apply_bucket_prefix_rebal(dc, g, v_lo, loc, excess, work->d_loc_bw.ptr,
+                                     work->d_bucket.ptr, work->d_gains.ptr, work->d_targets.ptr,
+                                     &glob_moved)) {
+        return false;
+      }
+      total_moved += glob_moved;
+      if (glob_moved == 0) {
+        if (mode == kSinglePart) {
+          mode = kForceSingle;
+          continue;
+        }
+        break;
+      }
+      *masks_valid = false;
+      g->has_ghosts = false;
+      g->ghost_bins = 0;
+      if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;
+      continue;
     }
 
-    ScratchBuf<int> d_gains, d_targets, d_bucket;
-    ScratchBuf<unsigned long long> d_loc_bw;
-    if (!d_gains.ensure((size_t)loc, st) || !d_targets.ensure((size_t)loc, st) ||
-        !d_bucket.ensure((size_t)loc, st) || !d_loc_bw.ensure(64, st) ||
-        cudaMemsetAsync(d_loc_bw.ptr, 0, 64 * sizeof(unsigned long long), st) != cudaSuccess) {
+    if (!work->d_gains.ensure((size_t)loc, st) || !work->d_targets.ensure((size_t)loc, st) ||
+        !work->d_bucket.ensure((size_t)loc, st) || !work->d_cand_chosen.ensure((size_t)loc, st) ||
+        !work->d_sel_mask.ensure((size_t)loc, st) ||
+        !work->d_loc_bw.ensure((size_t)k * 64, st) || !work->d_n_sel.ensure(1, st) ||
+        !work->d_moved_cnt.ensure(1, st) ||
+        cudaMemsetAsync(work->d_loc_bw.ptr, 0, (size_t)k * 64 * sizeof(unsigned long long), st) !=
+            cudaSuccess ||
+        cudaMemsetAsync(work->d_n_sel.ptr, 0, sizeof(int), st) != cudaSuccess ||
+        cudaMemsetAsync(work->d_moved_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
       return false;
     }
+
     if (loc > 0) {
       int wblocks = (loc + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
       k_kway_rebal_eval_warp<<<wblocks, kEvalWarpThreads, 0, st>>>(
-          loc, g->n_loc_nets, k, over_p, single_target, min_p, under_mask, cap, g->unit_net_w,
-          g->inc_ptr.ptr, g->inc_loc_net.ptr, g->loc_net_w.ptr, g->vw.ptr, g->part.ptr,
-          d_net_has->ptr, d_net_two->ptr, d_pw.ptr, d_gains.ptr, d_targets.ptr, d_bucket.ptr,
-          d_loc_bw.ptr);
+          loc, g->n_loc_nets, k, over_mask, /*batch_hist=*/true, -1, min_p, under_mask, cap,
+          g->unit_net_w, g->inc_ptr.ptr, g->inc_loc_net.ptr, g->loc_net_w.ptr, g->vw.ptr,
+          g->part.ptr, d_net_has->ptr, d_net_two->ptr, d_pw.ptr, work->d_gains.ptr,
+          work->d_targets.ptr, work->d_bucket.ptr, work->d_loc_bw.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
 
-    int glob_moved = 0;
-    if (!apply_bucket_prefix_rebal(dc, g, v_lo, loc, excess, d_loc_bw.ptr, d_bucket.ptr,
-                                   d_gains.ptr, d_targets.ptr, &glob_moved)) {
+    if (cudaMemcpyAsync(h_loc_bw.data(), work->d_loc_bw.ptr,
+                        (size_t)k * 64 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
+                        st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
       return false;
     }
-    *masks_valid = false;
-    total_moved += glob_moved;
-    if (glob_moved == 0) break;
+    for (int i = 0; i < k * 64; ++i) loc_bw_ll[(size_t)i] = (long long)h_loc_bw[(size_t)i];
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(loc_bw_ll.data(), glob_bw_ll.data(), k * 64, MPI_LONG_LONG, MPI_SUM, dc.comm);
+    } else {
+      std::copy(loc_bw_ll.begin(), loc_bw_ll.end(), glob_bw_ll.begin());
+    }
 
+    bool any_cands = false;
+    std::fill(h_cutoff_b.begin(), h_cutoff_b.end(), -1);
+    std::fill(h_my_crit_w.begin(), h_my_crit_w.end(), 0);
+    std::fill(h_crit_off.begin(), h_crit_off.end(), 0);
+    std::fill(h_crit_budget.begin(), h_crit_budget.end(), 0);
+    std::fill(h_crit_need.begin(), h_crit_need.end(), 0);
+
+    for (int p = 0; p < k; ++p) {
+      if (!(over_mask & (1ULL << p))) continue;
+      int64_t pref = 0, before_w = 0;
+      int cb = 63;
+      bool found = false;
+      for (int b = 0; b < 64; ++b) {
+        int64_t bw = (int64_t)glob_bw_ll[(size_t)p * 64 + (size_t)b];
+        if (pref + bw >= h_over_excess[(size_t)p]) {
+          before_w = pref;
+          cb = b;
+          found = true;
+          break;
+        }
+        pref += bw;
+      }
+      if (!found && pref == 0) continue;
+      any_cands = true;
+      h_cutoff_b[(size_t)p] = found ? cb : 64;
+      if (found) {
+        h_crit_need[(size_t)p] = std::max<int64_t>(0, h_over_excess[(size_t)p] - before_w);
+        h_my_crit_w[(size_t)p] = loc_bw_ll[(size_t)p * 64 + (size_t)cb];
+      }
+    }
+    if (!any_cands) {
+      mode = kSinglePart;
+      prev_tot_excess = std::numeric_limits<int64_t>::max();
+      continue;
+    }
+
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Exscan(h_my_crit_w.data(), h_crit_off.data(), k, MPI_LONG_LONG, MPI_SUM, dc.comm);
+    }
+    if (dc.rank == 0) std::fill(h_crit_off.begin(), h_crit_off.end(), 0);
+    for (int p = 0; p < k; ++p) {
+      if (h_cutoff_b[(size_t)p] >= 0 && h_cutoff_b[(size_t)p] < 64) {
+        h_crit_budget[(size_t)p] =
+            std::max<int64_t>(0, h_crit_need[(size_t)p] - h_crit_off[(size_t)p]);
+      }
+    }
+
+    if (!work->d_cutoff_b.upload(h_cutoff_b, st) || !work->d_crit_budget.upload(h_crit_budget, st)) {
+      return false;
+    }
+    if (loc > 0) {
+      k_rebal_mark_strict_and_crit<<<grid_for(loc), kBlockSize, 0, st>>>(
+          loc, k, g->part.ptr, work->d_bucket.ptr, work->d_cutoff_b.ptr, work->d_crit_budget.ptr,
+          work->d_cand_chosen.ptr, work->d_sel_mask.ptr, work->d_n_sel.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+
+    int n_crit = 0;
+    if (cudaMemcpyAsync(&n_crit, work->d_n_sel.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (n_crit > 0) {
+      if (!select_segmented_prefix_by_group(
+              st, loc, v_lo, k, n_crit, work->d_sel_mask.ptr, g->part.ptr, work->d_gains.ptr,
+              g->vw.ptr, work->d_crit_budget.ptr, /*inclusive_le=*/false,
+              work->d_cand_chosen.ptr)) {
+        return false;
+      }
+    }
+
+    // Symmetric target-bucketed slack capping: avoids Rank-0 stealing target slack from Ranks 1..R
+    if (cudaMemsetAsync(work->d_loc_bw.ptr, 0, (size_t)k * 64 * sizeof(unsigned long long), st) !=
+        cudaSuccess) {
+      return false;
+    }
+    if (loc > 0) {
+      k_rebal_accum_target_bw<<<grid_for(loc), kBlockSize, 0, st>>>(
+          loc, k, work->d_cand_chosen.ptr, work->d_targets.ptr, work->d_bucket.ptr, g->vw.ptr,
+          work->d_loc_bw.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (cudaMemcpyAsync(h_loc_bw.data(), work->d_loc_bw.ptr,
+                        (size_t)k * 64 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
+                        st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    for (int i = 0; i < k * 64; ++i) loc_bw_ll[(size_t)i] = (long long)h_loc_bw[(size_t)i];
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(loc_bw_ll.data(), glob_bw_ll.data(), k * 64, MPI_LONG_LONG, MPI_SUM, dc.comm);
+    } else {
+      std::copy(loc_bw_ll.begin(), loc_bw_ll.end(), glob_bw_ll.begin());
+    }
+
+    bool any_tcap = false;
+    std::fill(h_cutoff_b.begin(), h_cutoff_b.end(), 64);
+    std::fill(h_my_crit_w.begin(), h_my_crit_w.end(), 0);
+    std::fill(h_crit_off.begin(), h_crit_off.end(), 0);
+    std::fill(h_crit_budget.begin(), h_crit_budget.end(), 0);
+    std::fill(h_crit_need.begin(), h_crit_need.end(), 0);
+
+    for (int t = 0; t < k; ++t) {
+      int64_t tot_in = 0;
+      for (int b = 0; b < 64; ++b) tot_in += (int64_t)glob_bw_ll[(size_t)t * 64 + (size_t)b];
+      if (tot_in <= h_under_slack[(size_t)t]) continue;
+      any_tcap = true;
+      int64_t pref = 0;
+      for (int b = 0; b < 64; ++b) {
+        int64_t bw = (int64_t)glob_bw_ll[(size_t)t * 64 + (size_t)b];
+        if (pref + bw > h_under_slack[(size_t)t]) {
+          h_cutoff_b[(size_t)t] = b;
+          h_crit_need[(size_t)t] = std::max<int64_t>(0, h_under_slack[(size_t)t] - pref);
+          h_my_crit_w[(size_t)t] = loc_bw_ll[(size_t)t * 64 + (size_t)b];
+          break;
+        }
+        pref += bw;
+      }
+    }
+
+    if (!any_tcap) {
+      if (loc > 0) {
+        k_rebal_apply_mask_moves<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, work->d_cand_chosen.ptr, work->d_targets.ptr, g->part.ptr, work->d_moved_cnt.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    } else {
+      if (dc.nranks > 1) {
+        gpu::ScopedMpiCtrlProf _mp(dc);
+        MPI_Exscan(h_my_crit_w.data(), h_crit_off.data(), k, MPI_LONG_LONG, MPI_SUM, dc.comm);
+      }
+      if (dc.rank == 0) std::fill(h_crit_off.begin(), h_crit_off.end(), 0);
+      for (int t = 0; t < k; ++t) {
+        if (h_cutoff_b[(size_t)t] >= 0 && h_cutoff_b[(size_t)t] < 64) {
+          h_crit_budget[(size_t)t] =
+              std::max<int64_t>(0, h_crit_need[(size_t)t] - h_crit_off[(size_t)t]);
+        }
+      }
+      if (!work->d_cutoff_b.upload(h_cutoff_b, st) ||
+          !work->d_crit_budget.upload(h_crit_budget, st) ||
+          cudaMemsetAsync(work->d_n_sel.ptr, 0, sizeof(int), st) != cudaSuccess) {
+        return false;
+      }
+      if (loc > 0) {
+        k_rebal_split_tcap_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, k, work->d_cand_chosen.ptr, work->d_targets.ptr, work->d_bucket.ptr,
+            work->d_cutoff_b.ptr, work->d_crit_budget.ptr, work->d_sel_mask.ptr, work->d_n_sel.ptr,
+            g->part.ptr, work->d_moved_cnt.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      int n_tcrit = 0;
+      if (cudaMemcpyAsync(&n_tcrit, work->d_n_sel.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+              cudaSuccess ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
+      if (n_tcrit > 0) {
+        if (cudaMemsetAsync(work->d_cand_chosen.ptr, 0, (size_t)loc, st) != cudaSuccess ||
+            !select_segmented_prefix_by_group(
+                st, loc, v_lo, k, n_tcrit, work->d_sel_mask.ptr, work->d_targets.ptr,
+                work->d_gains.ptr, g->vw.ptr, work->d_crit_budget.ptr, /*inclusive_le=*/true,
+                work->d_cand_chosen.ptr)) {
+          return false;
+        }
+        k_rebal_apply_mask_moves<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, work->d_cand_chosen.ptr, work->d_targets.ptr, g->part.ptr, work->d_moved_cnt.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    }
+
+    int loc_moved = 0;
+    if (cudaMemcpyAsync(&loc_moved, work->d_moved_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost,
+                        st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    int glob_moved = loc_moved;
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+    }
+
+    total_moved += glob_moved;
+    if (glob_moved == 0) {
+      mode = kSinglePart;
+      prev_tot_excess = std::numeric_limits<int64_t>::max();
+      continue;
+    }
+
+    g->has_ghosts = false;
+    g->ghost_bins = 0;
+    *masks_valid = false;
     if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;
   }
 
@@ -823,7 +1314,7 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
                        bool strict_cap, double wave_cap, uint64_t round_seed,
                        const DevBuf<int64_t>& d_pw, DevBuf<int64_t>* d_net_has,
                        DevBuf<int64_t>* d_net_two, bool* masks_valid, const int* owned_ext,
-                       int* moved_out) {
+                       KWayWork* work, int* moved_out) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   int v_lo = 0, v_hi = 0, loc = 0;
@@ -833,12 +1324,10 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
     *masks_valid = true;
   }
 
-  ScratchBuf<int> d_gains, d_targets, d_loc_active, d_act_cnt;
-  ScratchBuf<uint8_t> d_bnd;
-  if (!d_gains.ensure((size_t)loc, st) || !d_targets.ensure((size_t)loc, st) ||
-      !d_bnd.ensure((size_t)loc, st) || !d_loc_active.ensure((size_t)loc, st) ||
-      !d_act_cnt.ensure(1, st) ||
-      cudaMemsetAsync(d_act_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+  if (!work->d_gains.ensure((size_t)loc, st) || !work->d_targets.ensure((size_t)loc, st) ||
+      !work->d_bnd.ensure((size_t)loc, st) || !work->d_loc_active.ensure((size_t)loc, st) ||
+      !work->d_act_cnt.ensure(1, st) ||
+      cudaMemsetAsync(work->d_act_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
     return false;
   }
   if (loc > 0) {
@@ -846,16 +1335,17 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
     k_kway_eval_gains_warp<<<wblocks, kEvalWarpThreads, 0, st>>>(
         loc, v_lo, g->n_loc_nets, k, g->unit_net_w, strict_cap, wave_cap, round_seed,
         g->inc_ptr.ptr, g->inc_loc_net.ptr, g->loc_net_w.ptr, g->vw.ptr, g->part.ptr,
-        d_net_has->ptr, d_net_two->ptr, d_pw.ptr, d_gains.ptr, d_targets.ptr, d_bnd.ptr);
+        d_net_has->ptr, d_net_two->ptr, d_pw.ptr, work->d_gains.ptr, work->d_targets.ptr,
+        work->d_bnd.ptr);
     if (cudaGetLastError() != cudaSuccess ||
-        !mark_local_cands(st, loc, min_gain, d_gains.ptr, d_bnd.ptr, d_loc_active.ptr,
-                          d_act_cnt.ptr)) {
+        !mark_local_cands(st, loc, min_gain, work->d_gains.ptr, work->d_bnd.ptr,
+                          work->d_loc_active.ptr, work->d_act_cnt.ptr)) {
       return false;
     }
   }
 
   int loc_act_cnt = 0;
-  if (cudaMemcpyAsync(&loc_act_cnt, d_act_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+  if (cudaMemcpyAsync(&loc_act_cnt, work->d_act_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
           cudaSuccess ||
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
@@ -869,7 +1359,7 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
 
   DevBuf<int64_t> d_loc_cgp(dc), d_cgp_ext(dc);
   if (!d_loc_cgp.ensure((size_t)loc)) return false;
-  if (!scatter_loc_cand_gp(st, loc, v_lo, round_seed, d_loc_active.ptr, d_gains.ptr,
+  if (!scatter_loc_cand_gp(st, loc, v_lo, round_seed, work->d_loc_active.ptr, work->d_gains.ptr,
                            d_loc_cgp.ptr)) {
     return false;
   }
@@ -906,18 +1396,19 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
     loc_sup_ptr = d_loc_sup.ptr;
   }
 
-  ScratchBuf<int> d_moved;
-  if (!d_moved.ensure(1, st) || cudaMemsetAsync(d_moved.ptr, 0, sizeof(int), st) != cudaSuccess) {
+  if (!work->d_moved_cnt.ensure(1, st) ||
+      cudaMemsetAsync(work->d_moved_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
     return false;
   }
   if (loc > 0) {
     k_kway_apply_wave_moves<<<grid_for(loc), kBlockSize, 0, st>>>(
-        loc, d_loc_active.ptr, loc_sup_ptr, d_targets.ptr, g->part.ptr, d_moved.ptr);
+        loc, work->d_loc_active.ptr, loc_sup_ptr, work->d_targets.ptr, g->part.ptr,
+        work->d_moved_cnt.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   int loc_moved = 0;
-  if (cudaMemcpyAsync(&loc_moved, d_moved.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
+  if (cudaMemcpyAsync(&loc_moved, work->d_moved_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost,
+                      st) != cudaSuccess ||
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
   }
@@ -936,6 +1427,21 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
 
 }  // namespace
 
+namespace detail {
+
+bool sync_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
+                  std::vector<int64_t>* h_pw) {
+  return compute_kway_pw(dc, g, k, d_pw, h_pw);
+}
+
+bool sync_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
+                         DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
+                         int64_t* opt_km1_out, const int* owned_ext) {
+  return compute_kway_net_masks(dc, g, k, d_net_has, d_net_two, opt_km1_out, owned_ext);
+}
+
+}  // namespace detail
+
 bool device_kway_rebalance(const DeviceComm& dc, DeviceDistGraph* g, int k,
                            const RefineParams& params, int* moved_out) {
   if (!g || k < 2 || k > 64) return false;
@@ -945,7 +1451,9 @@ bool device_kway_rebalance(const DeviceComm& dc, DeviceDistGraph* g, int k,
   if (!device_ensure_net_plans(dc, g)) return false;
   DevBuf<int64_t> d_net_has(dc), d_net_two(dc);
   bool masks_valid = false;
-  return kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, moved_out);
+  KWayWork work;
+  return kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
+                             moved_out);
 }
 
 bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
@@ -956,6 +1464,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
   if (!device_ensure_net_plans(dc, g)) return false;
   cudaStream_t st = dc.stream;
 
+  KWayWork work;
   ScratchBuf<int> d_owned_ext;
   if (!build_owned_ext_scratch(dc, *g, &d_owned_ext)) return false;
 
@@ -990,6 +1499,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
                         0.25));
   int rounds = std::max(2, params.rounds);
   int stale = 0;
+  int64_t cur_km1 = best_km1;
 
   for (int r = 0; r < rounds; ++r) {
     bool explore = (r % 2 == 0) && best_bal && r < rounds - 1;
@@ -999,14 +1509,14 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
                            /*strict_cap=*/zero_gain,
                            explore ? (cap * 1.08) : (zero_gain ? cap : (cap * 1.02)),
                            params.seed ^ ((uint64_t)(r + 1) * 0x9e37ull), d_pw, &d_net_has,
-                           &d_net_two, &masks_valid, d_owned_ext.ptr, &mv)) {
+                           &d_net_two, &masks_valid, d_owned_ext.ptr, &work, &mv)) {
       return false;
     }
     round_moved += mv;
     if (mv > 0 || !best_bal) {
       int rmv = 0;
-      if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &rmv,
-                               d_owned_ext.ptr)) {
+      if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
+                               &rmv, d_owned_ext.ptr)) {
         return false;
       }
       round_moved += rmv;
@@ -1018,26 +1528,28 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
       int am = 0;
       if (!run_kway_jet_wave(dc, g, k, 1, /*strict_cap=*/false, cap * 1.02,
                              params.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull), d_pw,
-                             &d_net_has, &d_net_two, &masks_valid, d_owned_ext.ptr, &am)) {
+                             &d_net_has, &d_net_two, &masks_valid, d_owned_ext.ptr, &work, &am)) {
         return false;
       }
       round_moved += am;
       if (am == 0) break;
       int rmv = 0;
-      if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &rmv,
-                               d_owned_ext.ptr)) {
+      if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
+                               &rmv, d_owned_ext.ptr)) {
         return false;
       }
       round_moved += rmv;
       if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;
     }
 
-    int64_t cur_km1 = 0;
-    if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr) ||
-        !compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) {
-      return false;
+    if (!masks_valid || round_moved > 0) {
+      cur_km1 = 0;
+      if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr) ||
+          !compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) {
+        return false;
+      }
+      masks_valid = true;
     }
-    masks_valid = true;
 
     max_pw = 0;
     for (int p = 0; p < k; ++p) max_pw = std::max(max_pw, h_pw[(size_t)p]);
@@ -1058,6 +1570,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
           return false;
         }
         masks_valid = false;
+        cur_km1 = best_km1;
         if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;
       }
       if (!explore || round_moved == 0) ++stale;

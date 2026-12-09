@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -56,7 +57,9 @@ inline bool should_use_rma_counts(int mode, int comm_size) {
   return comm_size >= 32;
 }
 
-inline bool should_use_two_tier(const gpu::DeviceComm& dc) {
+constexpr int64_t kTwoTierMinBytes = 256LL << 10;
+
+inline bool should_try_two_tier_topo(const gpu::DeviceComm& dc) {
   if (!dc.homogeneous_nodes || !dc.node_nccl || !dc.bridge_nccl) return false;
   if (dc.two_tier_mode == 0) return false;
   if (dc.two_tier_mode > 0) return true;
@@ -114,44 +117,57 @@ bool exchange_count_blocks_i64(MPI_Comm comm, int rank, int nr, int block_len, i
   return true;
 }
 
-template <typename T>
-__global__ void k_gather_chunks(int64_t total, int n_chunks, const int64_t* __restrict__ dst_ptr,
+template <typename T, bool kUnitMult>
+__global__ void k_gather_chunks(int64_t total_elems, int mult, int n_chunks,
+                                const int64_t* __restrict__ dst_ptr,
                                 const int64_t* __restrict__ src_off, const T* __restrict__ in,
                                 T* __restrict__ out) {
   int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
-  for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+  for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total_elems;
+       idx += stride) {
+    int64_t uidx = kUnitMult ? idx : (idx / mult);
+    int64_t sub = kUnitMult ? 0 : (idx - uidx * mult);
     int lo = 0, hi = n_chunks - 1;
     while (lo < hi) {
       int mid = (lo + hi + 1) >> 1;
-      if (dst_ptr[mid] <= idx)
+      if (dst_ptr[mid] <= uidx)
         lo = mid;
       else
         hi = mid - 1;
     }
-    out[idx] = in[src_off[lo] + (idx - dst_ptr[lo])];
+    int64_t u_src = src_off[lo] + (uidx - dst_ptr[lo]);
+    out[idx] = kUnitMult ? in[u_src] : in[u_src * mult + sub];
   }
 }
 
-bool launch_gather_chunks(const gpu::DeviceComm& dc, ElemKind kind, int64_t total,
-                          const std::vector<int64_t>& h_dst_ptr,
-                          const std::vector<int64_t>& h_src_off, const void* d_in, void* d_out,
-                          gpu::DevBuf<int64_t>* d_dst_ptr, gpu::DevBuf<int64_t>* d_src_off) {
-  int n_chunks = (int)h_src_off.size();
-  if (total <= 0 || n_chunks <= 0) return true;
-  if (!d_in || !d_out || !d_dst_ptr || !d_src_off) return false;
+bool launch_gather_chunks(const gpu::DeviceComm& dc, ElemKind kind, int64_t total_elems, int mult,
+                          int n_chunks, const int64_t* d_dst_ptr, const int64_t* d_src_off,
+                          const void* d_in, void* d_out) {
+  if (total_elems <= 0 || n_chunks <= 0) return true;
+  if (!d_in || !d_out || !d_dst_ptr || !d_src_off || mult < 1) return false;
 
-  if (!d_dst_ptr->upload(h_dst_ptr) || !d_src_off->upload(h_src_off)) return false;
-
-  int64_t blocks64 = (total + 255) / 256;
+  int64_t blocks64 = (total_elems + 255) / 256;
   int grid = (int)std::min<int64_t>(blocks64, 65535);
   if (kind == ElemKind::I64 || kind == ElemKind::F64) {
-    k_gather_chunks<int64_t><<<grid, 256, 0, dc.stream>>>(
-        total, n_chunks, d_dst_ptr->ptr, d_src_off->ptr, static_cast<const int64_t*>(d_in),
-        static_cast<int64_t*>(d_out));
+    if (mult == 1) {
+      k_gather_chunks<int64_t, true><<<grid, 256, 0, dc.stream>>>(
+          total_elems, 1, n_chunks, d_dst_ptr, d_src_off, static_cast<const int64_t*>(d_in),
+          static_cast<int64_t*>(d_out));
+    } else {
+      k_gather_chunks<int64_t, false><<<grid, 256, 0, dc.stream>>>(
+          total_elems, mult, n_chunks, d_dst_ptr, d_src_off, static_cast<const int64_t*>(d_in),
+          static_cast<int64_t*>(d_out));
+    }
   } else {
-    k_gather_chunks<int32_t><<<grid, 256, 0, dc.stream>>>(
-        total, n_chunks, d_dst_ptr->ptr, d_src_off->ptr, static_cast<const int32_t*>(d_in),
-        static_cast<int32_t*>(d_out));
+    if (mult == 1) {
+      k_gather_chunks<int32_t, true><<<grid, 256, 0, dc.stream>>>(
+          total_elems, 1, n_chunks, d_dst_ptr, d_src_off, static_cast<const int32_t*>(d_in),
+          static_cast<int32_t*>(d_out));
+    } else {
+      k_gather_chunks<int32_t, false><<<grid, 256, 0, dc.stream>>>(
+          total_elems, mult, n_chunks, d_dst_ptr, d_src_off, static_cast<const int32_t*>(d_in),
+          static_cast<int32_t*>(d_out));
+    }
   }
   return cudaGetLastError() == cudaSuccess;
 }
@@ -204,19 +220,17 @@ bool nccl_p2p_exchange(ncclComm_t comm, cudaStream_t stream, int rank, int nrank
 //   Step 2 (Multi-NIC bridge_comm, M peers): coalesce S source lanes per dest node n_d
 // Because Step 2 sends nodes in n_s=0..M-1 outer and local lanes l_s=0..S-1 inner,
 // chunks land at final destination (n_d, l_d) already in canonical source-rank order 0..P-1.
-bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
-                        const std::vector<int64_t>& send_counts,
-                        std::vector<int64_t>& recv_counts, ElemKind kind,
-                        bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr), void* recv_ctx) {
+bool compute_two_tier_plan(const gpu::DeviceComm& dc, const std::vector<int64_t>& unit_send_counts,
+                           bool compute_glob_sum, gpu::TwoTierA2APlan* plan) {
+  if (!plan || (int)unit_send_counts.size() != dc.nranks) return false;
+  plan->reset();
   const int M = dc.num_nodes;
   const int S = dc.node_size;
   const int nr = dc.node_id;
-  const int lr = dc.local_rank;
-  const size_t esz = elem_bytes(kind);
 
   std::vector<int64_t> orig_sdisp;
   int64_t total_send = 0;
-  if (!exclusive_scan_counts_i64(send_counts, &orig_sdisp, &total_send)) return false;
+  if (!exclusive_scan_counts_i64(unit_send_counts, &orig_sdisp, &total_send)) return false;
 
   // Build Step-1 transpose: (n_d outer, l_d inner) -> (l_d outer, n_d inner)
   std::vector<int64_t> s1_sub_cnt((size_t)S * (size_t)M, 0);
@@ -231,7 +245,7 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
     int64_t lane_sum = 0;
     for (int nd = 0; nd < M; ++nd) {
       int d = nd * S + ld;
-      int64_t len = send_counts[(size_t)d];
+      int64_t len = unit_send_counts[(size_t)d];
       s1_sub_cnt[(size_t)ld * (size_t)M + (size_t)nd] = len;
       lane_sum += len;
       if (len > 0) {
@@ -276,37 +290,6 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
     return false;
   }
 
-  gpu::DevBuf<char> d_s1_send(dc), d_s1_recv(dc), d_s2_send(dc);
-  gpu::DevBuf<int64_t> d_t1_dst(dc), d_t1_src(dc), d_t2_dst(dc), d_t2_src(dc);
-  if (total_send > 0) {
-    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
-    auto tp0 = dc.prof_enabled ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-    if (!d_s1_send.ensure((size_t)total_send * esz) ||
-        !launch_gather_chunks(dc, kind, total_send, t1_dst_ptr, t1_src_off, d_send,
-                              d_s1_send.ptr, &d_t1_dst, &d_t1_src)) {
-      return false;
-    }
-    if (dc.prof_enabled) {
-      cudaStreamSynchronize(dc.stream);
-      dc.prof.ms_a2a_pack += elapsed_ms(tp0);
-    }
-  }
-  if (total_mid > 0 && !d_s1_recv.ensure((size_t)total_mid * esz)) return false;
-
-  if (total_send > 0 || total_mid > 0) {
-    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-    if (!nccl_p2p_exchange(dc.node_nccl, dc.stream, lr, S, kind, d_s1_send.ptr, s1_sc, s1_sdisp,
-                           d_s1_recv.ptr, s1_rc, s1_rdisp)) {
-      return false;
-    }
-    if (dc.prof_enabled) {
-      cudaStreamSynchronize(dc.stream);
-      dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
-    }
-  }
-
   // Build Step-2 transpose: (l_s outer, n_d inner) -> (n_d outer, l_s inner)
   std::vector<int64_t> s2_sub_cnt((size_t)M * (size_t)S, 0);
   std::vector<int64_t> bridge_sc((size_t)M, 0);
@@ -333,13 +316,23 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
   }
 
   // Trade M x S count blocks across bridge_comm (RMA window or Alltoall)
-  recv_counts.assign((size_t)dc.nranks, 0);
+  std::vector<int64_t> recv_counts((size_t)dc.nranks, 0);
   {
     auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
     if (!exchange_count_blocks_i64(dc.bridge_comm, nr, M, S, dc.rma_counts_mode,
                                    &dc.rma_bridge_win, &dc.rma_bridge_buf, s2_sub_cnt.data(),
                                    bridge_sc.data(), recv_counts.data())) {
+      return false;
+    }
+    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
+  }
+
+  int64_t glob_sum = total_send;
+  if (compute_glob_sum && dc.nranks > 1) {
+    auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (MPI_Allreduce(&total_send, &glob_sum, 1, MPI_INT64_T, MPI_SUM, dc.comm) != MPI_SUCCESS) {
       return false;
     }
     if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
@@ -359,12 +352,86 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
     return false;
   }
 
-  if (total_mid > 0) {
+  if (total_send > 0 && !t1_src_off.empty()) {
+    if (!plan->d_t1_dst.upload(t1_dst_ptr) || !plan->d_t1_src.upload(t1_src_off)) return false;
+  }
+  if (total_mid > 0 && !t2_src_off.empty()) {
+    if (!plan->d_t2_dst.upload(t2_dst_ptr) || !plan->d_t2_src.upload(t2_src_off)) return false;
+  }
+
+  plan->nranks = dc.nranks;
+  plan->node_size = S;
+  plan->num_nodes = M;
+  plan->node_id = nr;
+  plan->local_rank = dc.local_rank;
+  plan->glob_sum_elems = glob_sum;
+  plan->total_send = total_send;
+  plan->total_mid = total_mid;
+  plan->total_recv = total_recv;
+  plan->unit_send_cnt = unit_send_counts;
+  plan->unit_recv_cnt = std::move(recv_counts);
+  plan->s1_sc = std::move(s1_sc);
+  plan->s1_sdisp = std::move(s1_sdisp);
+  plan->s1_rc = std::move(s1_rc);
+  plan->s1_rdisp = std::move(s1_rdisp);
+  plan->bridge_sc = std::move(bridge_sc);
+  plan->bridge_sdisp = std::move(bridge_sdisp);
+  plan->bridge_rc = std::move(bridge_rc);
+  plan->bridge_rdisp = std::move(bridge_rdisp);
+  plan->t1_chunks = (int)t1_src_off.size();
+  plan->t2_chunks = (int)t2_src_off.size();
+  plan->built = true;
+  return true;
+}
+
+inline void scale_counts_if_needed(const std::vector<int64_t>& src, int mult,
+                                   std::vector<int64_t>* scratch,
+                                   const std::vector<int64_t>** out_ptr) {
+  if (mult == 1) {
+    *out_ptr = &src;
+    return;
+  }
+  scratch->resize(src.size());
+  for (size_t i = 0; i < src.size(); ++i) (*scratch)[i] = src[i] * (int64_t)mult;
+  *out_ptr = scratch;
+}
+
+bool exec_two_tier_plan(const gpu::DeviceComm& dc, const gpu::TwoTierA2APlan& plan, int mult,
+                        const void* d_send, ElemKind kind,
+                        bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr), void* recv_ctx,
+                        bool count_known) {
+  const int M = plan.num_nodes;
+  const int S = plan.node_size;
+  const int nr = plan.node_id;
+  const int lr = plan.local_rank;
+  const size_t esz = elem_bytes(kind);
+  const int64_t m64 = (int64_t)std::max(1, mult);
+
+  const int64_t total_send = plan.total_send * m64;
+  const int64_t total_mid = plan.total_mid * m64;
+  const int64_t total_recv = plan.total_recv * m64;
+
+  const std::vector<int64_t>*s1_sc = nullptr, *s1_sdisp = nullptr, *s1_rc = nullptr,
+                             *s1_rdisp = nullptr;
+  const std::vector<int64_t>*b_sc = nullptr, *b_sdisp = nullptr, *b_rc = nullptr, *b_rdisp = nullptr;
+  std::vector<int64_t> sc1, sd1, rc1, rd1, scb, sdb, rcb, rdb;
+  scale_counts_if_needed(plan.s1_sc, mult, &sc1, &s1_sc);
+  scale_counts_if_needed(plan.s1_sdisp, mult, &sd1, &s1_sdisp);
+  scale_counts_if_needed(plan.s1_rc, mult, &rc1, &s1_rc);
+  scale_counts_if_needed(plan.s1_rdisp, mult, &rd1, &s1_rdisp);
+  scale_counts_if_needed(plan.bridge_sc, mult, &scb, &b_sc);
+  scale_counts_if_needed(plan.bridge_sdisp, mult, &sdb, &b_sdisp);
+  scale_counts_if_needed(plan.bridge_rc, mult, &rcb, &b_rc);
+  scale_counts_if_needed(plan.bridge_rdisp, mult, &rdb, &b_rdisp);
+
+  gpu::DevBuf<char> d_s1_send(dc), d_s1_recv(dc), d_s2_send(dc);
+  if (total_send > 0) {
+    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
     auto tp0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
-    if (!d_s2_send.ensure((size_t)total_mid * esz) ||
-        !launch_gather_chunks(dc, kind, total_mid, t2_dst_ptr, t2_src_off, d_s1_recv.ptr,
-                              d_s2_send.ptr, &d_t2_dst, &d_t2_src)) {
+    if (!d_s1_send.ensure((size_t)total_send * esz) ||
+        !launch_gather_chunks(dc, kind, total_send, mult, plan.t1_chunks, plan.d_t1_dst.ptr,
+                              plan.d_t1_src.ptr, d_send, d_s1_send.ptr)) {
       return false;
     }
     if (dc.prof_enabled) {
@@ -372,11 +439,42 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
       dc.prof.ms_a2a_pack += elapsed_ms(tp0);
     }
   }
+  if (total_mid > 0 && !d_s1_recv.ensure((size_t)total_mid * esz)) return false;
+
+  if (total_send > 0 || total_mid > 0) {
+    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (!nccl_p2p_exchange(dc.node_nccl, dc.stream, lr, S, kind, d_s1_send.ptr, *s1_sc, *s1_sdisp,
+                           d_s1_recv.ptr, *s1_rc, *s1_rdisp)) {
+      return false;
+    }
+    if (dc.prof_enabled) {
+      cudaStreamSynchronize(dc.stream);
+      dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
+    }
+  }
+  d_s1_send.reset();
+
+  if (total_mid > 0) {
+    auto tp0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (!d_s2_send.ensure((size_t)total_mid * esz) ||
+        !launch_gather_chunks(dc, kind, total_mid, mult, plan.t2_chunks, plan.d_t2_dst.ptr,
+                              plan.d_t2_src.ptr, d_s1_recv.ptr, d_s2_send.ptr)) {
+      return false;
+    }
+    if (dc.prof_enabled) {
+      cudaStreamSynchronize(dc.stream);
+      dc.prof.ms_a2a_pack += elapsed_ms(tp0);
+    }
+  }
+  d_s1_recv.reset();
 
   void* d_recv = nullptr;
   if (!ensure_recv(recv_ctx, (size_t)total_recv, &d_recv)) return false;
   if (dc.prof_enabled) {
     dc.prof.a2a_calls += 1;
+    if (count_known) dc.prof.a2a_known_calls += 1;
     dc.prof.a2a_bytes_sent += total_send * (int64_t)esz;
     dc.prof.a2a_bytes_recv += total_recv * (int64_t)esz;
   }
@@ -386,8 +484,8 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
 
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
-  if (!nccl_p2p_exchange(dc.bridge_nccl, dc.stream, nr, M, kind, d_s2_send.ptr, bridge_sc,
-                         bridge_sdisp, d_recv, bridge_rc, bridge_rdisp)) {
+  if (!nccl_p2p_exchange(dc.bridge_nccl, dc.stream, nr, M, kind, d_s2_send.ptr, *b_sc, *b_sdisp,
+                         d_recv, *b_rc, *b_rdisp)) {
     return false;
   }
   bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
@@ -395,16 +493,69 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
   return ok;
 }
 
+bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
+                        const std::vector<int64_t>& send_counts,
+                        std::vector<int64_t>& recv_counts, ElemKind kind,
+                        bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr), void* recv_ctx,
+                        bool count_known) {
+  gpu::TwoTierA2APlan tmp;
+  tmp.d_t1_dst = gpu::DevBuf<int64_t>(dc);
+  tmp.d_t1_src = gpu::DevBuf<int64_t>(dc);
+  tmp.d_t2_dst = gpu::DevBuf<int64_t>(dc);
+  tmp.d_t2_src = gpu::DevBuf<int64_t>(dc);
+  if (!compute_two_tier_plan(dc, send_counts, /*compute_glob_sum=*/false, &tmp)) return false;
+  recv_counts = tmp.unit_recv_cnt;
+  return exec_two_tier_plan(dc, tmp, 1, d_send, kind, ensure_recv, recv_ctx, count_known);
+}
+
 bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
                        const std::vector<int64_t>& send_counts, std::vector<int64_t>& recv_counts,
                        ElemKind kind, bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr),
-                       void* recv_ctx, const std::vector<int64_t>* known_recv_counts = nullptr) {
+                       void* recv_ctx, const std::vector<int64_t>* known_recv_counts = nullptr,
+                       gpu::TwoTierA2APlan* plan_2t = nullptr, int plan_mult = 1) {
   if ((int)send_counts.size() != dc.nranks) return false;
-  if (should_use_two_tier(dc)) {
-    return alltoallv_two_tier(dc, d_send, send_counts, recv_counts, kind, ensure_recv, recv_ctx);
-  }
-
   size_t esz = elem_bytes(kind);
+  if (should_try_two_tier_topo(dc)) {
+    if (plan_2t) {
+      int mult = std::max(1, plan_mult);
+      std::vector<int64_t> unit_send = send_counts;
+      if (mult > 1) {
+        for (size_t i = 0; i < unit_send.size(); ++i) unit_send[i] /= (int64_t)mult;
+      }
+      if (!plan_2t->built || plan_2t->nranks != dc.nranks || plan_2t->node_size != dc.node_size ||
+          plan_2t->num_nodes != dc.num_nodes || plan_2t->unit_send_cnt != unit_send) {
+        if (!compute_two_tier_plan(dc, unit_send, /*compute_glob_sum=*/true, plan_2t)) {
+          return false;
+        }
+      }
+      int64_t payload_bytes = plan_2t->glob_sum_elems * (int64_t)mult * (int64_t)esz;
+      if (dc.two_tier_mode > 0 || payload_bytes >= kTwoTierMinBytes) {
+        return exec_two_tier_plan(dc, *plan_2t, mult, d_send, kind, ensure_recv, recv_ctx,
+                                  known_recv_counts != nullptr);
+      }
+    } else {
+      bool use_2t = (dc.two_tier_mode > 0);
+      if (!use_2t) {
+        int64_t loc_bytes = 0;
+        for (int64_t c : send_counts) loc_bytes += c * (int64_t)esz;
+        int64_t glob_bytes = loc_bytes;
+        if (dc.nranks > 1) {
+          auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+          if (MPI_Allreduce(&loc_bytes, &glob_bytes, 1, MPI_INT64_T, MPI_SUM, dc.comm) !=
+              MPI_SUCCESS) {
+            return false;
+          }
+          if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
+        }
+        use_2t = (glob_bytes >= kTwoTierMinBytes);
+      }
+      if (use_2t) {
+        return alltoallv_two_tier(dc, d_send, send_counts, recv_counts, kind, ensure_recv, recv_ctx,
+                                  known_recv_counts != nullptr);
+      }
+    }
+  }
   if (known_recv_counts && (int)known_recv_counts->size() == dc.nranks) {
     recv_counts = *known_recv_counts;
   } else {
@@ -574,12 +725,43 @@ namespace gpu {
 
 namespace detail {
 
+constexpr size_t kMaxDevPoolBytes = 4ULL << 30;
+
+void trim_all_gpu_pools(const DeviceComm* dc) {
+  if (dc) {
+    for (auto& slot : dc->free_pool) {
+      if (slot.first) cudaFree(slot.first);
+    }
+    dc->free_pool.clear();
+  }
+  int dev = 0;
+  cudaMemPool_t pool = nullptr;
+  if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess &&
+      pool != nullptr) {
+    cudaMemPoolTrimTo(pool, 0);
+  }
+}
+
 void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_bytes) {
   if (out_cap_bytes) *out_cap_bytes = 0;
   if (need_bytes == 0) return nullptr;
   if (!dc) {
     void* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) return nullptr;
+    cudaError_t err = cudaMalloc(&p, need_bytes);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      trim_all_gpu_pools(nullptr);
+      err = cudaMalloc(&p, need_bytes);
+      if (err != cudaSuccess) {
+        size_t f_b = 0, t_b = 0;
+        cudaMemGetInfo(&f_b, &t_b);
+        std::fprintf(stderr,
+                     "[gpu OOM] cudaMalloc(%.1f MiB) failed (%s), free=%.1f/%.1f MiB\n",
+                     (double)need_bytes / (1024.0 * 1024.0), cudaGetErrorString(err),
+                     (double)f_b / (1024.0 * 1024.0), (double)t_b / (1024.0 * 1024.0));
+        return nullptr;
+      }
+    }
     if (out_cap_bytes) *out_cap_bytes = need_bytes;
     return p;
   }
@@ -613,18 +795,45 @@ void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_
 
   size_t alloc_bytes = (need_bytes < 4096ULL) ? 4096ULL : ((need_bytes + 255ULL) & ~255ULL);
   void* p = nullptr;
-  if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) return nullptr;
+  cudaError_t err = cudaMalloc(&p, alloc_bytes);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    trim_all_gpu_pools(dc);
+    err = cudaMalloc(&p, alloc_bytes);
+    if (err != cudaSuccess) {
+      size_t f_b = 0, t_b = 0;
+      cudaMemGetInfo(&f_b, &t_b);
+      std::fprintf(stderr,
+                   "[gpu r%d OOM] cudaMalloc(%.1f MiB) failed (%s), free=%.1f/%.1f MiB\n",
+                   dc->rank, (double)alloc_bytes / (1024.0 * 1024.0), cudaGetErrorString(err),
+                   (double)f_b / (1024.0 * 1024.0), (double)t_b / (1024.0 * 1024.0));
+      return nullptr;
+    }
+  }
   if (out_cap_bytes) *out_cap_bytes = alloc_bytes;
   return p;
 }
 
 void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes) {
   if (!ptr) return;
-  if (!dc) {
+  if (!dc || cap_bytes > kMaxDevPoolBytes) {
     cudaFree(ptr);
     return;
   }
   dc->free_pool.emplace_back(ptr, cap_bytes);
+  size_t total = 0;
+  for (const auto& s : dc->free_pool) total += s.second;
+  while (total > kMaxDevPoolBytes && !dc->free_pool.empty()) {
+    // Evict largest cached slab first so giant transient buffers return immediately to CUDA.
+    int largest = 0;
+    for (int i = 1; i < (int)dc->free_pool.size(); ++i) {
+      if (dc->free_pool[(size_t)i].second > dc->free_pool[(size_t)largest].second) largest = i;
+    }
+    total -= dc->free_pool[(size_t)largest].second;
+    if (dc->free_pool[(size_t)largest].first) cudaFree(dc->free_pool[(size_t)largest].first);
+    dc->free_pool[(size_t)largest] = dc->free_pool.back();
+    dc->free_pool.pop_back();
+  }
 }
 
 }  // namespace detail
@@ -805,18 +1014,20 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
 
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int>& send,
                             const std::vector<int64_t>& send_counts,
-                            const std::vector<int64_t>& recv_counts, DevBuf<int>& recv) {
+                            const std::vector<int64_t>& recv_counts, DevBuf<int>& recv,
+                            TwoTierA2APlan* plan_2t, int plan_mult) {
   std::vector<int64_t> rc_tmp;
   return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::I32, ensure_devbuf_cb<int>,
-                           &recv, &recv_counts);
+                           &recv, &recv_counts, plan_2t, plan_mult);
 }
 
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int64_t>& send,
                             const std::vector<int64_t>& send_counts,
-                            const std::vector<int64_t>& recv_counts, DevBuf<int64_t>& recv) {
+                            const std::vector<int64_t>& recv_counts, DevBuf<int64_t>& recv,
+                            TwoTierA2APlan* plan_2t, int plan_mult) {
   std::vector<int64_t> rc_tmp;
   return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::I64,
-                           ensure_devbuf_cb<int64_t>, &recv, &recv_counts);
+                           ensure_devbuf_cb<int64_t>, &recv, &recv_counts, plan_2t, plan_mult);
 }
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf) {

@@ -75,7 +75,7 @@ __global__ void k_scatter_hub_plan_meta(int n, const int* __restrict__ meta,
 
 __global__ void k_inc_count_pins(int64_t tot_pins, int n, int rank, int nranks,
                                  const int* __restrict__ v0, const int* __restrict__ data,
-                                 int* __restrict__ send_cnt, int* __restrict__ loc_cnt) {
+                                 int64_t* __restrict__ send_cnt, int64_t* __restrict__ loc_cnt) {
   extern __shared__ int sm[];
   int tid = threadIdx.x;
   for (int r = tid; r <= nranks; r += blockDim.x) sm[r] = 0;
@@ -99,12 +99,12 @@ __global__ void k_inc_count_pins(int64_t tot_pins, int n, int rank, int nranks,
 __global__ void k_inc_pack_csr(int64_t tot_pins, int n_segs, int n, int rank, int nranks, int v_lo,
                                const int* __restrict__ v0, const int* __restrict__ ids,
                                const int64_t* __restrict__ ptr, const int* __restrict__ data,
-                               int* __restrict__ loc_cur, uint64_t* __restrict__ loc_pairs,
-                               int* __restrict__ send_cur, int* __restrict__ send_buf) {
-  extern __shared__ int sm[];
+                               int64_t* __restrict__ loc_cur, uint64_t* __restrict__ loc_pairs,
+                               int64_t* __restrict__ send_cur, int* __restrict__ send_buf) {
+  extern __shared__ int64_t sm_i64[];
   int tid = threadIdx.x;
-  int* sm_cnt = sm;
-  int* sm_base = sm + (nranks + 1);
+  int64_t* sm_base = sm_i64;
+  int* sm_cnt = (int*)(sm_base + (nranks + 1));
   for (int r = tid; r <= nranks; r += blockDim.x) sm_cnt[r] = 0;
   __syncthreads();
 
@@ -123,9 +123,10 @@ __global__ void k_inc_pack_csr(int64_t tot_pins, int n_segs, int n, int rank, in
   dev_cta_reserve_bases(nranks, sm_cnt, sm_base, send_cur, loc_cur);
 
   if (dest == rank) {
-    loc_pairs[sm_base[nranks] + off] = ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e;
+    loc_pairs[sm_base[nranks] + (int64_t)off] =
+        ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e;
   } else if (dest >= 0) {
-    int pos = sm_base[dest] + off;
+    int64_t pos = sm_base[dest] + (int64_t)off;
     send_buf[pos] = v;
     send_buf[pos + 1] = e;
   }
@@ -175,6 +176,11 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
     }
   }
   if (g->has_net_plan && g->has_hub_plan) return true;
+  if (!g->has_net_plan) g->net_fwd_2t_plan.reset();
+  if (!g->has_hub_plan) {
+    g->hub_fwd_2t_plan.reset();
+    g->hub_rev_2t_plan.reset();
+  }
 
   size_t n_owned = g->owned_ids.len;
   size_t n_hubs = g->hub_ids.len;
@@ -198,7 +204,7 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
           tot_owned, (int)n_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_ptr.ptr,
           g->owned_data.ptr, d_pairs.ptr);
       if (cudaGetLastError() != cudaSuccess ||
-          !cub_sort_unique_u64(st, tot_owned, d_pairs.ptr, &d_uniq_pairs, &n_pairs,
+          !cub_sort_unique_u64(st, &d_pairs, &d_uniq_pairs, &n_pairs,
                                /*trim_invalid=*/true)) {
         return false;
       }
@@ -238,7 +244,8 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
           return false;
         }
       }
-      if (!device_alltoallv_known(dc, d_send_w, g->net_send_cnt, g->net_recv_cnt, d_recv_w)) {
+      if (!device_alltoallv_known(dc, d_send_w, g->net_send_cnt, g->net_recv_cnt, d_recv_w,
+                                  &g->net_fwd_2t_plan)) {
         return false;
       }
       if (cudaStreamSynchronize(st) != cudaSuccess) return false;
@@ -490,10 +497,10 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   g->loc = loc;
   g->has_v_range = true;
 
-  ScratchBuf<int> d_send_cnt, d_loc_cnt;
+  ScratchBuf<int64_t> d_send_cnt, d_loc_cnt;
   if (!d_send_cnt.ensure((size_t)dc.nranks, st) || !d_loc_cnt.ensure(1, st) ||
-      cudaMemsetAsync(d_send_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
-      cudaMemsetAsync(d_loc_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+      cudaMemsetAsync(d_send_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int64_t), st) != cudaSuccess ||
+      cudaMemsetAsync(d_loc_cnt.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
 
@@ -515,33 +522,33 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   }
   if (cudaGetLastError() != cudaSuccess) return false;
 
-  std::vector<int> send_counts((size_t)dc.nranks, 0);
-  int loc_cnt = 0;
-  if (cudaMemcpyAsync(send_counts.data(), d_send_cnt.ptr, (size_t)dc.nranks * sizeof(int),
+  std::vector<int64_t> send_counts((size_t)dc.nranks, 0);
+  int64_t loc_cnt = 0;
+  if (cudaMemcpyAsync(send_counts.data(), d_send_cnt.ptr, (size_t)dc.nranks * sizeof(int64_t),
                       cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaMemcpyAsync(&loc_cnt, d_loc_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+      cudaMemcpyAsync(&loc_cnt, d_loc_cnt.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
           cudaSuccess ||
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
   }
 
-  std::vector<int> sdisp((size_t)dc.nranks, 0);
-  int total_send = 0;
+  std::vector<int64_t> sdisp((size_t)dc.nranks, 0);
+  int64_t total_send = 0;
   for (int r = 0; r < dc.nranks; ++r) {
     sdisp[(size_t)r] = total_send;
     total_send += send_counts[(size_t)r];
   }
 
-  ScratchBuf<int> d_send_cur, d_loc_cur;
+  ScratchBuf<int64_t> d_send_cur, d_loc_cur;
   ScratchBuf<uint64_t> d_loc_pairs;
   DevBuf<int> d_send_buf(dc);
   if (!d_send_cur.upload(sdisp, st) || !d_loc_cur.ensure(1, st) ||
-      cudaMemsetAsync(d_loc_cur.ptr, 0, sizeof(int), st) != cudaSuccess ||
+      cudaMemsetAsync(d_loc_cur.ptr, 0, sizeof(int64_t), st) != cudaSuccess ||
       !d_send_buf.ensure((size_t)total_send) || !d_loc_pairs.ensure((size_t)loc_cnt, st)) {
     return false;
   }
 
-  size_t sm_pack_bytes = (size_t)(2 * dc.nranks + 2) * sizeof(int);
+  size_t sm_pack_bytes = (size_t)(dc.nranks + 1) * (sizeof(int64_t) + sizeof(int));
   if (tot_owned > 0 && n_owned > 0 && g->n > 0) {
     k_inc_pack_csr<<<grid_for(tot_owned), kBlockSize, sm_pack_bytes, st>>>(
         tot_owned, n_owned, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->owned_ids.ptr,
@@ -556,7 +563,7 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   if (cudaGetLastError() != cudaSuccess) return false;
 
   DevBuf<int> d_recv_buf(dc);
-  std::vector<int> recv_counts;
+  std::vector<int64_t> recv_counts;
   if (!device_alltoallv(dc, d_send_buf, send_counts, d_recv_buf, recv_counts)) return false;
   d_send_buf.reset();
 
@@ -566,6 +573,9 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
     if (!g->inc_ptr.upload(zeros)) return false;
     g->has_net_plan = false;
     g->has_hub_plan = false;
+    g->net_fwd_2t_plan.reset();
+    g->hub_fwd_2t_plan.reset();
+    g->hub_rev_2t_plan.reset();
     g->vtx_halo.ready = false;
     return device_ensure_net_plans(dc, g);
   };
@@ -590,7 +600,7 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   d_recv_buf.reset();
 
   int64_t n_uniq = 0;
-  if (!cub_sort_unique_u64(st, tot_pairs, d_all_pairs.ptr, &d_uniq, &n_uniq,
+  if (!cub_sort_unique_u64(st, &d_all_pairs, &d_uniq, &n_uniq,
                            /*trim_invalid=*/true)) {
     return false;
   }
@@ -612,6 +622,9 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   g->inc_data = std::move(d_inc_data);
   g->has_net_plan = false;
   g->has_hub_plan = false;
+  g->net_fwd_2t_plan.reset();
+  g->hub_fwd_2t_plan.reset();
+  g->hub_rev_2t_plan.reset();
   g->vtx_halo.ready = false;
   if (cudaStreamSynchronize(st) != cudaSuccess) return false;
   return device_ensure_net_plans(dc, g);

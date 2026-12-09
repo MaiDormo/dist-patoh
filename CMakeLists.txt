@@ -160,8 +160,7 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   add_executable(eval_gpu
     apps/eval_gpu.cpp
     ${IO_SOURCES}
-    src/serial/hypergraph.cpp
-    src/serial/experiments.cpp
+    ${SERIAL_SOURCES}
     src/mpi/mpi_dist.cpp
     src/mpi/mpi_cuda_kernels.cu
     src/gpu/device_dist_graph.cu
@@ -175,6 +174,7 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     src/gpu/device_coarsen.cu
     src/gpu/device_coarsest_gpu.cu
     src/gpu/device_refine.cu
+    src/gpu/device_refine_fm.cu
     src/gpu/device_refine_kway.cu
     src/gpu/device_init_bisect.cu
     src/gpu/device_vcycle.cu)
@@ -207,7 +207,7 @@ if(USE_ZOLTAN)
     HINTS ${ZOLTAN_ROOT}/lib ${ZOLTAN_ROOT}/lib64 ${ZOLTAN_ROOT}/build/src
     PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
   if(ZOLTAN_INCLUDE_DIR AND ZOLTAN_CONFIG_INCLUDE_DIR AND ZOLTAN_LIBRARY)
-    add_executable(zoltan_part apps/zoltan_part.cpp ${COMMON_SOURCES})
+    add_executable(zoltan_part apps/zoltan_part.cpp src/mpi/mpi_dist.cpp ${COMMON_SOURCES})
     target_include_directories(zoltan_part PRIVATE
       ${ZOLTAN_INCLUDE_DIR} ${ZOLTAN_CONFIG_INCLUDE_DIR} ${MPI_CXX_INCLUDE_DIRS})
     target_link_libraries(zoltan_part OpenMP::OpenMP_CXX
@@ -232,12 +232,45 @@ target_link_libraries(score_part OpenMP::OpenMP_CXX)
 include(CTest)
 if(BUILD_TESTING)
   add_test(NAME serial_check_dist_patoh COMMAND check_dist_patoh)
+  set_tests_properties(serial_check_dist_patoh PROPERTIES LABELS "serial;quick")
+  add_test(NAME serial_selftest_wire COMMAND check_dist_patoh --selftest-wire)
+  set_tests_properties(serial_selftest_wire PROPERTIES LABELS "serial;quick")
   if(TARGET eval_gpu)
-    foreach(NP 1 2 4)
+    set(_gpu_ref_cache_dir "${CMAKE_CURRENT_BINARY_DIR}/Testing/serial_ref_cache")
+    # The engine assumes one rank per GPU (device_dist_graph.cu binds
+    # local_rank % device_count).  eval_gpu returns 77 when the local ranks
+    # cannot bind distinct physical devices (including per-rank
+    # CUDA_VISIBLE_DEVICES layouts that alias one GPU), so CTest reports SKIP
+    # instead of a bogus failure.
+    foreach(NP 1 2 3 4 8)
       add_test(NAME gpu_self_check_np${NP}
         COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
                 $<TARGET_FILE:eval_gpu>)
-      set_tests_properties(gpu_self_check_np${NP} PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
+      if(NP EQUAL 8)
+        set(_lbl "gpu;multinode")
+      elseif(NP EQUAL 3)
+        set(_lbl "gpu;extended")
+      else()
+        set(_lbl "gpu;quick")
+      endif()
+      set_tests_properties(gpu_self_check_np${NP} PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=1;DIST_PATOH_REF_CACHE_DIR=${_gpu_ref_cache_dir}"
+        SKIP_RETURN_CODE 77
+        LABELS "${_lbl}")
+    endforeach()
+    foreach(NP 1 2 4 8)
+      add_test(NAME gpu_determinism_np${NP}
+        COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
+                $<TARGET_FILE:eval_gpu> --determinism)
+      if(NP EQUAL 8)
+        set(_lbl "gpu;repeatability;multinode")
+      else()
+        set(_lbl "gpu;repeatability")
+      endif()
+      set_tests_properties(gpu_determinism_np${NP} PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=1;DIST_PATOH_REF_CACHE_DIR=${_gpu_ref_cache_dir}"
+        SKIP_RETURN_CODE 77
+        LABELS "${_lbl}")
     endforeach()
   endif()
 endif()

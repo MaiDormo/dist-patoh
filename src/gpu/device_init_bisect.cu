@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -397,14 +399,16 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
       }
       if (dc.nranks > 1) {
         DevBuf<int64_t> d_send_b(dc), d_recv_b(dc), d_reply_b(dc), d_back_b(dc);
-        std::vector<int64_t> rc, dummy_rc;
         if (n_hubs > 0) {
           if (!d_send_b.ensure((size_t)n_hubs)) return false;
           k_pack_hub_d64_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
               n_hubs, g->hub_send_idx.ptr, d_loc_hsum.ptr, d_send_b.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
         }
-        if (!device_alltoallv(dc, d_send_b, g->hub_send_cnt, d_recv_b, rc)) return false;
+        if (!device_alltoallv_known(dc, d_send_b, g->hub_send_cnt, g->hub_recv_cnt, d_recv_b,
+                                    &g->hub_fwd_2t_plan)) {
+          return false;
+        }
         int n_recv = (int)d_recv_b.len;
         if (g->n_owned_hubs > 0) {
           if (cudaMemsetAsync(d_own_hsum.ptr, 0, (size_t)g->n_owned_hubs * sizeof(double), st) !=
@@ -422,7 +426,8 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
               n_recv, g->hub_recv_slot.ptr, d_own_hsum.ptr, d_reply_b.ptr);
         }
         if (cudaGetLastError() != cudaSuccess ||
-            !device_alltoallv(dc, d_reply_b, rc, d_back_b, dummy_rc)) {
+            !device_alltoallv_known(dc, d_reply_b, g->hub_recv_cnt, g->hub_send_cnt, d_back_b,
+                                    &g->hub_rev_2t_plan)) {
           return false;
         }
         if (n_hubs > 0 && d_back_b.len == (size_t)n_hubs) {
@@ -467,21 +472,35 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
     return false;
   }
 
-  double fracs[5] = {0.5, std::max(0.05, 0.5 - 0.35 * eps), std::min(0.95, 0.5 + 0.35 * eps),
-                     std::max(0.05, 0.5 - 0.70 * eps), std::min(0.95, 0.5 + 0.70 * eps)};
-  int n_fracs = (dc.nranks <= 1) ? 5 : 3;
-  int64_t best_thresh = tot_w / 2;
+  constexpr int kMaxFracs = 17;
+  double span = std::min(0.45, 0.5 * eps);
+  int n_fracs = (span <= 1e-9) ? 1 : kMaxFracs;
+  double fracs[kMaxFracs];
+  if (n_fracs == 1) {
+    fracs[0] = 0.5;
+  } else {
+    int half = n_fracs / 2;
+    for (int i = 0; i < n_fracs; ++i) {
+      int step = i - half;
+      fracs[i] = 0.5 + ((double)step / (double)half) * span;
+    }
+  }
+  int64_t mid_w = tot_w / 2;
+  int64_t best_thresh = std::max<int64_t>(1, mid_w);
   int64_t best_cut = std::numeric_limits<int64_t>::max();
+  int64_t best_imb = std::numeric_limits<int64_t>::max();
   for (int ti = 0; ti < n_fracs; ++ti) {
-    int64_t th = std::max<int64_t>(1, (int64_t)(fracs[ti] * (double)tot_w));
+    int64_t th = std::max<int64_t>(1, (int64_t)std::llround(fracs[ti] * (double)tot_w));
     k_assign_prefix_part<<<grid_for(n), kBlockSize, 0, st>>>(n, v_lo, v_hi, th, d_svals.ptr,
                                                              d_w_pref.ptr, g->part.ptr);
     int64_t cut = 0;
     if (cudaGetLastError() != cudaSuccess || !device_cut_connectivity(dc, *g, &cut)) {
       return false;
     }
-    if (cut < best_cut) {
+    int64_t imb = std::abs(th - mid_w);
+    if (cut < best_cut || (cut == best_cut && imb < best_imb)) {
       best_cut = cut;
+      best_imb = imb;
       best_thresh = th;
     }
   }
@@ -517,7 +536,7 @@ bool device_init_bisect_impl(const DeviceComm& dc, DeviceDistGraph* g, const Ref
 
   // 100% GPU CTA-per-seed batched coarsest solver (zero CPU graph transfers)
   if (dc.nranks == 1 && g->hub_ids.len == 0 && g->n >= 2 && g->n <= 2048 &&
-      g->owned_ids.len <= 500000) {
+      g->owned_ids.len <= 2000000) {
     int64_t w0 = 0, w1 = 0, cut = 0;
     if (!solve_coarsest_batched_gpu(dc, g, params.eps, params.seed, /*locked_part=*/false, &w0, &w1,
                                     &cut)) {
@@ -537,7 +556,6 @@ bool device_init_bisect_impl(const DeviceComm& dc, DeviceDistGraph* g, const Ref
   int64_t best_w0 = 0, best_w1 = 0;
 
   int starts = std::max(1, nseeds);
-  if (g->nnets > 1000000 && dc.nranks > 1) starts = std::min(starts, 4);
   bool fine_waves = (g->nnets <= 50000);
   int max_steps = fine_waves ? 48 : 32;
   bool can_spectral = (g->n <= 8192 && g->nnets > 0);
@@ -695,8 +713,24 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
   if (!g) return false;
   if (g->n <= 0) return true;
 
-  bool can_rep = locked_part ? device_can_replicate_coarsest(dc, *g, 2048, 4000000LL)
-                             : device_can_replicate_coarsest(dc, *g);
+  bool can_rep = locked_part ? device_can_replicate_coarsest(dc, *g, 4096, 16000000LL)
+                             : device_can_replicate_coarsest(dc, *g, 8192, 16000000LL);
+  const bool trace_init = (std::getenv("DIST_PATOH_REFINE_TRACE") != nullptr);
+  if (trace_init) {
+    int64_t loc_pins = (int64_t)g->owned_data.len + (int64_t)g->hub_data.len;
+    int64_t tot_pins = loc_pins;
+    if (dc.nranks > 1) {
+      MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
+    }
+    if (dc.rank == 0) {
+      std::fprintf(stderr,
+                   "[COARSEST_INIT] locked=%d n=%d nnets=%d tot_pins=%lld can_rep=%d "
+                   "owned0=%zu hubs0=%zu\n",
+                   (int)locked_part, g->n, g->nnets, (long long)tot_pins, (int)can_rep,
+                   g->owned_ids.len, g->hub_ids.len);
+      std::fflush(stderr);
+    }
+  }
   if (!can_rep) {
     if (locked_part) {
       RefineParams crp = params;
@@ -730,7 +764,7 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
 
   if (locked_part) {
     RefineParams crp = rp_r;
-    if (target_g->n >= 2 && target_g->n <= 2048 && target_g->owned_ids.len <= 500000) {
+    if (target_g->n >= 2 && target_g->n <= 2048 && target_g->owned_ids.len <= 2000000) {
       if (!solve_coarsest_batched_gpu(*sdc, target_g, params.eps, crp.seed, /*locked_part=*/true,
                                       &w0, &w1, &cut)) {
         return false;
@@ -741,10 +775,7 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
       if (!device_jet_refine(*sdc, target_g, crp)) return false;
     }
   } else {
-    int rank_seeds = nseeds;
-    if (dc.nranks > 1 && target_g->owned_ids.len > 500000) {
-      rank_seeds = (target_g->owned_data.len > 8000000) ? 3 : std::min(nseeds, 4);
-    }
+    int rank_seeds = std::max(1, nseeds);
     if (!device_init_bisect_impl(*sdc, target_g, rp_r, rank_seeds, &w0, &w1, &cut)) {
       return false;
     }

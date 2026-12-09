@@ -64,20 +64,6 @@ __device__ __forceinline__ int dev_majority_owner_sorted(const int* __restrict__
   return (best_r >= 0 && best_r < nranks) ? best_r : 0;
 }
 
-__device__ __forceinline__ bool dev_pins_equal(int a, int b, const int* __restrict__ cand_len,
-                                               const uint64_t* __restrict__ cand_hash,
-                                               const int64_t* __restrict__ cand_off,
-                                               const int* __restrict__ cand_pins) {
-  int la = cand_len[a], lb = cand_len[b];
-  if (la != lb || cand_hash[a] != cand_hash[b]) return false;
-  const int* pa = cand_pins + cand_off[a];
-  const int* pb = cand_pins + cand_off[b];
-  for (int i = 0; i < la; ++i) {
-    if (pa[i] != pb[i]) return false;
-  }
-  return true;
-}
-
 __global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool majority_owner,
                                        const int* __restrict__ v0,
                                        const int* __restrict__ owned_ids,
@@ -150,100 +136,74 @@ __global__ void k_unpack_recv_meta(int n_recv, const int* __restrict__ recv_meta
   out_len[i] = recv_meta[i * 4 + 3];
 }
 
-__global__ void k_make_dedup_sort_keys(int n_cand, const int* __restrict__ cand_len,
-                                       const uint64_t* __restrict__ cand_hash,
-                                       uint64_t* __restrict__ sort_keys,
-                                       int* __restrict__ cand_idx) {
+__global__ void k_dedup_init_idx(int n_cand, int* __restrict__ cand_idx) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_cand) return;
-  int l = cand_len[i];
-  uint64_t lbits = (uint64_t)(l > 65535 ? 65535 : l);
-  uint64_t h = cand_hash[i];
-  uint64_t hmix = (h ^ (h >> 16)) & 0xffffffffffffULL;
-  sort_keys[i] = (lbits << 48) | hmix;
-  cand_idx[i] = i;
+  if (i < n_cand) cand_idx[i] = i;
 }
 
-__global__ void k_dedup_count_runs(int n_cand, const uint64_t* __restrict__ sorted_keys,
-                                   const int* __restrict__ sorted_idx,
-                                   const int* __restrict__ cand_len,
-                                   const uint64_t* __restrict__ cand_hash,
-                                   const int64_t* __restrict__ cand_off,
-                                   const int* __restrict__ cand_pins, int* __restrict__ run_end,
-                                   int* __restrict__ distinct_cnt) {
-  int pos = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void k_dedup_mark_dups(int n_cand, const uint64_t* __restrict__ sorted_hash,
+                                      const int* __restrict__ sorted_idx,
+                                      const int* __restrict__ cand_len,
+                                      const int64_t* __restrict__ cand_off,
+                                      const int* __restrict__ cand_pins, int* __restrict__ is_rep) {
+  int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  int pos = (int)(tid >> 5);
+  int lane = (int)(tid & 31);
   if (pos >= n_cand) return;
-  if (pos > 0 && sorted_keys[pos] == sorted_keys[pos - 1]) {
-    distinct_cnt[pos] = 0;
+  if (pos == 0 || sorted_hash[pos] != sorted_hash[pos - 1]) {
+    if (lane == 0) is_rep[pos] = 1;
     return;
   }
-  int end = pos + 1;
-  uint64_t key = sorted_keys[pos];
-  while (end < n_cand && sorted_keys[end] == key) ++end;
-  run_end[pos] = end;
-  if (end == pos + 1) {
-    distinct_cnt[pos] = 1;
-    return;
-  }
-  int distinct = 0;
-  for (int k = pos; k < end; ++k) {
-    int ck = sorted_idx[k];
-    bool seen = false;
-    for (int p = pos; p < k; ++p) {
-      if (dev_pins_equal(sorted_idx[p], ck, cand_len, cand_hash, cand_off, cand_pins)) {
-        seen = true;
+  int a = sorted_idx[pos];
+  int b = sorted_idx[pos - 1];
+  int la = cand_len[a];
+  int lb = cand_len[b];
+  bool eq = (la == lb);
+  if (eq) {
+    int64_t pa = cand_off[a];
+    int64_t pb = cand_off[b];
+    for (int base = 0; base < la; base += 32) {
+      int i = base + lane;
+      int mismatch = (i < la && cand_pins[pa + i] != cand_pins[pb + i]) ? 1 : 0;
+      if (__any_sync(0xffffffffu, mismatch != 0)) {
+        eq = false;
         break;
       }
     }
-    if (!seen) ++distinct;
   }
-  distinct_cnt[pos] = distinct;
+  if (lane == 0) is_rep[pos] = eq ? 0 : 1;
 }
 
-__global__ void k_dedup_emit_reps(
-    int n_cand, const uint64_t* __restrict__ sorted_keys, const int* __restrict__ sorted_idx,
-    const int* __restrict__ run_end, const int64_t* __restrict__ out_slot_ptr,
-    const int* __restrict__ cand_len, const uint64_t* __restrict__ cand_hash,
-    const int64_t* __restrict__ cand_w, const int64_t* __restrict__ cand_off,
-    const int* __restrict__ cand_pins, int* __restrict__ out_w, int* __restrict__ out_len,
-    int* __restrict__ out_rep_idx) {
+__global__ void k_dedup_scatter_meta(int n_cand, const int* __restrict__ sorted_idx,
+                                     const int* __restrict__ is_rep,
+                                     const int64_t* __restrict__ rep_slot,
+                                     const int* __restrict__ cand_len,
+                                     const int64_t* __restrict__ cand_w,
+                                     unsigned long long* __restrict__ out_w64,
+                                     int* __restrict__ out_len, int* __restrict__ out_rep_idx) {
   int pos = blockIdx.x * blockDim.x + threadIdx.x;
   if (pos >= n_cand) return;
-  if (pos > 0 && sorted_keys[pos] == sorted_keys[pos - 1]) return;
-  int out_pos = (int)out_slot_ptr[pos];
-  int end = run_end[pos];
-  if (end == pos + 1) {
-    int c = sorted_idx[pos];
-    int64_t w = cand_w[c];
-    if (w > kMaxNetWeight) w = kMaxNetWeight;
-    out_w[out_pos] = (int)w;
-    out_len[out_pos] = cand_len[c];
-    out_rep_idx[out_pos] = c;
-    return;
-  }
-  for (int k = pos; k < end; ++k) {
-    int ck = sorted_idx[k];
-    bool seen = false;
-    for (int p = pos; p < k; ++p) {
-      if (dev_pins_equal(sorted_idx[p], ck, cand_len, cand_hash, cand_off, cand_pins)) {
-        seen = true;
-        break;
-      }
-    }
-    if (seen) continue;
-    int64_t sum_w = cand_w[ck];
-    if (sum_w > kMaxNetWeight) sum_w = kMaxNetWeight;
-    for (int t = k + 1; t < end; ++t) {
-      if (dev_pins_equal(ck, sorted_idx[t], cand_len, cand_hash, cand_off, cand_pins)) {
-        sum_w += cand_w[sorted_idx[t]];
-        if (sum_w > kMaxNetWeight) sum_w = kMaxNetWeight;
-      }
-    }
-    out_w[out_pos] = (int)sum_w;
+  int ck = sorted_idx[pos];
+  int rep = is_rep[pos];
+  int out_pos = (int)rep_slot[pos] + rep - 1;
+  int64_t w = cand_w[ck];
+  if (w > kMaxNetWeight) w = kMaxNetWeight;
+  if (w < 1) w = 1;
+  atomicAdd(&out_w64[out_pos], (unsigned long long)w);
+  if (rep) {
     out_len[out_pos] = cand_len[ck];
     out_rep_idx[out_pos] = ck;
-    ++out_pos;
   }
+}
+
+__global__ void k_dedup_clamp_w(int n_out, const unsigned long long* __restrict__ out_w64,
+                                int* __restrict__ out_w) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_out) return;
+  unsigned long long w = out_w64[i];
+  if (w > (unsigned long long)kMaxNetWeight) w = (unsigned long long)kMaxNetWeight;
+  if (w < 1ULL) w = 1ULL;
+  out_w[i] = (int)w;
 }
 
 __global__ void k_map_hub_new_ids(int n_recv, int n_my_hubs, int id_base,
@@ -338,6 +298,35 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
 
   std::vector<int> rank_net_cnt;
   if (!d_rank_cnt.download(rank_net_cnt)) return false;
+
+  if (majority_owner && dc.nranks > 1) {
+    std::vector<int64_t> loc64((size_t)dc.nranks), glob64((size_t)dc.nranks, 0);
+    for (int r = 0; r < dc.nranks; ++r) loc64[(size_t)r] = rank_net_cnt[(size_t)r];
+    {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allreduce(loc64.data(), glob64.data(), dc.nranks, MPI_LONG_LONG, MPI_SUM, dc.comm) !=
+          MPI_SUCCESS) {
+        return false;
+      }
+    }
+    int64_t tot_c = 0, max_c = 0;
+    for (int r = 0; r < dc.nranks; ++r) {
+      tot_c += glob64[(size_t)r];
+      max_c = std::max(max_c, glob64[(size_t)r]);
+    }
+    if (tot_c > 1024 && (double)max_c > ((double)tot_c / (double)dc.nranks) * 1.4) {
+      if (cudaMemsetAsync(d_rank_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess) {
+        return false;
+      }
+      if (n_owned > 0) {
+        k_dedup_classify_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+            n_owned, g->nnets, dc.nranks, /*majority_owner=*/false, g->v0.ptr, g->owned_ids.ptr,
+            g->owned_ptr.ptr, g->owned_data.ptr, d_hash.ptr, d_dest.ptr, d_len.ptr, d_rank_cnt.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      if (!d_rank_cnt.download(rank_net_cnt)) return false;
+    }
+  }
 
   int n_kept = rank_net_cnt[(size_t)dc.rank];
   std::vector<int> ship_net_disp((size_t)dc.nranks, 0);
@@ -489,48 +478,49 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
     d_recv_meta.reset();
     d_recv_pins.reset();
 
-    ScratchBuf<uint64_t> d_sort_key, d_sorted_key;
+    ScratchBuf<uint64_t> d_sorted_hash;
     ScratchBuf<int> d_idx_in, d_sorted_idx;
-    if (!d_sort_key.ensure((size_t)n_cand, st) || !d_idx_in.ensure((size_t)n_cand, st)) {
-      return false;
-    }
-    k_make_dedup_sort_keys<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-        n_cand, d_cand_len.ptr, d_cand_hash.ptr, d_sort_key.ptr, d_idx_in.ptr);
+    if (!d_idx_in.ensure((size_t)n_cand, st)) return false;
+    k_dedup_init_idx<<<grid_for(n_cand), kBlockSize, 0, st>>>(n_cand, d_idx_in.ptr);
     if (cudaGetLastError() != cudaSuccess ||
-        !cub_sort_pairs_u64_i32(st, n_cand, d_sort_key.ptr, &d_sorted_key, d_idx_in.ptr,
+        !cub_sort_pairs_u64_i32(st, n_cand, d_cand_hash.ptr, &d_sorted_hash, d_idx_in.ptr,
                                 &d_sorted_idx)) {
       return false;
     }
-    d_sort_key.reset();
+    d_cand_hash.reset();
     d_idx_in.reset();
 
-    ScratchBuf<int> d_run_end, d_distinct;
-    ScratchBuf<int64_t> d_out_slot_ptr;
-    if (!d_run_end.ensure((size_t)n_cand, st) || !d_distinct.ensure((size_t)n_cand, st)) {
-      return false;
-    }
-    k_dedup_count_runs<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-        n_cand, d_sorted_key.ptr, d_sorted_idx.ptr, d_cand_len.ptr, d_cand_hash.ptr, d_cand_off.ptr,
-        d_cand_pins.ptr, d_run_end.ptr, d_distinct.ptr);
+    ScratchBuf<int> d_is_rep;
+    ScratchBuf<int64_t> d_rep_slot;
+    if (!d_is_rep.ensure((size_t)n_cand, st)) return false;
+    k_dedup_mark_dups<<<grid_for((int64_t)n_cand * 32LL), kBlockSize, 0, st>>>(
+        n_cand, d_sorted_hash.ptr, d_sorted_idx.ptr, d_cand_len.ptr, d_cand_off.ptr,
+        d_cand_pins.ptr, d_is_rep.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
+    d_sorted_hash.reset();
 
     int64_t loc_owned64 = 0;
-    if (!build_csr_ptr_from_i32(st, d_distinct.ptr, n_cand, &d_out_slot_ptr, &loc_owned64)) {
+    if (!build_csr_ptr_from_i32(st, d_is_rep.ptr, n_cand, &d_rep_slot, &loc_owned64)) {
       return false;
     }
-    d_distinct.reset();
     local_owned = (int)loc_owned64;
 
     if (local_owned > 0) {
+      ScratchBuf<unsigned long long> d_out_w64;
       ScratchBuf<int> d_rep_idx;
-      if (!d_out_w.ensure((size_t)local_owned) || !d_out_len.ensure((size_t)local_owned, st) ||
+      if (!d_out_w64.ensure((size_t)local_owned, st) ||
+          cudaMemsetAsync(d_out_w64.ptr, 0, (size_t)local_owned * sizeof(unsigned long long), st) !=
+              cudaSuccess ||
+          !d_out_w.ensure((size_t)local_owned) || !d_out_len.ensure((size_t)local_owned, st) ||
           !d_rep_idx.ensure((size_t)local_owned, st)) {
         return false;
       }
-      k_dedup_emit_reps<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-          n_cand, d_sorted_key.ptr, d_sorted_idx.ptr, d_run_end.ptr, d_out_slot_ptr.ptr,
-          d_cand_len.ptr, d_cand_hash.ptr, d_cand_w.ptr, d_cand_off.ptr, d_cand_pins.ptr,
-          d_out_w.ptr, d_out_len.ptr, d_rep_idx.ptr);
+      k_dedup_scatter_meta<<<grid_for(n_cand), kBlockSize, 0, st>>>(
+          n_cand, d_sorted_idx.ptr, d_is_rep.ptr, d_rep_slot.ptr, d_cand_len.ptr, d_cand_w.ptr,
+          d_out_w64.ptr, d_out_len.ptr, d_rep_idx.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      k_dedup_clamp_w<<<grid_for(local_owned), kBlockSize, 0, st>>>(local_owned, d_out_w64.ptr,
+                                                                     d_out_w.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
 
       int64_t tot_owned_pins = 0;
@@ -671,6 +661,9 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   g->has_ghosts = false;
   g->has_net_plan = false;
   g->has_hub_plan = false;
+  g->net_fwd_2t_plan.reset();
+  g->hub_fwd_2t_plan.reset();
+  g->hub_rev_2t_plan.reset();
   g->vtx_halo.ready = false;
   g->owned_sig0.reset();
   g->owned_sig1.reset();

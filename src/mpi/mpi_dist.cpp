@@ -1088,6 +1088,80 @@ void finish_slice(DistGraph& g) {
   note_peak(g);
 }
 
+int v0_bin_of(int v, int n, int nbins) {
+  return (int)(((int64_t)v * (int64_t)nbins) / (int64_t)n);
+}
+
+int v0_bin_start(int b, int n, int nbins) {
+  return (int)(((int64_t)b * (int64_t)n) / (int64_t)nbins);
+}
+
+std::vector<int> pin_balanced_v0_from_bins(int n, int nranks, const std::vector<int64_t>& bin_pins) {
+  if (nranks <= 1 || n <= 0) return block_starts(n, nranks);
+  int nbins = (int)bin_pins.size();
+  if (nbins <= 0) return block_starts(n, nranks);
+
+  int64_t tot_pins = 0;
+  for (int b = 0; b < nbins; ++b) tot_pins += bin_pins[(size_t)b];
+  if (tot_pins <= 0) return block_starts(n, nranks);
+
+  std::vector<int64_t> pref((size_t)nbins + 1, 0);
+  for (int b = 0; b < nbins; ++b) {
+    int64_t v_in_bin = (int64_t)(v0_bin_start(b + 1, n, nbins) - v0_bin_start(b, n, nbins));
+    pref[(size_t)b + 1] = pref[(size_t)b] + bin_pins[(size_t)b] + std::max<int64_t>(1, v_in_bin);
+  }
+  int64_t tot_w = pref.back();
+  std::vector<int> v0((size_t)nranks + 1, 0);
+  v0[(size_t)nranks] = n;
+  for (int r = 1; r < nranks; ++r) {
+    int64_t target = (int64_t)(((__int128)tot_w * (int64_t)r) / nranks);
+    auto it = std::lower_bound(pref.begin(), pref.end(), target);
+    int b = (int)(it - pref.begin());
+    if (b > 0 && b <= nbins && (pref[(size_t)b] - target) > (target - pref[(size_t)(b - 1)])) {
+      --b;
+    }
+    int cut = v0_bin_start(std::min(b, nbins), n, nbins);
+    if (n >= nranks) {
+      cut = std::max(v0[(size_t)r - 1] + 1, std::min(n - (nranks - r), cut));
+    } else {
+      cut = std::max(v0[(size_t)r - 1], std::min(n, cut));
+    }
+    v0[(size_t)r] = cut;
+  }
+  return v0;
+}
+
+// Deterministic hash tie-breaking for net ownership across ranks with equal pin counts.
+// Prevents cross-rank boundary/ordered nets from piling onto Rank 0.
+int balanced_majority_owner_rank(const int* cnt, int nranks, int net_id) {
+  if (nranks <= 1) return 0;
+  auto rank_tie = [net_id](int r) -> uint64_t {
+    uint64_t x = ((uint64_t)(uint32_t)net_id * 0x9e3779b97f4a7c15ull) ^
+                 ((uint64_t)(uint32_t)r * 0xbf58476d1ce4e5b9ull);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+  };
+  int best = 0;
+  int bestc = -1;
+  uint64_t best_tie = ~0ULL;
+  for (int r = 0; r < nranks; ++r) {
+    int c = cnt[r];
+    if (c > bestc) {
+      bestc = c;
+      best = r;
+      best_tie = rank_tie(r);
+    } else if (c == bestc) {
+      uint64_t t = rank_tie(r);
+      if (t < best_tie || (t == best_tie && r < best)) {
+        best = r;
+        best_tie = t;
+      }
+    }
+  }
+  return best;
+}
+
 }  // namespace
 
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
@@ -1102,7 +1176,20 @@ DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanou
   g.hub_cap = hub_cap;
   g.node_size = 4;
   g.fanout = fanout;
-  g.v0 = block_starts(g.n, nranks);
+  if (nranks > 1 && g.n > 0) {
+    int nbins = std::min(g.n, 65536);
+    std::vector<int64_t> bin_pins((size_t)nbins, 0);
+    for (int e = 0; e < g.nnets; ++e) {
+      if (h.net_size(e) <= 1) continue;
+      for (int t = h.e_ptr[e]; t < h.e_ptr[e + 1]; ++t) {
+        int v = h.e_pins[t];
+        if (v >= 0 && v < g.n) bin_pins[(size_t)v0_bin_of(v, g.n, nbins)]++;
+      }
+    }
+    g.v0 = pin_balanced_v0_from_bins(g.n, nranks, bin_pins);
+  } else {
+    g.v0 = block_starts(g.n, nranks);
+  }
   g.vw.assign(g.n, 1);
   for (int v = 0; v < g.n && v < (int)h.v_w.size(); ++v) g.vw[v] = std::max(1, h.v_w[v]);
   g.alloc_net_meta(g.nnets, nranks, false);
@@ -1115,12 +1202,7 @@ DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanou
       int v = h.e_pins[t];
       if (v >= 0 && v < g.n) cnt[block_owner(g, v)]++;
     }
-    int best = 0, bestc = -1;
-    for (int r = 0; r < nranks; ++r)
-      if (cnt[r] > bestc) {
-        bestc = cnt[r];
-        best = r;
-      }
+    int best = balanced_majority_owner_rank(cnt.data(), nranks, e);
     g.set_net_own(e, best);
     bool shard = fanout && esz > hub_cap;
     g.set_net_sz_sharded(e, esz, shard);
@@ -1485,13 +1567,7 @@ DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool
         int v = e_pins[(size_t)t];
         if (v >= 0 && v < g.n) cnt[block_owner(g, v)]++;
       }
-      int best = 0, bestc = -1;
-      for (int r = 0; r < nranks; ++r) {
-        if (cnt[r] > bestc) {
-          bestc = cnt[r];
-          best = r;
-        }
-      }
+      int best = balanced_majority_owner_rank(cnt.data(), nranks, e);
       g.set_net_own(e, best);
       g.set_net_sz_sharded(e, (int)std::min<int64_t>(esz, INT_MAX), fanout && esz > hub_cap);
     }
@@ -1565,6 +1641,21 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
 
   dedup_csc_columns(loc_c, loc_e_ptr, loc_e_pins);
 
+  if (nranks > 1 && g.n > 0) {
+    int nbins = std::min(g.n, 65536);
+    std::vector<int64_t> bin_pins((size_t)nbins, 0);
+    for (int le = 0; le < loc_c; ++le) {
+      int64_t beg = loc_e_ptr[le], end = loc_e_ptr[le + 1];
+      if (end - beg <= 1) continue;
+      for (int64_t t = beg; t < end; ++t) {
+        int v = loc_e_pins[(size_t)t];
+        if (v >= 0 && v < g.n) bin_pins[(size_t)v0_bin_of(v, g.n, nbins)]++;
+      }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, bin_pins.data(), nbins, MPI_INT64_T, MPI_SUM, c);
+    g.v0 = pin_balanced_v0_from_bins(g.n, nranks, bin_pins);
+  }
+
   g.alloc_net_meta(g.nnets, nranks, true);
   std::vector<int> loc_packed((size_t)loc_c, 0), loc_own((size_t)loc_c, 0);
   std::vector<int> cnt(nranks, 0);
@@ -1576,13 +1667,7 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
       int v = loc_e_pins[(size_t)t];
       if (v >= 0 && v < g.n) cnt[block_owner(g, v)]++;
     }
-    int best = 0, bestc = -1;
-    for (int r = 0; r < nranks; ++r) {
-      if (cnt[r] > bestc) {
-        bestc = cnt[r];
-        best = r;
-      }
-    }
+    int best = balanced_majority_owner_rank(cnt.data(), nranks, c_beg + le);
     uint32_t pk = ((uint32_t)std::min<int64_t>(esz, INT_MAX) & 0x7fffffffu) |
                   ((g.fanout && esz > g.hub_cap) ? 0x80000000u : 0u);
     loc_packed[(size_t)le] = (int)pk;

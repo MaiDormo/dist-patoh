@@ -17,6 +17,7 @@ constexpr int kCoarsenWarpHashSlots = 256;
 
 struct LocalSmallNets {
   int n_nets = 0;
+  bool v_nets_by_eadd = false;
   ScratchBuf<int64_t> e_ptr;  // [n_nets + 1]
   ScratchBuf<int> e_pins;     // [tot_pins]
   ScratchBuf<int64_t> e_add;  // [n_nets] = max(1, 1024 * w_e / (sz - 1))
@@ -43,7 +44,7 @@ __device__ __forceinline__ T dev_lookup_attr(int v, int v_lo, int v_hi,
 }
 
 bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
-                            int loc, LocalSmallNets* out);
+                            int loc, LocalSmallNets* out, int min_sort_deg = 128);
 
 bool remap_pins_to_ext(cudaStream_t st, int64_t tot_pins, int n, int v_lo, int v_hi, int loc,
                        const int* ghost_gid, int n_ghost, int* e_pins);

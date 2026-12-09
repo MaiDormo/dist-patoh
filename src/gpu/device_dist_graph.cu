@@ -16,10 +16,11 @@ bool gpu_set_device_for_rank(int local_rank) {
   if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return false;
   int dev = ((local_rank % count) + count) % count;
   if (cudaSetDevice(dev) != cudaSuccess) return false;
-  // Keep default mempool allocations cached across ScratchBuf deallocations
+  // Keep default mempool allocations cached up to 1 GiB across ScratchBuf deallocations
+  // so small/medium workspaces reuse fast without starving DevBuf / NCCL on billion-pin graphs.
   cudaMemPool_t pool = nullptr;
   if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool != nullptr) {
-    uint64_t thresh = UINT64_MAX;
+    uint64_t thresh = 1ULL << 30;
     cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
   }
   return true;
