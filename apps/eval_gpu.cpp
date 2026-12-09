@@ -227,7 +227,7 @@ bool graphs_equal(const DistGraph& a, const DistGraph& b, const char* tag, int r
 // non-unit weights so the weighted cut/km1 and coarsening paths are exercised
 // end to end (roundtrip, remap, and partition quality).
 void apply_net_weights(DistGraph& g, uint64_t seed, int max_w = 5) {
-  if (g.nnets <= 0 || g.net_dir.active) return;
+  if (g.nnets <= 0) return;
   if (g.net_w.size() != (size_t)g.nnets) g.net_w.assign((size_t)g.nnets, 1);
   for (int e = 0; e < g.nnets; ++e) {
     uint64_t x = (uint64_t)(uint32_t)e * 0x9e3779b97f4a7c15ull ^ seed;
@@ -856,7 +856,7 @@ bool gather_graph_root(const DistGraph& g, int root, GatheredGraph* out, std::st
       g.owned_ptr.size() != g.owned_ids.size() + 1) {
     local_ok = 0;
   }
-  if (local_ok && !g.unit_net_w && !g.net_dir.active &&
+  if (local_ok && !g.unit_net_w &&
       (int)g.net_w.size() < g.nnets) {
     local_ok = 0;
   }

@@ -162,7 +162,6 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     ${IO_SOURCES}
     ${SERIAL_SOURCES}
     src/mpi/mpi_dist.cpp
-    src/mpi/mpi_cuda_kernels.cu
     src/gpu/device_dist_graph.cu
     src/gpu/device_comm.cu
     src/gpu/device_util.cu

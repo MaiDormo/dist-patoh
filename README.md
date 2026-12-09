@@ -31,10 +31,10 @@ peeling.
 - `src/io/`: MatrixMarket/RMAT readers and CSR/graph utilities.
 - `src/serial/`: Core serial/OpenMP multilevel hypergraph partitioner and baselines.
 - `src/gpu/`: Pure-GPU zero-`[n]` distributed multilevel engine (`device_dist_graph`, `device_comm`, `device_halo`, `device_community`, `device_coarsen`, `device_contract`, `device_dedup`, `device_init_bisect`, `device_coarsest_gpu`, `device_refine`, `device_refine_fm`, `device_refine_kway`, `device_vcycle`).
-- `src/mpi/`: Distributed MPI+CUDA partitioner & distributed MatrixMarket loader (`mpi_dist`, `mpi_coarsen`, `mpi_fold`, `mpi_jet_par`, `mpi_cuda_kernels`).
+- `src/mpi/`: Host-side distributed graph representation and parallel MatrixMarket/RMAT loaders (`mpi_dist`).
 - `apps/`: Main CLI binaries (`eval_gpu`, `bench_dist_patoh`, `score_part`, optional `zoltan_part`).
 - `tests/`: Unit & parity test suite (`check_dist_patoh`, CTest MPI/GPU self-checks & bitwise determinism tests).
-- `scripts/`: `cluster/`, `baselines/`, `data/`, `analysis/`, and `legacy/`.
+- `scripts/`: Unified GPU launcher (`scripts/run_gpu.sh`), `cluster/` (`eval_gpu.sbatch`), `baselines/`, `data/`, `analysis/`, and `legacy/`.
 - `docs/`: `architecture/`, `reports/` (including `18-gpu-resident-optimization-findings.md`, `19-pruned-experiments-graveyard.md`, `22-point1-point2-profiling-and-scaling.md`, and `23-quality-determinism-and-billion-pin-upgrades.md`), and `data/` CSVs.
 
 ## Build and run

@@ -11,38 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "mpi/mpi_cuda_kernels.hpp"
 #include "mpi/mpi_dist.hpp"
-
-#ifndef DIST_MPI_CUDA
-// CPU stubs so src/mpi/mpi_dist.cpp links in non-CUDA Zoltan builds.
-bool dist_cuda_available() { return false; }
-bool dist_cuda_p2p_nvlink_available() { return false; }
-bool dist_cuda_stage_alltoallv_prep(int, const int*, int, int**, int**) { return false; }
-bool dist_cuda_stage_alltoallv_finish(int, int*) { return false; }
-bool dist_cuda_comm_ensure(int, int, int**, int**) { return false; }
-bool dist_cuda_copy_d2d(int*, const int*, int) { return false; }
-void dist_cuda_sync_device() {}
-bool dist_cuda_nccl_available() { return false; }
-bool dist_cuda_nccl_get_unique_id(uint8_t[128]) { return false; }
-bool dist_cuda_nccl_init_node(uint64_t, int, int, const uint8_t[128]) { return false; }
-bool dist_cuda_nccl_alltoallv(uint64_t, int, int, int, const int*, const int*, const int*,
-                              const int*, const int*, int*) {
-    return false;
-}
-void dist_cuda_nccl_destroy(uint64_t) {}
-bool dist_cuda_sort_u64_u32(int, uint64_t*, uint32_t*) { return false; }
-bool dist_cuda_build_inc_from_pairs(int, int64_t, const uint64_t*, std::vector<int64_t>&,
-                                    std::vector<int>&) {
-    return false;
-}
-bool dist_cuda_remap_small_owned(int, int, int, int, bool, const int*, const int*, int,
-                                 const int64_t*, const int*, std::vector<int>&,
-                                 std::vector<uint64_t>&, std::vector<int>&, std::vector<int64_t>&,
-                                 std::vector<int>&) {
-    return false;
-}
-#endif
 
 struct HGContext {
     const DistGraph* g = nullptr;
