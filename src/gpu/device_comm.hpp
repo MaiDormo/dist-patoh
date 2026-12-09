@@ -190,14 +190,16 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
 
 // Fast path when `recv_counts` is already known on every rank (e.g., precomputed halo,
 // boundary-net, or hub plans, or the reply phase of a symmetric gather). Skips the host
-// count-exchange collective on the flat path while preserving two-tier routing when active.
+// count-exchange collective on the flat path and reuses cached two-tier plans when supplied.
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int>& send,
                             const std::vector<int64_t>& send_counts,
-                            const std::vector<int64_t>& recv_counts, DevBuf<int>& recv);
+                            const std::vector<int64_t>& recv_counts, DevBuf<int>& recv,
+                            TwoTierA2APlan* plan_2t = nullptr, int plan_mult = 1);
 
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int64_t>& send,
                             const std::vector<int64_t>& send_counts,
-                            const std::vector<int64_t>& recv_counts, DevBuf<int64_t>& recv);
+                            const std::vector<int64_t>& recv_counts, DevBuf<int64_t>& recv,
+                            TwoTierA2APlan* plan_2t = nullptr, int plan_mult = 1);
 
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int>& buf);
 bool device_allreduce_sum(const DeviceComm& dc, DevBuf<int64_t>& buf);

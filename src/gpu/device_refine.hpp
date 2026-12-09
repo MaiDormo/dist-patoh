@@ -13,6 +13,7 @@ struct RefineParams {
   int patience = 3;
   uint64_t seed = 1;
   bool pfanout = false;
+  bool use_localized_fm = true;
 };
 
 // Compute global vertex weights in partition 0 and partition 1.

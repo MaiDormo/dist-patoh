@@ -4,6 +4,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -16,9 +18,12 @@ namespace {
 using namespace gpu::detail;
 
 constexpr int kMaxCoarseN = 2048;
-constexpr int kMaxCoarseM = 500000;
+constexpr int kMaxCoarseM = 2000000;
 constexpr int kCtaThreads = 256;
 constexpr int kTopPairSide = 24;
+constexpr int kFreshDim = 8;
+constexpr int kFreshRays = 8;
+constexpr int kFreshProjs = 32;
 
 __device__ __forceinline__ int64_t dev_abs64(int64_t x) { return (x < 0) ? -x : x; }
 
@@ -697,7 +702,144 @@ __global__ void k_batched_spectral_init(
   }
 }
 
-__global__ void k_batched_spectral_accum(int n, int m, const int64_t* __restrict__ e_ptr,
+__device__ __forceinline__ void dev_cta_spectral_accum_range(
+    int n, int m, int start_ni, int stride_ni, int tid, bool use_warp,
+    const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
+    const float* __restrict__ inv_sz_m1, const float* __restrict__ sm_x,
+    float* __restrict__ sm_num) {
+  if (use_warp) {
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nwarps = kCtaThreads >> 5;
+    int base_w = start_ni * nwarps + wid;
+    int step_w = stride_ni * nwarps;
+    for (int ni = base_w; ni < m; ni += step_w) {
+      float sc = inv_sz_m1[ni];
+      if (sc <= 0.0f) continue;
+      int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+      float lsum = 0.0f;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int u = e_pins[p];
+        if (u >= 0 && u < n) lsum += sm_x[u];
+      }
+      for (int off = 16; off > 0; off >>= 1) lsum += __shfl_down_sync(0xffffffffu, lsum, off);
+      float sum = __shfl_sync(0xffffffffu, lsum, 0);
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int u = e_pins[p];
+        if (u >= 0 && u < n) atomicAdd(&sm_num[u], sc * (sum - sm_x[u]));
+      }
+    }
+  } else {
+    int base = start_ni * kCtaThreads + tid;
+    int step = stride_ni * kCtaThreads;
+    for (int ni = base; ni < m; ni += step) {
+      float sc = inv_sz_m1[ni];
+      if (sc <= 0.0f) continue;
+      int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+      float sum = 0.0f;
+      for (int64_t p = eb; p < ee; ++p) {
+        int u = e_pins[p];
+        if (u >= 0 && u < n) sum += sm_x[u];
+      }
+      for (int64_t p = eb; p < ee; ++p) {
+        int u = e_pins[p];
+        if (u >= 0 && u < n) atomicAdd(&sm_num[u], sc * (sum - sm_x[u]));
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void dev_cta_spectral_normalize(
+    int n, int tid, bool dipole, const int* __restrict__ vw, float* __restrict__ sm_x,
+    float* __restrict__ sm_r0, float* __restrict__ sm_r1) {
+  if (dipole) return;
+  float lsw = 0.0f, lswx = 0.0f;
+  for (int v = tid; v < n; v += kCtaThreads) {
+    float w = (float)dev_vw(vw, v);
+    lsw += w;
+    lswx += w * sm_x[v];
+  }
+  sm_r0[tid] = lsw;
+  sm_r1[tid] = lswx;
+  __syncthreads();
+  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      sm_r0[tid] += sm_r0[tid + s];
+      sm_r1[tid] += sm_r1[tid + s];
+    }
+    __syncthreads();
+  }
+  float mean = (sm_r0[0] > 0.0f) ? (sm_r1[0] / sm_r0[0]) : 0.0f;
+  float lssq = 0.0f;
+  for (int v = tid; v < n; v += kCtaThreads) {
+    float xv = sm_x[v] - mean;
+    sm_x[v] = xv;
+    lssq += xv * xv;
+  }
+  sm_r0[tid] = lssq;
+  __syncthreads();
+  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+    if (tid < s) sm_r0[tid] += sm_r0[tid + s];
+    __syncthreads();
+  }
+  float inv = (sm_r0[0] > 1e-20f) ? rsqrtf(sm_r0[0]) : 1.0f;
+  for (int v = tid; v < n; v += kCtaThreads) sm_x[v] *= inv;
+  __syncthreads();
+}
+
+__global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp,
+                                         const int* __restrict__ vw,
+                                         const float* __restrict__ spec_den,
+                                         const int* __restrict__ spec_pins,
+                                         const int64_t* __restrict__ e_ptr,
+                                         const int* __restrict__ e_pins,
+                                         const float* __restrict__ inv_sz_m1,
+                                         float* __restrict__ spec_x) {
+  __shared__ float sm_x[kMaxCoarseN];
+  __shared__ float sm_num[kMaxCoarseN];
+  __shared__ float sm_r0[kCtaThreads];
+  __shared__ float sm_r1[kCtaThreads];
+
+  int b = blockIdx.x;
+  int tid = threadIdx.x;
+  bool dipole = ((b & 1) == 0);
+  int pin0 = spec_pins[b * 2];
+  int pin1 = spec_pins[b * 2 + 1];
+  float* x_buf = spec_x + (size_t)b * (size_t)n;
+
+  for (int v = tid; v < n; v += kCtaThreads) sm_x[v] = x_buf[v];
+  __syncthreads();
+
+  for (int it = 0; it < sweeps; ++it) {
+    for (int v = tid; v < n; v += kCtaThreads) sm_num[v] = 0.0f;
+    __syncthreads();
+
+    dev_cta_spectral_accum_range(n, m, 0, 1, tid, use_warp, e_ptr, e_pins, inv_sz_m1, sm_x,
+                                 sm_num);
+    __syncthreads();
+
+    for (int v = tid; v < n; v += kCtaThreads) {
+      float xv = sm_x[v];
+      if (dipole && v == pin0) {
+        xv = -1.0f;
+      } else if (dipole && v == pin1) {
+        xv = 1.0f;
+      } else {
+        float d = spec_den[v];
+        if (d > 0.0f) xv = 0.5f * xv + 0.5f * (sm_num[v] / d);
+      }
+      sm_x[v] = xv;
+    }
+    __syncthreads();
+
+    dev_cta_spectral_normalize(n, tid, dipole, vw, sm_x, sm_r0, sm_r1);
+  }
+
+  for (int v = tid; v < n; v += kCtaThreads) x_buf[v] = sm_x[v];
+}
+
+__global__ void k_batched_spectral_accum(int n, int m, bool use_warp,
+                                         const int64_t* __restrict__ e_ptr,
                                          const int* __restrict__ e_pins,
                                          const float* __restrict__ inv_sz_m1,
                                          const float* __restrict__ spec_x,
@@ -716,22 +858,7 @@ __global__ void k_batched_spectral_accum(int n, int m, const int64_t* __restrict
   }
   __syncthreads();
 
-  int gtid = g * kCtaThreads + tid;
-  int gstride = G * kCtaThreads;
-  for (int ni = gtid; ni < m; ni += gstride) {
-    float sc = inv_sz_m1[ni];
-    if (sc <= 0.0f) continue;
-    int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
-    float sum = 0.0f;
-    for (int64_t p = eb; p < ee; ++p) {
-      int u = e_pins[p];
-      if (u >= 0 && u < n) sum += sm_x[u];
-    }
-    for (int64_t p = eb; p < ee; ++p) {
-      int u = e_pins[p];
-      if (u >= 0 && u < n) atomicAdd(&sm_num[u], sc * (sum - sm_x[u]));
-    }
-  }
+  dev_cta_spectral_accum_range(n, m, g, G, tid, use_warp, e_ptr, e_pins, inv_sz_m1, sm_x, sm_num);
   __syncthreads();
 
   float* out_part = spec_part_num + ((size_t)b * (size_t)G + (size_t)g) * (size_t)n;
@@ -771,40 +898,7 @@ __global__ void k_batched_spectral_step(int n, int G, const int* __restrict__ vw
   }
   __syncthreads();
 
-  if (!dipole) {
-    float lsw = 0.0f, lswx = 0.0f;
-    for (int v = tid; v < n; v += kCtaThreads) {
-      float w = (float)dev_vw(vw, v);
-      lsw += w;
-      lswx += w * sm_x[v];
-    }
-    sm_r0[tid] = lsw;
-    sm_r1[tid] = lswx;
-    __syncthreads();
-    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-      if (tid < s) {
-        sm_r0[tid] += sm_r0[tid + s];
-        sm_r1[tid] += sm_r1[tid + s];
-      }
-      __syncthreads();
-    }
-    float mean = (sm_r0[0] > 0.0f) ? (sm_r1[0] / sm_r0[0]) : 0.0f;
-    float lssq = 0.0f;
-    for (int v = tid; v < n; v += kCtaThreads) {
-      float xv = sm_x[v] - mean;
-      sm_x[v] = xv;
-      lssq += xv * xv;
-    }
-    sm_r0[tid] = lssq;
-    __syncthreads();
-    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-      if (tid < s) sm_r0[tid] += sm_r0[tid + s];
-      __syncthreads();
-    }
-    float inv = (sm_r0[0] > 1e-20f) ? rsqrtf(sm_r0[0]) : 1.0f;
-    for (int v = tid; v < n; v += kCtaThreads) sm_x[v] *= inv;
-    __syncthreads();
-  }
+  dev_cta_spectral_normalize(n, tid, dipole, vw, sm_x, sm_r0, sm_r1);
 
   for (int v = tid; v < n; v += kCtaThreads) x_buf[v] = sm_x[v];
 }
@@ -814,12 +908,16 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
                                           const int64_t* __restrict__ e_ptr,
                                           const int* __restrict__ e_pins,
                                           const float* __restrict__ spec_x, double eps,
-                                          uint8_t* __restrict__ block_parts) {
+                                          uint8_t* __restrict__ block_parts,
+                                          int64_t* __restrict__ opt_cut = nullptr,
+                                          int64_t* __restrict__ opt_w0 = nullptr,
+                                          int64_t* __restrict__ opt_w1 = nullptr) {
   __shared__ float sm_num[kMaxCoarseN];
   __shared__ int64_t sm_diff[kMaxCoarseN];
   __shared__ int16_t sm_ord[kMaxCoarseN];
   __shared__ int16_t sm_pos[kMaxCoarseN];
   __shared__ int sm_split;
+  __shared__ int64_t sm_out_cut, sm_out_w0, sm_out_w1;
 
   int b = blockIdx.x;
   int tid = threadIdx.x;
@@ -892,6 +990,7 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
     int64_t w0 = 0, cut = 0;
     int best_idx = -1, closest_idx = 0;
     int64_t best_sw_cut = INT64_MAX, best_sw_imb = INT64_MAX;
+    int64_t best_sw_w0 = 0, closest_w0 = 0, closest_cut = INT64_MAX;
     int64_t closest_imb = tot_w;
     for (int i = 0; i < n - 1; ++i) {
       int u = (int)sm_ord[i];
@@ -902,16 +1001,22 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
       if (imb < closest_imb) {
         closest_imb = imb;
         closest_idx = i;
+        closest_w0 = w0;
+        closest_cut = cut;
       }
       if ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6) {
         if (best_idx < 0 || cut < best_sw_cut || (cut == best_sw_cut && imb < best_sw_imb)) {
           best_idx = i;
           best_sw_cut = cut;
           best_sw_imb = imb;
+          best_sw_w0 = w0;
         }
       }
     }
     sm_split = (best_idx >= 0) ? best_idx : closest_idx;
+    sm_out_cut = (best_idx >= 0) ? best_sw_cut : closest_cut;
+    sm_out_w0 = (best_idx >= 0) ? best_sw_w0 : closest_w0;
+    sm_out_w1 = tot_w - sm_out_w0;
   }
   __syncthreads();
 
@@ -920,6 +1025,617 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
   for (int i = tid; i < n; i += kCtaThreads) {
     out_p[(int)sm_ord[i]] = (i <= split_idx) ? 0u : 1u;
   }
+  if (tid == 0) {
+    if (opt_cut) opt_cut[b] = sm_out_cut;
+    if (opt_w0) opt_w0[b] = sm_out_w0;
+    if (opt_w1) opt_w1[b] = sm_out_w1;
+  }
+}
+
+// ---------- GPU FRESHPart-Lite Kernels (Bipartite Laplacian + Geo & Search Feedback) ----------
+
+__global__ void k_fresh_init_ew(int m, const int* __restrict__ e_w, float* __restrict__ ew_eff) {
+  int ni = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ni < m) ew_eff[ni] = (float)e_w[ni];
+}
+
+// Deterministic zero-atomic bipartite vertex degree: d_v(v) = sum_{e∋v} w_eff(e) / |e|
+__global__ void k_fresh_bipartite_dv(int n, int m, const int64_t* __restrict__ v_ptr,
+                                     const int* __restrict__ v_nets,
+                                     const int64_t* __restrict__ e_ptr,
+                                     const float* __restrict__ ew_eff, float* __restrict__ sqrt_dv,
+                                     float* __restrict__ inv_sqrt_dv) {
+  int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (warp_id >= n) return;
+  int v = warp_id;
+  int64_t vb = v_ptr[v], ve = v_ptr[v + 1];
+  double acc = 0.0;
+  for (int64_t vi = vb + lane; vi < ve; vi += 32) {
+    int ni = v_nets[vi];
+    if (ni < 0 || ni >= m) continue;
+    float w = ew_eff[ni];
+    if (w <= 0.0f) continue;
+    int64_t sz = e_ptr[ni + 1] - e_ptr[ni];
+    if (sz >= 2) acc += (double)w / (double)sz;
+  }
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+  if (lane == 0) {
+    float dv = (acc > 1e-12) ? (float)acc : 1e-12f;
+    sqrt_dv[v] = sqrtf(dv);
+    inv_sqrt_dv[v] = rsqrtf(dv);
+  }
+}
+
+__global__ void k_fresh_init_Y(int n, uint64_t seed, float* __restrict__ Y) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int tot = n * kFreshDim;
+  if (idx >= tot) return;
+  int col = idx / n;
+  int v = idx % n;
+  uint64_t h = dev_mix64(v * 37 + col * 1009, seed);
+  float u = (float)(h >> 40) * (1.0f / (float)(1U << 24));
+  Y[idx] = u * 2.0f - 1.0f;
+}
+
+// Step 1 of B*B^T: z_net[ni][c] = (w_eff[ni] / |e|^2) * sum_{v∈ni} inv_sqrt_dv[v] * Y[c][v]
+// Zero atomics, 100% bitwise deterministic.
+__global__ void k_fresh_bipartite_step_e(int n, int m, const int64_t* __restrict__ e_ptr,
+                                         const int* __restrict__ e_pins,
+                                         const float* __restrict__ ew_eff,
+                                         const float* __restrict__ inv_sqrt_dv,
+                                         const float* __restrict__ Y, float* __restrict__ z_net) {
+  int ni = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ni >= m) return;
+  float w = ew_eff[ni];
+  int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+  int64_t sz = ee - eb;
+  float* out = z_net + (size_t)ni * kFreshDim;
+  if (w <= 0.0f || sz < 2) {
+    for (int c = 0; c < kFreshDim; ++c) out[c] = 0.0f;
+    return;
+  }
+  float acc[kFreshDim];
+  for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0f;
+  for (int64_t p = eb; p < ee; ++p) {
+    int v = e_pins[p];
+    if (v < 0 || v >= n) continue;
+    float isd = inv_sqrt_dv[v];
+    for (int c = 0; c < kFreshDim; ++c) {
+      acc[c] += isd * Y[(size_t)c * (size_t)n + (size_t)v];
+    }
+  }
+  float sc = w / ((float)sz * (float)sz);
+  for (int c = 0; c < kFreshDim; ++c) out[c] = acc[c] * sc;
+}
+
+// Step 2 of B*B^T: Z[c][v] = sum_{ni∋v} z_net[ni][c] (1 warp per vertex, zero atomics, deterministic)
+__global__ void k_fresh_bipartite_step_v(int n, int m, const int64_t* __restrict__ v_ptr,
+                                         const int* __restrict__ v_nets,
+                                         const float* __restrict__ z_net,
+                                         float* __restrict__ Z) {
+  int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (warp_id >= n) return;
+  int v = warp_id;
+  int64_t vb = v_ptr[v], ve = v_ptr[v + 1];
+  float acc[kFreshDim];
+  for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0f;
+  for (int64_t vi = vb + lane; vi < ve; vi += 32) {
+    int ni = v_nets[vi];
+    if (ni < 0 || ni >= m) continue;
+    const float* zn = z_net + (size_t)ni * kFreshDim;
+    for (int c = 0; c < kFreshDim; ++c) acc[c] += zn[c];
+  }
+  for (int c = 0; c < kFreshDim; ++c) {
+    float val = acc[c];
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+    if (lane == 0) Z[(size_t)c * (size_t)n + (size_t)v] = val;
+  }
+}
+
+// Lazy step Y <- 0.5*Y + 0.5*D_v^{-1/2}*Z, project out y_0 = sqrt_dv, Modified Gram-Schmidt
+__global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__ sqrt_dv,
+                                   const float* __restrict__ inv_sqrt_dv,
+                                   const float* __restrict__ Z, float* __restrict__ Y) {
+  __shared__ double sm_r0[kCtaThreads];
+  __shared__ double sm_r1[kCtaThreads];
+  int tid = threadIdx.x;
+
+  // Compute ||y_0||^2
+  double lnorm0 = 0.0;
+  for (int v = tid; v < n; v += kCtaThreads) {
+    double s = (double)sqrt_dv[v];
+    lnorm0 += s * s;
+  }
+  sm_r0[tid] = lnorm0;
+  __syncthreads();
+  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+    if (tid < s) sm_r0[tid] += sm_r0[tid + s];
+    __syncthreads();
+  }
+  double inv_norm0 = (sm_r0[0] > 1e-20) ? (1.0 / sm_r0[0]) : 0.0;
+
+  for (int c = 0; c < kFreshDim; ++c) {
+    float* yc = Y + (size_t)c * (size_t)n;
+    if (do_mix) {
+      const float* zc = Z + (size_t)c * (size_t)n;
+      for (int v = tid; v < n; v += kCtaThreads) {
+        yc[v] = 0.5f * yc[v] + 0.5f * inv_sqrt_dv[v] * zc[v];
+      }
+      __syncthreads();
+    }
+
+    // Orthogonalize against y_0 = sqrt_dv
+    double ldot = 0.0;
+    for (int v = tid; v < n; v += kCtaThreads) ldot += (double)yc[v] * (double)sqrt_dv[v];
+    sm_r0[tid] = ldot;
+    __syncthreads();
+    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+      if (tid < s) sm_r0[tid] += sm_r0[tid + s];
+      __syncthreads();
+    }
+    float coeff0 = (float)(sm_r0[0] * inv_norm0);
+    for (int v = tid; v < n; v += kCtaThreads) yc[v] -= coeff0 * sqrt_dv[v];
+    __syncthreads();
+
+    // Modified Gram-Schmidt against previous columns 0..c-1
+    for (int j = 0; j < c; ++j) {
+      const float* yj = Y + (size_t)j * (size_t)n;
+      double ld = 0.0;
+      for (int v = tid; v < n; v += kCtaThreads) ld += (double)yc[v] * (double)yj[v];
+      sm_r0[tid] = ld;
+      __syncthreads();
+      for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+        if (tid < s) sm_r0[tid] += sm_r0[tid + s];
+        __syncthreads();
+      }
+      float cj = (float)sm_r0[0];
+      for (int v = tid; v < n; v += kCtaThreads) yc[v] -= cj * yj[v];
+      __syncthreads();
+    }
+
+    // Normalize yc to unit L2 norm
+    double lsq = 0.0;
+    for (int v = tid; v < n; v += kCtaThreads) {
+      double val = (double)yc[v];
+      lsq += val * val;
+    }
+    sm_r1[tid] = lsq;
+    __syncthreads();
+    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+      if (tid < s) sm_r1[tid] += sm_r1[tid + s];
+      __syncthreads();
+    }
+    float inv_n = (sm_r1[0] > 1e-20) ? (float)(1.0 / sqrt(sm_r1[0])) : 0.0f;
+    for (int v = tid; v < n; v += kCtaThreads) yc[v] *= inv_n;
+    __syncthreads();
+  }
+}
+
+// Convert Y[c][v] -> vertex embedding X[v][c] = inv_sqrt_dv[v] * Y[c][v]
+__global__ void k_fresh_finalize_emb(int n, const float* __restrict__ inv_sqrt_dv,
+                                     const float* __restrict__ Y, float* __restrict__ X) {
+  int v = blockIdx.x * blockDim.x + threadIdx.x;
+  if (v >= n) return;
+  float isd = inv_sqrt_dv[v];
+  for (int c = 0; c < kFreshDim; ++c) {
+    X[(size_t)v * kFreshDim + c] = isd * Y[(size_t)c * (size_t)n + (size_t)v];
+  }
+}
+
+// Deterministic Spherical K-Means (K_r = 8) on unit-normalized vertex embeddings X[n][8]
+__global__ void k_fresh_spherical_kmeans(int n, uint64_t seed, const float* __restrict__ X,
+                                         float* __restrict__ xhat_buf,
+                                         uint8_t* __restrict__ ray_out,
+                                         float* __restrict__ centers_out) {
+  __shared__ float sm_cent[kFreshRays][kFreshDim];
+  __shared__ float sm_best_sim[kMaxCoarseN];
+  __shared__ uint8_t sm_ray[kMaxCoarseN];
+  __shared__ float sm_rf[kCtaThreads];
+  __shared__ int sm_ri[kCtaThreads];
+  __shared__ double sm_sum[kCtaThreads];
+
+  int tid = threadIdx.x;
+  int Kr = (n < kFreshRays) ? n : kFreshRays;
+
+  for (int v = tid; v < n; v += kCtaThreads) {
+    float sq = 0.0f;
+    float tmp[kFreshDim];
+    for (int c = 0; c < kFreshDim; ++c) {
+      float val = X[(size_t)v * kFreshDim + c];
+      tmp[c] = val;
+      sq += val * val;
+    }
+    float inv = (sq > 1e-20f) ? rsqrtf(sq) : 0.0f;
+    float* dst = xhat_buf + (size_t)v * kFreshDim;
+    for (int c = 0; c < kFreshDim; ++c) dst[c] = tmp[c] * inv;
+    sm_best_sim[v] = -2.0f;
+    sm_ray[v] = 0u;
+  }
+  __syncthreads();
+
+  // Deterministic farthest-cosine center initialization
+  int c0 = (int)(dev_mix64(0, seed) % (uint64_t)n);
+  if (tid < kFreshDim) sm_cent[0][tid] = xhat_buf[(size_t)c0 * kFreshDim + tid];
+  __syncthreads();
+
+  for (int r = 1; r < Kr; ++r) {
+    float min_s = 2.0f;
+    int far_v = -1;
+    for (int v = tid; v < n; v += kCtaThreads) {
+      float dot = 0.0f;
+      const float* xv = xhat_buf + (size_t)v * kFreshDim;
+      for (int c = 0; c < kFreshDim; ++c) dot += xv[c] * sm_cent[r - 1][c];
+      if (dot > sm_best_sim[v]) sm_best_sim[v] = dot;
+      if (far_v < 0 || sm_best_sim[v] < min_s || (sm_best_sim[v] == min_s && v < far_v)) {
+        min_s = sm_best_sim[v];
+        far_v = v;
+      }
+    }
+    sm_rf[tid] = min_s;
+    sm_ri[tid] = far_v;
+    __syncthreads();
+    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+      if (tid < s) {
+        int ov = sm_ri[tid + s];
+        if (ov >= 0) {
+          if (sm_ri[tid] < 0 || sm_rf[tid + s] < sm_rf[tid] ||
+              (sm_rf[tid + s] == sm_rf[tid] && ov < sm_ri[tid])) {
+            sm_rf[tid] = sm_rf[tid + s];
+            sm_ri[tid] = ov;
+          }
+        }
+      }
+      __syncthreads();
+    }
+    int pick = (sm_ri[0] >= 0) ? sm_ri[0] : (r % n);
+    if (tid < kFreshDim) sm_cent[r][tid] = xhat_buf[(size_t)pick * kFreshDim + tid];
+    __syncthreads();
+  }
+
+  // 12 deterministic Spherical K-Means iterations
+  for (int it = 0; it < 12; ++it) {
+    for (int v = tid; v < n; v += kCtaThreads) {
+      int br = 0;
+      float bs = -2.0f;
+      const float* xv = xhat_buf + (size_t)v * kFreshDim;
+      for (int r = 0; r < Kr; ++r) {
+        float dot = 0.0f;
+        for (int c = 0; c < kFreshDim; ++c) dot += xv[c] * sm_cent[r][c];
+        if (dot > bs) {
+          bs = dot;
+          br = r;
+        }
+      }
+      sm_ray[v] = (uint8_t)br;
+    }
+    __syncthreads();
+
+    for (int r = 0; r < Kr; ++r) {
+      double cvec[kFreshDim];
+      for (int c = 0; c < kFreshDim; ++c) {
+        double acc = 0.0;
+        for (int v = tid; v < n; v += kCtaThreads) {
+          if ((int)sm_ray[v] == r) acc += (double)xhat_buf[(size_t)v * kFreshDim + c];
+        }
+        sm_sum[tid] = acc;
+        __syncthreads();
+        for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+          if (tid < s) sm_sum[tid] += sm_sum[tid + s];
+          __syncthreads();
+        }
+        cvec[c] = sm_sum[0];
+      }
+      if (tid == 0) {
+        double sq = 0.0;
+        for (int c = 0; c < kFreshDim; ++c) sq += cvec[c] * cvec[c];
+        if (sq > 1e-20) {
+          double inv = 1.0 / sqrt(sq);
+          for (int c = 0; c < kFreshDim; ++c) sm_cent[r][c] = (float)(cvec[c] * inv);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int v = tid; v < n; v += kCtaThreads) ray_out[v] = sm_ray[v];
+  for (int i = tid; i < kFreshRays * kFreshDim; i += kCtaThreads) {
+    int r = i / kFreshDim;
+    int c = i % kFreshDim;
+    centers_out[i] = (r < Kr) ? sm_cent[r][c] : ((c == (r % kFreshDim)) ? 1.0f : 0.0f);
+  }
+}
+
+// Geometry Feedback (Section 4.1): w_g(e) = b(e) * R(e)^{-1}, b(e) = 1.2 if R(e)==1 else 1.0
+__global__ void k_fresh_geo_weights(int n, int m, const int* __restrict__ e_w,
+                                    const int64_t* __restrict__ e_ptr,
+                                    const int* __restrict__ e_pins,
+                                    const uint8_t* __restrict__ ray,
+                                    uint8_t* __restrict__ net_ray_span,
+                                    float* __restrict__ raw_wg) {
+  int ni = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ni >= m) return;
+  if (e_w[ni] <= 0) {
+    net_ray_span[ni] = 0u;
+    raw_wg[ni] = 0.0f;
+    return;
+  }
+  int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+  uint32_t mask = 0u;
+  for (int64_t p = eb; p < ee; ++p) {
+    int u = e_pins[p];
+    if (u >= 0 && u < n) mask |= (1u << (ray[u] & 31u));
+  }
+  int R = __popc(mask);
+  if (R < 1) R = 1;
+  net_ray_span[ni] = (uint8_t)R;
+  raw_wg[ni] = (R == 1) ? 1.2f : (1.0f / (float)R);
+}
+
+__global__ void k_fresh_sum_positive(int m, const float* __restrict__ arr,
+                                     double* __restrict__ sum_out, int* __restrict__ cnt_out) {
+  __shared__ double sm_s[kCtaThreads];
+  __shared__ int sm_c[kCtaThreads];
+  int tid = threadIdx.x;
+  double ls = 0.0;
+  int lc = 0;
+  for (int i = blockIdx.x * blockDim.x + tid; i < m; i += gridDim.x * blockDim.x) {
+    float v = arr[i];
+    if (v > 0.0f) {
+      ls += (double)v;
+      ++lc;
+    }
+  }
+  sm_s[tid] = ls;
+  sm_c[tid] = lc;
+  __syncthreads();
+  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      sm_s[tid] += sm_s[tid + s];
+      sm_c[tid] += sm_c[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    sum_out[blockIdx.x] = sm_s[0];
+    cnt_out[blockIdx.x] = sm_c[0];
+  }
+}
+
+__global__ void k_fresh_apply_norm_weights(int m, int n_blocks, const double* __restrict__ part_sum,
+                                           const int* __restrict__ part_cnt,
+                                           const int* __restrict__ e_w,
+                                           const float* __restrict__ raw_w,
+                                           float* __restrict__ ew_out) {
+  __shared__ float sm_inv_mean;
+  if (threadIdx.x == 0) {
+    double s = 0.0;
+    int c = 0;
+    for (int i = 0; i < n_blocks; ++i) {
+      s += part_sum[i];
+      c += part_cnt[i];
+    }
+    double mean = (c > 0 && s > 1e-12) ? (s / (double)c) : 1.0;
+    sm_inv_mean = (float)(1.0 / mean);
+  }
+  __syncthreads();
+  int ni = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ni < m) {
+    ew_out[ni] = (float)e_w[ni] * raw_w[ni] * sm_inv_mean;
+  }
+}
+
+// Generate 32 deterministic projection 1D coordinates from X[n][8] + ray centers[8][8]
+__global__ void k_fresh_make_projs(int n, int n_projs, int offset_p, uint64_t seed,
+                                   const float* __restrict__ X,
+                                   const float* __restrict__ centers,
+                                   float* __restrict__ proj_x_out) {
+  int p = blockIdx.x;
+  int tid = threadIdx.x;
+  if (p >= n_projs) return;
+
+  __shared__ float sm_dir[kFreshDim];
+  if (tid == 0) {
+    if (p < kFreshDim) {
+      // Pure eigenvector axes
+      for (int c = 0; c < kFreshDim; ++c) sm_dir[c] = (c == p) ? 1.0f : 0.0f;
+    } else if (p < kFreshDim + kFreshRays && centers != nullptr) {
+      // Discovered spherical ray center directions
+      int r = p - kFreshDim;
+      for (int c = 0; c < kFreshDim; ++c) sm_dir[c] = centers[r * kFreshDim + c];
+    } else {
+      // Multi-resolution random unit projections (half in 4D subspace, half in full 8D)
+      int active_d = ((p & 1) == 0) ? 4 : kFreshDim;
+      float sq = 0.0f;
+      for (int c = 0; c < kFreshDim; ++c) {
+        float val = 0.0f;
+        if (c < active_d) {
+          uint64_t h = dev_mix64(p * 97 + c * 131, seed);
+          val = (float)(h >> 40) * (1.0f / (float)(1U << 24)) * 2.0f - 1.0f;
+        }
+        sm_dir[c] = val;
+        sq += val * val;
+      }
+      float inv = (sq > 1e-20f) ? rsqrtf(sq) : 1.0f;
+      for (int c = 0; c < kFreshDim; ++c) sm_dir[c] *= inv;
+    }
+  }
+  __syncthreads();
+
+  float* out = proj_x_out + (size_t)(offset_p + p) * (size_t)n;
+  for (int v = tid; v < n; v += kCtaThreads) {
+    float dot = 0.0f;
+    const float* xv = X + (size_t)v * kFreshDim;
+    for (int c = 0; c < kFreshDim; ++c) dot += xv[c] * sm_dir[c];
+    out[v] = dot;
+  }
+}
+
+// Copy top K_sel projections into block_parts[dst_off .. dst_off + K_sel)
+__global__ void k_copy_selected_parts(int n, int K_sel, int dst_off,
+                                      const int* __restrict__ sel_idx,
+                                      const uint8_t* __restrict__ src_parts,
+                                      uint8_t* __restrict__ dst_parts) {
+  int k = blockIdx.x;
+  int tid = threadIdx.x;
+  if (k >= K_sel) return;
+  int src_b = sel_idx[k];
+  const uint8_t* sp = src_parts + (size_t)src_b * (size_t)n;
+  uint8_t* dp = dst_parts + (size_t)(dst_off + k) * (size_t)n;
+  for (int v = tid; v < n; v += kCtaThreads) dp[v] = sp[v];
+}
+
+// Select up to max_div diverse top partitions from B candidates (min flip-invariant Hamming dist)
+__global__ void k_fresh_select_diverse(int n, int B, int max_div, int64_t tot_w, double eps,
+                                       const uint8_t* __restrict__ parts,
+                                       const int64_t* __restrict__ cuts,
+                                       const int64_t* __restrict__ w0s,
+                                       const int64_t* __restrict__ w1s,
+                                       int* __restrict__ out_idx, int* __restrict__ out_cnt) {
+  if (threadIdx.x != 0) return;
+  double cap = (1.0 + eps) * (double)tot_w / 2.0;
+  int order[128];
+  int Bc = (B < 128) ? B : 128;
+  for (int i = 0; i < Bc; ++i) order[i] = i;
+  // Deterministic insertion sort by (balanced, cut, imb, idx)
+  for (int i = 1; i < Bc; ++i) {
+    int key = order[i];
+    bool kb = ((double)w0s[key] <= cap + 1e-6 && (double)w1s[key] <= cap + 1e-6);
+    int64_t kc = cuts[key], ki = dev_abs64(w0s[key] - w1s[key]);
+    int j = i - 1;
+    while (j >= 0) {
+      int cur = order[j];
+      bool cb = ((double)w0s[cur] <= cap + 1e-6 && (double)w1s[cur] <= cap + 1e-6);
+      int64_t cc = cuts[cur], ci = dev_abs64(w0s[cur] - w1s[cur]);
+      if (is_better_part(kb, kc, ki, cb, cc, ci)) {
+        order[j + 1] = cur;
+        --j;
+      } else {
+        break;
+      }
+    }
+    order[j + 1] = key;
+  }
+
+  int min_ham = n / 50;
+  if (min_ham < 1) min_ham = 1;
+  int sel = 0;
+  for (int i = 0; i < Bc && sel < max_div; ++i) {
+    int b = order[i];
+    const uint8_t* pb = parts + (size_t)b * (size_t)n;
+    bool ok = true;
+    for (int s = 0; s < sel; ++s) {
+      const uint8_t* ps = parts + (size_t)out_idx[s] * (size_t)n;
+      int diff = 0;
+      for (int v = 0; v < n; ++v) diff += (pb[v] != ps[v]) ? 1 : 0;
+      int hdist = (diff < n - diff) ? diff : (n - diff);
+      if (hdist < min_ham) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) out_idx[sel++] = b;
+  }
+  if (sel == 0 && Bc > 0) out_idx[sel++] = order[0];
+  *out_cnt = sel;
+}
+
+// Search Feedback (Section 4.2): cut frequency f(e) + ray span R(e) -> w_s(e)
+__global__ void k_fresh_search_weights(int n, int m, const int* __restrict__ e_w,
+                                       const int64_t* __restrict__ e_ptr,
+                                       const int* __restrict__ e_pins,
+                                       const uint8_t* __restrict__ net_ray_span,
+                                       const uint8_t* __restrict__ parts,
+                                       const int* __restrict__ div_idx,
+                                       const int* __restrict__ div_cnt_ptr,
+                                       float* __restrict__ raw_ws) {
+  int ni = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ni >= m) return;
+  if (e_w[ni] <= 0) {
+    raw_ws[ni] = 0.0f;
+    return;
+  }
+  int m_div = *div_cnt_ptr;
+  if (m_div <= 0) {
+    raw_ws[ni] = 1.0f;
+    return;
+  }
+  int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+  int cut_cnt = 0;
+  for (int s = 0; s < m_div; ++s) {
+    const uint8_t* ps = parts + (size_t)div_idx[s] * (size_t)n;
+    uint8_t has0 = 0u, has1 = 0u;
+    for (int64_t p = eb; p < ee; ++p) {
+      int u = e_pins[p];
+      if (u >= 0 && u < n) {
+        if (ps[u] == 0u)
+          has0 = 1u;
+        else
+          has1 = 1u;
+        if (has0 && has1) break;
+      }
+    }
+    if (has0 && has1) ++cut_cnt;
+  }
+  float f = (float)cut_cnt / (float)m_div;
+  int R = (int)net_ray_span[ni];
+  float ws = 1.0f;
+  if (f >= 0.5f && R < 3) {
+    ws = 1.0f;  // compact frequently cut net: keep neutral
+  } else {
+    ws = expf(-4.0f * (f - 0.5f));
+    if (ws < 0.2f) ws = 0.2f;
+    if (ws > 5.0f) ws = 5.0f;
+  }
+  raw_ws[ni] = ws;
+}
+
+bool compute_bipartite_embedding_gpu(cudaStream_t st, int n, int m, int iters, uint64_t seed,
+                                     const int64_t* e_ptr, const int* e_pins,
+                                     const int64_t* v_ptr, const int* v_nets,
+                                     const float* ew_eff, float* d_X_out) {
+  ScratchBuf<float> d_sqrt_dv, d_inv_sqrt_dv, d_Y, d_Z, d_z_net;
+  if (!d_sqrt_dv.ensure((size_t)n, st) || !d_inv_sqrt_dv.ensure((size_t)n, st) ||
+      !d_Y.ensure((size_t)n * kFreshDim, st) || !d_Z.ensure((size_t)n * kFreshDim, st) ||
+      !d_z_net.ensure((size_t)std::max(1, m) * kFreshDim, st)) {
+    return false;
+  }
+
+  int warps_per_blk = kBlockSize / 32;
+  int nblk_v = (n + warps_per_blk - 1) / warps_per_blk;
+  k_fresh_bipartite_dv<<<nblk_v, kBlockSize, 0, st>>>(n, m, v_ptr, v_nets, e_ptr, ew_eff,
+                                                      d_sqrt_dv.ptr, d_inv_sqrt_dv.ptr);
+  k_fresh_init_Y<<<grid_for((int64_t)n * kFreshDim), kBlockSize, 0, st>>>(n, seed, d_Y.ptr);
+  k_fresh_ortho_step<<<1, kCtaThreads, 0, st>>>(n, false, d_sqrt_dv.ptr, d_inv_sqrt_dv.ptr,
+                                                d_Z.ptr, d_Y.ptr);
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  for (int it = 0; it < iters; ++it) {
+    k_fresh_bipartite_step_e<<<grid_for(m), kBlockSize, 0, st>>>(
+        n, m, e_ptr, e_pins, ew_eff, d_inv_sqrt_dv.ptr, d_Y.ptr, d_z_net.ptr);
+    k_fresh_bipartite_step_v<<<nblk_v, kBlockSize, 0, st>>>(n, m, v_ptr, v_nets, d_z_net.ptr,
+                                                            d_Z.ptr);
+    k_fresh_ortho_step<<<1, kCtaThreads, 0, st>>>(n, true, d_sqrt_dv.ptr, d_inv_sqrt_dv.ptr,
+                                                  d_Z.ptr, d_Y.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+
+  k_fresh_finalize_emb<<<grid_for(n), kBlockSize, 0, st>>>(n, d_inv_sqrt_dv.ptr, d_Y.ptr, d_X_out);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool normalize_and_apply_weights_gpu(cudaStream_t st, int m, const int* d_ew,
+                                     const float* d_raw_w, float* d_ew_out) {
+  int n_red_blk = std::min(64, std::max(1, grid_for(m)));
+  ScratchBuf<double> d_psum;
+  ScratchBuf<int> d_pcnt;
+  if (!d_psum.ensure((size_t)n_red_blk, st) || !d_pcnt.ensure((size_t)n_red_blk, st)) return false;
+  k_fresh_sum_positive<<<n_red_blk, kCtaThreads, 0, st>>>(m, d_raw_w, d_psum.ptr, d_pcnt.ptr);
+  k_fresh_apply_norm_weights<<<grid_for(m), kBlockSize, 0, st>>>(m, n_red_blk, d_psum.ptr,
+                                                                 d_pcnt.ptr, d_ew, d_raw_w,
+                                                                 d_ew_out);
+  return cudaGetLastError() == cudaSuccess;
 }
 
 // ---------- Kernel 2: Batched GPU GGGP + Exact Sequential 2-Way FM ----------
@@ -1115,14 +1831,14 @@ __global__ void k_select_topk_blocks(int B, int K_top, int64_t tot_w, double eps
                                      int* __restrict__ top_idx) {
   if (threadIdx.x != 0) return;
   double cap = (1.0 + eps) * (double)tot_w / 2.0;
-  bool used[128];
-  for (int b = 0; b < B && b < 128; ++b) used[b] = false;
+  bool used[256];
+  for (int b = 0; b < B && b < 256; ++b) used[b] = false;
   for (int t = 0; t < K_top; ++t) {
     int best_b = -1;
     bool best_bal = false;
     int64_t best_cut = INT64_MAX;
     int64_t best_imb = INT64_MAX;
-    for (int b = 0; b < B && b < 128; ++b) {
+    for (int b = 0; b < B && b < 256; ++b) {
       if (used[b]) continue;
       int64_t w0 = block_w0[b], w1 = block_w1[b], c = block_cut[b];
       bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
@@ -1529,18 +2245,29 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     int K_spec = std::min(16, std::max(2, B / 4));
     if (K_spec & 1) ++K_spec;
     if (K_spec > B) K_spec = B;
-    int G_spec = (tot_pins > 500000) ? 32 : ((tot_pins > 100000) ? 8 : 2);
+    bool use_warp_spec = (m > 0 && (tot_pins / (int64_t)m) > 16);
+    bool use_fused_spec = (tot_pins <= 500000 || m <= 16384);
+    int G_spec = use_fused_spec ? 1 : 32;
     int sweeps = (tot_pins <= 200000) ? 120 : ((tot_pins <= 1000000) ? 60 : 32);
+
+    bool use_freshpart = (n >= 64 && m > 0);
+    if (const char* fp_env = std::getenv("DIST_PATOH_FRESHPART")) {
+      use_freshpart = use_freshpart && (std::atoi(fp_env) != 0);
+    }
+    int K_fresh = use_freshpart ? std::max(1, std::min(K_spec / 2, 4)) : 0;
+    int K_sf = use_freshpart ? std::min(4, B) : 0;
+    int B_tot = B + K_fresh + K_sf;
 
     ScratchBuf<int64_t> d_conn_w, d_block_cut, d_block_w0, d_block_w1;
     ScratchBuf<float> d_spec_x, d_spec_part_num;
     ScratchBuf<int> d_spec_pins;
     if (!d_conn_w.ensure((size_t)B * (size_t)n, st) ||
-        !d_block_parts.ensure((size_t)B * (size_t)n, st) || !d_block_cut.ensure((size_t)B, st) ||
-        !d_block_w0.ensure((size_t)B, st) || !d_block_w1.ensure((size_t)B, st) ||
-        !d_top_idx.ensure((size_t)K_top, st) ||
+        !d_block_parts.ensure((size_t)B_tot * (size_t)n, st) ||
+        !d_block_cut.ensure((size_t)B_tot, st) || !d_block_w0.ensure((size_t)B_tot, st) ||
+        !d_block_w1.ensure((size_t)B_tot, st) || !d_top_idx.ensure((size_t)K_top, st) ||
         !d_spec_x.ensure((size_t)K_spec * (size_t)n, st) ||
-        !d_spec_part_num.ensure((size_t)K_spec * (size_t)G_spec * (size_t)n, st) ||
+        (!use_fused_spec &&
+         !d_spec_part_num.ensure((size_t)K_spec * (size_t)G_spec * (size_t)n, st)) ||
         !d_spec_pins.ensure((size_t)K_spec * 2, st)) {
       return false;
     }
@@ -1550,22 +2277,96 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
         d_spec_x.ptr, d_spec_pins.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
 
-    dim3 grid_spec(G_spec, K_spec, 1);
-    for (int it = 0; it < sweeps; ++it) {
-      k_batched_spectral_accum<<<grid_spec, kCtaThreads, 0, st>>>(
-          n, m, rep->owned_ptr.ptr, rep->owned_data.ptr, d_inv_sz_m1.ptr, d_spec_x.ptr,
-          d_spec_part_num.ptr);
+    if (use_fused_spec) {
+      k_batched_spectral_fused<<<K_spec, kCtaThreads, 0, st>>>(
+          n, m, sweeps, use_warp_spec, rep->vw.ptr, d_spec_den.ptr, d_spec_pins.ptr,
+          rep->owned_ptr.ptr, rep->owned_data.ptr, d_inv_sz_m1.ptr, d_spec_x.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
-      k_batched_spectral_step<<<K_spec, kCtaThreads, 0, st>>>(
-          n, G_spec, rep->vw.ptr, d_spec_den.ptr, d_spec_pins.ptr, d_spec_part_num.ptr,
-          d_spec_x.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+      dim3 grid_spec(G_spec, K_spec, 1);
+      for (int it = 0; it < sweeps; ++it) {
+        k_batched_spectral_accum<<<grid_spec, kCtaThreads, 0, st>>>(
+            n, m, use_warp_spec, rep->owned_ptr.ptr, rep->owned_data.ptr, d_inv_sz_m1.ptr,
+            d_spec_x.ptr, d_spec_part_num.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        k_batched_spectral_step<<<K_spec, kCtaThreads, 0, st>>>(
+            n, G_spec, rep->vw.ptr, d_spec_den.ptr, d_spec_pins.ptr, d_spec_part_num.ptr,
+            d_spec_x.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
 
     k_batched_spectral_finish<<<K_spec, kCtaThreads, 0, st>>>(
         n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_spec_x.ptr,
         eps, d_block_parts.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
+
+    // GPU FRESHPart-lite Stage 1: Base + Geometry-Feedback Bipartite Laplacian Embeddings
+    // Strictly appended at slots [B .. B + K_fresh) so zero existing Dipole/Fiedler/GGGP starts are displaced.
+    ScratchBuf<uint8_t> d_net_ray_span;
+    ScratchBuf<float> d_fresh_cent;
+    int fresh_iters = (tot_pins > 1000000) ? 18 : ((tot_pins > 200000) ? 26 : 36);
+    if (use_freshpart && K_fresh > 0) {
+      ScratchBuf<float> d_ew_eff, d_raw_w, d_X_base, d_X_geo, d_xhat, d_proj_x;
+      ScratchBuf<uint8_t> d_ray, d_proj_parts;
+      ScratchBuf<int64_t> d_proj_cut, d_proj_w0, d_proj_w1;
+      ScratchBuf<int> d_proj_sel;
+      if (!d_ew_eff.ensure((size_t)m, st) || !d_raw_w.ensure((size_t)m, st) ||
+          !d_X_base.ensure((size_t)n * kFreshDim, st) ||
+          !d_X_geo.ensure((size_t)n * kFreshDim, st) ||
+          !d_xhat.ensure((size_t)n * kFreshDim, st) || !d_ray.ensure((size_t)n, st) ||
+          !d_fresh_cent.ensure((size_t)kFreshRays * kFreshDim, st) ||
+          !d_net_ray_span.ensure((size_t)m, st) ||
+          !d_proj_x.ensure((size_t)kFreshProjs * (size_t)n, st) ||
+          !d_proj_parts.ensure((size_t)kFreshProjs * (size_t)n, st) ||
+          !d_proj_cut.ensure((size_t)kFreshProjs, st) ||
+          !d_proj_w0.ensure((size_t)kFreshProjs, st) ||
+          !d_proj_w1.ensure((size_t)kFreshProjs, st) || !d_proj_sel.ensure((size_t)K_fresh, st)) {
+        return false;
+      }
+
+      // Base normalized bipartite Laplacian embedding (8 dims)
+      k_fresh_init_ew<<<grid_for(m), kBlockSize, 0, st>>>(m, d_ew.ptr, d_ew_eff.ptr);
+      if (cudaGetLastError() != cudaSuccess ||
+          !compute_bipartite_embedding_gpu(st, n, m, fresh_iters, seed ^ 0x1111ULL,
+                                           rep->owned_ptr.ptr, rep->owned_data.ptr,
+                                           rep->inc_ptr.ptr, d_v_nets.ptr, d_ew_eff.ptr,
+                                           d_X_base.ptr)) {
+        return false;
+      }
+
+      // Spherical K-Means ray discovery + Geometry Feedback reweighting w_g(e) = b(e) * R(e)^{-1}
+      k_fresh_spherical_kmeans<<<1, kCtaThreads, 0, st>>>(n, seed ^ 0x2222ULL, d_X_base.ptr,
+                                                          d_xhat.ptr, d_ray.ptr, d_fresh_cent.ptr);
+      k_fresh_geo_weights<<<grid_for(m), kBlockSize, 0, st>>>(
+          n, m, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_ray.ptr, d_net_ray_span.ptr,
+          d_raw_w.ptr);
+      if (cudaGetLastError() != cudaSuccess ||
+          !normalize_and_apply_weights_gpu(st, m, d_ew.ptr, d_raw_w.ptr, d_ew_eff.ptr) ||
+          !compute_bipartite_embedding_gpu(st, n, m, fresh_iters, seed ^ 0x3333ULL,
+                                           rep->owned_ptr.ptr, rep->owned_data.ptr,
+                                           rep->inc_ptr.ptr, d_v_nets.ptr, d_ew_eff.ptr,
+                                           d_X_geo.ptr)) {
+        return false;
+      }
+
+      // Batched 32-direction projection sweep (16 from Base + 16 from Geometry Feedback)
+      int half_p = kFreshProjs / 2;
+      k_fresh_make_projs<<<half_p, kCtaThreads, 0, st>>>(n, half_p, 0, seed ^ 0x4444ULL,
+                                                         d_X_base.ptr, d_fresh_cent.ptr,
+                                                         d_proj_x.ptr);
+      k_fresh_make_projs<<<half_p, kCtaThreads, 0, st>>>(n, half_p, half_p, seed ^ 0x5555ULL,
+                                                         d_X_geo.ptr, d_fresh_cent.ptr,
+                                                         d_proj_x.ptr);
+      k_batched_spectral_finish<<<kFreshProjs, kCtaThreads, 0, st>>>(
+          n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_proj_x.ptr,
+          eps, d_proj_parts.ptr, d_proj_cut.ptr, d_proj_w0.ptr, d_proj_w1.ptr);
+      k_select_topk_blocks<<<1, 1, 0, st>>>(kFreshProjs, K_fresh, tot_w, eps, d_proj_cut.ptr,
+                                            d_proj_w0.ptr, d_proj_w1.ptr, d_proj_sel.ptr);
+      k_copy_selected_parts<<<K_fresh, kCtaThreads, 0, st>>>(n, K_fresh, B, d_proj_sel.ptr,
+                                                             d_proj_parts.ptr, d_block_parts.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
 
     k_batched_coarsest_solve<<<B, kCtaThreads, 0, st>>>(
         n, m, K_spec, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
@@ -1574,7 +2375,72 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
         d_block_w1.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
 
-    k_select_topk_blocks<<<1, 1, 0, st>>>(B, K_top, tot_w, eps, d_block_cut.ptr, d_block_w0.ptr,
+    if (use_freshpart && K_fresh > 0) {
+      k_batched_coarsest_solve<<<K_fresh, kCtaThreads, 0, st>>>(
+          n, m, K_fresh, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
+          rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps,
+          seed ^ 0x44448888ULL, d_s0.ptr, d_s1.ptr, d_conn_w.ptr,
+          d_block_parts.ptr + (size_t)B * (size_t)n, d_block_cut.ptr + B, d_block_w0.ptr + B,
+          d_block_w1.ptr + B);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+
+    // GPU FRESHPart-lite Stage 2: Search Feedback from diverse Round-1 partitions (all B + K_fresh)
+    if (use_freshpart && K_sf > 0) {
+      ScratchBuf<int> d_div_idx, d_div_cnt, d_sf_sel;
+      ScratchBuf<float> d_raw_ws, d_ew_sf, d_X_sf, d_sf_proj_x;
+      ScratchBuf<uint8_t> d_sf_proj_parts;
+      ScratchBuf<int64_t> d_sf_proj_cut, d_sf_proj_w0, d_sf_proj_w1;
+      int B_r1 = B + K_fresh;
+      int max_div = std::min(8, B_r1);
+      if (!d_div_idx.ensure((size_t)max_div, st) || !d_div_cnt.ensure(1, st) ||
+          !d_raw_ws.ensure((size_t)m, st) || !d_ew_sf.ensure((size_t)m, st) ||
+          !d_X_sf.ensure((size_t)n * kFreshDim, st) ||
+          !d_sf_proj_x.ensure((size_t)kFreshProjs * (size_t)n, st) ||
+          !d_sf_proj_parts.ensure((size_t)kFreshProjs * (size_t)n, st) ||
+          !d_sf_proj_cut.ensure((size_t)kFreshProjs, st) ||
+          !d_sf_proj_w0.ensure((size_t)kFreshProjs, st) ||
+          !d_sf_proj_w1.ensure((size_t)kFreshProjs, st) || !d_sf_sel.ensure((size_t)K_sf, st)) {
+        return false;
+      }
+
+      k_fresh_select_diverse<<<1, 1, 0, st>>>(n, B_r1, max_div, tot_w, eps, d_block_parts.ptr,
+                                              d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr,
+                                              d_div_idx.ptr, d_div_cnt.ptr);
+      k_fresh_search_weights<<<grid_for(m), kBlockSize, 0, st>>>(
+          n, m, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_net_ray_span.ptr,
+          d_block_parts.ptr, d_div_idx.ptr, d_div_cnt.ptr, d_raw_ws.ptr);
+      if (cudaGetLastError() != cudaSuccess ||
+          !normalize_and_apply_weights_gpu(st, m, d_ew.ptr, d_raw_ws.ptr, d_ew_sf.ptr) ||
+          !compute_bipartite_embedding_gpu(st, n, m, fresh_iters, seed ^ 0x6666ULL,
+                                           rep->owned_ptr.ptr, rep->owned_data.ptr,
+                                           rep->inc_ptr.ptr, d_v_nets.ptr, d_ew_sf.ptr,
+                                           d_X_sf.ptr)) {
+        return false;
+      }
+
+      k_fresh_make_projs<<<kFreshProjs, kCtaThreads, 0, st>>>(n, kFreshProjs, 0, seed ^ 0x7777ULL,
+                                                              d_X_sf.ptr, d_fresh_cent.ptr,
+                                                              d_sf_proj_x.ptr);
+      k_batched_spectral_finish<<<kFreshProjs, kCtaThreads, 0, st>>>(
+          n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr,
+          d_sf_proj_x.ptr, eps, d_sf_proj_parts.ptr, d_sf_proj_cut.ptr, d_sf_proj_w0.ptr,
+          d_sf_proj_w1.ptr);
+      k_select_topk_blocks<<<1, 1, 0, st>>>(kFreshProjs, K_sf, tot_w, eps, d_sf_proj_cut.ptr,
+                                            d_sf_proj_w0.ptr, d_sf_proj_w1.ptr, d_sf_sel.ptr);
+      k_copy_selected_parts<<<K_sf, kCtaThreads, 0, st>>>(n, K_sf, B_r1, d_sf_sel.ptr,
+                                                          d_sf_proj_parts.ptr, d_block_parts.ptr);
+      // Run FM polish on the K_sf Search-Feedback projections (appended at slots B_r1..B_tot-1)
+      k_batched_coarsest_solve<<<K_sf, kCtaThreads, 0, st>>>(
+          n, m, K_sf, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
+          rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps,
+          seed ^ 0x8888ULL, d_s0.ptr, d_s1.ptr, d_conn_w.ptr,
+          d_block_parts.ptr + (size_t)B_r1 * (size_t)n, d_block_cut.ptr + B_r1,
+          d_block_w0.ptr + B_r1, d_block_w1.ptr + B_r1);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+
+    k_select_topk_blocks<<<1, 1, 0, st>>>(B_tot, K_top, tot_w, eps, d_block_cut.ptr, d_block_w0.ptr,
                                           d_block_w1.ptr, d_top_idx.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
@@ -1600,6 +2466,18 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   if (out_w0) *out_w0 = meta[0];
   if (out_w1) *out_w1 = meta[1];
   if (out_cut) *out_cut = meta[2];
+  if (std::getenv("DIST_PATOH_REFINE_TRACE") != nullptr) {
+    std::vector<int> h_vw((size_t)n, 1);
+    cudaMemcpy(h_vw.data(), rep->vw.ptr, (size_t)n * sizeof(int), cudaMemcpyDeviceToHost);
+    int max_vw = 0;
+    for (int v : h_vw) max_vw = std::max(max_vw, v);
+    std::fprintf(stderr,
+                 "[COARSEST_BATCH] locked=%d n=%d m=%d tot_pins=%lld B=%d K_top=%d tot_w=%lld "
+                 "max_vw=%d w0=%lld w1=%lld cut=%lld\n",
+                 (int)locked_part, n, m, (long long)tot_pins, B, K_top, (long long)tot_w, max_vw,
+                 (long long)meta[0], (long long)meta[1], (long long)meta[2]);
+    std::fflush(stderr);
+  }
   rep->has_ghosts = false;
   rep->ghost_bins = 0;
   return true;

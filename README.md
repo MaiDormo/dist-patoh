@@ -14,11 +14,11 @@ thesis is being written; a public release follows submission.
 
 | Experiment | Measured result |
 |---|---|
+| Pure-GPU `eval_gpu` vs. Zoltan PHG (`np=4`, 6 SOTA graphs) | **0.855× geomean (-14.5%, winning 5/6)** |
+| Pure-GPU `eval_gpu` vs. Mt-KaHyPar Default (8t, 6 SOTA graphs) | **1.027× geomean** (`0.989×` excl. 3D FEM); beats **Mt-KaHyPar Quality** on `soc-LiveJournal1` (`683.6k` in `5.6 s`) and `sk-2005` (`34.1k` in `32.7 s`) |
+| Billion-pin 4× H200 NVL scaling (`sk-2005`, `GAP-twitter`, `com-Friendster`, `kmer_V2a k=64`) | Up to **65.6M vertices / 3.60B pins**, **100% bitwise-deterministic coarsening**, **-37.7 s** `com-Friendster` coarsening via 4096-slot dynamic-smem CTA hash |
+| Multi-GPU CTest suite (`np=1..4` self-check + bitwise determinism) | **9/9** runnable tests passing (`np=8` auto-skips on 4-GPU nodes) |
 | Cluster validation (2× A30, L40S; P=4–8; k=2–64) | **126/126** runs passed correctness and balance |
-| GPU coarsening vs CPU, bit-exact | **5.03×** on `shipsec1`, **3.60×** on `web-Google` |
-| CTA hash kernel | `com-youtube` coarsening **28.9 s → 6.0 s** (4.84×) |
-| Lossless net dedup | **10/10** identical cuts; local refine **up to 1,143×** faster; **10.4%** lower device memory |
-| Cut quality (P=4, k=2, 4-graph overlap) | **1.003× Zoltan** (tied), 1.140× Parkway |
 
 The failed experiments are documented in `findings.txt` and `docs/10-13`. They are part of the
 result: 4×A30 PCIe fabric, rank-local FM rollback, Bloom-filter neighbour selection, isolate
@@ -29,12 +29,12 @@ peeling.
 - `CMakeLists.txt`, `CMakePresets.json`: Top-level build and CTest configuration (`cmake --preset local-mpi`).
 - `src/io/`: MatrixMarket/RMAT readers and CSR/graph utilities.
 - `src/serial/`: Core serial/OpenMP multilevel hypergraph partitioner and baselines.
-- `src/mpi/`: Distributed MPI+CUDA partitioner (`mpi_dist`, `mpi_coarsen`, `mpi_fold`, `mpi_jet_par`, `mpi_refine`, `mpi_spectral`, `mpi_whfc_flow`, `mpi_cuda_kernels`).
-- `src/prototypes/`, `apps/prototypes/`: Early standalone refinement/hardware prototypes.
-- `apps/`: Main CLI binaries (`eval_dist_mpi`, `bench_dist_patoh`, optional `zoltan_part`).
-- `tests/`: Unit & parity test suite (`check_dist_patoh`, CTest MPI self-checks).
+- `src/gpu/`: Pure-GPU zero-`[n]` distributed multilevel engine (`device_dist_graph`, `device_comm`, `device_halo`, `device_community`, `device_coarsen`, `device_contract`, `device_dedup`, `device_init_bisect`, `device_coarsest_gpu`, `device_refine`, `device_refine_fm`, `device_refine_kway`, `device_vcycle`).
+- `src/mpi/`: Distributed MPI+CUDA partitioner & distributed MatrixMarket loader (`mpi_dist`, `mpi_coarsen`, `mpi_fold`, `mpi_jet_par`, `mpi_cuda_kernels`).
+- `apps/`: Main CLI binaries (`eval_gpu`, `bench_dist_patoh`, `score_part`, optional `zoltan_part`).
+- `tests/`: Unit & parity test suite (`check_dist_patoh`, CTest MPI/GPU self-checks & bitwise determinism tests).
 - `scripts/`: `cluster/`, `baselines/`, `data/`, `analysis/`, and `legacy/`.
-- `docs/`: `architecture/`, `reports/` (including `18-gpu-resident-optimization-findings.md` & `19-pruned-experiments-graveyard.md`), and `data/` CSVs.
+- `docs/`: `architecture/`, `reports/` (including `18-gpu-resident-optimization-findings.md`, `19-pruned-experiments-graveyard.md`, `22-point1-point2-profiling-and-scaling.md`, and `23-quality-determinism-and-billion-pin-upgrades.md`), and `data/` CSVs.
 
 ## Build and run
 
@@ -47,6 +47,8 @@ The cluster build and run instructions are in:
 - `docs/architecture/15-vertex-and-edge-oracles-guide.md`
 
 - `docs/reports/18-gpu-resident-optimization-findings.md` & `docs/reports/19-pruned-experiments-graveyard.md`
+
+- `docs/reports/23-quality-determinism-and-billion-pin-upgrades.md`
 
 Active cluster job scripts live in `scripts/cluster/` and use Slurm. Build with `USE_CUDA=ON` for the
 GPU paths (`cmake -S . -B build -DUSE_CUDA=ON`).

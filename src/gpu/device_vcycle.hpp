@@ -19,6 +19,7 @@ struct VCycleParams {
   int c_max_div = 320;
   double c_max_frac = 0.02;
   bool pfanout = true;
+  bool use_localized_fm = true;
   bool community_coarsen = true;
   bool force_recursive = false;
   bool deep_mgp = true;  // Split MPI/NCCL communicators across recursive bisection branches

@@ -659,7 +659,9 @@ bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, Jet
 }
 
 bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
-                         const int* owned_ext = nullptr);
+                         const int* owned_ext = nullptr,
+                         ScratchBuf<uint32_t>* opt_loc_sig_pk = nullptr,
+                         bool fill_ghosts = true);
 
 template <bool kPfanout>
 bool launch_eval_gains(const gpu::DeviceDistGraph& g, cudaStream_t st, const JetDegBuckets& b,
@@ -771,7 +773,9 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
         (int)tot_send, g.hub_send_idx.ptr, d_loc_s0.ptr, d_loc_s1.ptr, d_send_s01.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  if (!gpu::device_alltoallv_known(dc, d_send_s01, sc2, rc2, d_recv_s01)) return false;
+  if (!gpu::device_alltoallv_known(dc, d_send_s01, sc2, rc2, d_recv_s01, &g.hub_fwd_2t_plan, 2)) {
+    return false;
+  }
 
   int n_own_h = g.n_owned_hubs;
   int n_recv = (int)(d_recv_s01.len / 2);
@@ -799,7 +803,9 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
                                                                     d_reply_s01.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!gpu::device_alltoallv_known(dc, d_reply_s01, rc2, sc2, d_back_s01)) return false;
+    if (!gpu::device_alltoallv_known(dc, d_reply_s01, rc2, sc2, d_back_s01, &g.hub_rev_2t_plan, 2)) {
+      return false;
+    }
     if (opt_hub_sig0 && opt_hub_sig1) {
       if (!opt_hub_sig0->ensure((size_t)n_hubs) || !opt_hub_sig1->ensure((size_t)n_hubs)) {
         return false;
@@ -928,7 +934,8 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 }
 
 bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
-                         const int* owned_ext) {
+                         const int* owned_ext, ScratchBuf<uint32_t>* opt_loc_sig_pk,
+                         bool fill_ghosts) {
   if (!g) return false;
   if (!gpu::device_ensure_net_plans(dc, g)) return false;
   cudaStream_t st = dc.stream;
@@ -962,7 +969,8 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
   }
 
   int n_loc_nets = g->n_loc_nets;
-  ScratchBuf<uint32_t> d_loc_sig_pk;
+  ScratchBuf<uint32_t> local_sig_pk_buf;
+  ScratchBuf<uint32_t>& d_loc_sig_pk = opt_loc_sig_pk ? *opt_loc_sig_pk : local_sig_pk_buf;
   if (n_loc_nets > 0) {
     if (!d_loc_sig_pk.ensure((size_t)n_loc_nets, st) ||
         cudaMemsetAsync(d_loc_sig_pk.ptr, 0, (size_t)n_loc_nets * sizeof(uint32_t), st) !=
@@ -975,6 +983,8 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
           d_loc_sig_pk.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
+  } else if (opt_loc_sig_pk) {
+    opt_loc_sig_pk->reset();
   }
 
   // Sparse boundary owned-net push via precomputed alltoallv plan (zero [nnets] Allreduce!)
@@ -988,7 +998,8 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
           d_send_pk.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!gpu::device_alltoallv_known(dc, d_send_pk, g->net_send_cnt, g->net_recv_cnt, d_recv_pk)) {
+    if (!gpu::device_alltoallv_known(dc, d_send_pk, g->net_send_cnt, g->net_recv_cnt, d_recv_pk,
+                                     &g->net_fwd_2t_plan)) {
       return false;
     }
     int n_recv = (int)d_recv_pk.len;
@@ -1031,26 +1042,36 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
     }
   }
 
-  size_t inc_len = (g->inc_loc_net.len > 0) ? g->inc_loc_net.len : g->inc_data.len;
-  if (inc_len > 0 && n_loc_nets > 0) {
-    if (!g->g0_flat.ensure(inc_len) || !g->g1_flat.ensure(inc_len)) return false;
-    k_fill_ghost_slots<<<grid_for((int64_t)inc_len), kBlockSize, 0, st>>>(
-        (int64_t)inc_len, n_loc_nets, g->inc_loc_net.ptr, d_loc_sig_pk.ptr, g->g0_flat.ptr,
-        g->g1_flat.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+  if (fill_ghosts) {
+    size_t inc_len = (g->inc_loc_net.len > 0) ? g->inc_loc_net.len : g->inc_data.len;
+    if (inc_len > 0 && n_loc_nets > 0) {
+      if (!g->g0_flat.ensure(inc_len) || !g->g1_flat.ensure(inc_len)) return false;
+      k_fill_ghost_slots<<<grid_for((int64_t)inc_len), kBlockSize, 0, st>>>(
+          (int64_t)inc_len, n_loc_nets, g->inc_loc_net.ptr, d_loc_sig_pk.ptr, g->g0_flat.ptr,
+          g->g1_flat.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+      g->g0_flat.reset();
+      g->g1_flat.reset();
+    }
+    g->has_ghosts = true;
+    g->ghost_bins = cap;
   } else {
-    g->g0_flat.reset();
-    g->g1_flat.reset();
+    g->has_ghosts = false;
+    g->ghost_bins = 0;
   }
-
-  g->has_ghosts = true;
-  g->ghost_bins = cap;
   return true;
 }
 
 }  // namespace
 
 namespace detail {
+
+bool sync_2way_loc_sigs(const DeviceComm& dc, DeviceDistGraph* g, int cap,
+                        ScratchBuf<uint32_t>* out_loc_sig_pk, int64_t* opt_cut_out,
+                        const int* owned_ext, bool fill_ghosts) {
+  return refresh_ghosts_impl(dc, g, cap, opt_cut_out, owned_ext, out_loc_sig_pk, fill_ghosts);
+}
 
 bool build_owned_ext_scratch(const DeviceComm& dc, const DeviceDistGraph& g,
                              ScratchBuf<int>* d_owned_ext) {

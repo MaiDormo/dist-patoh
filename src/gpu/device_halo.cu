@@ -248,7 +248,10 @@ bool halo_pull_typed(const gpu::DeviceComm& dc, const gpu::DeviceVertexHalo& hal
                                                                d_loc_in.ptr, d_send.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  if (!gpu::device_alltoallv_known(dc, d_send, halo.send_cnt, halo.recv_cnt, d_recv)) return false;
+  if (!gpu::device_alltoallv_known(dc, d_send, halo.send_cnt, halo.recv_cnt, d_recv,
+                                   &halo.pull_2t_plan)) {
+    return false;
+  }
   if (ng > 0 && d_recv.len == (size_t)ng) {
     if (cudaMemcpyAsync(d_ext_out->ptr + loc, d_recv.ptr, (size_t)ng * sizeof(T),
                         cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
@@ -359,7 +362,9 @@ bool device_halo_push_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
       return false;
     }
   }
-  if (!device_alltoallv_known(dc, d_send, halo.recv_cnt, halo.send_cnt, d_recv)) return false;
+  if (!device_alltoallv_known(dc, d_send, halo.recv_cnt, halo.send_cnt, d_recv, &halo.push_2t_plan)) {
+    return false;
+  }
   int n_recv = (int)d_recv.len;
   if (n_recv > 0 && halo.send_loc_idx.len == (size_t)n_recv && loc > 0) {
     k_scatter_or_u32_from_i32<<<grid_for(n_recv), kBlockSize, 0, st>>>(

@@ -115,6 +115,59 @@ struct DevBuf {
   int64_t bytes() const { return static_cast<int64_t>(cap * sizeof(T)); }
 };
 
+// Cached two-tier (NVLink intra-node -> NIC bridge) schedule for static collectives.
+struct TwoTierA2APlan {
+  bool built = false;
+  int nranks = 0;
+  int node_size = 0;
+  int num_nodes = 0;
+  int node_id = 0;
+  int local_rank = 0;
+  int64_t glob_sum_elems = 0;
+  int64_t total_send = 0;
+  int64_t total_mid = 0;
+  int64_t total_recv = 0;
+  std::vector<int64_t> unit_send_cnt;
+  std::vector<int64_t> unit_recv_cnt;
+  std::vector<int64_t> s1_sc, s1_sdisp, s1_rc, s1_rdisp;
+  std::vector<int64_t> bridge_sc, bridge_sdisp, bridge_rc, bridge_rdisp;
+  int t1_chunks = 0;
+  int t2_chunks = 0;
+  DevBuf<int64_t> d_t1_dst, d_t1_src, d_t2_dst, d_t2_src;
+
+  int64_t device_bytes() const {
+    return d_t1_dst.bytes() + d_t1_src.bytes() + d_t2_dst.bytes() + d_t2_src.bytes();
+  }
+  void reset() {
+    built = false;
+    nranks = 0;
+    node_size = 0;
+    num_nodes = 0;
+    node_id = 0;
+    local_rank = 0;
+    glob_sum_elems = 0;
+    total_send = 0;
+    total_mid = 0;
+    total_recv = 0;
+    unit_send_cnt.clear();
+    unit_recv_cnt.clear();
+    s1_sc.clear();
+    s1_sdisp.clear();
+    s1_rc.clear();
+    s1_rdisp.clear();
+    bridge_sc.clear();
+    bridge_sdisp.clear();
+    bridge_rc.clear();
+    bridge_rdisp.clear();
+    t1_chunks = 0;
+    t2_chunks = 0;
+    d_t1_dst.reset();
+    d_t1_src.reset();
+    d_t2_dst.reset();
+    d_t2_src.reset();
+  }
+};
+
 // Sparse peer-to-peer vertex halo for remote pins appearing in a rank's net arrays.
 // Because vertices are partitioned into contiguous rank blocks [v0[r], v0[r+1]),
 // sorting `ghost_gid` ascending groups remote ghosts strictly in owner-rank order:
@@ -130,8 +183,13 @@ struct DeviceVertexHalo {
   std::vector<int64_t> send_cnt;  // [nranks] local vertices requested by each peer
   std::vector<int64_t> recv_cnt;  // [nranks] ghosts owned by each peer
   DevBuf<int> send_loc_idx;       // [sum(send_cnt)] local index li in [0..loc)
+  mutable TwoTierA2APlan pull_2t_plan;
+  mutable TwoTierA2APlan push_2t_plan;
 
-  int64_t device_bytes() const { return ghost_gid.bytes() + send_loc_idx.bytes(); }
+  int64_t device_bytes() const {
+    return ghost_gid.bytes() + send_loc_idx.bytes() + pull_2t_plan.device_bytes() +
+           push_2t_plan.device_bytes();
+  }
   void reset() {
     ready = false;
     loc = 0;
@@ -140,6 +198,8 @@ struct DeviceVertexHalo {
     send_cnt.clear();
     recv_cnt.clear();
     send_loc_idx.reset();
+    pull_2t_plan.reset();
+    push_2t_plan.reset();
   }
 };
 
@@ -199,6 +259,7 @@ struct DeviceDistGraph {
   std::vector<int64_t> net_recv_cnt;  // [nranks]
   DevBuf<int> net_send_owned_idx;     // [sum(net_send_cnt)] -> index into owned_*
   DevBuf<int> net_recv_loc_idx;       // [sum(net_recv_cnt)] -> index into [0..n_loc_nets)
+  mutable TwoTierA2APlan net_fwd_2t_plan;
 
   // --- Precomputed sparse sharded-hub reduction plan (touching ranks <-> hub_owner) ---
   bool has_hub_plan = false;
@@ -211,6 +272,8 @@ struct DeviceDistGraph {
   DevBuf<int> owned_hub_gid;          // [n_owned_hubs]
   DevBuf<int> owned_hub_w;            // [n_owned_hubs] (empty when unit_net_w == true)
   DevBuf<int> owned_hub_size;         // [n_owned_hubs]
+  mutable TwoTierA2APlan hub_fwd_2t_plan;
+  mutable TwoTierA2APlan hub_rev_2t_plan;
 
   // --- Refinement ghost/sigma partition counts (populated during uncoarsening/refine) ---
   DevBuf<int> owned_sig0, owned_sig1;
@@ -225,8 +288,10 @@ struct DeviceDistGraph {
            inc_ptr.bytes() + inc_data.bytes() + inc_loc_net.bytes() + loc_net_gid.bytes() +
            loc_net_w.bytes() + net_send_owned_idx.bytes() + net_recv_loc_idx.bytes() +
            hub_send_idx.bytes() + hub_recv_slot.bytes() + owned_hub_gid.bytes() +
-           owned_hub_w.bytes() + owned_hub_size.bytes() + owned_sig0.bytes() + owned_sig1.bytes() +
-           hub_sig0.bytes() + hub_sig1.bytes() + g0_flat.bytes() + g1_flat.bytes();
+           owned_hub_w.bytes() + owned_hub_size.bytes() + net_fwd_2t_plan.device_bytes() +
+           hub_fwd_2t_plan.device_bytes() + hub_rev_2t_plan.device_bytes() + owned_sig0.bytes() +
+           owned_sig1.bytes() + hub_sig0.bytes() + hub_sig1.bytes() + g0_flat.bytes() +
+           g1_flat.bytes();
   }
 };
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -67,9 +68,26 @@ struct ScratchBuf {
     reset();
     stream = st;
     if (n == 0) return true;
-    if (cudaMallocAsync(&ptr, n * sizeof(T), st) != cudaSuccess) {
-      ptr = nullptr;
-      return false;
+    size_t req_bytes = n * sizeof(T);
+    if (cudaMallocAsync(&ptr, req_bytes, st) != cudaSuccess) {
+      (void)cudaGetLastError();
+      int dev = 0;
+      cudaMemPool_t pool = nullptr;
+      if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess &&
+          pool != nullptr) {
+        cudaMemPoolTrimTo(pool, 0);
+      }
+      if (cudaMallocAsync(&ptr, req_bytes, st) != cudaSuccess) {
+        size_t f_b = 0, t_b = 0;
+        (void)cudaGetLastError();
+        cudaMemGetInfo(&f_b, &t_b);
+        std::fprintf(stderr,
+                     "[gpu ScratchBuf OOM] cudaMallocAsync(%.1f MiB) failed, free=%.1f/%.1f MiB\n",
+                     (double)req_bytes / 1048576.0, (double)f_b / 1048576.0,
+                     (double)t_b / 1048576.0);
+        ptr = nullptr;
+        return false;
+      }
     }
     len = n;
     cap = n;
@@ -204,8 +222,7 @@ __device__ __forceinline__ uint64_t dev_mix64(int v, uint64_t seed) {
 }
 
 // Fetch this rank's vertex range [v_lo, v_hi) and local count from device `v0` array.
-inline bool fetch_v_range(cudaStream_t st, const DevBuf<int>& v0, int rank, int* v_lo, int* v_hi,
-                          int* loc) {
+inline bool fetch_v_range(cudaStream_t st, const DevBuf<int>& v0, int rank, int* v_lo, int* v_hi, int* loc) {
   int vr[2] = {0, 0};
   if (v0.len >= (size_t)rank + 2) {
     if (cudaMemcpyAsync(vr, v0.ptr + rank, 2 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
@@ -221,8 +238,7 @@ inline bool fetch_v_range(cudaStream_t st, const DevBuf<int>& v0, int rank, int*
 }
 
 // Fast zero-sync vertex range lookup using host-cached range on DeviceDistGraph when available.
-inline bool graph_v_range(cudaStream_t st, const DeviceDistGraph& g, int rank, int* v_lo, int* v_hi,
-                          int* loc) {
+inline bool graph_v_range(cudaStream_t st, const DeviceDistGraph& g, int rank, int* v_lo, int* v_hi, int* loc) {
   if (g.has_v_range && rank == g.rank) {
     if (v_lo) *v_lo = g.v_lo;
     if (v_hi) *v_hi = g.v_hi;
@@ -241,6 +257,9 @@ bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
                          ScratchBuf<int>* d_uniq, int64_t* out_nuniq,
                          bool trim_negative = false);
 bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
+                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                         bool trim_invalid = false);
+bool cub_sort_unique_u64(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
                          ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
                          bool trim_invalid = false);
 bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
@@ -303,30 +322,38 @@ __device__ __forceinline__ int dev_lookup_u64_hi32(const uint64_t* __restrict__ 
 }
 
 __device__ __forceinline__ void dev_cta_flush_counts(int nranks, const int* sm_cnt,
-                                                     int* __restrict__ send_cnt,
-                                                     int* __restrict__ loc_cnt) {
+                                                     int64_t* __restrict__ send_cnt,
+                                                     int64_t* __restrict__ loc_cnt) {
   int tid = threadIdx.x;
   for (int r = tid; r < nranks; r += blockDim.x) {
     int c = sm_cnt[r];
-    if (c > 0) atomicAdd(&send_cnt[r], c);
+    if (c > 0) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[r]), (unsigned long long)c);
+    }
   }
   if (tid == 0) {
     int lc = sm_cnt[nranks];
-    if (lc > 0) atomicAdd(loc_cnt, lc);
+    if (lc > 0) atomicAdd(reinterpret_cast<unsigned long long*>(loc_cnt), (unsigned long long)lc);
   }
 }
 
-__device__ __forceinline__ void dev_cta_reserve_bases(int nranks, const int* sm_cnt, int* sm_base,
-                                                      int* __restrict__ send_cur,
-                                                      int* __restrict__ loc_cur) {
+__device__ __forceinline__ void dev_cta_reserve_bases(int nranks, const int* sm_cnt,
+                                                      int64_t* sm_base,
+                                                      int64_t* __restrict__ send_cur,
+                                                      int64_t* __restrict__ loc_cur) {
   int tid = threadIdx.x;
   for (int r = tid; r < nranks; r += blockDim.x) {
     int c = sm_cnt[r];
-    sm_base[r] = (c > 0) ? atomicAdd(&send_cur[r], c) : 0;
+    sm_base[r] = (c > 0) ? (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(&send_cur[r]),
+                                              (unsigned long long)c)
+                         : 0LL;
   }
   if (tid == 0) {
     int lc = sm_cnt[nranks];
-    sm_base[nranks] = (lc > 0) ? atomicAdd(loc_cur, lc) : 0;
+    sm_base[nranks] =
+        (lc > 0) ? (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(loc_cur),
+                                      (unsigned long long)lc)
+                 : 0LL;
   }
   __syncthreads();
 }

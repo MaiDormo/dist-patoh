@@ -69,5 +69,16 @@ bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int ove
                                int64_t excess_w, bool gggp_mode, bool fallback_all,
                                const JetDegBuckets* buckets, int* moved_out);
 
+bool sync_2way_loc_sigs(const DeviceComm& dc, DeviceDistGraph* g, int cap,
+                        ScratchBuf<uint32_t>* out_loc_sig_pk, int64_t* opt_cut_out,
+                        const int* owned_ext = nullptr, bool fill_ghosts = false);
+
+bool sync_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
+                  std::vector<int64_t>* h_pw);
+
+bool sync_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
+                         DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
+                         int64_t* opt_km1_out, const int* owned_ext = nullptr);
+
 }  // namespace detail
 }  // namespace gpu

@@ -316,38 +316,45 @@ bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
   return true;
 }
 
-bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
-                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq, bool trim_invalid) {
+static bool cub_sort_unique_u64_impl(cudaStream_t st, int64_t count, const uint64_t* d_keys,
+                                     ScratchBuf<uint64_t>* d_keys_io, ScratchBuf<uint64_t>* d_uniq,
+                                     int64_t* out_nuniq, bool trim_invalid) {
   if (count <= 0) {
+    if (d_keys_io) d_keys_io->reset();
     d_uniq->reset();
     *out_nuniq = 0;
     return true;
   }
-  if (count > std::numeric_limits<int>::max()) return false;
-  int n = (int)count;
 
   ScratchBuf<uint64_t> d_sorted;
-  ScratchBuf<int> d_nuniq;
-  if (!d_sorted.ensure((size_t)n, st) || !d_uniq->ensure((size_t)n, st) || !d_nuniq.ensure(1, st)) {
-    return false;
-  }
+  ScratchBuf<int64_t> d_nuniq;
+  if (!d_sorted.ensure((size_t)count, st) || !d_nuniq.ensure(1, st)) return false;
+
   size_t b_sort = 0, b_uniq = 0;
-  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys, d_sorted.ptr, n, 0, 64, st) !=
+  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys, d_sorted.ptr, count, 0, 64, st) !=
           cudaSuccess ||
-      cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, n, st) !=
-          cudaSuccess) {
+      cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_sorted.ptr, d_nuniq.ptr, count,
+                                st) != cudaSuccess) {
     return false;
   }
   ScratchBuf<uint8_t> d_tmp;
   if (!d_tmp.ensure(std::max<size_t>(1, std::max(b_sort, b_uniq)), st)) return false;
-  if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys, d_sorted.ptr, n, 0, 64, st) !=
-          cudaSuccess ||
-      cub::DeviceSelect::Unique(d_tmp.ptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, n, st) !=
-          cudaSuccess) {
+  if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys, d_sorted.ptr, count, 0, 64, st) !=
+      cudaSuccess) {
     return false;
   }
-  int n_uniq = 0;
-  if (cudaMemcpyAsync(&n_uniq, d_nuniq.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+  // Release caller's unsorted input buffer before allocating `d_uniq` to keep peak HBM at 2N.
+  if (d_keys_io) d_keys_io->reset();
+  if (!d_uniq->ensure((size_t)count, st) ||
+      cub::DeviceSelect::Unique(d_tmp.ptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, count,
+                                st) != cudaSuccess) {
+    return false;
+  }
+  d_sorted.reset();
+  d_tmp.reset();
+
+  int64_t n_uniq = 0;
+  if (cudaMemcpyAsync(&n_uniq, d_nuniq.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
           cudaSuccess ||
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
@@ -362,8 +369,20 @@ bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
     if (last == kInvalidKey) --n_uniq;
   }
   d_uniq->len = (size_t)n_uniq;
-  *out_nuniq = (int64_t)n_uniq;
+  *out_nuniq = n_uniq;
   return true;
+}
+
+bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
+                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq, bool trim_invalid) {
+  return cub_sort_unique_u64_impl(st, count, d_keys, nullptr, d_uniq, out_nuniq, trim_invalid);
+}
+
+bool cub_sort_unique_u64(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
+                         ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq, bool trim_invalid) {
+  int64_t count = d_keys_io ? (int64_t)d_keys_io->len : 0;
+  const uint64_t* ptr = d_keys_io ? d_keys_io->ptr : nullptr;
+  return cub_sort_unique_u64_impl(st, count, ptr, d_keys_io, d_uniq, out_nuniq, trim_invalid);
 }
 
 bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
