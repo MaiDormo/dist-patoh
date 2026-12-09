@@ -14,9 +14,10 @@ thesis is being written; a public release follows submission.
 
 | Experiment | Measured result |
 |---|---|
-| Pure-GPU `eval_gpu` vs. Zoltan PHG (`np=4`, 6 SOTA graphs) | **0.855× geomean (-14.5%, winning 5/6)** |
-| Pure-GPU `eval_gpu` vs. Mt-KaHyPar Default (8t, 6 SOTA graphs) | **1.027× geomean** (`0.989×` excl. 3D FEM); beats **Mt-KaHyPar Quality** on `soc-LiveJournal1` (`683.6k` in `5.6 s`) and `sk-2005` (`34.1k` in `32.7 s`) |
-| Billion-pin 4× H200 NVL scaling (`sk-2005`, `GAP-twitter`, `com-Friendster`, `kmer_V2a k=64`) | Up to **65.6M vertices / 3.60B pins**, **100% bitwise-deterministic coarsening**, **-37.7 s** `com-Friendster` coarsening via 4096-slot dynamic-smem CTA hash |
+| Pure-GPU `eval_gpu` vs. Zoltan PHG (`np=4`, 6 SOTA graphs, 5-seed mean) | **0.851× geomean (-14.9%, winning 5/6)** |
+| Pure-GPU `eval_gpu` vs. Mt-KaHyPar Default (8t, 6 SOTA graphs, 5-seed mean) | **1.014× geomean** (`0.974×` excl. 3D FEM); beats **Mt-KaHyPar Quality** on `web-Google k=2` (best `4,812`), `soc-LiveJournal1` (best `683.6k`), and `sk-2005` (`34.1k`) |
+| Controlled 1→4 GPU scaling on `4× H200 NVL` (`68M–1.94B` pins) | **`1.88×–2.06×`** end-to-end (`1.82×–2.32×` coarsen, **`3.33×`** refine & **`3.57×`** HBM reduction on `1.94B`-pin `sk-2005`) |
+| Billion-pin capacity & determinism (`com-Friendster`, `sk-2005`, `GAP-twitter`, `kmer_V2a k=64`) | Up to **65.6M vertices / 3.60B pins** (`59.0 GB/GPU`), **100% bitwise-deterministic coarsening**, **-37.7 s** `com-Friendster` coarsening via 4096-slot CTA hash |
 | Multi-GPU CTest suite (`np=1..4` self-check + bitwise determinism) | **9/9** runnable tests passing (`np=8` auto-skips on 4-GPU nodes) |
 | Cluster validation (2× A30, L40S; P=4–8; k=2–64) | **126/126** runs passed correctness and balance |
 
