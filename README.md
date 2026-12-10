@@ -82,8 +82,8 @@ cmake --preset local-serial && cmake --build --preset local-serial -j 8
 | `src/gpu/` | Pure-GPU distributed multilevel engine (`device_dist_graph`, `device_comm`, `device_halo`, `device_community`, `device_coarsen`, `device_contract`, `device_dedup`, `device_init_bisect`, `device_coarsest_gpu`, `device_refine`, `device_refine_fm`, `device_refine_kway`, `device_vcycle`) |
 | `src/mpi/` | Host-side distributed `DistGraph` and parallel MatrixMarket/RMAT loaders (`mpi_dist`, shared with CPU-only `zoltan_part`) |
 | `src/serial/`, `src/io/` | Serial multilevel reference partitioner, MatrixMarket/CSR utilities, and synthetic generators |
-| `apps/` | `eval_gpu` (main multi-GPU partitioner & self-test driver), `bench_dist_patoh`, `score_part`, optional `zoltan_part` |
-| `tests/` | Serial unit & parity suite (`check_dist_patoh`, 58 checks) |
+| `apps/` | `eval_gpu` (main multi-GPU partitioner CLI driver), `bench_dist_patoh`, `score_part`, optional `zoltan_part` |
+| `tests/` | Serial unit & parity suite (`check_dist_patoh`, 58 checks) and GPU self-check/determinism harness (`gpu_self_check`) |
 | `scripts/` | Unified launcher (`run_gpu.sh`), Slurm template (`cluster/eval_gpu.sbatch`), baselines, figure generation (`analysis/plot_readme_figures.py`), and data utilities |
 | `docs/` | Architecture guides (`docs/architecture/`), experimental reports (`docs/reports/23-quality-determinism-and-billion-pin-upgrades.md`, `19-pruned-experiments-graveyard.md`), and figures (`docs/figures/`) |
 

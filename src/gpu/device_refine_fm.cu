@@ -898,6 +898,375 @@ std::vector<std::vector<int>> build_color_waves(int B, const std::vector<uint64_
   return waves;
 }
 
+// Mark local nets belonging to sharded hubs (> hub_cap pins) on both rank and single-GPU paths.
+static bool mark_loc_hub_nets(cudaStream_t st, const DeviceDistGraph& g, ScratchBuf<uint8_t>* d_loc_is_hub) {
+  int n_loc_nets = g.n_loc_nets;
+  if (!d_loc_is_hub->ensure((size_t)n_loc_nets, st) ||
+      cudaMemsetAsync(d_loc_is_hub->ptr, 0, (size_t)n_loc_nets * sizeof(uint8_t), st) !=
+          cudaSuccess) {
+    return false;
+  }
+  int n_hubs = (int)g.hub_ids.len;
+  int n_owned = (int)g.owned_ids.len;
+  if (n_hubs > 0 && g.hub_loc_net.len == (size_t)n_hubs) {
+    k_mark_hub_loc_nets_from_hubs<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
+        n_hubs, n_loc_nets, g.hub_loc_net.ptr, d_loc_is_hub->ptr);
+  }
+  if (n_owned > 0 && g.owned_loc_net.len == (size_t)n_owned) {
+    k_mark_hub_loc_nets_from_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+        n_owned, n_loc_nets, g.hub_cap, g.owned_ptr.ptr, g.owned_loc_net.ptr, d_loc_is_hub->ptr);
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+// Deterministically select pocket centers, grow multi-source BFS pockets, and greedy-color conflict waves.
+static bool build_fm_pockets_and_waves(cudaStream_t st, const DeviceDistGraph& g, int v_lo, int v_hi,
+                                       int loc, int n_seeds, uint64_t pass_seed, int max_pockets,
+                                       int max_vtx_deg, const ScratchBuf<uint8_t>& d_is_seed,
+                                       const ScratchBuf<uint64_t>& d_seed_key,
+                                       ScratchBuf<int>* d_pocket_id, int* out_B,
+                                       std::vector<std::vector<int>>* out_color_waves) {
+  *out_B = 0;
+  out_color_waves->clear();
+  if (n_seeds <= 0) return true;
+
+  int n_owned = (int)g.owned_ids.len;
+  ScratchBuf<uint64_t> d_sk_in, d_sk_sorted;
+  ScratchBuf<int> d_sv_in, d_sv_sorted, d_pos;
+  if (!d_sk_in.ensure((size_t)n_seeds, st) || !d_sv_in.ensure((size_t)n_seeds, st) ||
+      !d_pos.ensure(1, st) || cudaMemsetAsync(d_pos.ptr, 0, sizeof(int), st) != cudaSuccess) {
+    return false;
+  }
+  k_compact_seeds<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_is_seed.ptr, d_seed_key.ptr,
+                                                        d_pos.ptr, d_sk_in.ptr, d_sv_in.ptr);
+  if (cudaGetLastError() != cudaSuccess ||
+      !cub_sort_pairs_u64_i32(st, n_seeds, d_sk_in.ptr, &d_sk_sorted, d_sv_in.ptr,
+                              &d_sv_sorted)) {
+    return false;
+  }
+  if (!d_pocket_id->ensure((size_t)loc, st) || !fill_const_i32(st, loc, -1, d_pocket_id->ptr)) {
+    return false;
+  }
+
+  std::vector<int> h_centers;
+  bool single_all_seeds = (n_seeds <= kFmMaxPocketV && loc <= 4096);
+  int B = 0;
+  if (single_all_seeds) {
+    B = 1;
+  } else {
+    int b_target = std::min(max_pockets, std::max(1, (n_seeds + 95) / 96));
+    int m_cand = std::min(n_seeds, b_target * 4);
+    ScratchBuf<int> d_cand_rank;
+    ScratchBuf<uint8_t> d_suppressed;
+    if (!d_cand_rank.ensure((size_t)loc, st) ||
+        !fill_const_i32(st, loc, INT_MAX, d_cand_rank.ptr) ||
+        !d_suppressed.ensure((size_t)m_cand, st) ||
+        cudaMemsetAsync(d_suppressed.ptr, 0, (size_t)m_cand * sizeof(uint8_t), st) != cudaSuccess) {
+      return false;
+    }
+    k_init_cand_rank<<<grid_for(m_cand), kBlockSize, 0, st>>>(m_cand, d_sv_sorted.ptr,
+                                                              d_cand_rank.ptr);
+    if (n_owned > 0) {
+      k_suppress_adj_centers<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+          n_owned, v_lo, v_hi, g.hub_cap, g.owned_ptr.ptr, g.owned_data.ptr, d_cand_rank.ptr,
+          d_suppressed.ptr);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    std::vector<int> h_cand_v((size_t)m_cand);
+    std::vector<uint8_t> h_sup((size_t)m_cand);
+    if (cudaMemcpyAsync(h_cand_v.data(), d_sv_sorted.ptr, (size_t)m_cand * sizeof(int),
+                        cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(h_sup.data(), d_suppressed.ptr, (size_t)m_cand * sizeof(uint8_t),
+                        cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    h_centers.reserve((size_t)b_target);
+    for (int i = 0; i < m_cand && (int)h_centers.size() < b_target; ++i) {
+      if (!h_sup[(size_t)i]) h_centers.push_back(h_cand_v[(size_t)i]);
+    }
+    if ((int)h_centers.size() < b_target / 2) {
+      int stride = std::max(1, m_cand / std::max(1, b_target));
+      for (int i = 0; i < m_cand && (int)h_centers.size() < b_target; i += stride) {
+        if (h_sup[(size_t)i]) h_centers.push_back(h_cand_v[(size_t)i]);
+      }
+    }
+    B = (int)h_centers.size();
+  }
+
+  *out_B = B;
+  if (B <= 0) return true;
+
+  ScratchBuf<int> d_centers, d_frontier_hop, d_center_part, d_pocket_size;
+  if (!d_frontier_hop.ensure((size_t)loc, st) ||
+      !fill_const_i32(st, loc, -1, d_frontier_hop.ptr) ||
+      !d_pocket_size.ensure((size_t)B, st) || !d_center_part.ensure((size_t)B, st)) {
+    return false;
+  }
+  if (single_all_seeds) {
+    k_init_single_pocket_all_seeds<<<grid_for(n_seeds), kBlockSize, 0, st>>>(
+        n_seeds, d_sv_sorted.ptr, g.part.ptr, d_pocket_id->ptr, d_frontier_hop.ptr,
+        d_pocket_size.ptr, d_center_part.ptr);
+  } else {
+    if (!d_centers.upload(h_centers, st)) return false;
+    k_init_pocket_centers<<<grid_for(B), kBlockSize, 0, st>>>(
+        B, d_centers.ptr, g.part.ptr, d_pocket_id->ptr, d_frontier_hop.ptr, d_pocket_size.ptr,
+        d_center_part.ptr);
+  }
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  ScratchBuf<uint64_t> d_prop;
+  ScratchBuf<int> d_b_start, d_b_end, d_cnt1;
+  if (!d_prop.ensure((size_t)loc, st) || !d_b_start.ensure((size_t)B, st) ||
+      !d_b_end.ensure((size_t)B, st) || !d_cnt1.ensure(1, st)) {
+    return false;
+  }
+
+  int max_hops = (B == 1) ? 8 : 4;
+  for (int hop = 0; hop < max_hops && n_owned > 0; ++hop) {
+    k_fill_u64<<<grid_for(loc), kBlockSize, 0, st>>>(loc, ~0ULL, d_prop.ptr);
+    uint64_t hop_seed = pass_seed ^ ((uint64_t)(hop + 17) * 0x94d049bb133111ebULL);
+    k_fm_bfs_propose<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+        n_owned, v_lo, v_hi, g.hub_cap, hop, kFmMaxPocketV, max_vtx_deg, hop_seed,
+        g.owned_ptr.ptr, g.owned_data.ptr, g.inc_ptr.ptr, g.part.ptr, d_is_seed.ptr,
+        d_pocket_id->ptr, d_frontier_hop.ptr, d_pocket_size.ptr, d_center_part.ptr,
+        reinterpret_cast<unsigned long long*>(d_prop.ptr));
+    if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
+    k_count_bfs_cands<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, reinterpret_cast<const unsigned long long*>(d_prop.ptr), d_cnt1.ptr);
+    int n_cand = 0;
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&n_cand, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (n_cand <= 0) break;
+
+    ScratchBuf<uint64_t> d_ck, d_ck_s;
+    ScratchBuf<int> d_cv, d_cv_s;
+    if (!d_ck.ensure((size_t)n_cand, st) || !d_cv.ensure((size_t)n_cand, st) ||
+        cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_pack_bfs_cands<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, reinterpret_cast<const unsigned long long*>(d_prop.ptr), d_cnt1.ptr, d_ck.ptr,
+        d_cv.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !cub_sort_pairs_u64_i32(st, n_cand, d_ck.ptr, &d_ck_s, d_cv.ptr, &d_cv_s)) {
+      return false;
+    }
+    if (!fill_const_i32(st, B, -1, d_b_start.ptr) || !fill_const_i32(st, B, 0, d_b_end.ptr)) {
+      return false;
+    }
+    k_find_pocket_cand_bounds<<<grid_for(n_cand), kBlockSize, 0, st>>>(
+        n_cand, d_ck_s.ptr, d_b_start.ptr, d_b_end.ptr);
+    k_accept_bfs_cands<<<grid_for(n_cand), kBlockSize, 0, st>>>(
+        n_cand, hop, kFmMaxPocketV, d_ck_s.ptr, d_cv_s.ptr, d_b_start.ptr, d_pocket_size.ptr,
+        d_pocket_id->ptr, d_frontier_hop.ptr);
+    if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
+    k_update_pocket_sizes<<<grid_for(B), kBlockSize, 0, st>>>(
+        B, kFmMaxPocketV, d_b_start.ptr, d_b_end.ptr, d_pocket_size.ptr, d_cnt1.ptr);
+    int added = 0;
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&added, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (added <= 0) break;
+  }
+
+  std::vector<int> h_pocket_sizes((size_t)B);
+  if (cudaMemcpyAsync(h_pocket_sizes.data(), d_pocket_size.ptr, (size_t)B * sizeof(int),
+                      cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+
+  std::vector<uint64_t> h_pedges;
+  if (B > 1 && n_owned > 0) {
+    if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
+    k_count_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+        n_owned, v_lo, v_hi, g.hub_cap, g.owned_ptr.ptr, g.owned_data.ptr, d_pocket_id->ptr,
+        d_cnt1.ptr);
+    int n_pe = 0;
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&n_pe, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (n_pe > 0) {
+      ScratchBuf<uint64_t> d_pe, d_pe_u;
+      if (!d_pe.ensure((size_t)n_pe, st) ||
+          cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
+        return false;
+      }
+      k_emit_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+          n_owned, v_lo, v_hi, g.hub_cap, g.owned_ptr.ptr, g.owned_data.ptr, d_pocket_id->ptr,
+          d_cnt1.ptr, d_pe.ptr);
+      int64_t n_u = 0;
+      if (cudaGetLastError() != cudaSuccess ||
+          !cub_sort_unique_u64(st, &d_pe, &d_pe_u, &n_u, false)) {
+        return false;
+      }
+      h_pedges.resize((size_t)n_u);
+      if (n_u > 0 &&
+          (cudaMemcpyAsync(h_pedges.data(), d_pe_u.ptr, (size_t)n_u * sizeof(uint64_t),
+                           cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+           cudaStreamSynchronize(st) != cudaSuccess)) {
+        return false;
+      }
+    }
+  }
+  int max_waves = (g.n <= 200000) ? kFmMaxColorWaves : ((g.n <= 2000000) ? 6 : 4);
+  *out_color_waves = build_color_waves(B, h_pedges, h_pocket_sizes, max_waves);
+  return true;
+}
+
+// Pack active pockets in the current wave into a contiguous vertex CSR sorted by wave-pocket.
+static bool gather_wave_vertices(cudaStream_t st, int loc, int B, const std::vector<int>& wave_pockets,
+                                 const ScratchBuf<int>& d_pocket_id,
+                                 ScratchBuf<int64_t>* d_wp_v_ptr, ScratchBuf<uint64_t>* d_vk_s,
+                                 ScratchBuf<int>* d_wp_v_loc, int* out_tot_wv) {
+  *out_tot_wv = 0;
+  int B_w = (int)wave_pockets.size();
+  if (B_w <= 0) return true;
+
+  std::vector<int> h_b_to_wp((size_t)B, -1);
+  for (int wp = 0; wp < B_w; ++wp) h_b_to_wp[(size_t)wave_pockets[(size_t)wp]] = wp;
+  ScratchBuf<int> d_b_to_wp, d_wp_v_cnt, d_tot_wv;
+  if (!d_b_to_wp.upload(h_b_to_wp, st) || !d_wp_v_cnt.ensure((size_t)B_w, st) ||
+      !d_tot_wv.ensure(1, st) ||
+      cudaMemsetAsync(d_wp_v_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) != cudaSuccess ||
+      cudaMemsetAsync(d_tot_wv.ptr, 0, sizeof(int), st) != cudaSuccess) {
+    return false;
+  }
+  k_count_wave_verts<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_pocket_id.ptr, d_b_to_wp.ptr,
+                                                            d_wp_v_cnt.ptr, d_tot_wv.ptr);
+  int tot_wv = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      cudaMemcpyAsync(&tot_wv, d_tot_wv.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  *out_tot_wv = tot_wv;
+  if (tot_wv <= 0) return true;
+
+  int64_t check_tot_wv = 0;
+  if (!build_csr_ptr_from_i32(st, d_wp_v_cnt.ptr, B_w, d_wp_v_ptr, &check_tot_wv)) {
+    return false;
+  }
+  ScratchBuf<uint64_t> d_vk_in;
+  ScratchBuf<int> d_vv_in, d_pos1;
+  if (!d_vk_in.ensure((size_t)tot_wv, st) || !d_vv_in.ensure((size_t)tot_wv, st) ||
+      !d_pos1.ensure(1, st) || cudaMemsetAsync(d_pos1.ptr, 0, sizeof(int), st) != cudaSuccess) {
+    return false;
+  }
+  k_pack_wave_verts<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_pocket_id.ptr, d_b_to_wp.ptr,
+                                                          d_pos1.ptr, d_vk_in.ptr, d_vv_in.ptr);
+  return cudaGetLastError() == cudaSuccess &&
+         cub_sort_pairs_u64_i32(st, tot_wv, d_vk_in.ptr, d_vk_s, d_vv_in.ptr, d_wp_v_loc);
+}
+
+// Expand, deduplicate, and segment all incident (wp, net, pocket_v) pins for the active wave.
+static bool build_wave_net_runs(cudaStream_t st, int tot_wv, int n_loc_nets,
+                                const DeviceDistGraph& g, const ScratchBuf<uint64_t>& d_vk_s,
+                                const ScratchBuf<int64_t>& d_wp_v_ptr,
+                                const ScratchBuf<int>& d_wp_v_loc, ScratchBuf<uint64_t>* d_uniq_keys,
+                                ScratchBuf<int64_t>* d_run_ptr, int64_t* out_n_runs) {
+  *out_n_runs = 0;
+  ScratchBuf<int> d_wv_wp, d_wv_deg;
+  ScratchBuf<int64_t> d_wv_inc_ptr;
+  if (!d_wv_wp.ensure((size_t)tot_wv, st) || !d_wv_deg.ensure((size_t)tot_wv, st)) {
+    return false;
+  }
+  k_fill_wv_deg_and_wp<<<grid_for(tot_wv), kBlockSize, 0, st>>>(
+      tot_wv, d_vk_s.ptr, d_wp_v_loc.ptr, g.inc_ptr.ptr, d_wv_wp.ptr, d_wv_deg.ptr);
+  int64_t tot_inc = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !build_csr_ptr_from_i32(st, d_wv_deg.ptr, tot_wv, &d_wv_inc_ptr, &tot_inc)) {
+    return false;
+  }
+  if (tot_inc <= 0) return true;
+
+  ScratchBuf<uint64_t> d_inc_keys;
+  if (!d_inc_keys.ensure((size_t)tot_inc, st)) return false;
+  k_expand_wave_inc_keys<<<grid_for(tot_inc), kBlockSize, 0, st>>>(
+      tot_inc, tot_wv, n_loc_nets, d_wv_inc_ptr.ptr, d_wv_wp.ptr, d_wp_v_ptr.ptr, d_wp_v_loc.ptr,
+      g.inc_ptr.ptr, g.inc_loc_net.ptr, d_inc_keys.ptr);
+  int64_t n_uniq = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !cub_sort_unique_u64(st, &d_inc_keys, d_uniq_keys, &n_uniq, true)) {
+    return false;
+  }
+  if (n_uniq <= 0) return true;
+
+  ScratchBuf<int> d_is_start;
+  ScratchBuf<int64_t> d_run_scan;
+  if (!d_is_start.ensure((size_t)n_uniq, st)) return false;
+  k_mark_net_run_starts<<<grid_for(n_uniq), kBlockSize, 0, st>>>(n_uniq, d_uniq_keys->ptr,
+                                                                 d_is_start.ptr);
+  int64_t n_runs = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !build_csr_ptr_from_i32(st, d_is_start.ptr, (int)n_uniq, &d_run_scan, &n_runs)) {
+    return false;
+  }
+  if (!d_run_ptr->ensure((size_t)n_runs + 1, st)) return false;
+  k_scatter_net_run_ptr<<<grid_for(n_uniq), kBlockSize, 0, st>>>(n_uniq, d_is_start.ptr,
+                                                                 d_run_scan.ptr, d_run_ptr->ptr);
+  if (cudaGetLastError() != cudaSuccess ||
+      cudaMemcpyAsync(d_run_ptr->ptr + n_runs, &n_uniq, sizeof(int64_t), cudaMemcpyHostToDevice,
+                      st) != cudaSuccess) {
+    return false;
+  }
+  *out_n_runs = n_runs;
+  return true;
+}
+
+// Fill compacted live-net pin indices and build vertex -> live-net inverted CSR for a wave.
+static bool build_pocket_inv_csr(cudaStream_t st, int tot_wv, int64_t n_live,
+                                 const ScratchBuf<int>& d_live_src_run,
+                                 const ScratchBuf<int64_t>& d_run_ptr,
+                                 const ScratchBuf<uint64_t>& d_uniq_keys,
+                                 const ScratchBuf<int>& d_pnet_wp,
+                                 const ScratchBuf<int64_t>& d_wp_v_ptr,
+                                 const ScratchBuf<int64_t>& d_pnet_pin_ptr, int64_t tot_live_pins,
+                                 ScratchBuf<uint8_t>* d_pnet_pins,
+                                 ScratchBuf<int64_t>* d_pv_net_ptr, ScratchBuf<int>* d_pv_nets) {
+  if (n_live <= 0) {
+    return d_pv_net_ptr->ensure((size_t)tot_wv + 1, st) &&
+           cudaMemsetAsync(d_pv_net_ptr->ptr, 0, ((size_t)tot_wv + 1) * sizeof(int64_t), st) ==
+               cudaSuccess;
+  }
+  ScratchBuf<uint64_t> d_inv_keys, d_inv_sorted;
+  if (!d_pnet_pins->ensure((size_t)tot_live_pins, st) ||
+      !d_inv_keys.ensure((size_t)tot_live_pins, st)) {
+    return false;
+  }
+  k_fill_live_net_pins_and_inv_keys<<<grid_for(tot_live_pins), kBlockSize, 0, st>>>(
+      tot_live_pins, (int)n_live, d_pnet_pin_ptr.ptr, d_live_src_run.ptr, d_run_ptr.ptr,
+      d_uniq_keys.ptr, d_pnet_wp.ptr, d_wp_v_ptr.ptr, d_pnet_pins->ptr, d_inv_keys.ptr);
+  int64_t n_inv = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !cub_sort_unique_u64(st, &d_inv_keys, &d_inv_sorted, &n_inv, false)) {
+    return false;
+  }
+  ScratchBuf<int> d_pv_deg;
+  if (!d_pv_deg.ensure((size_t)tot_wv, st) ||
+      cudaMemsetAsync(d_pv_deg.ptr, 0, (size_t)tot_wv * sizeof(int), st) != cudaSuccess ||
+      !d_pv_nets->ensure((size_t)n_inv, st)) {
+    return false;
+  }
+  k_extract_inv_csr<<<grid_for(n_inv), kBlockSize, 0, st>>>(n_inv, d_inv_sorted.ptr, d_pv_deg.ptr,
+                                                            d_pv_nets->ptr);
+  int64_t check_inv = 0;
+  return cudaGetLastError() == cudaSuccess &&
+         build_csr_ptr_from_i32(st, d_pv_deg.ptr, tot_wv, d_pv_net_ptr, &check_inv);
+}
+
 // ---------- Core Distributed / Single-Rank 2-Way Localized FM ----------
 
 bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
@@ -936,22 +1305,7 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
   // Mark hub local nets (> hub_cap pins, works for both nranks==1 and nranks>1)
   ScratchBuf<uint8_t> d_loc_is_hub;
-  if (!d_loc_is_hub.ensure((size_t)n_loc_nets, st) ||
-      cudaMemsetAsync(d_loc_is_hub.ptr, 0, (size_t)n_loc_nets * sizeof(uint8_t), st) !=
-          cudaSuccess) {
-    return false;
-  }
-  int n_hubs = (int)g->hub_ids.len;
-  int n_owned = (int)g->owned_ids.len;
-  if (n_hubs > 0 && g->hub_loc_net.len == (size_t)n_hubs) {
-    k_mark_hub_loc_nets_from_hubs<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
-        n_hubs, n_loc_nets, g->hub_loc_net.ptr, d_loc_is_hub.ptr);
-  }
-  if (n_owned > 0 && g->owned_loc_net.len == (size_t)n_owned) {
-    k_mark_hub_loc_nets_from_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-        n_owned, n_loc_nets, g->hub_cap, g->owned_ptr.ptr, g->owned_loc_net.ptr, d_loc_is_hub.ptr);
-  }
-  if (cudaGetLastError() != cudaSuccess) return false;
+  if (!mark_loc_hub_nets(st, *g, &d_loc_is_hub)) return false;
 
   ScratchBuf<int> d_wave_part;
   if (!d_wave_part.ensure((size_t)loc, st)) return false;
@@ -997,210 +1351,12 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
     // 2. Deterministic center selection & multi-source pocket growth
     int B = 0;
-    ScratchBuf<int> d_pocket_id, d_pocket_size;
-    std::vector<int> h_pocket_sizes;
+    ScratchBuf<int> d_pocket_id;
     std::vector<std::vector<int>> color_waves;
-
-    if (n_seeds > 0) {
-      ScratchBuf<uint64_t> d_sk_in, d_sk_sorted;
-      ScratchBuf<int> d_sv_in, d_sv_sorted, d_pos;
-      if (!d_sk_in.ensure((size_t)n_seeds, st) || !d_sv_in.ensure((size_t)n_seeds, st) ||
-          !d_pos.ensure(1, st) || cudaMemsetAsync(d_pos.ptr, 0, sizeof(int), st) != cudaSuccess) {
-        return false;
-      }
-      k_compact_seeds<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_is_seed.ptr, d_seed_key.ptr,
-                                                            d_pos.ptr, d_sk_in.ptr, d_sv_in.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-      if (!cub_sort_pairs_u64_i32(st, n_seeds, d_sk_in.ptr, &d_sk_sorted, d_sv_in.ptr,
-                                  &d_sv_sorted)) {
-        return false;
-      }
-
-      if (!d_pocket_id.ensure((size_t)loc, st) ||
-          !fill_const_i32(st, loc, -1, d_pocket_id.ptr)) {
-        return false;
-      }
-
-      std::vector<int> h_centers;
-      bool single_all_seeds = (n_seeds <= kFmMaxPocketV && loc <= 4096);
-      if (single_all_seeds) {
-        // Small coarse boundary: put all <= 255 seeds directly into pocket 0 (+ BFS fill)
-        B = 1;
-      } else {
-        int b_target = std::min(kFmMaxPockets, std::max(1, (n_seeds + 95) / 96));
-        int m_cand = std::min(n_seeds, b_target * 4);
-        ScratchBuf<int> d_cand_rank;
-        ScratchBuf<uint8_t> d_suppressed;
-        if (!d_cand_rank.ensure((size_t)loc, st) ||
-            !fill_const_i32(st, loc, INT_MAX, d_cand_rank.ptr) ||
-            !d_suppressed.ensure((size_t)m_cand, st) ||
-            cudaMemsetAsync(d_suppressed.ptr, 0, (size_t)m_cand * sizeof(uint8_t), st) !=
-                cudaSuccess) {
-          return false;
-        }
-        k_init_cand_rank<<<grid_for(m_cand), kBlockSize, 0, st>>>(m_cand, d_sv_sorted.ptr,
-                                                                  d_cand_rank.ptr);
-        if (n_owned > 0) {
-          k_suppress_adj_centers<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-              n_owned, v_lo, v_hi, g->hub_cap, g->owned_ptr.ptr, g->owned_data.ptr,
-              d_cand_rank.ptr, d_suppressed.ptr);
-        }
-        if (cudaGetLastError() != cudaSuccess) return false;
-
-        std::vector<int> h_cand_v((size_t)m_cand);
-        std::vector<uint8_t> h_sup((size_t)m_cand);
-        if (cudaMemcpyAsync(h_cand_v.data(), d_sv_sorted.ptr, (size_t)m_cand * sizeof(int),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h_sup.data(), d_suppressed.ptr, (size_t)m_cand * sizeof(uint8_t),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-        h_centers.reserve((size_t)b_target);
-        for (int i = 0; i < m_cand && (int)h_centers.size() < b_target; ++i) {
-          if (!h_sup[(size_t)i]) h_centers.push_back(h_cand_v[(size_t)i]);
-        }
-        if ((int)h_centers.size() < b_target / 2) {
-          int stride = std::max(1, m_cand / std::max(1, b_target));
-          for (int i = 0; i < m_cand && (int)h_centers.size() < b_target; i += stride) {
-            if (h_sup[(size_t)i]) h_centers.push_back(h_cand_v[(size_t)i]);
-          }
-        }
-        B = (int)h_centers.size();
-      }
-
-      if (B > 0) {
-        ScratchBuf<int> d_centers, d_frontier_hop, d_center_part;
-        if (!d_frontier_hop.ensure((size_t)loc, st) ||
-            !fill_const_i32(st, loc, -1, d_frontier_hop.ptr) ||
-            !d_pocket_size.ensure((size_t)B, st) || !d_center_part.ensure((size_t)B, st)) {
-          return false;
-        }
-        if (single_all_seeds) {
-          k_init_single_pocket_all_seeds<<<grid_for(n_seeds), kBlockSize, 0, st>>>(
-              n_seeds, d_sv_sorted.ptr, g->part.ptr, d_pocket_id.ptr, d_frontier_hop.ptr,
-              d_pocket_size.ptr, d_center_part.ptr);
-        } else {
-          if (!d_centers.upload(h_centers, st)) return false;
-          k_init_pocket_centers<<<grid_for(B), kBlockSize, 0, st>>>(
-              B, d_centers.ptr, g->part.ptr, d_pocket_id.ptr, d_frontier_hop.ptr, d_pocket_size.ptr,
-              d_center_part.ptr);
-        }
-        if (cudaGetLastError() != cudaSuccess) return false;
-
-        // Deterministic multi-source BFS over <= hub_cap nets
-        ScratchBuf<uint64_t> d_prop;
-        ScratchBuf<int> d_b_start, d_b_end, d_cnt1;
-        if (!d_prop.ensure((size_t)loc, st) || !d_b_start.ensure((size_t)B, st) ||
-            !d_b_end.ensure((size_t)B, st) || !d_cnt1.ensure(1, st)) {
-          return false;
-        }
-
-        int max_hops = (B == 1) ? 8 : 4;
-        for (int hop = 0; hop < max_hops && n_owned > 0; ++hop) {
-          k_fill_u64<<<grid_for(loc), kBlockSize, 0, st>>>(loc, ~0ULL, d_prop.ptr);
-          uint64_t hop_seed = pass_seed ^ ((uint64_t)(hop + 17) * 0x94d049bb133111ebULL);
-          k_fm_bfs_propose<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-              n_owned, v_lo, v_hi, g->hub_cap, hop, kFmMaxPocketV, kFmMaxVtxDeg, hop_seed,
-              g->owned_ptr.ptr,
-              g->owned_data.ptr, g->inc_ptr.ptr, g->part.ptr, d_is_seed.ptr, d_pocket_id.ptr,
-              d_frontier_hop.ptr, d_pocket_size.ptr, d_center_part.ptr,
-              reinterpret_cast<unsigned long long*>(d_prop.ptr));
-          if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
-          k_count_bfs_cands<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, reinterpret_cast<const unsigned long long*>(d_prop.ptr), d_cnt1.ptr);
-          int n_cand = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              cudaMemcpyAsync(&n_cand, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (n_cand <= 0) break;
-
-          ScratchBuf<uint64_t> d_ck, d_ck_s;
-          ScratchBuf<int> d_cv, d_cv_s;
-          if (!d_ck.ensure((size_t)n_cand, st) || !d_cv.ensure((size_t)n_cand, st) ||
-              cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
-            return false;
-          }
-          k_pack_bfs_cands<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, reinterpret_cast<const unsigned long long*>(d_prop.ptr), d_cnt1.ptr, d_ck.ptr,
-              d_cv.ptr);
-          if (cudaGetLastError() != cudaSuccess ||
-              !cub_sort_pairs_u64_i32(st, n_cand, d_ck.ptr, &d_ck_s, d_cv.ptr, &d_cv_s)) {
-            return false;
-          }
-
-          if (!fill_const_i32(st, B, -1, d_b_start.ptr) ||
-              !fill_const_i32(st, B, 0, d_b_end.ptr)) {
-            return false;
-          }
-          k_find_pocket_cand_bounds<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-              n_cand, d_ck_s.ptr, d_b_start.ptr, d_b_end.ptr);
-          k_accept_bfs_cands<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-              n_cand, hop, kFmMaxPocketV, d_ck_s.ptr, d_cv_s.ptr, d_b_start.ptr, d_pocket_size.ptr,
-              d_pocket_id.ptr, d_frontier_hop.ptr);
-          if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
-          k_update_pocket_sizes<<<grid_for(B), kBlockSize, 0, st>>>(
-              B, kFmMaxPocketV, d_b_start.ptr, d_b_end.ptr, d_pocket_size.ptr, d_cnt1.ptr);
-          int added = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              cudaMemcpyAsync(&added, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (added <= 0) break;
-        }
-
-        h_pocket_sizes.resize((size_t)B);
-        if (cudaMemcpyAsync(h_pocket_sizes.data(), d_pocket_size.ptr, (size_t)B * sizeof(int),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-
-        // 3. Pocket conflict graph + host greedy coloring (B <= 2048)
-        std::vector<uint64_t> h_pedges;
-        if (B > 1 && n_owned > 0) {
-          if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
-          k_count_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-              n_owned, v_lo, v_hi, g->hub_cap, g->owned_ptr.ptr, g->owned_data.ptr,
-              d_pocket_id.ptr, d_cnt1.ptr);
-          int n_pe = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              cudaMemcpyAsync(&n_pe, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (n_pe > 0) {
-            ScratchBuf<uint64_t> d_pe, d_pe_u;
-            if (!d_pe.ensure((size_t)n_pe, st) ||
-                cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
-              return false;
-            }
-            k_emit_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-                n_owned, v_lo, v_hi, g->hub_cap, g->owned_ptr.ptr, g->owned_data.ptr,
-                d_pocket_id.ptr, d_cnt1.ptr, d_pe.ptr);
-            int64_t n_u = 0;
-            if (cudaGetLastError() != cudaSuccess ||
-                !cub_sort_unique_u64(st, &d_pe, &d_pe_u, &n_u, false)) {
-              return false;
-            }
-            h_pedges.resize((size_t)n_u);
-            if (n_u > 0 &&
-                (cudaMemcpyAsync(h_pedges.data(), d_pe_u.ptr, (size_t)n_u * sizeof(uint64_t),
-                                 cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                 cudaStreamSynchronize(st) != cudaSuccess)) {
-              return false;
-            }
-          }
-        }
-        int max_waves = (g->n <= 200000) ? kFmMaxColorWaves : ((g->n <= 2000000) ? 6 : 4);
-        color_waves = build_color_waves(B, h_pedges, h_pocket_sizes, max_waves);
-      }
+    if (!build_fm_pockets_and_waves(st, *g, v_lo, v_hi, loc, n_seeds, pass_seed, kFmMaxPockets,
+                                    kFmMaxVtxDeg, d_is_seed, d_seed_key, &d_pocket_id, &B,
+                                    &color_waves)) {
+      return false;
     }
 
     int loc_waves = (int)color_waves.size();
@@ -1228,217 +1384,119 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
       int loc_wave_moves = 0;
       if (B_w > 0) {
-        std::vector<int> h_b_to_wp((size_t)B, -1);
-        for (int wp = 0; wp < B_w; ++wp) h_b_to_wp[(size_t)color_waves[(size_t)cw][(size_t)wp]] = wp;
-        ScratchBuf<int> d_b_to_wp, d_wp_v_cnt, d_tot_wv;
-        if (!d_b_to_wp.upload(h_b_to_wp, st) || !d_wp_v_cnt.ensure((size_t)B_w, st) ||
-            !d_tot_wv.ensure(1, st) ||
-            cudaMemsetAsync(d_wp_v_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) != cudaSuccess ||
-            cudaMemsetAsync(d_tot_wv.ptr, 0, sizeof(int), st) != cudaSuccess) {
-          return false;
-        }
-        k_count_wave_verts<<<grid_for(loc), kBlockSize, 0, st>>>(
-            loc, d_pocket_id.ptr, d_b_to_wp.ptr, d_wp_v_cnt.ptr, d_tot_wv.ptr);
         int tot_wv = 0;
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(&tot_wv, d_tot_wv.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        ScratchBuf<int64_t> d_wp_v_ptr;
+        ScratchBuf<uint64_t> d_vk_s;
+        ScratchBuf<int> d_wp_v_loc;
+        if (!gather_wave_vertices(st, loc, B, color_waves[(size_t)cw], d_pocket_id, &d_wp_v_ptr,
+                                  &d_vk_s, &d_wp_v_loc, &tot_wv)) {
           return false;
         }
 
         if (tot_wv > 0) {
-          ScratchBuf<int64_t> d_wp_v_ptr;
-          int64_t check_tot_wv = 0;
-          if (!build_csr_ptr_from_i32(st, d_wp_v_cnt.ptr, B_w, &d_wp_v_ptr, &check_tot_wv)) {
+          ScratchBuf<uint64_t> d_uniq_keys;
+          ScratchBuf<int64_t> d_run_ptr;
+          int64_t n_runs = 0;
+          if (!build_wave_net_runs(st, tot_wv, n_loc_nets, *g, d_vk_s, d_wp_v_ptr, d_wp_v_loc,
+                                   &d_uniq_keys, &d_run_ptr, &n_runs)) {
             return false;
           }
 
-          ScratchBuf<uint64_t> d_vk_in, d_vk_s;
-          ScratchBuf<int> d_vv_in, d_wp_v_loc, d_pos1;
-          if (!d_vk_in.ensure((size_t)tot_wv, st) || !d_vv_in.ensure((size_t)tot_wv, st) ||
-              !d_pos1.ensure(1, st) ||
-              cudaMemsetAsync(d_pos1.ptr, 0, sizeof(int), st) != cudaSuccess) {
-            return false;
-          }
-          k_pack_wave_verts<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, d_pocket_id.ptr, d_b_to_wp.ptr, d_pos1.ptr, d_vk_in.ptr, d_vv_in.ptr);
-          if (cudaGetLastError() != cudaSuccess ||
-              !cub_sort_pairs_u64_i32(st, tot_wv, d_vk_in.ptr, &d_vk_s, d_vv_in.ptr,
-                                      &d_wp_v_loc)) {
-            return false;
-          }
+          if (n_runs > 0) {
+            // Fold deg_in_pocket==1 nets (including hubs!) & classify live nets
+            ScratchBuf<int64_t> d_v_ext_bias;
+            ScratchBuf<int> d_run_keep, d_run_wp, d_run_w, d_wp_net_cnt;
+            ScratchBuf<uint8_t> d_run_em;
+            ScratchBuf<uint16_t> d_run_in0, d_run_in1;
+            if (!d_v_ext_bias.ensure((size_t)tot_wv, st) ||
+                cudaMemsetAsync(d_v_ext_bias.ptr, 0, (size_t)tot_wv * sizeof(int64_t), st) !=
+                    cudaSuccess ||
+                !d_run_keep.ensure((size_t)n_runs, st) || !d_run_wp.ensure((size_t)n_runs, st) ||
+                !d_run_w.ensure((size_t)n_runs, st) || !d_run_em.ensure((size_t)n_runs, st) ||
+                !d_run_in0.ensure((size_t)n_runs, st) || !d_run_in1.ensure((size_t)n_runs, st) ||
+                !d_wp_net_cnt.ensure((size_t)B_w, st) ||
+                cudaMemsetAsync(d_wp_net_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) !=
+                    cudaSuccess) {
+              return false;
+            }
+            k_classify_and_fold_2way<<<grid_for(n_runs), kBlockSize, 0, st>>>(
+                n_runs, g->unit_net_w, d_run_ptr.ptr, d_uniq_keys.ptr, d_wp_v_ptr.ptr,
+                d_wp_v_loc.ptr, g->part.ptr, d_loc_sig_pk.ptr, g->loc_net_w.ptr,
+                d_v_ext_bias.ptr, d_run_keep.ptr, d_run_wp.ptr, d_run_w.ptr, d_run_em.ptr,
+                d_run_in0.ptr, d_run_in1.ptr, d_wp_net_cnt.ptr);
 
-          ScratchBuf<int> d_wv_wp, d_wv_deg;
-          ScratchBuf<int64_t> d_wv_inc_ptr;
-          if (!d_wv_wp.ensure((size_t)tot_wv, st) || !d_wv_deg.ensure((size_t)tot_wv, st)) {
-            return false;
-          }
-          k_fill_wv_deg_and_wp<<<grid_for(tot_wv), kBlockSize, 0, st>>>(
-              tot_wv, d_vk_s.ptr, d_wp_v_loc.ptr, g->inc_ptr.ptr, d_wv_wp.ptr, d_wv_deg.ptr);
-          int64_t tot_inc = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              !build_csr_ptr_from_i32(st, d_wv_deg.ptr, tot_wv, &d_wv_inc_ptr, &tot_inc)) {
-            return false;
-          }
-
-          if (tot_inc > 0) {
-            ScratchBuf<uint64_t> d_inc_keys, d_uniq_keys;
-            if (!d_inc_keys.ensure((size_t)tot_inc, st)) return false;
-            k_expand_wave_inc_keys<<<grid_for(tot_inc), kBlockSize, 0, st>>>(
-                tot_inc, tot_wv, n_loc_nets, d_wv_inc_ptr.ptr, d_wv_wp.ptr, d_wp_v_ptr.ptr,
-                d_wp_v_loc.ptr, g->inc_ptr.ptr, g->inc_loc_net.ptr, d_inc_keys.ptr);
-            int64_t n_uniq = 0;
+            ScratchBuf<int64_t> d_keep_scan, d_wp_net_ptr;
+            int64_t n_live = 0, check_n_live = 0;
             if (cudaGetLastError() != cudaSuccess ||
-                !cub_sort_unique_u64(st, &d_inc_keys, &d_uniq_keys, &n_uniq, true)) {
+                !build_csr_ptr_from_i32(st, d_run_keep.ptr, (int)n_runs, &d_keep_scan, &n_live) ||
+                !build_csr_ptr_from_i32(st, d_wp_net_cnt.ptr, B_w, &d_wp_net_ptr,
+                                        &check_n_live)) {
               return false;
             }
 
-            if (n_uniq > 0) {
-              ScratchBuf<int> d_is_start;
-              ScratchBuf<int64_t> d_run_scan, d_run_ptr;
-              if (!d_is_start.ensure((size_t)n_uniq, st)) return false;
-              k_mark_net_run_starts<<<grid_for(n_uniq), kBlockSize, 0, st>>>(
-                  n_uniq, d_uniq_keys.ptr, d_is_start.ptr);
-              int64_t n_runs = 0;
+            // Build compact live-net CSR and vertex->live-net inverted CSR
+            ScratchBuf<int> d_live_src_run, d_pnet_wp, d_pnet_w, d_pnet_deg;
+            ScratchBuf<uint8_t> d_pnet_em, d_pnet_pins;
+            ScratchBuf<uint16_t> d_pnet_in0, d_pnet_in1;
+            ScratchBuf<int64_t> d_pnet_pin_ptr, d_pv_net_ptr;
+            ScratchBuf<int> d_pv_nets;
+            int64_t tot_live_pins = 0;
+            if (n_live > 0) {
+              if (!d_live_src_run.ensure((size_t)n_live, st) ||
+                  !d_pnet_wp.ensure((size_t)n_live, st) || !d_pnet_w.ensure((size_t)n_live, st) ||
+                  !d_pnet_em.ensure((size_t)n_live, st) ||
+                  !d_pnet_in0.ensure((size_t)n_live, st) ||
+                  !d_pnet_in1.ensure((size_t)n_live, st) ||
+                  !d_pnet_deg.ensure((size_t)n_live, st)) {
+                return false;
+              }
+              k_compact_live_nets_2way<<<grid_for(n_runs), kBlockSize, 0, st>>>(
+                  n_runs, d_run_keep.ptr, d_keep_scan.ptr, d_run_ptr.ptr, d_run_wp.ptr,
+                  d_run_w.ptr, d_run_em.ptr, d_run_in0.ptr, d_run_in1.ptr, d_live_src_run.ptr,
+                  d_pnet_wp.ptr, d_pnet_w.ptr, d_pnet_em.ptr, d_pnet_in0.ptr, d_pnet_in1.ptr,
+                  d_pnet_deg.ptr);
               if (cudaGetLastError() != cudaSuccess ||
-                  !build_csr_ptr_from_i32(st, d_is_start.ptr, (int)n_uniq, &d_run_scan, &n_runs)) {
+                  !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, (int)n_live, &d_pnet_pin_ptr,
+                                          &tot_live_pins)) {
                 return false;
               }
-              if (!d_run_ptr.ensure((size_t)n_runs + 1, st)) return false;
-              k_scatter_net_run_ptr<<<grid_for(n_uniq), kBlockSize, 0, st>>>(
-                  n_uniq, d_is_start.ptr, d_run_scan.ptr, d_run_ptr.ptr);
-              if (cudaGetLastError() != cudaSuccess ||
-                  cudaMemcpyAsync(d_run_ptr.ptr + n_runs, &n_uniq, sizeof(int64_t),
-                                  cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                return false;
-              }
-
-              // Fold deg_in_pocket==1 nets (including hubs!) & classify live nets
-              ScratchBuf<int64_t> d_v_ext_bias;
-              ScratchBuf<int> d_run_keep, d_run_wp, d_run_w, d_wp_net_cnt;
-              ScratchBuf<uint8_t> d_run_em;
-              ScratchBuf<uint16_t> d_run_in0, d_run_in1;
-              if (!d_v_ext_bias.ensure((size_t)tot_wv, st) ||
-                  cudaMemsetAsync(d_v_ext_bias.ptr, 0, (size_t)tot_wv * sizeof(int64_t), st) !=
-                      cudaSuccess ||
-                  !d_run_keep.ensure((size_t)n_runs, st) || !d_run_wp.ensure((size_t)n_runs, st) ||
-                  !d_run_w.ensure((size_t)n_runs, st) || !d_run_em.ensure((size_t)n_runs, st) ||
-                  !d_run_in0.ensure((size_t)n_runs, st) || !d_run_in1.ensure((size_t)n_runs, st) ||
-                  !d_wp_net_cnt.ensure((size_t)B_w, st) ||
-                  cudaMemsetAsync(d_wp_net_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) !=
-                      cudaSuccess) {
-                return false;
-              }
-              k_classify_and_fold_2way<<<grid_for(n_runs), kBlockSize, 0, st>>>(
-                  n_runs, g->unit_net_w, d_run_ptr.ptr, d_uniq_keys.ptr, d_wp_v_ptr.ptr,
-                  d_wp_v_loc.ptr, g->part.ptr, d_loc_sig_pk.ptr, g->loc_net_w.ptr,
-                  d_v_ext_bias.ptr, d_run_keep.ptr, d_run_wp.ptr, d_run_w.ptr, d_run_em.ptr,
-                  d_run_in0.ptr, d_run_in1.ptr, d_wp_net_cnt.ptr);
-
-              ScratchBuf<int64_t> d_keep_scan, d_wp_net_ptr;
-              int64_t n_live = 0, check_n_live = 0;
-              if (cudaGetLastError() != cudaSuccess ||
-                  !build_csr_ptr_from_i32(st, d_run_keep.ptr, (int)n_runs, &d_keep_scan, &n_live) ||
-                  !build_csr_ptr_from_i32(st, d_wp_net_cnt.ptr, B_w, &d_wp_net_ptr,
-                                          &check_n_live)) {
-                return false;
-              }
-
-              // Build compact live-net CSR and vertex->live-net inverted CSR
-              ScratchBuf<int> d_live_src_run, d_pnet_wp, d_pnet_w, d_pnet_deg;
-              ScratchBuf<uint8_t> d_pnet_em, d_pnet_pins;
-              ScratchBuf<uint16_t> d_pnet_in0, d_pnet_in1;
-              ScratchBuf<int64_t> d_pnet_pin_ptr, d_pv_net_ptr;
-              ScratchBuf<int> d_pv_nets;
-              if (n_live > 0) {
-                if (!d_live_src_run.ensure((size_t)n_live, st) ||
-                    !d_pnet_wp.ensure((size_t)n_live, st) || !d_pnet_w.ensure((size_t)n_live, st) ||
-                    !d_pnet_em.ensure((size_t)n_live, st) ||
-                    !d_pnet_in0.ensure((size_t)n_live, st) ||
-                    !d_pnet_in1.ensure((size_t)n_live, st) ||
-                    !d_pnet_deg.ensure((size_t)n_live, st)) {
-                  return false;
-                }
-                k_compact_live_nets_2way<<<grid_for(n_runs), kBlockSize, 0, st>>>(
-                    n_runs, d_run_keep.ptr, d_keep_scan.ptr, d_run_ptr.ptr, d_run_wp.ptr,
-                    d_run_w.ptr, d_run_em.ptr, d_run_in0.ptr, d_run_in1.ptr, d_live_src_run.ptr,
-                    d_pnet_wp.ptr, d_pnet_w.ptr, d_pnet_em.ptr, d_pnet_in0.ptr, d_pnet_in1.ptr,
-                    d_pnet_deg.ptr);
-                int64_t tot_live_pins = 0;
-                if (cudaGetLastError() != cudaSuccess ||
-                    !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, (int)n_live, &d_pnet_pin_ptr,
-                                            &tot_live_pins)) {
-                  return false;
-                }
-
-                ScratchBuf<uint64_t> d_inv_keys, d_inv_sorted;
-                if (!d_pnet_pins.ensure((size_t)tot_live_pins, st) ||
-                    !d_inv_keys.ensure((size_t)tot_live_pins, st)) {
-                  return false;
-                }
-                k_fill_live_net_pins_and_inv_keys<<<grid_for(tot_live_pins), kBlockSize, 0, st>>>(
-                    tot_live_pins, (int)n_live, d_pnet_pin_ptr.ptr, d_live_src_run.ptr,
-                    d_run_ptr.ptr, d_uniq_keys.ptr, d_pnet_wp.ptr, d_wp_v_ptr.ptr, d_pnet_pins.ptr,
-                    d_inv_keys.ptr);
-                int64_t n_inv = 0;
-                if (cudaGetLastError() != cudaSuccess ||
-                    !cub_sort_unique_u64(st, &d_inv_keys, &d_inv_sorted, &n_inv, false)) {
-                  return false;
-                }
-                ScratchBuf<int> d_pv_deg;
-                if (!d_pv_deg.ensure((size_t)tot_wv, st) ||
-                    cudaMemsetAsync(d_pv_deg.ptr, 0, (size_t)tot_wv * sizeof(int), st) !=
-                        cudaSuccess ||
-                    !d_pv_nets.ensure((size_t)n_inv, st)) {
-                  return false;
-                }
-                k_extract_inv_csr<<<grid_for(n_inv), kBlockSize, 0, st>>>(
-                    n_inv, d_inv_sorted.ptr, d_pv_deg.ptr, d_pv_nets.ptr);
-                int64_t check_inv = 0;
-                if (cudaGetLastError() != cudaSuccess ||
-                    !build_csr_ptr_from_i32(st, d_pv_deg.ptr, tot_wv, &d_pv_net_ptr, &check_inv)) {
-                  return false;
-                }
-              } else {
-                if (!d_pv_net_ptr.ensure((size_t)tot_wv + 1, st) ||
-                    cudaMemsetAsync(d_pv_net_ptr.ptr, 0, ((size_t)tot_wv + 1) * sizeof(int64_t),
-                                    st) != cudaSuccess) {
-                  return false;
-                }
-              }
-
-              // Launch CTA-per-pocket FM kernel (micro-slack floor enables heterogeneous-weight swaps
-              // on tight-eps partitions; global rebalance + monotonic guard enforces exact balance)
-              int64_t rem0 = std::max<int64_t>(0, cap - best_w0);
-              int64_t rem1 = std::max<int64_t>(0, cap - best_w1);
-              int64_t div_p = (int64_t)std::max(1, std::min(glob_Bw, 8));
-              int64_t micro = std::max<int64_t>(1, (int64_t)(0.005 * (double)(tot_w / 2)) / div_p);
-              int64_t commit_slack0 = std::max(rem0 / div_p, micro);
-              int64_t commit_slack1 = std::max(rem1 / div_p, micro);
-
-              ScratchBuf<int> d_out_moves;
-              ScratchBuf<int64_t> d_out_gain;
-              if (!d_out_moves.ensure((size_t)B_w, st) || !d_out_gain.ensure((size_t)B_w, st)) {
-                return false;
-              }
-              uint64_t wseed = pass_seed ^ ((uint64_t)(cw + 1) * 0x517cc1b727220a95ULL);
-              k_pocket_fm_bisect<<<B_w, kFmBlockSize, 0, st>>>(
-                  B_w, max_stale, commit_slack0, commit_slack1, wseed, d_wp_v_ptr.ptr,
-                  d_wp_v_loc.ptr, g->vw.ptr, d_wave_part.ptr, d_v_ext_bias.ptr, d_wp_net_ptr.ptr,
-                  d_pnet_w.ptr, d_pnet_em.ptr, d_pnet_in0.ptr, d_pnet_in1.ptr, d_pnet_pin_ptr.ptr,
-                  d_pnet_pins.ptr, d_pv_net_ptr.ptr, d_pv_nets.ptr, g->part.ptr, d_out_moves.ptr,
-                  d_out_gain.ptr);
-              if (cudaGetLastError() != cudaSuccess) return false;
-
-              std::vector<int> h_moves((size_t)B_w, 0);
-              if (cudaMemcpyAsync(h_moves.data(), d_out_moves.ptr, (size_t)B_w * sizeof(int),
-                                  cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                  cudaStreamSynchronize(st) != cudaSuccess) {
-                return false;
-              }
-              for (int m : h_moves) loc_wave_moves += m;
             }
+            if (!build_pocket_inv_csr(st, tot_wv, n_live, d_live_src_run, d_run_ptr, d_uniq_keys,
+                                      d_pnet_wp, d_wp_v_ptr, d_pnet_pin_ptr, tot_live_pins,
+                                      &d_pnet_pins, &d_pv_net_ptr, &d_pv_nets)) {
+              return false;
+            }
+
+            // Launch CTA-per-pocket FM kernel (micro-slack floor enables heterogeneous-weight swaps
+            // on tight-eps partitions; global rebalance + monotonic guard enforces exact balance)
+            int64_t rem0 = std::max<int64_t>(0, cap - best_w0);
+            int64_t rem1 = std::max<int64_t>(0, cap - best_w1);
+            int64_t div_p = (int64_t)std::max(1, std::min(glob_Bw, 8));
+            int64_t micro = std::max<int64_t>(1, (int64_t)(0.005 * (double)(tot_w / 2)) / div_p);
+            int64_t commit_slack0 = std::max(rem0 / div_p, micro);
+            int64_t commit_slack1 = std::max(rem1 / div_p, micro);
+
+            ScratchBuf<int> d_out_moves;
+            ScratchBuf<int64_t> d_out_gain;
+            if (!d_out_moves.ensure((size_t)B_w, st) || !d_out_gain.ensure((size_t)B_w, st)) {
+              return false;
+            }
+            uint64_t wseed = pass_seed ^ ((uint64_t)(cw + 1) * 0x517cc1b727220a95ULL);
+            k_pocket_fm_bisect<<<B_w, kFmBlockSize, 0, st>>>(
+                B_w, max_stale, commit_slack0, commit_slack1, wseed, d_wp_v_ptr.ptr,
+                d_wp_v_loc.ptr, g->vw.ptr, d_wave_part.ptr, d_v_ext_bias.ptr, d_wp_net_ptr.ptr,
+                d_pnet_w.ptr, d_pnet_em.ptr, d_pnet_in0.ptr, d_pnet_in1.ptr, d_pnet_pin_ptr.ptr,
+                d_pnet_pins.ptr, d_pv_net_ptr.ptr, d_pv_nets.ptr, g->part.ptr, d_out_moves.ptr,
+                d_out_gain.ptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+
+            std::vector<int> h_moves((size_t)B_w, 0);
+            if (cudaMemcpyAsync(h_moves.data(), d_out_moves.ptr, (size_t)B_w * sizeof(int),
+                                cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+              return false;
+            }
+            for (int m : h_moves) loc_wave_moves += m;
           }
         }
       }
@@ -2021,22 +2079,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
   }
 
   ScratchBuf<uint8_t> d_loc_is_hub;
-  if (!d_loc_is_hub.ensure((size_t)n_loc_nets, st) ||
-      cudaMemsetAsync(d_loc_is_hub.ptr, 0, (size_t)n_loc_nets * sizeof(uint8_t), st) !=
-          cudaSuccess) {
-    return false;
-  }
-  int n_hubs = (int)g->hub_ids.len;
-  int n_owned = (int)g->owned_ids.len;
-  if (n_hubs > 0 && g->hub_loc_net.len == (size_t)n_hubs) {
-    k_mark_hub_loc_nets_from_hubs<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
-        n_hubs, n_loc_nets, g->hub_loc_net.ptr, d_loc_is_hub.ptr);
-  }
-  if (n_owned > 0 && g->owned_loc_net.len == (size_t)n_owned) {
-    k_mark_hub_loc_nets_from_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-        n_owned, n_loc_nets, g->hub_cap, g->owned_ptr.ptr, g->owned_loc_net.ptr, d_loc_is_hub.ptr);
-  }
-  if (cudaGetLastError() != cudaSuccess) return false;
+  if (!mark_loc_hub_nets(st, *g, &d_loc_is_hub)) return false;
 
   ScratchBuf<int> d_wave_part;
   if (!d_wave_part.ensure((size_t)loc, st)) return false;
@@ -2081,206 +2124,12 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
     // 2. Deterministic center selection & multi-source BFS pockets
     int B = 0;
-    ScratchBuf<int> d_pocket_id, d_pocket_size;
-    std::vector<int> h_pocket_sizes;
+    ScratchBuf<int> d_pocket_id;
     std::vector<std::vector<int>> color_waves;
-
-    if (n_seeds > 0) {
-      ScratchBuf<uint64_t> d_sk_in, d_sk_sorted;
-      ScratchBuf<int> d_sv_in, d_sv_sorted, d_pos;
-      if (!d_sk_in.ensure((size_t)n_seeds, st) || !d_sv_in.ensure((size_t)n_seeds, st) ||
-          !d_pos.ensure(1, st) || cudaMemsetAsync(d_pos.ptr, 0, sizeof(int), st) != cudaSuccess) {
-        return false;
-      }
-      k_compact_seeds<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_is_seed.ptr, d_seed_key.ptr,
-                                                            d_pos.ptr, d_sk_in.ptr, d_sv_in.ptr);
-      if (cudaGetLastError() != cudaSuccess ||
-          !cub_sort_pairs_u64_i32(st, n_seeds, d_sk_in.ptr, &d_sk_sorted, d_sv_in.ptr,
-                                  &d_sv_sorted)) {
-        return false;
-      }
-      if (!d_pocket_id.ensure((size_t)loc, st) ||
-          !fill_const_i32(st, loc, -1, d_pocket_id.ptr)) {
-        return false;
-      }
-
-      std::vector<int> h_centers;
-      bool single_all_seeds = (n_seeds <= kFmMaxPocketV && loc <= 4096);
-      if (single_all_seeds) {
-        B = 1;
-      } else {
-        int b_target = std::min(kFmKwayMaxPockets, std::max(1, (n_seeds + 95) / 96));
-        int m_cand = std::min(n_seeds, b_target * 4);
-        ScratchBuf<int> d_cand_rank;
-        ScratchBuf<uint8_t> d_suppressed;
-        if (!d_cand_rank.ensure((size_t)loc, st) ||
-            !fill_const_i32(st, loc, INT_MAX, d_cand_rank.ptr) ||
-            !d_suppressed.ensure((size_t)m_cand, st) ||
-            cudaMemsetAsync(d_suppressed.ptr, 0, (size_t)m_cand * sizeof(uint8_t), st) !=
-                cudaSuccess) {
-          return false;
-        }
-        k_init_cand_rank<<<grid_for(m_cand), kBlockSize, 0, st>>>(m_cand, d_sv_sorted.ptr,
-                                                                  d_cand_rank.ptr);
-        if (n_owned > 0) {
-          k_suppress_adj_centers<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-              n_owned, v_lo, v_hi, g->hub_cap, g->owned_ptr.ptr, g->owned_data.ptr,
-              d_cand_rank.ptr, d_suppressed.ptr);
-        }
-        if (cudaGetLastError() != cudaSuccess) return false;
-
-        std::vector<int> h_cand_v((size_t)m_cand);
-        std::vector<uint8_t> h_sup((size_t)m_cand);
-        if (cudaMemcpyAsync(h_cand_v.data(), d_sv_sorted.ptr, (size_t)m_cand * sizeof(int),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaMemcpyAsync(h_sup.data(), d_suppressed.ptr, (size_t)m_cand * sizeof(uint8_t),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-        h_centers.reserve((size_t)b_target);
-        for (int i = 0; i < m_cand && (int)h_centers.size() < b_target; ++i) {
-          if (!h_sup[(size_t)i]) h_centers.push_back(h_cand_v[(size_t)i]);
-        }
-        if ((int)h_centers.size() < b_target / 2) {
-          int stride = std::max(1, m_cand / std::max(1, b_target));
-          for (int i = 0; i < m_cand && (int)h_centers.size() < b_target; i += stride) {
-            if (h_sup[(size_t)i]) h_centers.push_back(h_cand_v[(size_t)i]);
-          }
-        }
-        B = (int)h_centers.size();
-      }
-
-      if (B > 0) {
-        ScratchBuf<int> d_centers, d_frontier_hop, d_center_part;
-        if (!d_frontier_hop.ensure((size_t)loc, st) ||
-            !fill_const_i32(st, loc, -1, d_frontier_hop.ptr) ||
-            !d_pocket_size.ensure((size_t)B, st) || !d_center_part.ensure((size_t)B, st)) {
-          return false;
-        }
-        if (single_all_seeds) {
-          k_init_single_pocket_all_seeds<<<grid_for(n_seeds), kBlockSize, 0, st>>>(
-              n_seeds, d_sv_sorted.ptr, g->part.ptr, d_pocket_id.ptr, d_frontier_hop.ptr,
-              d_pocket_size.ptr, d_center_part.ptr);
-        } else {
-          if (!d_centers.upload(h_centers, st)) return false;
-          k_init_pocket_centers<<<grid_for(B), kBlockSize, 0, st>>>(
-              B, d_centers.ptr, g->part.ptr, d_pocket_id.ptr, d_frontier_hop.ptr, d_pocket_size.ptr,
-              d_center_part.ptr);
-        }
-        if (cudaGetLastError() != cudaSuccess) return false;
-
-        ScratchBuf<uint64_t> d_prop;
-        ScratchBuf<int> d_b_start, d_b_end, d_cnt1;
-        if (!d_prop.ensure((size_t)loc, st) || !d_b_start.ensure((size_t)B, st) ||
-            !d_b_end.ensure((size_t)B, st) || !d_cnt1.ensure(1, st)) {
-          return false;
-        }
-
-        int max_hops = (B == 1) ? 8 : 4;
-        for (int hop = 0; hop < max_hops && n_owned > 0; ++hop) {
-          k_fill_u64<<<grid_for(loc), kBlockSize, 0, st>>>(loc, ~0ULL, d_prop.ptr);
-          uint64_t hop_seed = pass_seed ^ ((uint64_t)(hop + 17) * 0x94d049bb133111ebULL);
-          k_fm_bfs_propose<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-              n_owned, v_lo, v_hi, g->hub_cap, hop, kFmMaxPocketV, kFmKwayMaxVtxDeg, hop_seed,
-              g->owned_ptr.ptr,
-              g->owned_data.ptr, g->inc_ptr.ptr, g->part.ptr, d_is_seed.ptr, d_pocket_id.ptr,
-              d_frontier_hop.ptr, d_pocket_size.ptr, d_center_part.ptr,
-              reinterpret_cast<unsigned long long*>(d_prop.ptr));
-          if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
-          k_count_bfs_cands<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, reinterpret_cast<const unsigned long long*>(d_prop.ptr), d_cnt1.ptr);
-          int n_cand = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              cudaMemcpyAsync(&n_cand, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (n_cand <= 0) break;
-
-          ScratchBuf<uint64_t> d_ck, d_ck_s;
-          ScratchBuf<int> d_cv, d_cv_s;
-          if (!d_ck.ensure((size_t)n_cand, st) || !d_cv.ensure((size_t)n_cand, st) ||
-              cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
-            return false;
-          }
-          k_pack_bfs_cands<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, reinterpret_cast<const unsigned long long*>(d_prop.ptr), d_cnt1.ptr, d_ck.ptr,
-              d_cv.ptr);
-          if (cudaGetLastError() != cudaSuccess ||
-              !cub_sort_pairs_u64_i32(st, n_cand, d_ck.ptr, &d_ck_s, d_cv.ptr, &d_cv_s)) {
-            return false;
-          }
-
-          if (!fill_const_i32(st, B, -1, d_b_start.ptr) ||
-              !fill_const_i32(st, B, 0, d_b_end.ptr)) {
-            return false;
-          }
-          k_find_pocket_cand_bounds<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-              n_cand, d_ck_s.ptr, d_b_start.ptr, d_b_end.ptr);
-          k_accept_bfs_cands<<<grid_for(n_cand), kBlockSize, 0, st>>>(
-              n_cand, hop, kFmMaxPocketV, d_ck_s.ptr, d_cv_s.ptr, d_b_start.ptr, d_pocket_size.ptr,
-              d_pocket_id.ptr, d_frontier_hop.ptr);
-          if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
-          k_update_pocket_sizes<<<grid_for(B), kBlockSize, 0, st>>>(
-              B, kFmMaxPocketV, d_b_start.ptr, d_b_end.ptr, d_pocket_size.ptr, d_cnt1.ptr);
-          int added = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              cudaMemcpyAsync(&added, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (added <= 0) break;
-        }
-
-        h_pocket_sizes.resize((size_t)B);
-        if (cudaMemcpyAsync(h_pocket_sizes.data(), d_pocket_size.ptr, (size_t)B * sizeof(int),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-
-        std::vector<uint64_t> h_pedges;
-        if (B > 1 && n_owned > 0) {
-          if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
-          k_count_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-              n_owned, v_lo, v_hi, g->hub_cap, g->owned_ptr.ptr, g->owned_data.ptr,
-              d_pocket_id.ptr, d_cnt1.ptr);
-          int n_pe = 0;
-          if (cudaGetLastError() != cudaSuccess ||
-              cudaMemcpyAsync(&n_pe, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (n_pe > 0) {
-            ScratchBuf<uint64_t> d_pe, d_pe_u;
-            if (!d_pe.ensure((size_t)n_pe, st) ||
-                cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
-              return false;
-            }
-            k_emit_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-                n_owned, v_lo, v_hi, g->hub_cap, g->owned_ptr.ptr, g->owned_data.ptr,
-                d_pocket_id.ptr, d_cnt1.ptr, d_pe.ptr);
-            int64_t n_u = 0;
-            if (cudaGetLastError() != cudaSuccess ||
-                !cub_sort_unique_u64(st, &d_pe, &d_pe_u, &n_u, false)) {
-              return false;
-            }
-            h_pedges.resize((size_t)n_u);
-            if (n_u > 0 &&
-                (cudaMemcpyAsync(h_pedges.data(), d_pe_u.ptr, (size_t)n_u * sizeof(uint64_t),
-                                 cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                 cudaStreamSynchronize(st) != cudaSuccess)) {
-              return false;
-            }
-          }
-        }
-        int max_waves = (g->n <= 200000) ? kFmMaxColorWaves : ((g->n <= 2000000) ? 6 : 4);
-        color_waves = build_color_waves(B, h_pedges, h_pocket_sizes, max_waves);
-      }
+    if (!build_fm_pockets_and_waves(st, *g, v_lo, v_hi, loc, n_seeds, pass_seed, kFmKwayMaxPockets,
+                                    kFmKwayMaxVtxDeg, d_is_seed, d_seed_key, &d_pocket_id, &B,
+                                    &color_waves)) {
+      return false;
     }
 
     int loc_waves = (int)color_waves.size();
@@ -2311,44 +2160,10 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
       ScratchBuf<int64_t> d_wp_v_ptr;
       ScratchBuf<uint64_t> d_vk_s;
       ScratchBuf<int> d_wp_v_loc;
-      if (B_w > 0) {
-        std::vector<int> h_b_to_wp((size_t)B, -1);
-        for (int wp = 0; wp < B_w; ++wp) h_b_to_wp[(size_t)color_waves[(size_t)cw][(size_t)wp]] = wp;
-        ScratchBuf<int> d_b_to_wp, d_wp_v_cnt, d_tot_wv;
-        if (!d_b_to_wp.upload(h_b_to_wp, st) || !d_wp_v_cnt.ensure((size_t)B_w, st) ||
-            !d_tot_wv.ensure(1, st) ||
-            cudaMemsetAsync(d_wp_v_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) != cudaSuccess ||
-            cudaMemsetAsync(d_tot_wv.ptr, 0, sizeof(int), st) != cudaSuccess) {
-          return false;
-        }
-        k_count_wave_verts<<<grid_for(loc), kBlockSize, 0, st>>>(
-            loc, d_pocket_id.ptr, d_b_to_wp.ptr, d_wp_v_cnt.ptr, d_tot_wv.ptr);
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(&tot_wv, d_tot_wv.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-        if (tot_wv > 0) {
-          int64_t check_tot_wv = 0;
-          if (!build_csr_ptr_from_i32(st, d_wp_v_cnt.ptr, B_w, &d_wp_v_ptr, &check_tot_wv)) {
-            return false;
-          }
-          ScratchBuf<uint64_t> d_vk_in;
-          ScratchBuf<int> d_vv_in, d_pos1;
-          if (!d_vk_in.ensure((size_t)tot_wv, st) || !d_vv_in.ensure((size_t)tot_wv, st) ||
-              !d_pos1.ensure(1, st) ||
-              cudaMemsetAsync(d_pos1.ptr, 0, sizeof(int), st) != cudaSuccess) {
-            return false;
-          }
-          k_pack_wave_verts<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, d_pocket_id.ptr, d_b_to_wp.ptr, d_pos1.ptr, d_vk_in.ptr, d_vv_in.ptr);
-          if (cudaGetLastError() != cudaSuccess ||
-              !cub_sort_pairs_u64_i32(st, tot_wv, d_vk_in.ptr, &d_vk_s, d_vv_in.ptr,
-                                      &d_wp_v_loc)) {
-            return false;
-          }
-        }
+      if (B_w > 0 &&
+          !gather_wave_vertices(st, loc, B, color_waves[(size_t)cw], d_pocket_id, &d_wp_v_ptr,
+                                &d_vk_s, &d_wp_v_loc, &tot_wv)) {
+        return false;
       }
 
       // Compute exact global net_has_excl by temporarily masking active wave vertices to -1
@@ -2368,177 +2183,114 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
       int loc_wave_moves = 0;
       if (B_w > 0 && tot_wv > 0) {
-        ScratchBuf<int> d_wv_wp, d_wv_deg;
-        ScratchBuf<int64_t> d_wv_inc_ptr;
-        if (!d_wv_wp.ensure((size_t)tot_wv, st) || !d_wv_deg.ensure((size_t)tot_wv, st)) {
-          return false;
-        }
-        k_fill_wv_deg_and_wp<<<grid_for(tot_wv), kBlockSize, 0, st>>>(
-            tot_wv, d_vk_s.ptr, d_wp_v_loc.ptr, g->inc_ptr.ptr, d_wv_wp.ptr, d_wv_deg.ptr);
-        int64_t tot_inc = 0;
-        if (cudaGetLastError() != cudaSuccess ||
-            !build_csr_ptr_from_i32(st, d_wv_deg.ptr, tot_wv, &d_wv_inc_ptr, &tot_inc)) {
+        ScratchBuf<uint64_t> d_uniq_keys;
+        ScratchBuf<int64_t> d_run_ptr;
+        int64_t n_runs = 0;
+        if (!build_wave_net_runs(st, tot_wv, n_loc_nets, *g, d_vk_s, d_wp_v_ptr, d_wp_v_loc,
+                                 &d_uniq_keys, &d_run_ptr, &n_runs)) {
           return false;
         }
 
-        if (tot_inc > 0) {
-          ScratchBuf<uint64_t> d_inc_keys, d_uniq_keys;
-          if (!d_inc_keys.ensure((size_t)tot_inc, st)) return false;
-          k_expand_wave_inc_keys<<<grid_for(tot_inc), kBlockSize, 0, st>>>(
-              tot_inc, tot_wv, n_loc_nets, d_wv_inc_ptr.ptr, d_wv_wp.ptr, d_wp_v_ptr.ptr,
-              d_wp_v_loc.ptr, g->inc_ptr.ptr, g->inc_loc_net.ptr, d_inc_keys.ptr);
-          int64_t n_uniq = 0;
+        if (n_runs > 0) {
+          ScratchBuf<int64_t> d_v_ext_save;
+          ScratchBuf<int> d_run_keep, d_run_wp, d_run_w, d_wp_net_cnt;
+          ScratchBuf<uint64_t> d_run_eh;
+          size_t ext_save_len = (size_t)tot_wv * (size_t)k;
+          if (!d_v_ext_save.ensure(ext_save_len, st) ||
+              cudaMemsetAsync(d_v_ext_save.ptr, 0, ext_save_len * sizeof(int64_t), st) !=
+                  cudaSuccess ||
+              !d_run_keep.ensure((size_t)n_runs, st) || !d_run_wp.ensure((size_t)n_runs, st) ||
+              !d_run_w.ensure((size_t)n_runs, st) || !d_run_eh.ensure((size_t)n_runs, st) ||
+              !d_wp_net_cnt.ensure((size_t)B_w, st) ||
+              cudaMemsetAsync(d_wp_net_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) != cudaSuccess) {
+            return false;
+          }
+          k_classify_and_fold_kway<<<grid_for(n_runs), kBlockSize, 0, st>>>(
+              n_runs, k, g->unit_net_w, d_run_ptr.ptr, d_uniq_keys.ptr, d_wp_v_ptr.ptr,
+              d_wp_v_loc.ptr, d_wave_part.ptr, d_net_has.ptr, d_net_two.ptr, d_net_has_excl.ptr,
+              g->loc_net_w.ptr, d_v_ext_save.ptr, d_run_keep.ptr, d_run_wp.ptr, d_run_w.ptr,
+              d_run_eh.ptr, d_wp_net_cnt.ptr);
+
+          ScratchBuf<int64_t> d_keep_scan;
+          int64_t n_live = 0;
           if (cudaGetLastError() != cudaSuccess ||
-              !cub_sort_unique_u64(st, &d_inc_keys, &d_uniq_keys, &n_uniq, true)) {
+              !build_csr_ptr_from_i32(st, d_run_keep.ptr, (int)n_runs, &d_keep_scan, &n_live)) {
             return false;
           }
 
-          if (n_uniq > 0) {
-            ScratchBuf<int> d_is_start;
-            ScratchBuf<int64_t> d_run_scan, d_run_ptr;
-            if (!d_is_start.ensure((size_t)n_uniq, st)) return false;
-            k_mark_net_run_starts<<<grid_for(n_uniq), kBlockSize, 0, st>>>(
-                n_uniq, d_uniq_keys.ptr, d_is_start.ptr);
-            int64_t n_runs = 0;
-            if (cudaGetLastError() != cudaSuccess ||
-                !build_csr_ptr_from_i32(st, d_is_start.ptr, (int)n_uniq, &d_run_scan, &n_runs)) {
-              return false;
-            }
-            if (!d_run_ptr.ensure((size_t)n_runs + 1, st)) return false;
-            k_scatter_net_run_ptr<<<grid_for(n_uniq), kBlockSize, 0, st>>>(
-                n_uniq, d_is_start.ptr, d_run_scan.ptr, d_run_ptr.ptr);
-            if (cudaGetLastError() != cudaSuccess ||
-                cudaMemcpyAsync(d_run_ptr.ptr + n_runs, &n_uniq, sizeof(int64_t),
-                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
-              return false;
-            }
+          // Safety cap on live-net counter table (n_live * k bytes <= 256 MiB)
+          bool mem_ok = ((int64_t)n_live * (int64_t)k <= (256LL << 20));
+          if (mem_ok) {
+            ScratchBuf<int> d_live_src_run, d_pnet_wp, d_pnet_w, d_pnet_deg, d_pv_nets;
+            ScratchBuf<uint64_t> d_pnet_eh;
+            ScratchBuf<uint8_t> d_pnet_pins, d_pnet_in_cnt;
+            ScratchBuf<int64_t> d_pnet_pin_ptr, d_pv_net_ptr;
+            int64_t tot_live_pins = 0;
 
-            ScratchBuf<int64_t> d_v_ext_save;
-            ScratchBuf<int> d_run_keep, d_run_wp, d_run_w, d_wp_net_cnt;
-            ScratchBuf<uint64_t> d_run_eh;
-            size_t ext_save_len = (size_t)tot_wv * (size_t)k;
-            if (!d_v_ext_save.ensure(ext_save_len, st) ||
-                cudaMemsetAsync(d_v_ext_save.ptr, 0, ext_save_len * sizeof(int64_t), st) !=
-                    cudaSuccess ||
-                !d_run_keep.ensure((size_t)n_runs, st) || !d_run_wp.ensure((size_t)n_runs, st) ||
-                !d_run_w.ensure((size_t)n_runs, st) || !d_run_eh.ensure((size_t)n_runs, st) ||
-                !d_wp_net_cnt.ensure((size_t)B_w, st) ||
-                cudaMemsetAsync(d_wp_net_cnt.ptr, 0, (size_t)B_w * sizeof(int), st) !=
-                    cudaSuccess) {
-              return false;
-            }
-            k_classify_and_fold_kway<<<grid_for(n_runs), kBlockSize, 0, st>>>(
-                n_runs, k, g->unit_net_w, d_run_ptr.ptr, d_uniq_keys.ptr, d_wp_v_ptr.ptr,
-                d_wp_v_loc.ptr, d_wave_part.ptr, d_net_has.ptr, d_net_two.ptr, d_net_has_excl.ptr,
-                g->loc_net_w.ptr, d_v_ext_save.ptr, d_run_keep.ptr, d_run_wp.ptr, d_run_w.ptr,
-                d_run_eh.ptr, d_wp_net_cnt.ptr);
-
-            ScratchBuf<int64_t> d_keep_scan;
-            int64_t n_live = 0;
-            if (cudaGetLastError() != cudaSuccess ||
-                !build_csr_ptr_from_i32(st, d_run_keep.ptr, (int)n_runs, &d_keep_scan, &n_live)) {
-              return false;
-            }
-
-            // Safety cap on live-net counter table (n_live * k bytes <= 256 MiB)
-            bool mem_ok = ((int64_t)n_live * (int64_t)k <= (256LL << 20));
-            if (mem_ok) {
-              ScratchBuf<int> d_live_src_run, d_pnet_wp, d_pnet_w, d_pnet_deg, d_pv_nets;
-              ScratchBuf<uint64_t> d_pnet_eh;
-              ScratchBuf<uint8_t> d_pnet_pins, d_pnet_in_cnt;
-              ScratchBuf<int64_t> d_pnet_pin_ptr, d_pv_net_ptr;
-
-              if (n_live > 0) {
-                if (!d_live_src_run.ensure((size_t)n_live, st) ||
-                    !d_pnet_wp.ensure((size_t)n_live, st) || !d_pnet_w.ensure((size_t)n_live, st) ||
-                    !d_pnet_eh.ensure((size_t)n_live, st) ||
-                    !d_pnet_deg.ensure((size_t)n_live, st)) {
-                  return false;
-                }
-                k_compact_live_nets_kway<<<grid_for(n_runs), kBlockSize, 0, st>>>(
-                    n_runs, d_run_keep.ptr, d_keep_scan.ptr, d_run_ptr.ptr, d_run_wp.ptr,
-                    d_run_w.ptr, d_run_eh.ptr, d_live_src_run.ptr, d_pnet_wp.ptr, d_pnet_w.ptr,
-                    d_pnet_eh.ptr, d_pnet_deg.ptr);
-                int64_t tot_live_pins = 0;
-                if (cudaGetLastError() != cudaSuccess ||
-                    !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, (int)n_live, &d_pnet_pin_ptr,
-                                            &tot_live_pins)) {
-                  return false;
-                }
-
-                ScratchBuf<uint64_t> d_inv_keys, d_inv_sorted;
-                if (!d_pnet_pins.ensure((size_t)tot_live_pins, st) ||
-                    !d_inv_keys.ensure((size_t)tot_live_pins, st) ||
-                    !d_pnet_in_cnt.ensure((size_t)n_live * (size_t)k, st) ||
-                    cudaMemsetAsync(d_pnet_in_cnt.ptr, 0,
-                                    (size_t)n_live * (size_t)k * sizeof(uint8_t), st) !=
-                        cudaSuccess) {
-                  return false;
-                }
-                k_fill_live_net_pins_and_inv_keys<<<grid_for(tot_live_pins), kBlockSize, 0, st>>>(
-                    tot_live_pins, (int)n_live, d_pnet_pin_ptr.ptr, d_live_src_run.ptr,
-                    d_run_ptr.ptr, d_uniq_keys.ptr, d_pnet_wp.ptr, d_wp_v_ptr.ptr, d_pnet_pins.ptr,
-                    d_inv_keys.ptr);
-                k_init_live_kway_incnt<<<grid_for(n_live), kBlockSize, 0, st>>>(
-                    (int)n_live, k, d_pnet_wp.ptr, d_wp_v_ptr.ptr, d_wp_v_loc.ptr, d_wave_part.ptr,
-                    d_pnet_pin_ptr.ptr, d_pnet_pins.ptr, d_pnet_in_cnt.ptr);
-                int64_t n_inv = 0;
-                if (cudaGetLastError() != cudaSuccess ||
-                    !cub_sort_unique_u64(st, &d_inv_keys, &d_inv_sorted, &n_inv, false)) {
-                  return false;
-                }
-                ScratchBuf<int> d_pv_deg;
-                if (!d_pv_deg.ensure((size_t)tot_wv, st) ||
-                    cudaMemsetAsync(d_pv_deg.ptr, 0, (size_t)tot_wv * sizeof(int), st) !=
-                        cudaSuccess ||
-                    !d_pv_nets.ensure((size_t)n_inv, st)) {
-                  return false;
-                }
-                k_extract_inv_csr<<<grid_for(n_inv), kBlockSize, 0, st>>>(
-                    n_inv, d_inv_sorted.ptr, d_pv_deg.ptr, d_pv_nets.ptr);
-                int64_t check_inv = 0;
-                if (cudaGetLastError() != cudaSuccess ||
-                    !build_csr_ptr_from_i32(st, d_pv_deg.ptr, tot_wv, &d_pv_net_ptr, &check_inv)) {
-                  return false;
-                }
-              } else {
-                if (!d_pv_net_ptr.ensure((size_t)tot_wv + 1, st) ||
-                    cudaMemsetAsync(d_pv_net_ptr.ptr, 0, ((size_t)tot_wv + 1) * sizeof(int64_t),
-                                    st) != cudaSuccess) {
-                  return false;
-                }
-              }
-
-              std::vector<int64_t> h_cslack((size_t)k, 0);
-              int64_t div_p = (int64_t)std::max(1, std::min(glob_Bw, 8));
-              int64_t micro =
-                  std::max<int64_t>(1, (int64_t)(0.015 * (double)(tot_w / std::max(1, k))) / div_p);
-              for (int p = 0; p < k; ++p) {
-                int64_t rem = std::max<int64_t>(0, cap - best_pw[(size_t)p]);
-                h_cslack[(size_t)p] = std::max(rem / div_p, micro);
-              }
-              ScratchBuf<int64_t> d_cslack, d_out_gain;
-              ScratchBuf<int> d_out_moves;
-              if (!d_cslack.upload(h_cslack, st) || !d_out_moves.ensure((size_t)B_w, st) ||
-                  !d_out_gain.ensure((size_t)B_w, st)) {
+            if (n_live > 0) {
+              if (!d_live_src_run.ensure((size_t)n_live, st) ||
+                  !d_pnet_wp.ensure((size_t)n_live, st) || !d_pnet_w.ensure((size_t)n_live, st) ||
+                  !d_pnet_eh.ensure((size_t)n_live, st) ||
+                  !d_pnet_deg.ensure((size_t)n_live, st)) {
                 return false;
               }
-              uint64_t wseed = pass_seed ^ ((uint64_t)(cw + 1) * 0x517cc1b727220a95ULL);
-              k_pocket_fm_kway<<<B_w, kFmBlockSize, 0, st>>>(
-                  B_w, k, max_stale, wseed, d_cslack.ptr, d_wp_v_ptr.ptr, d_wp_v_loc.ptr,
-                  g->vw.ptr, d_wave_part.ptr, d_v_ext_save.ptr, d_pnet_w.ptr, d_pnet_eh.ptr,
-                  d_pnet_in_cnt.ptr, d_pnet_pin_ptr.ptr, d_pnet_pins.ptr, d_pv_net_ptr.ptr,
-                  d_pv_nets.ptr, g->part.ptr, d_out_moves.ptr, d_out_gain.ptr);
+              k_compact_live_nets_kway<<<grid_for(n_runs), kBlockSize, 0, st>>>(
+                  n_runs, d_run_keep.ptr, d_keep_scan.ptr, d_run_ptr.ptr, d_run_wp.ptr,
+                  d_run_w.ptr, d_run_eh.ptr, d_live_src_run.ptr, d_pnet_wp.ptr, d_pnet_w.ptr,
+                  d_pnet_eh.ptr, d_pnet_deg.ptr);
+              if (cudaGetLastError() != cudaSuccess ||
+                  !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, (int)n_live, &d_pnet_pin_ptr,
+                                          &tot_live_pins)) {
+                return false;
+              }
+            }
+            if (!build_pocket_inv_csr(st, tot_wv, n_live, d_live_src_run, d_run_ptr, d_uniq_keys,
+                                      d_pnet_wp, d_wp_v_ptr, d_pnet_pin_ptr, tot_live_pins,
+                                      &d_pnet_pins, &d_pv_net_ptr, &d_pv_nets)) {
+              return false;
+            }
+            if (n_live > 0) {
+              if (!d_pnet_in_cnt.ensure((size_t)n_live * (size_t)k, st) ||
+                  cudaMemsetAsync(d_pnet_in_cnt.ptr, 0,
+                                  (size_t)n_live * (size_t)k * sizeof(uint8_t), st) !=
+                      cudaSuccess) {
+                return false;
+              }
+              k_init_live_kway_incnt<<<grid_for(n_live), kBlockSize, 0, st>>>(
+                  (int)n_live, k, d_pnet_wp.ptr, d_wp_v_ptr.ptr, d_wp_v_loc.ptr, d_wave_part.ptr,
+                  d_pnet_pin_ptr.ptr, d_pnet_pins.ptr, d_pnet_in_cnt.ptr);
               if (cudaGetLastError() != cudaSuccess) return false;
-
-              std::vector<int> h_moves((size_t)B_w, 0);
-              if (cudaMemcpyAsync(h_moves.data(), d_out_moves.ptr, (size_t)B_w * sizeof(int),
-                                  cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                  cudaStreamSynchronize(st) != cudaSuccess) {
-                return false;
-              }
-              for (int m : h_moves) loc_wave_moves += m;
             }
+
+            std::vector<int64_t> h_cslack((size_t)k, 0);
+            int64_t div_p = (int64_t)std::max(1, std::min(glob_Bw, 8));
+            int64_t micro =
+                std::max<int64_t>(1, (int64_t)(0.015 * (double)(tot_w / std::max(1, k))) / div_p);
+            for (int p = 0; p < k; ++p) {
+              int64_t rem = std::max<int64_t>(0, cap - best_pw[(size_t)p]);
+              h_cslack[(size_t)p] = std::max(rem / div_p, micro);
+            }
+            ScratchBuf<int64_t> d_cslack, d_out_gain;
+            ScratchBuf<int> d_out_moves;
+            if (!d_cslack.upload(h_cslack, st) || !d_out_moves.ensure((size_t)B_w, st) ||
+                !d_out_gain.ensure((size_t)B_w, st)) {
+              return false;
+            }
+            uint64_t wseed = pass_seed ^ ((uint64_t)(cw + 1) * 0x517cc1b727220a95ULL);
+            k_pocket_fm_kway<<<B_w, kFmBlockSize, 0, st>>>(
+                B_w, k, max_stale, wseed, d_cslack.ptr, d_wp_v_ptr.ptr, d_wp_v_loc.ptr,
+                g->vw.ptr, d_wave_part.ptr, d_v_ext_save.ptr, d_pnet_w.ptr, d_pnet_eh.ptr,
+                d_pnet_in_cnt.ptr, d_pnet_pin_ptr.ptr, d_pnet_pins.ptr, d_pv_net_ptr.ptr,
+                d_pv_nets.ptr, g->part.ptr, d_out_moves.ptr, d_out_gain.ptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+
+            std::vector<int> h_moves((size_t)B_w, 0);
+            if (cudaMemcpyAsync(h_moves.data(), d_out_moves.ptr, (size_t)B_w * sizeof(int),
+                                cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+              return false;
+            }
+            for (int m : h_moves) loc_wave_moves += m;
           }
         }
       }

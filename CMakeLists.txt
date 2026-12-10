@@ -159,6 +159,7 @@ find_package(MPI REQUIRED COMPONENTS CXX)
 if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   add_executable(eval_gpu
     apps/eval_gpu.cpp
+    tests/gpu_self_check.cpp
     ${IO_SOURCES}
     ${SERIAL_SOURCES}
     src/mpi/mpi_dist.cpp
@@ -178,6 +179,7 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     src/gpu/device_init_bisect.cu
     src/gpu/device_vcycle.cu)
   set_property(TARGET eval_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
+  target_include_directories(eval_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(eval_gpu OpenMP::OpenMP_CXX MPI::MPI_CXX CUDA::cudart)
   target_compile_options(eval_gpu PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
