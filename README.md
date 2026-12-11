@@ -17,7 +17,7 @@
 
 ## Benchmarks & Scaling (`4× NVIDIA H200 NVL`, $\varepsilon = 0.05$)
 
-*Measured on a single 4× H200 NVL node (`main` @ `5b59098`, `--vcycles 2`). Partitioning runtimes exclude file I/O. Multi-node InfiniBand and physical 8-GPU runs are not yet executed; two-tier multi-node collectives are verified in single-node emulated lanes (`test_device_comm_scalable`).*
+*Quality, scaling, and the `kmer_V2a`, `sk-2005`, and `com-Friendster` rows were measured on a single 4× H200 NVL node (`main` @ `5b59098`, `--vcycles 2`). The `GAP-twitter` row is the same setup on `0dccfbc`: the cut is unchanged and the runtime is `60.4 s`. Partitioning runtimes exclude file I/O. Multi-node InfiniBand and physical 8-GPU runs are not yet executed; two-tier multi-node collectives are verified in single-node emulated lanes (`test_device_comm_scalable`).*
 
 ### Cut Quality vs. SOTA (5-Seed Mean, `np=4`)
 
@@ -40,7 +40,7 @@
 |---|---:|---:|---:|---:|---:|
 | `kmer_V2a` ($k=64$) | `55.0M` | `116.9M` | **`740,656`** (`km1`) | `12.5 s` | `2.6 GB` |
 | `sk-2005` ($k=2$) | `50.6M` | `1.94B` | **`34,071`** | `34.2 s` | `12.8 GB` |
-| `GAP-twitter` ($k=2$) | `61.6M` | `1.46B` | **`1,902,786`** | `112.3 s` | `42.7 GB` |
+| `GAP-twitter` ($k=2$) | `61.6M` | `1.46B` | **`1,902,786`** | `60.4 s` | `42.7 GB` |
 | `com-Friendster` ($k=2$) | `65.6M` | `3.60B` | **`12,457,106`** | `161.9 s` | `59.0 GB` |
 
 *Regenerate all figures from verified logs via `python3 scripts/analysis/plot_readme_figures.py`.*

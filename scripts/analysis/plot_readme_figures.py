@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate publication-grade figures for README.md from verified main (5b59098) runs."""
+"""Generate the README figures.
+
+Quality, scaling, and the kmer / sk-2005 / Friendster bars are main @ 5b59098.
+The GAP-twitter bar is optimization-and-improvements @ 0dccfbc (same cut).
+"""
 
 import math
 import os
@@ -182,7 +186,9 @@ def plot_billion_pin_profile():
     items = [
         ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 2.03, 4.25, 6.21, 12.52, 2.57, "km1 = 740,656"),
         ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 23.00, 1.59, 6.91, 34.22, 12.77, "cut = 34,071"),
-        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 60.72, 16.58, 33.77, 112.32, 42.72, "cut = 1,902,786"),
+        # 0dccfbc, seed 1, vcycles=2. Cut and peak HBM match 5b59098.
+        # Phases: coarsen 36.61 s, init 6.38 s, refine 14.29 s, total 60.39 s.
+        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 36.61, 6.38, 14.29, 60.39, 42.72, "cut = 1,902,786"),
         ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 114.35, 16.43, 30.58, 161.86, 59.04, "cut = 12,457,106"),
     ]
 
