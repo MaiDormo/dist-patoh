@@ -4,6 +4,9 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -413,12 +416,14 @@ __global__ void k_jet_eval_gains_block(
     const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
     const int* __restrict__ loc_net_w, const uint8_t* __restrict__ g0,
     const uint8_t* __restrict__ g1, const int* __restrict__ part_loc, PfLut9 lut,
-    int* __restrict__ out_gains, uint8_t* __restrict__ out_bnd) {
+    int* __restrict__ out_gains, uint8_t* __restrict__ out_bnd, int monster_deg) {
   int idx = blockIdx.x;
   if (idx >= count) return;
   int li = v_list ? v_list[idx] : idx;
   int p = part_loc[li] ? 1 : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
+  // Degree >= monster_deg is reduced by k_jet_eval_gains_chunk. monster_deg <= 0 disables that.
+  if (monster_deg > 0 && (ne - nb) >= (int64_t)monster_deg) return;
   int64_t gain = 0;
   uint32_t bnd = 0u;
   for (int64_t j = nb + threadIdx.x; j < ne; j += blockDim.x) {
@@ -663,6 +668,106 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
                          ScratchBuf<uint32_t>* opt_loc_sig_pk = nullptr,
                          bool fill_ghosts = true);
 
+// Degree >= kJetMonsterDeg is split into chunks of kJetGainChunk. Chunk gains sum with atomicAdd.
+constexpr int kJetMonsterDeg = 8192;
+constexpr int kJetGainChunk = 4096;
+constexpr int kJetMaxChunks = 262144;
+
+__global__ void k_reserve_monster_chunks(int n_huge, const int* __restrict__ v_list,
+                                         const int64_t* __restrict__ inc_ptr, int monster_deg,
+                                         int chunk_sz, int max_chunks, int* __restrict__ cursor,
+                                         int* __restrict__ overflow, int* __restrict__ chunk_i,
+                                         int64_t* __restrict__ chunk_lo,
+                                         int64_t* __restrict__ chunk_hi,
+                                         int64_t* __restrict__ partial_gain,
+                                         int* __restrict__ partial_bnd) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_huge) return;
+  int li = v_list ? v_list[i] : i;
+  int64_t nb = inc_ptr[li];
+  int64_t ne = inc_ptr[li + 1];
+  int64_t deg = ne - nb;
+  if (deg < (int64_t)monster_deg) return;
+  partial_gain[i] = 0;
+  partial_bnd[i] = 0;
+  int nch = (int)((deg + chunk_sz - 1) / chunk_sz);
+  int base = atomicAdd(cursor, nch);
+  if (base > max_chunks || nch > max_chunks - base) {
+    atomicExch(overflow, 1);
+    return;
+  }
+  for (int c = 0; c < nch; ++c) {
+    int64_t lo = nb + (int64_t)c * chunk_sz;
+    int64_t hi = lo + chunk_sz;
+    if (hi > ne) hi = ne;
+    chunk_i[base + c] = i;
+    chunk_lo[base + c] = lo;
+    chunk_hi[base + c] = hi;
+  }
+}
+
+template <bool kPfanout>
+__global__ void k_jet_eval_gains_chunk(
+    int n_chunks, const int* __restrict__ v_list, const int* __restrict__ chunk_i,
+    const int64_t* __restrict__ chunk_lo, const int64_t* __restrict__ chunk_hi, int n_loc_nets,
+    bool unit_net_w, const int* __restrict__ inc_loc_net, const int* __restrict__ loc_net_w,
+    const uint8_t* __restrict__ g0, const uint8_t* __restrict__ g1, const int* __restrict__ part_loc,
+    PfLut9 lut, int64_t* __restrict__ partial_gain, int* __restrict__ partial_bnd) {
+  int c = blockIdx.x;
+  if (c >= n_chunks) return;
+  int hi = chunk_i[c];
+  int li = v_list ? v_list[hi] : hi;
+  int p = part_loc[li] ? 1 : 0;
+  int64_t nb = chunk_lo[c];
+  int64_t ne = chunk_hi[c];
+  int64_t gain = 0;
+  uint32_t bnd = 0u;
+  for (int64_t j = nb + threadIdx.x; j < ne; j += blockDim.x) {
+    dev_accum_slot_gain<kPfanout>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0, g1, lut, j,
+                                  gain, bnd);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    gain += __shfl_down_sync(0xffffffffu, gain, off);
+    bnd |= __shfl_down_sync(0xffffffffu, bnd, off);
+  }
+  __shared__ int64_t sm_g[kEvalWarpsPerBlock];
+  __shared__ uint32_t sm_b[kEvalWarpsPerBlock];
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  if (lane == 0) {
+    sm_g[wid] = gain;
+    sm_b[wid] = bnd;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    int64_t wg = (lane < kEvalWarpsPerBlock) ? sm_g[lane] : 0LL;
+    uint32_t wb = (lane < kEvalWarpsPerBlock) ? sm_b[lane] : 0u;
+    for (int off = kEvalWarpsPerBlock >> 1; off > 0; off >>= 1) {
+      wg += __shfl_down_sync(0xffffffffu, wg, off);
+      wb |= __shfl_down_sync(0xffffffffu, wb, off);
+    }
+    if (lane == 0) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(partial_gain + hi),
+                static_cast<unsigned long long>(wg));
+      if (wb) atomicOr(partial_bnd + hi, 1);
+    }
+  }
+}
+
+__global__ void k_jet_store_monster(int n_huge, const int* __restrict__ v_list,
+                                    const int64_t* __restrict__ inc_ptr, int monster_deg,
+                                    const int64_t* __restrict__ partial_gain,
+                                    const int* __restrict__ partial_bnd, int* __restrict__ out_gains,
+                                    uint8_t* __restrict__ out_bnd) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_huge) return;
+  int li = v_list ? v_list[i] : i;
+  int64_t deg = inc_ptr[li + 1] - inc_ptr[li];
+  if (deg < (int64_t)monster_deg) return;
+  out_gains[li] = clamp_gain_i32(partial_gain[i]);
+  out_bnd[li] = partial_bnd[i] ? 1 : 0;
+}
+
 template <bool kPfanout>
 bool launch_eval_gains(const gpu::DeviceDistGraph& g, cudaStream_t st, const JetDegBuckets& b,
                        PfLut9 lut, int* d_gains, uint8_t* d_bnd) {
@@ -679,10 +784,50 @@ bool launch_eval_gains(const gpu::DeviceDistGraph& g, cudaStream_t st, const Jet
         g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr, lut, d_gains, d_bnd);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
+  int monster_deg = 0;
+  int n_chunks = 0;
+  ScratchBuf<int> d_flag, d_chunk_i, d_partial_bnd;
+  ScratchBuf<int64_t> d_chunk_lo, d_chunk_hi, d_partial_gain;
+  if (b.n_huge > 0) {
+    if (!d_flag.ensure(2, st) || !d_chunk_i.ensure((size_t)kJetMaxChunks, st) ||
+        !d_chunk_lo.ensure((size_t)kJetMaxChunks, st) ||
+        !d_chunk_hi.ensure((size_t)kJetMaxChunks, st) ||
+        !d_partial_gain.ensure((size_t)b.n_huge, st) ||
+        !d_partial_bnd.ensure((size_t)b.n_huge, st) ||
+        cudaMemsetAsync(d_flag.ptr, 0, 2 * sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_reserve_monster_chunks<<<grid_for(b.n_huge), kBlockSize, 0, st>>>(
+        b.n_huge, b.huge_ptr(), g.inc_ptr.ptr, kJetMonsterDeg, kJetGainChunk, kJetMaxChunks,
+        d_flag.ptr, d_flag.ptr + 1, d_chunk_i.ptr, d_chunk_lo.ptr, d_chunk_hi.ptr,
+        d_partial_gain.ptr, d_partial_bnd.ptr);
+    int hflag[2] = {0, 0};
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(hflag, d_flag.ptr, 2 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (hflag[1] == 0 && hflag[0] > 0 && hflag[0] <= kJetMaxChunks) {
+      monster_deg = kJetMonsterDeg;
+      n_chunks = hflag[0];
+    }
+  }
   if (b.n_huge > 0) {
     k_jet_eval_gains_block<kPfanout><<<b.n_huge, kEvalWarpThreads, 0, st>>>(
         b.n_huge, b.huge_ptr(), g.n_loc_nets, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
-        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr, lut, d_gains, d_bnd);
+        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr, lut, d_gains, d_bnd,
+        monster_deg);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (n_chunks > 0) {
+    k_jet_eval_gains_chunk<kPfanout><<<n_chunks, kEvalWarpThreads, 0, st>>>(
+        n_chunks, b.huge_ptr(), d_chunk_i.ptr, d_chunk_lo.ptr, d_chunk_hi.ptr, g.n_loc_nets,
+        g.unit_net_w, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr,
+        lut, d_partial_gain.ptr, d_partial_bnd.ptr);
+    k_jet_store_monster<<<grid_for(b.n_huge), kBlockSize, 0, st>>>(
+        b.n_huge, b.huge_ptr(), g.inc_ptr.ptr, monster_deg, d_partial_gain.ptr, d_partial_bnd.ptr,
+        d_gains, d_bnd);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;
@@ -705,9 +850,8 @@ bool eval_gains_local(const gpu::DeviceDistGraph& g, cudaStream_t st, int loc, i
   return launch_eval_gains<true>(g, st, *b, make_pf_lut(p_q10), out_gains->ptr, out_bnd->ptr);
 }
 
-// Sparse owner-routed 2-way sharded hub reduction (zero [nnets] or [S] global arrays).
-// Requires `g.has_hub_plan == true`. Populates `out_own_s01` [2 * n_owned_hubs], and optionally
-// scatters global (s0, s1) back to `out_hub_sig0/1` and `opt_loc_sig_pk`.
+// Owner-routed 2-way hub reduction. Requires g.has_hub_plan.
+// Writes out_own_s01[2 * n_owned_hubs]. Optionally writes (s0, s1) into the hub and local sigma arrays.
 bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g, int v_lo,
                           int v_hi, int cap, bool scatter_back, ScratchBuf<int>* out_own_s01,
                           gpu::DevBuf<int>* opt_hub_sig0, gpu::DevBuf<int>* opt_hub_sig1,
@@ -864,7 +1008,7 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   }
   if (glob_act == 0) return true;
 
-  // Fused (gain, prio) single-halo-pull exchange for active candidates (zero [n])
+  // One halo pull of (gain, priority) for the active candidates.
   gpu::DevBuf<int64_t> d_loc_cgp(dc), d_cgp_ext(dc);
   if (!d_loc_cgp.ensure((size_t)loc) ||
       !scatter_loc_cand_gp(st, loc, v_lo, round_seed, d_loc_active.ptr, d_gains.ptr,
@@ -987,7 +1131,7 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
     opt_loc_sig_pk->reset();
   }
 
-  // Sparse boundary owned-net push via precomputed alltoallv plan (zero [nnets] Allreduce!)
+  // Push boundary owned nets with the precomputed alltoallv plan.
   if (dc.nranks > 1) {
     int n_send = (int)g->net_send_owned_idx.len;
     gpu::DevBuf<int> d_send_pk(dc), d_recv_pk(dc);

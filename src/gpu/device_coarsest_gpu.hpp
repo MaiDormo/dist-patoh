@@ -8,7 +8,7 @@
 namespace gpu {
 namespace detail {
 
-// 100% GPU-resident CTA-per-seed batched coarsest bisection solver (zero CPU graph transfers).
+// Batched coarsest bisection. One CTA per seed. The graph stays on the GPU.
 // Eligible for unified 1-rank graphs (`rep->nranks == 1`, `rep->hub_ids.len == 0`,
 // `2 <= rep->n <= 2048`, `rep->owned_ids.len <= 2000000`).
 // Runs batched GPU Spectral (Dipole + Fiedler) with parallel difference-array sweep cuts,

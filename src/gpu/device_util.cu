@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cub/cub.cuh>
 #include <limits>
 #include <vector>
@@ -316,34 +318,52 @@ bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
   return true;
 }
 
+static int clamp_sort_end_bit(int end_bit) {
+  if (end_bit <= 0 || end_bit > 64) return 64;
+  return end_bit;
+}
+
+// Radix end bit for keys (hi << 32) | lo. Multiple of 8, clamped to [40, 64].
+int sort_end_bit_hi32(int64_t hi_count) {
+  if (hi_count <= 0) return 64;
+  if (hi_count == 1) return 40;
+  unsigned bits = 64u - (unsigned)__builtin_clzll((unsigned long long)(hi_count - 1));
+  int need = 32 + (int)bits;
+  int end = (need + 7) & ~7;
+  if (end < 40) end = 40;
+  if (end > 64) end = 64;
+  return end;
+}
+
 static bool cub_sort_unique_u64_impl(cudaStream_t st, int64_t count, const uint64_t* d_keys,
                                      ScratchBuf<uint64_t>* d_keys_io, ScratchBuf<uint64_t>* d_uniq,
-                                     int64_t* out_nuniq, bool trim_invalid) {
+                                     int64_t* out_nuniq, bool trim_invalid, int end_bit) {
   if (count <= 0) {
     if (d_keys_io) d_keys_io->reset();
     d_uniq->reset();
     *out_nuniq = 0;
     return true;
   }
+  end_bit = clamp_sort_end_bit(end_bit);
 
   ScratchBuf<uint64_t> d_sorted;
   ScratchBuf<int64_t> d_nuniq;
   if (!d_sorted.ensure((size_t)count, st) || !d_nuniq.ensure(1, st)) return false;
 
   size_t b_sort = 0, b_uniq = 0;
-  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys, d_sorted.ptr, count, 0, 64, st) !=
-          cudaSuccess ||
+  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys, d_sorted.ptr, count, 0, end_bit,
+                                     st) != cudaSuccess ||
       cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_sorted.ptr, d_nuniq.ptr, count,
                                 st) != cudaSuccess) {
     return false;
   }
   ScratchBuf<uint8_t> d_tmp;
   if (!d_tmp.ensure(std::max<size_t>(1, std::max(b_sort, b_uniq)), st)) return false;
-  if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys, d_sorted.ptr, count, 0, 64, st) !=
-      cudaSuccess) {
+  if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys, d_sorted.ptr, count, 0, end_bit,
+                                     st) != cudaSuccess) {
     return false;
   }
-  // Release caller's unsorted input buffer before allocating `d_uniq` to keep peak HBM at 2N.
+  // Drop the unsorted keys before allocating the unique output.
   if (d_keys_io) d_keys_io->reset();
   if (!d_uniq->ensure((size_t)count, st) ||
       cub::DeviceSelect::Unique(d_tmp.ptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, count,
@@ -375,34 +395,50 @@ static bool cub_sort_unique_u64_impl(cudaStream_t st, int64_t count, const uint6
 
 bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
                          ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq, bool trim_invalid) {
-  return cub_sort_unique_u64_impl(st, count, d_keys, nullptr, d_uniq, out_nuniq, trim_invalid);
+  return cub_sort_unique_u64_impl(st, count, d_keys, nullptr, d_uniq, out_nuniq, trim_invalid, 64);
 }
 
 bool cub_sort_unique_u64(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
                          ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq, bool trim_invalid) {
   int64_t count = d_keys_io ? (int64_t)d_keys_io->len : 0;
   const uint64_t* ptr = d_keys_io ? d_keys_io->ptr : nullptr;
-  return cub_sort_unique_u64_impl(st, count, ptr, d_keys_io, d_uniq, out_nuniq, trim_invalid);
+  return cub_sort_unique_u64_impl(st, count, ptr, d_keys_io, d_uniq, out_nuniq, trim_invalid, 64);
 }
 
-bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
-                            ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
-                            ScratchBuf<int>* d_vals_out) {
+bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
+                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                                bool trim_invalid, int end_bit) {
+  int64_t count = d_keys_io ? (int64_t)d_keys_io->len : 0;
+  const uint64_t* ptr = d_keys_io ? d_keys_io->ptr : nullptr;
+  return cub_sort_unique_u64_impl(st, count, ptr, d_keys_io, d_uniq, out_nuniq, trim_invalid,
+                                  end_bit);
+}
+
+bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, const uint64_t* d_keys_in,
+                                   ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
+                                   ScratchBuf<int>* d_vals_out, int end_bit) {
   if (n <= 0) {
     d_keys_out->reset();
     d_vals_out->reset();
     return true;
   }
+  end_bit = clamp_sort_end_bit(end_bit);
   if (!d_keys_out->ensure((size_t)n, st) || !d_vals_out->ensure((size_t)n, st)) return false;
   size_t tmp_bytes = 0;
   if (cub::DeviceRadixSort::SortPairs(nullptr, tmp_bytes, d_keys_in, d_keys_out->ptr, d_vals_in,
-                                      d_vals_out->ptr, n, 0, 64, st) != cudaSuccess) {
+                                      d_vals_out->ptr, n, 0, end_bit, st) != cudaSuccess) {
     return false;
   }
   ScratchBuf<uint8_t> d_tmp;
   if (!d_tmp.ensure(std::max<size_t>(1, tmp_bytes), st)) return false;
-  return cub::DeviceRadixSort::SortPairs(d_tmp.ptr, tmp_bytes, d_keys_in, d_keys_out->ptr,
-                                         d_vals_in, d_vals_out->ptr, n, 0, 64, st) == cudaSuccess;
+  return cub::DeviceRadixSort::SortPairs(d_tmp.ptr, tmp_bytes, d_keys_in, d_keys_out->ptr, d_vals_in,
+                                         d_vals_out->ptr, n, 0, end_bit, st) == cudaSuccess;
+}
+
+bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
+                            ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
+                            ScratchBuf<int>* d_vals_out) {
+  return cub_sort_pairs_u64_i32_endbit(st, n, d_keys_in, d_keys_out, d_vals_in, d_vals_out, 64);
 }
 
 bool fill_iota_i32(cudaStream_t st, int n, int offset, DevBuf<int>* out) {

@@ -62,6 +62,89 @@ KWayScore score_kway(const CSR& a, const std::vector<int>& part, int k) {
   return s;
 }
 
+long long comm_volume(const CSR& a, const std::vector<int>& part, int k) {
+  if (k <= 0) return 0;
+  const int n = a.nrows, m = a.ncols;
+  // CSC over columns (same transpose pattern as score_kway).
+  std::vector<int> col_ptr(m + 1, 0);
+  for (int c : a.col)
+    if (c >= 0 && c < m) col_ptr[c + 1]++;
+  for (int c = 0; c < m; ++c) col_ptr[c + 1] += col_ptr[c];
+  std::vector<int> row_idx(col_ptr[m]);
+  {
+    std::vector<int> fill = col_ptr;
+    for (int v = 0; v < n; ++v)
+      for (int t = a.row_ptr[v]; t < a.row_ptr[v + 1]; ++t) {
+        int c = a.col[t];
+        if (c >= 0 && c < m) row_idx[fill[c]++] = v;
+      }
+  }
+  std::vector<int> cnt((size_t)k, 0);
+  std::vector<int> touched;
+  touched.reserve((size_t)std::min(k, 1024));
+  long long vol = 0;
+  for (int c = 0; c < m; ++c) {
+    touched.clear();
+    int valid = 0;
+    for (int t = col_ptr[c]; t < col_ptr[c + 1]; ++t) {
+      int p = part[row_idx[t]];
+      if (p < 0 || p >= k) continue;
+      if (cnt[p] == 0) touched.push_back(p);
+      cnt[p]++;
+      valid++;
+    }
+    if (valid > 0) {
+      int mx = 0;
+      for (int p : touched) {
+        mx = std::max(mx, cnt[p]);
+        cnt[p] = 0;
+      }
+      vol += (long long)(valid - mx);
+    }
+  }
+  return vol;
+}
+
+long long comm_volume_ref(const CSR& a, const std::vector<int>& part, int k) {
+  if (k <= 0) return 0;
+  const int n = a.nrows, m = a.ncols;
+  std::vector<int> col_ptr(m + 1, 0);
+  for (int c : a.col)
+    if (c >= 0 && c < m) col_ptr[c + 1]++;
+  for (int c = 0; c < m; ++c) col_ptr[c + 1] += col_ptr[c];
+  std::vector<int> row_idx(col_ptr[m]);
+  {
+    std::vector<int> fill = col_ptr;
+    for (int v = 0; v < n; ++v)
+      for (int t = a.row_ptr[v]; t < a.row_ptr[v + 1]; ++t) {
+        int c = a.col[t];
+        if (c >= 0 && c < m) row_idx[fill[c]++] = v;
+      }
+  }
+  std::vector<int> pins;
+  long long vol = 0;
+  for (int c = 0; c < m; ++c) {
+    pins.clear();
+    for (int t = col_ptr[c]; t < col_ptr[c + 1]; ++t) {
+      int p = part[row_idx[t]];
+      if (p >= 0 && p < k) pins.push_back(p);
+    }
+    if (pins.empty()) continue;
+    std::sort(pins.begin(), pins.end());
+    int mx = 0, run = 1;
+    for (size_t i = 1; i <= pins.size(); ++i) {
+      if (i < pins.size() && pins[i] == pins[i - 1]) {
+        run++;
+      } else {
+        mx = std::max(mx, run);
+        run = 1;
+      }
+    }
+    vol += (long long)pins.size() - mx;
+  }
+  return vol;
+}
+
 double block_density(const CSR& a, int W) {
   if (W <= 0 || a.nrows == 0) return 0.0;
   int nbc = (a.ncols + W - 1) / W;

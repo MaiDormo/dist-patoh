@@ -219,7 +219,7 @@ __device__ __forceinline__ void dev_accum_net_conn(int k, uint64_t from_bit, uin
     return;
   }
   if (cand == other_mask) {
-    // Net spans every part != from: (+w to sm_conn[p]) cancels (+w to l_tot) bit-for-bit.
+    // Every other part is already present. The connectivity change is zero.
     return;
   }
   int c_cnt = __popcll((unsigned long long)cand);
@@ -232,7 +232,7 @@ __device__ __forceinline__ void dev_accum_net_conn(int k, uint64_t from_bit, uin
                 static_cast<unsigned long long>(w));
     }
   } else {
-    // Complement mask: skipping l_tot += w and adding -w to missing parts is bit-exact.
+    // More parts are present than missing. Add -w on each missing part.
     uint64_t miss = other_mask & ~cand;
     unsigned long long neg_w = static_cast<unsigned long long>(-w);
     while (miss) {
@@ -796,7 +796,7 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
-  // Sparse boundary owned-net mask push (2 * int64_t per boundary net; zero [nnets] Allreduce)
+  // Push one 2-word mask per boundary owned net.
   if (dc.nranks > 1) {
     int n_send = (int)g.net_send_owned_idx.len;
     std::vector<int64_t> sc2((size_t)dc.nranks, 0), rc2((size_t)dc.nranks, 0);
@@ -1181,7 +1181,7 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
       }
     }
 
-    // Symmetric target-bucketed slack capping: avoids Rank-0 stealing target slack from Ranks 1..R
+    // Cap slack per target bucket. Each rank keeps its own share.
     if (cudaMemsetAsync(work->d_loc_bw.ptr, 0, (size_t)k * 64 * sizeof(unsigned long long), st) !=
         cudaSuccess) {
       return false;

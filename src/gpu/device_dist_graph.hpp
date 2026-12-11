@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-struct DistGraph;  // forward-declare CPU graph so MPI headers stay out of this header
+struct DistGraph;
 
 namespace gpu {
 
@@ -18,7 +18,7 @@ void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_
 void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes);
 }  // namespace detail
 
-// Pick one GPU per MPI rank cleanly
+// Select this rank's GPU.
 bool gpu_set_device_for_rank(int local_rank);
 
 // Move-only RAII wrapper for a single typed array in GPU HBM
@@ -34,11 +34,11 @@ struct DevBuf {
   explicit DevBuf(const DeviceComm& dc) : pool_dc(&dc) {}
   ~DevBuf() { reset(); }
 
-  // Disallow copies so two DevBuf instances can never double-free the same GPU pointer
+  // Move-only. Copying is disabled.
   DevBuf(const DevBuf&) = delete;
   DevBuf& operator=(const DevBuf&) = delete;
 
-  // Transfer GPU ownership on move (required for storing DeviceDistGraph inside std::vector)
+  // Transfer GPU ownership on move.
   DevBuf(DevBuf&& other) noexcept
       : ptr(std::exchange(other.ptr, nullptr)),
         len(std::exchange(other.len, 0)),
@@ -168,13 +168,9 @@ struct TwoTierA2APlan {
   }
 };
 
-// Sparse peer-to-peer vertex halo for remote pins appearing in a rank's net arrays.
-// Because vertices are partitioned into contiguous rank blocks [v0[r], v0[r+1]),
-// sorting `ghost_gid` ascending groups remote ghosts strictly in owner-rank order:
-//   - halo_pull:    owner packs loc_in[send_loc_idx[k]] -> alltoallv -> lands contiguously at
-//                   ext_out[loc .. loc + n_ghost) with zero receiver scatter index.
-//   - halo_push_or: receiver sends ext_flags[loc .. loc + n_ghost) -> reverse alltoallv ->
-//                   owner atomicOrs into loc_flags[send_loc_idx[k]].
+// Remote vertex ids that appear in this rank's nets. ghost_gid is sorted.
+// Pull writes ext_out[loc, loc + n_ghost) in that order.
+// Push sends ext_flags[loc, loc + n_ghost) back and atomicOrs into the owner's flags.
 struct DeviceVertexHalo {
   bool ready = false;
   int loc = 0;
@@ -222,7 +218,7 @@ struct DeviceDistGraph {
   bool has_ghosts = false;
   int ghost_bins = 0;
 
-  // --- Rank-local vertex arrays ([loc], zero replicated [n] arrays!) ---
+  // --- Rank-local vertex arrays, length loc ---
   DevBuf<int> v0;       // [nranks + 1]
   DevBuf<int> vw;       // [loc]
   DevBuf<int> part;     // [loc] (empty when uninitialized)
@@ -245,10 +241,14 @@ struct DeviceDistGraph {
   DevBuf<int> hub_owner;    // [n_hubs] owning rank of sharded hub
   DevBuf<int> hub_loc_net;  // [n_hubs] -> dense local net idx in [0..n_loc_nets)
 
-  // --- Local vertex incidence CSR & dense rank-local net table (zero [nnets] arrays) ---
+  // --- Local vertex incidence CSR and dense rank-local net table ---
   DevBuf<int64_t> inc_ptr;
   DevBuf<int> inc_data;       // global net IDs incident to local vertices
   DevBuf<int> inc_loc_net;    // [inc_data.len] -> dense local net idx in [0..n_loc_nets)
+  // Coarsen skipped the pin exchange. device_bytes() still counts inc_ptr plus inc_loc_net.
+  bool inc_deferred = false;
+  int64_t inc_accounted_len = 0;
+  int64_t inc_byte_shadow = 0;
   int n_loc_nets = 0;         // unique nets touched by this rank (inc U owned U hub)
   DevBuf<int> loc_net_gid;    // [n_loc_nets] sorted unique global net IDs
   DevBuf<int> loc_net_w;      // [n_loc_nets] net weights (empty when unit_net_w == true)
@@ -285,7 +285,8 @@ struct DeviceDistGraph {
            owned_ids.bytes() + owned_ptr.bytes() + owned_data.bytes() + owned_w.bytes() +
            owned_loc_net.bytes() + hub_ids.bytes() + hub_ptr.bytes() + hub_data.bytes() +
            hub_w.bytes() + hub_size.bytes() + hub_owner.bytes() + hub_loc_net.bytes() +
-           inc_ptr.bytes() + inc_data.bytes() + inc_loc_net.bytes() + loc_net_gid.bytes() +
+           inc_ptr.bytes() + inc_data.bytes() + inc_loc_net.bytes() + inc_byte_shadow +
+           loc_net_gid.bytes() +
            loc_net_w.bytes() + net_send_owned_idx.bytes() + net_recv_loc_idx.bytes() +
            hub_send_idx.bytes() + hub_recv_slot.bytes() + owned_hub_gid.bytes() +
            owned_hub_w.bytes() + owned_hub_size.bytes() + net_fwd_2t_plan.device_bytes() +
@@ -295,9 +296,8 @@ struct DeviceDistGraph {
   }
 };
 
-// Host <-> GPU transfers (used for initial Level-0 ingestion and parity checks).
-// Passing optional `dc` in `download_to_host` reconstructs full global host net metadata across
-// ranks for CPU parity verification.
+// Host to GPU transfers for level 0.
+// download_to_host with dc rebuilds the global host net metadata.
 bool upload_from_host(const DistGraph& h, DeviceDistGraph* d);
 bool download_to_host(const DeviceDistGraph& d, DistGraph* h, const DeviceComm* dc = nullptr);
 

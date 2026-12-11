@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 #include <vector>
@@ -160,23 +161,28 @@ __global__ void k_small_emit_inc_keys(int64_t tot_pins, int n_nets, int v_lo, in
   out_keys[p] = ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)m;
 }
 
-bool coarsen_topnets_enabled() {
-  static int cached = -1;
-  if (cached < 0) {
-    const char* v = std::getenv("DIST_PATOH_COARSEN_TOPNETS");
-    cached = (v && v[0] == '0') ? 0 : 1;
-  }
-  return cached != 0;
-}
-
 __global__ void k_extract_v_inc(int64_t n_valid, int loc, const uint64_t* __restrict__ uniq,
                                 int* __restrict__ deg, int* __restrict__ v_nets) {
-  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_valid) return;
-  uint64_t kv = uniq[i];
-  uint32_t li = (uint32_t)(kv >> 32);
-  v_nets[i] = (int)(uint32_t)(kv & 0xffffffffULL);
-  if ((int)li < loc) atomicAdd(&deg[li], 1);
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int lane = threadIdx.x & 31;
+  const bool valid = i < n_valid;
+  uint32_t lv = 0;
+  if (valid) {
+    const uint64_t kv = uniq[i];
+    v_nets[i] = (int)(uint32_t)kv;
+    lv = (uint32_t)(kv >> 32);
+  }
+  // One atomicAdd per contiguous run of the same local vertex in this warp.
+  const bool in = valid && (int)lv < loc;
+  const uint32_t key = in ? lv : (0x80000000u | (uint32_t)lane);
+  const uint32_t prev = __shfl_up_sync(0xffffffffu, key, 1, 32);
+  const bool start = (lane == 0) || (prev != key);
+  const unsigned starts = __ballot_sync(0xffffffffu, start);
+  if (in && start) {
+    const unsigned higher = (lane == 31) ? 0u : (starts >> (lane + 1));
+    const int next = higher ? (lane + __ffs(higher)) : 32;
+    atomicAdd(&deg[(int)lv], next - lane);
+  }
 }
 
 __global__ void k_mark_hi_deg(int loc, int deg_thr, const int* __restrict__ deg,
@@ -200,45 +206,89 @@ __global__ void k_scatter_hi_vlist(int loc, const int* __restrict__ hi_flag,
   if (li < loc && hi_flag[li]) hi_vlist[(int)hi_vslot[li]] = li;
 }
 
-__global__ void k_pack_hi_eadd_warp(int n_hi, const int* __restrict__ hi_vlist,
-                                    const int64_t* __restrict__ v_ptr,
-                                    const int* __restrict__ v_nets,
-                                    const int64_t* __restrict__ hi_pptr,
-                                    const int64_t* __restrict__ e_add,
-                                    uint64_t* __restrict__ out_keys, int* __restrict__ out_nets) {
-  int wid = threadIdx.x >> 5;
-  int lane = threadIdx.x & 31;
-  int hi = blockIdx.x * kCoarsenWarpsPerBlock + wid;
-  if (hi >= n_hi) return;
-  int li = hi_vlist[hi];
-  int64_t vb = v_ptr[li], ve = v_ptr[li + 1];
-  int64_t hb = hi_pptr[li];
-  int64_t len = ve - vb;
-  for (int64_t j = lane; j < len; j += 32) {
-    int m = v_nets[vb + j];
-    int64_t ea = e_add[m];
-    uint32_t ea32 = (ea > (int64_t)0xffffffffu) ? 0xffffffffu : (ea < 0 ? 0u : (uint32_t)ea);
-    out_keys[hb + j] = ((uint64_t)(uint32_t)hi << 32) | (uint64_t)(~ea32);
-    out_nets[hb + j] = m;
+__device__ __forceinline__ void dev_pack_hi_slot(int64_t dst, int m, int hi,
+                                                     const int64_t* __restrict__ e_add,
+                                                     uint64_t* __restrict__ out_keys,
+                                                     int* __restrict__ out_nets) {
+  int64_t ea = e_add[m];
+  uint32_t ea32 = (ea > (int64_t)0xffffffffu) ? 0xffffffffu : (ea < 0 ? 0u : (uint32_t)ea);
+  out_keys[dst] = ((uint64_t)(uint32_t)hi << 32) | (uint64_t)(~ea32);
+  out_nets[dst] = m;
+}
+
+__device__ __forceinline__ void dev_pack_hi_range(int hi, int64_t vb, int64_t hb, int64_t len,
+                                                  int stride, const int* __restrict__ v_nets,
+                                                  const int64_t* __restrict__ e_add,
+                                                  uint64_t* __restrict__ out_keys,
+                                                  int* __restrict__ out_nets) {
+  const int lane = threadIdx.x % stride;
+  int64_t prefix = (int64_t)((4 - (int)(vb & 3)) & 3);
+  if (prefix > len) prefix = len;
+  for (int64_t t = lane; t < prefix; t += stride) {
+    dev_pack_hi_slot(hb + t, v_nets[vb + t], hi, e_add, out_keys, out_nets);
+  }
+  int64_t nvec = (len - prefix) >> 2;
+  const int4* v4 = reinterpret_cast<const int4*>(v_nets + vb + prefix);
+  for (int64_t t = lane; t < nvec; t += stride) {
+    int4 m = v4[t];
+    int64_t dst = hb + prefix + (t << 2);
+    dev_pack_hi_slot(dst, m.x, hi, e_add, out_keys, out_nets);
+    dev_pack_hi_slot(dst + 1, m.y, hi, e_add, out_keys, out_nets);
+    dev_pack_hi_slot(dst + 2, m.z, hi, e_add, out_keys, out_nets);
+    dev_pack_hi_slot(dst + 3, m.w, hi, e_add, out_keys, out_nets);
+  }
+  int64_t tail = prefix + (nvec << 2);
+  for (int64_t t = tail + lane; t < len; t += stride) {
+    dev_pack_hi_slot(hb + t, v_nets[vb + t], hi, e_add, out_keys, out_nets);
   }
 }
 
-__global__ void k_scatter_hi_vnets_warp(int n_hi, const int* __restrict__ hi_vlist,
-                                        const int64_t* __restrict__ v_ptr,
-                                        const int64_t* __restrict__ hi_pptr,
-                                        const int* __restrict__ sorted_nets,
-                                        int* __restrict__ v_nets) {
-  int wid = threadIdx.x >> 5;
-  int lane = threadIdx.x & 31;
-  int hi = blockIdx.x * kCoarsenWarpsPerBlock + wid;
+// One 256-thread block per high vertex. Output slot is hb + j.
+__global__ void k_pack_hi_eadd_block(int n_hi, const int* __restrict__ hi_vlist,
+                                     const int64_t* __restrict__ v_ptr,
+                                     const int* __restrict__ v_nets,
+                                     const int64_t* __restrict__ hi_pptr,
+                                     const int64_t* __restrict__ e_add,
+                                     uint64_t* __restrict__ out_keys, int* __restrict__ out_nets) {
+  int hi = (int)blockIdx.x;
   if (hi >= n_hi) return;
   int li = hi_vlist[hi];
   int64_t vb = v_ptr[li], ve = v_ptr[li + 1];
   int64_t hb = hi_pptr[li];
-  int64_t len = ve - vb;
-  for (int64_t j = lane; j < len; j += 32) {
-    v_nets[vb + j] = sorted_nets[hb + j];
+  dev_pack_hi_range(hi, vb, hb, ve - vb, (int)blockDim.x, v_nets, e_add, out_keys, out_nets);
+}
+
+__device__ __forceinline__ void dev_scatter_hi_range(int64_t vb, int64_t hb, int64_t len,
+                                                     int stride, const int* __restrict__ sorted_nets,
+                                                     int* __restrict__ v_nets) {
+  const int lane = threadIdx.x % stride;
+  bool both = ((vb ^ hb) & 3) == 0;
+  if (both) {
+    int64_t prefix = (int64_t)((4 - (int)(vb & 3)) & 3);
+    if (prefix > len) prefix = len;
+    for (int64_t t = lane; t < prefix; t += stride) v_nets[vb + t] = sorted_nets[hb + t];
+    int64_t nvec = (len - prefix) >> 2;
+    const int4* s4 = reinterpret_cast<const int4*>(sorted_nets + hb + prefix);
+    int4* d4 = reinterpret_cast<int4*>(v_nets + vb + prefix);
+    for (int64_t t = lane; t < nvec; t += stride) d4[t] = s4[t];
+    int64_t tail = prefix + (nvec << 2);
+    for (int64_t t = tail + lane; t < len; t += stride) v_nets[vb + t] = sorted_nets[hb + t];
+  } else {
+    for (int64_t j = lane; j < len; j += stride) v_nets[vb + j] = sorted_nets[hb + j];
   }
+}
+
+__global__ void k_scatter_hi_vnets_block(int n_hi, const int* __restrict__ hi_vlist,
+                                         const int64_t* __restrict__ v_ptr,
+                                         const int64_t* __restrict__ hi_pptr,
+                                         const int* __restrict__ sorted_nets,
+                                         int* __restrict__ v_nets) {
+  int hi = (int)blockIdx.x;
+  if (hi >= n_hi) return;
+  int li = hi_vlist[hi];
+  int64_t vb = v_ptr[li], ve = v_ptr[li + 1];
+  int64_t hb = hi_pptr[li];
+  dev_scatter_hi_range(vb, hb, ve - vb, (int)blockDim.x, sorted_nets, v_nets);
 }
 
 __global__ void k_lp_vertex_deg(int loc, const int64_t* __restrict__ v_ptr,
@@ -475,6 +525,14 @@ __global__ void k_lp_modularity_warp(
 
 namespace detail {
 
+int sort_end_bit_hi32(int64_t hi_count);
+bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
+                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                                bool trim_invalid, int end_bit);
+bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, const uint64_t* d_keys_in,
+                                   ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
+                                   ScratchBuf<int>* d_vals_out, int end_bit);
+
 bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
                             int loc, LocalSmallNets* out, int min_sort_deg) {
   cudaStream_t st = dc.stream;
@@ -526,8 +584,7 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
         d_loc_cur.ptr, d_loc_src_raw.ptr, d_ship_cur.ptr, d_ship_keys_raw.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  // Canonical sort eliminates atomicAdd thread-arrival order so local net IDs & v_nets are
-  // 100% deterministic across runs (critical whenever deg > 128/256 triggers strided sampling).
+  // Sort and unique the local net ids.
   if (loc_cnt > 0) {
     int64_t n_u = 0;
     if (!cub_sort_unique_i32(st, (int64_t)loc_cnt, d_loc_src_raw.ptr, &d_loc_src, &n_u)) {
@@ -538,7 +595,10 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
   d_loc_src_raw.reset();
   if (n_ship > 0) {
     int64_t n_u = 0;
-    if (!cub_sort_unique_u64(st, &d_ship_keys_raw, &d_ship_keys, &n_u)) return false;
+    if (!cub_sort_unique_u64_endbit(st, &d_ship_keys_raw, &d_ship_keys, &n_u, false,
+                                    sort_end_bit_hi32(dc.nranks))) {
+      return false;
+    }
     n_ship = (int)n_u;
   }
   d_ship_keys_raw.reset();
@@ -653,8 +713,8 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
       (int64_t)tot_pins, m_tot, v_lo, v_hi, out->e_ptr.ptr, out->e_pins.ptr, d_vkeys.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   int64_t n_vuniq = 0;
-  if (!cub_sort_unique_u64(st, &d_vkeys, &d_vuniq, &n_vuniq,
-                           /*trim_invalid=*/true)) {
+  if (!cub_sort_unique_u64_endbit(st, &d_vkeys, &d_vuniq, &n_vuniq,
+                                 /*trim_invalid=*/true, sort_end_bit_hi32(loc))) {
     return false;
   }
   if (n_vuniq <= 0) {
@@ -675,10 +735,8 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
   if (!build_csr_ptr_from_i32(st, d_vdeg.ptr, loc, &out->v_ptr, nullptr)) return false;
 
   out->v_nets_by_eadd = false;
-  if (coarsen_topnets_enabled() && loc > 0) {
-    // Selectively sort v_nets by (~e_add32) ONLY for vertices with deg > min_sort_deg.
-    // Coarsening passes min_sort_deg=128 (order-invariant for deg <= net_cap); community LP
-    // passes min_sort_deg=1 so its 128-slot lossy hash table sees tight 2-pin nets first.
+  if (loc > 0) {
+    // Sort v_nets by descending edge-add for vertices with degree above min_sort_deg.
     ScratchBuf<int> d_hi_flag, d_hi_pcnt;
     ScratchBuf<int64_t> d_hi_vslot, d_hi_pptr;
     if (!d_hi_flag.ensure((size_t)loc, st) || !d_hi_pcnt.ensure((size_t)loc, st)) return false;
@@ -702,17 +760,17 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
       }
       k_scatter_hi_vlist<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_hi_flag.ptr, d_hi_vslot.ptr,
                                                                d_hi_vlist.ptr);
-      int wblocks = (n_hi + kCoarsenWarpsPerBlock - 1) / kCoarsenWarpsPerBlock;
-      k_pack_hi_eadd_warp<<<wblocks, kCoarsenWarpThreads, 0, st>>>(
+      k_pack_hi_eadd_block<<<n_hi, kBlockSize, 0, st>>>(
           n_hi, d_hi_vlist.ptr, out->v_ptr.ptr, out->v_nets.ptr, d_hi_pptr.ptr, out->e_add.ptr,
           d_ekeys.ptr, d_enets.ptr);
       if (cudaGetLastError() != cudaSuccess ||
-          !cub_sort_pairs_u64_i32(st, (int)n_hi_pins, d_ekeys.ptr, &d_ekeys_sorted, d_enets.ptr,
-                                  &d_enets_sorted)) {
+          !cub_sort_pairs_u64_i32_endbit(st, (int)n_hi_pins, d_ekeys.ptr, &d_ekeys_sorted,
+                                         d_enets.ptr, &d_enets_sorted, sort_end_bit_hi32(n_hi))) {
         return false;
       }
-      k_scatter_hi_vnets_warp<<<wblocks, kCoarsenWarpThreads, 0, st>>>(
-          n_hi, d_hi_vlist.ptr, out->v_ptr.ptr, d_hi_pptr.ptr, d_enets_sorted.ptr, out->v_nets.ptr);
+      k_scatter_hi_vnets_block<<<n_hi, kBlockSize, 0, st>>>(
+          n_hi, d_hi_vlist.ptr, out->v_ptr.ptr, d_hi_pptr.ptr, d_enets_sorted.ptr,
+          out->v_nets.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
       out->v_nets_by_eadd = true;
     }
@@ -816,7 +874,7 @@ bool device_detect_communities(const DeviceComm& dc, DeviceDistGraph* g, int swe
     }
 
     if (dc.nranks > 1) {
-      // Sparse owner-routed remote community volume aggregation (zero [n] Allreduce)
+      // Sum remote community volume on the vertex owner.
       DevBuf<int> d_send_c(dc), d_recv_c(dc);
       DevBuf<int64_t> d_send_v(dc), d_recv_v(dc);
       std::vector<int64_t> sc((size_t)dc.nranks, 0), rc;

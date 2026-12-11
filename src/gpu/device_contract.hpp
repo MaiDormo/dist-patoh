@@ -37,9 +37,7 @@ bool device_gather_by_gid_i64(const DeviceComm& dc, int target_n, int target_v_l
                               const DevBuf<int64_t>& d_target_loc, const int* d_query_gid,
                               int n_queries, int64_t default_val, int64_t* d_out_vals);
 
-// Fast path of `device_gather_by_gid*` when `d_uniq_gid[0..n_uniq)` is already sorted ascending,
-// strictly unique, and strictly remote (in `[0..target_n) \ [target_v_lo..target_v_hi)`).
-// Skips remote filtering, CUB radix sort/unique, and final binary search.
+// Gather for a gid list that is already sorted, unique, and remote.
 bool device_gather_sorted_unique(const DeviceComm& dc, int target_n, int target_v_lo,
                                  int target_v_hi, int target_loc, const DevBuf<int>& d_target_v0,
                                  const DevBuf<int>& d_target_loc, const int* d_uniq_gid, int n_uniq,
@@ -53,12 +51,14 @@ bool device_gather_sorted_unique_i64(const DeviceComm& dc, int target_n, int tar
 // Build (or reuse cached) dense rank-local net table (`loc_net_gid`, `loc_net_w`,
 // `inc_loc_net`, `owned_loc_net`, `hub_loc_net`), sparse boundary-net / sharded-hub
 // `alltoallv` exchange plans, and sparse vertex halo (`vtx_halo`).
-// Zero `[nnets]` or `[n]` arrays or collectives.
 bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g);
 
 // Rebuild local vertex-to-net CSR incidence (`inc_ptr`, `inc_data`) from owned
 // + hub nets on GPU, then build rank-local net tables and sparse exchange plans.
-bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g);
+bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g,
+                            bool defer_incidence = false);
+// Build the deferred vertex-to-net CSR. No-op when incidence is already real.
+bool device_materialize_incidence(const DeviceComm& dc, DeviceDistGraph* g);
 
 // Coarsen / contract hypergraph through rank-local vertex map `d_map_loc` [g.loc], assemble
 // sharded hub nets (unsharding those <= hub_cap and re-sharding surviving hubs
@@ -73,7 +73,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
 // compact global net IDs across owned + surviving sharded hubs, update
 // metadata, and rebuild incidence.
 bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g,
-                               bool majority_owner = true);
+                               bool majority_owner = true, bool defer_incidence = false);
 
 // Global consensus check on whether `g` is small enough (and HBM has enough headroom)
 // to replicate onto every rank as a single-rank graph for coarsest-level solving.

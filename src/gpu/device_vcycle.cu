@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -14,8 +15,13 @@
 #include "gpu/device_contract.hpp"
 #include "gpu/device_refine.hpp"
 #include "gpu/device_refine_fm.hpp"
+#include "gpu/device_refine_lse.hpp"
 #include "gpu/device_util.cuh"
 #include "gpu/device_vcycle.hpp"
+
+namespace gpu {
+void device_set_locked_direct(bool on);
+}
 
 namespace {
 
@@ -145,8 +151,7 @@ __global__ void k_sum_all_vw(int loc, const int* __restrict__ vw_loc,
 
 constexpr int kPinBalBins = 256;
 
-// Accumulates per-rank degree histogram (+1 per vertex to keep rank cuts strictly non-empty
-// across zero-degree vertices) plus total raw incident pins in slot kPinBalBins.
+// Per-rank degree histogram. Each vertex adds 1. Slot kPinBalBins holds the pin count.
 __global__ void k_bin_deg_from_inc(int loc, int seg_loc, const int* __restrict__ flag,
                                    const int64_t* __restrict__ slot_ptr,
                                    const int64_t* __restrict__ inc_ptr,
@@ -759,8 +764,8 @@ __global__ void k_rep_fill_inc(int m_sub, int n_sub, const int64_t* __restrict__
   }
 }
 
-// Fast single-GPU induced subgraph + warp-parallel O(m) dedup + 2-kernel CSR transpose for
-// replicated coarsest graphs (nranks == 1, hub_ids.len == 0).
+// Induced subgraph, warp dedup, and CSR transpose.
+// Used when nranks == 1 and hub_ids is empty.
 bool extract_replicated_side_subgraph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
                                       int keep_side, gpu::DevBuf<int>* d_loc_map,
                                       gpu::DeviceDistGraph* out_sub) {
@@ -1151,7 +1156,7 @@ bool compute_pin_balanced_sub_v0(const gpu::DeviceComm& dc, int n_tot,
 
 // Extract vertices with g.part[li] == keep_side exclusively onto contiguous rank range
 // [r_start .. r_start + sub_nr - 1], then restrict out_sub to a self-contained sub-communicator
-// graph on ranks inside that range (zero [n] allocations or broadcasts!).
+// graph on the ranks inside that range.
 bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
                                        int keep_side, int r_start, int sub_nr,
                                        gpu::DevBuf<int>* d_loc_map, int* n_sub_out,
@@ -1223,7 +1228,7 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
     return cudaStreamSynchronize(st) == cudaSuccess;
   }
 
-  // Redistribute local vertex weights from src_pref -> v0_full via sparse gather (zero [n]!)
+  // Move local vertex weights from src_pref onto v0_full with a sparse gather.
   int sub_v_lo = v0_full[(size_t)dc.rank];
   int sub_v_hi = v0_full[(size_t)dc.rank + 1];
   int sub_loc = std::max(0, sub_v_hi - sub_v_lo);
@@ -1279,6 +1284,7 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
 
 int64_t compute_global_inc_pins(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g) {
   int64_t p = (int64_t)((g.inc_loc_net.len > 0) ? g.inc_loc_net.len : g.inc_data.len);
+  if (p == 0 && g.inc_deferred) p = g.inc_accounted_len;
   if (dc.nranks > 1) {
     gpu::ScopedMpiCtrlProf _mp(dc);
     MPI_Allreduce(MPI_IN_PLACE, &p, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
@@ -1753,9 +1759,8 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   int kl = k / 2;
   int kr = k - kl;
 
-  // Deep Multilevel Sub-Tree MPI_Comm_split (deep_mgp):
-  // Split ranks proportionally into Left [0..nr_l-1] and Right [nr_l..nranks-1]
-  // sub-communicators so both halves coarsen, solve, and refine concurrently in HBM.
+  // Split ranks into a left communicator [0, nr_l) and a right communicator [nr_l, nranks).
+  // The two sides coarsen, solve, and refine at the same time.
   if (params.deep_mgp && dc.nranks >= 2 && kl >= 2 && kr >= 2) {
     int nr_l = std::max(1, std::min(dc.nranks - 1, (dc.nranks * kl) / k));
     int nr_r = dc.nranks - nr_l;
@@ -1830,7 +1835,7 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     }
     if (!all_ok) return false;
 
-    // Sparse pull of completed sub-branch labels back to local vertices (zero [n] broadcasts!)
+    // Pull the finished sub-branch labels back onto the local vertices.
     gpu::DevBuf<int> d_empty, d_v0_side(dc), d_got(dc);
     if (n_left > 0) {
       int l_v_lo = v0_left_full[(size_t)dc.rank];
@@ -1968,6 +1973,102 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   return true;
 }
 
+int lse_mode_for_level(int level) {
+  if (level != 0) return 0;
+  const char* e = std::getenv("DIST_PATOH_LSE");
+  if (!e || e[0] == '\0' || e[0] == '0') return 0;
+  if (std::strcmp(e, "polish") == 0) return 2;
+  if (std::strcmp(e, "compare") == 0 || std::strcmp(e, "1") == 0) return 1;
+  return 0;
+}
+
+bool weights_within_eps(int64_t w0, int64_t w1, double eps) {
+  double cap = (1.0 + eps) * (double)(w0 + w1) / 2.0 + 1e-6;
+  return (double)w0 <= cap && (double)w1 <= cap;
+}
+
+bool lse_beats_jet(const gpu::LseRangeResult& lr, bool bal_jet, int64_t cut_jet) {
+  if (!lr.ran) return false;
+  if (lr.balanced != bal_jet) return lr.balanced;
+  return lr.cut < cut_jet;
+}
+
+// Finest-level k=2 gate. compare: Jet+FM and annealed LSE both start from the
+// projected labeling; the better balanced cut is kept. polish: LSE starts from
+// the Jet+FM labeling and replaces it only when the exact cut improves.
+// Coarser levels do not call this. Their start labeling is the Jet projection.
+bool k2_refine_maybe_lse(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
+                         gpu::DeviceDistGraph& fine, const gpu::RefineParams& lrp, bool do_loc_fm,
+                         int lse_mode, int vc_idx) {
+  auto jet_fm = [&]() -> bool {
+    if (!gpu::device_jet_refine(dc, &fine, lrp)) return false;
+    if (do_loc_fm && !gpu::device_localized_fm_bisect(dc, &fine, lrp, self_dc)) return false;
+    return true;
+  };
+  if (lse_mode == 0) return jet_fm();
+
+  cudaStream_t st = dc.stream;
+  int loc = 0;
+  if (!graph_v_range(st, fine, dc.rank, nullptr, nullptr, &loc)) return false;
+
+  gpu::DevBuf<int> proj(dc);
+  gpu::DevBuf<int> jet_part(dc);
+  if (lse_mode == 1) {
+    if (!proj.ensure((size_t)loc)) return false;
+    if (loc > 0 && cudaMemcpyAsync(proj.ptr, fine.part.ptr, (size_t)loc * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (!jet_fm()) return false;
+
+  int64_t cut_jet = 0;
+  int64_t w0j = 0;
+  int64_t w1j = 0;
+  if (!gpu::device_cut_connectivity(dc, fine, &cut_jet) ||
+      !gpu::device_part_weights(dc, fine, &w0j, &w1j)) {
+    return false;
+  }
+  bool bal_jet = weights_within_eps(w0j, w1j, lrp.eps);
+  if (!jet_part.ensure((size_t)loc)) return false;
+  if (loc > 0 && cudaMemcpyAsync(jet_part.ptr, fine.part.ptr, (size_t)loc * sizeof(int),
+                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+    return false;
+  }
+  if (lse_mode == 1) {
+    if (loc > 0 && cudaMemcpyAsync(fine.part.ptr, proj.ptr, (size_t)loc * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+    fine.has_ghosts = false;
+    fine.ghost_bins = 0;
+  }
+
+  gpu::LseRangeResult lr;
+  if (!gpu::device_lse_range_refine(dc, &fine, lrp, &lr)) return false;
+  bool keep = lse_beats_jet(lr, bal_jet, cut_jet);
+  if (!keep) {
+    if (loc > 0 && cudaMemcpyAsync(fine.part.ptr, jet_part.ptr, (size_t)loc * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+    fine.has_ghosts = false;
+    fine.ghost_bins = 0;
+  }
+  if (dc.rank == 0) {
+    const char* mode = (lse_mode == 2) ? "polish" : "compare";
+    std::fprintf(stderr,
+                 "[LSE] vc=%d mode=%s ran=%d skip=%s cut_jet=%lld cut_lse=%lld kept=%s "
+                 "bal_jet=%d bal_lse=%d wj=%lld/%lld wl=%lld/%lld thr=%d moved=%d mean_x=%.4f\n",
+                 vc_idx, mode, (int)lr.ran, lr.skip ? lr.skip : "-", (long long)cut_jet,
+                 (long long)lr.cut, keep ? "lse" : "jet", (int)bal_jet, (int)lr.balanced,
+                 (long long)w0j, (long long)w1j, (long long)lr.w0, (long long)lr.w1,
+                 lr.best_threshold, lr.n_moved, lr.mean_x);
+    std::fflush(stderr);
+  }
+  return true;
+}
+
 bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                        gpu::DeviceDistGraph* g, int k, const gpu::VCycleParams& params,
                        int64_t tot_w, int glob_cap, bool locked_part, uint64_t vc_seed,
@@ -2032,6 +2133,14 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   int stall_levels = 0;
   int pin_stall_levels = 0;
   int64_t prev_pins = locked_part ? compute_global_inc_pins(dc, stack.back().g) : 0;
+  {
+  // Direct hub reshard for this coarsen loop. Cleared before materialize and refinement.
+  struct LockedDirectGuard {
+    LockedDirectGuard() { gpu::device_set_locked_direct(true); }
+    ~LockedDirectGuard() { gpu::device_set_locked_direct(false); }
+    LockedDirectGuard(const LockedDirectGuard&) = delete;
+    LockedDirectGuard& operator=(const LockedDirectGuard&) = delete;
+  } lock_direct;
   while (stack.back().g.n > fold_target && levels < params.max_levels) {
     int prev_n = stack.back().g.n;
     int prev_nnets = stack.back().g.nnets;
@@ -2120,6 +2229,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       graph_v_range(st, cg, dc.rank, nullptr, nullptr, &loc_cg);
       int64_t loc_pins =
           (int64_t)((cg.inc_loc_net.len > 0) ? cg.inc_loc_net.len : cg.inc_data.len);
+      if (loc_pins == 0 && cg.inc_deferred) loc_pins = cg.inc_accounted_len;
       int64_t tot_pins = loc_pins;
       int64_t pins_min = loc_pins, pins_max = loc_pins;
       int64_t own_max = (int64_t)cg.owned_data.len, hub_max = (int64_t)cg.hub_data.len;
@@ -2150,7 +2260,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
           k_prof_hub_hist<<<grid_for(cg.n_owned_hubs), kBlockSize, 0, st>>>(
               cg.n_owned_hubs, cg.owned_hub_size.ptr, d_hist7.ptr);
         }
-        if (loc_cg > 0) {
+        if (loc_cg > 0 && cg.inc_ptr.ptr && cg.inc_ptr.len >= (size_t)loc_cg + 1) {
           k_prof_deg_max<<<grid_for(loc_cg), kBlockSize, 0, st>>>(loc_cg, cg.inc_ptr.ptr,
                                                                   d_hist7.ptr + 6);
         }
@@ -2219,9 +2329,13 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       pin_stall_levels = 0;
     }
   }
+  }
 
   int coarse_n = stack.back().g.n;
   int kept_frames = (int)stack.size();
+  for (auto& fr : stack) {
+    if (!gpu::device_materialize_incidence(dc, &fr.g)) return false;
+  }
 
   // --- Phase 2: Coarsest Initial Partitioning (or Exact Locked Projection in V-Cycle 2+) ---
   gpu::RefineParams rp;
@@ -2416,9 +2530,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
     if (k == 2) {
       trace_refine(fine, l, "proj");
-      if (!gpu::device_jet_refine(dc, &fine, lrp)) return false;
-      if (do_loc_fm) {
-        if (!gpu::device_localized_fm_bisect(dc, &fine, lrp, self_dc)) return false;
+      if (!k2_refine_maybe_lse(dc, self_dc, fine, lrp, do_loc_fm, lse_mode_for_level(l), vc_idx)) {
+        return false;
       }
       trace_refine(fine, l, "post");
     } else {
@@ -2865,7 +2978,7 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
-  // Sparse owner-routed sharded hub W-word bitmask reduction (zero [nnets] or [S*k] arrays!)
+  // Owner-routed hub bitmask reduction. One W-word mask per owned hub.
   int n_hubs = (int)g.hub_ids.len;
   bool do_hubs = false;
   if (g.has_hub_plan) {

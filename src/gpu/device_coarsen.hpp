@@ -20,7 +20,7 @@ struct CoarsenOutput {
   bool shrunk = false;
 };
 
-// Fast GPU+NCCL modularity-weighted label propagation on small nets to populate g->comm_id.
+// Modularity-weighted label propagation on small nets. Writes g->comm_id.
 bool device_detect_communities(const DeviceComm& dc, DeviceDistGraph* g, int sweeps, uint64_t seed);
 
 // Perform one full GPU-resident coarsening + arbitration + parent-contraction + remap (+ dedup)

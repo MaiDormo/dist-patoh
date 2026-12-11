@@ -237,7 +237,7 @@ inline bool fetch_v_range(cudaStream_t st, const DevBuf<int>& v0, int rank, int*
   return true;
 }
 
-// Fast zero-sync vertex range lookup using host-cached range on DeviceDistGraph when available.
+// Vertex range from the host-cached [v_lo, v_hi) on DeviceDistGraph.
 inline bool graph_v_range(cudaStream_t st, const DeviceDistGraph& g, int rank, int* v_lo, int* v_hi, int* loc) {
   if (g.has_v_range && rank == g.rank) {
     if (v_lo) *v_lo = g.v_lo;

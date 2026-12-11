@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -187,6 +188,7 @@ void print_prof_telemetry(const gpu::KWayStats& ks, int nranks) {
 struct BenchCfg {
   std::string mtx;
   std::string name;
+  std::string part_out;
   int synth_scale = 0;
   int synth_avg = 12;
   int k = 2;
@@ -289,14 +291,76 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
       MPI_Abort(MPI_COMM_WORLD, 1);
     }
   }
+  // A/B verification aid: a fingerprint of the final partition.  Each rank FNV-1a hashes its
+  // local part block and rank 0 folds the per-rank hashes in rank order, so the printed value
+  // is identical for identical partitions and changes if any single label differs.  Purely
+  // observational: it never feeds back into partitioning.
+  uint64_t part_hash = 0;
+  {
+    std::vector<int> h_part;
+    uint64_t loc_h = 1469598103934665603ULL;
+    if (dg.part.len > 0) {
+      if (!dg.part.download(h_part)) return 1;
+      for (int v : h_part) {
+        loc_h ^= (uint64_t)(uint32_t)v;
+        loc_h *= 1099511628211ULL;
+      }
+    }
+    std::vector<uint64_t> all_h((size_t)std::max(1, nranks), 0);
+    if (MPI_Gather(&loc_h, 1, MPI_UINT64_T, all_h.data(), 1, MPI_UINT64_T, 0, dc.comm) !=
+        MPI_SUCCESS) {
+      return 1;
+    }
+    if (rank == 0) {
+      uint64_t h = 1469598103934665603ULL;
+      for (int r = 0; r < nranks; ++r) {
+        for (int b = 0; b < 8; ++b) {
+          h ^= (all_h[(size_t)r] >> (8 * b)) & 0xffULL;
+          h *= 1099511628211ULL;
+        }
+      }
+      part_hash = h;
+    }
+  }
+
+  // Optional partition dump: gather dg.part (each rank's contiguous slice
+  // [v0[rank], v0[rank+1]) of the host DistGraph) to rank 0 and write one label per
+  // matrix row, the format score_part --part consumes.
+  if (!cfg.part_out.empty() && ok) {
+    std::vector<int> h_loc;
+    if (dg.part.len > 0 && !dg.part.download(h_loc)) return 1;
+    int loc_n = (int)h_loc.size();
+    std::vector<int> counts((size_t)nranks, 0), displs((size_t)nranks, 0);
+    if (MPI_Gather(&loc_n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, dc.comm) != MPI_SUCCESS)
+      return 1;
+    int tot = 0;
+    for (int r = 0; r < nranks; ++r) {
+      displs[(size_t)r] = tot;
+      tot += counts[(size_t)r];
+    }
+    std::vector<int> all_part((size_t)(rank == 0 ? tot : 0), 0);
+    if (MPI_Gatherv(h_loc.data(), loc_n, MPI_INT, all_part.data(), counts.data(), displs.data(),
+                    MPI_INT, 0, dc.comm) != MPI_SUCCESS)
+      return 1;
+    if (rank == 0) {
+      std::ofstream out(cfg.part_out);
+      if (!out) return 1;
+      for (int v : all_part) out << v << '\n';
+      out.flush();
+      if (!out) return 1;
+    }
+  }
+
   if (rank == 0) {
     std::printf(
         "GPU_BENCH name=%s ranks=%d k=%d n=%d nnets=%d pins=%lld load_ms=%.1f upload_ms=%.1f "
         "ms_total=%.1f ms_coarsen=%.1f ms_init=%.1f ms_refine=%.1f "
-        "coarse_n=%d cut=%lld km1=%lld imb=%.5f balanced=%d peak_dev_mb=%.2f ok=%d\n",
+        "coarse_n=%d cut=%lld km1=%lld imb=%.5f balanced=%d peak_dev_mb=%.2f ok=%d "
+        "part_hash=%016llx\n",
         tag.c_str(), nranks, cfg.k, g.n, g.nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
         ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
-        ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1048576.0), ok ? 1 : 0);
+        ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1048576.0), ok ? 1 : 0,
+        (unsigned long long)part_hash);
     if (cfg.prof) print_prof_telemetry(ks, nranks);
     std::fflush(stdout);
   }
@@ -356,6 +420,8 @@ int main(int argc, char** argv) {
       cfg.mtx = next_s();
     else if (a == "--name")
       cfg.name = next_s();
+    else if (a == "--part-out")
+      cfg.part_out = next_s();
     else if (a == "--rmat")
       cfg.synth_scale = std::atoi(next_s().c_str());
     else if (a == "--avg")

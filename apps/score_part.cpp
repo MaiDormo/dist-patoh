@@ -4,6 +4,7 @@
 //   --order: one vertex id per line (row permutation).
 // Prints connectivity, cut-net, edge-cut/2, imbalance, and block densities.
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -52,6 +53,23 @@ int main(int argc, char** argv) {
   KWayScore s = score_kway(a, labels, k);
   printf("cut_net=%ld connectivity=%ld edge_cut2=%ld imbalance=%.4f k=%d\n",
          s.cut_net, s.connectivity, s.edge_cut2, s.imbalance, s.k);
+  // Communication volume (row-net model): sum_e (|e| - max_part_pins(e)) over column nets.
+  // Printed on its own line so the existing baseline parsers (run_full_comparison.py,
+  // run_baseline_table.py, run_kahypar_baseline.py) keep matching the line above verbatim.
+  {
+    long long vol = comm_volume(a, labels, k);
+    if (const char* sc = std::getenv("SCORE_PART_SELFCHECK")) {
+      if (sc[0] == '1') {
+        long long ref = comm_volume_ref(a, labels, k);
+        if (ref != vol) {
+          fprintf(stderr, "[score_part SELFCHECK FAIL] comm_volume=%lld ref=%lld\n", vol, ref);
+          return 3;
+        }
+        fprintf(stderr, "[score_part SELFCHECK OK] volume=%lld\n", vol);
+      }
+    }
+    printf("volume=%lld\n", vol);
+  }
   CSR ap = permute_csr(a, order_by_label(labels, k));
   for (int W : {8, 16, 32, 64})
     printf("density_W%d=%.4f\n", W, block_density(ap, W));

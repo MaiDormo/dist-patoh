@@ -260,7 +260,8 @@ __global__ void k_rep_lookup_hub_w(int n_hub_nets, int n_w_pairs,
 
 namespace gpu {
 
-bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool majority_owner) {
+bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool majority_owner,
+                               bool defer_incidence) {
   if (!g) return false;
   cudaStream_t st = dc.stream;
 
@@ -559,7 +560,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   }
   if (local_owned > 0 && !fill_iota_i32(st, local_owned, owned_base, &g->owned_ids)) return false;
 
-  // Copy compacted weights out of pool-backed d_out_w so g->owned_w owns independent HBM.
+  // Copy compacted weights into g->owned_w.
   if (local_owned > 0) {
     if (!g->owned_w.ensure((size_t)local_owned) ||
         cudaMemcpyAsync(g->owned_w.ptr, d_out_w.ptr, (size_t)local_owned * sizeof(int),
@@ -672,7 +673,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   g->g0_flat.reset();
   g->g1_flat.reset();
 
-  return device_build_incidence(dc, g);
+  return device_build_incidence(dc, g, defer_incidence);
 }
 
 bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& g, int max_n,

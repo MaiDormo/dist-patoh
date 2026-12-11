@@ -90,7 +90,7 @@ __global__ void k_mark_hub_loc_nets_from_owned(int n_owned, int n_loc_nets, int 
   }
 }
 
-// One warp per local vertex when scanning incidence lists to avoid divergence on power-law hubs.
+// One warp per local vertex. The warp walks that vertex's incidence list.
 __global__ void k_extract_2way_seeds_warp(
     int loc, int v_lo, int n_loc_nets, bool unit_net_w, const int64_t* __restrict__ inc_ptr,
     const int* __restrict__ inc_loc_net, const int* __restrict__ loc_net_w,
@@ -818,7 +818,7 @@ __global__ void k_pocket_fm_bisect(
       int s0_old = in0_old + e0, s1_old = in1_old + e1;
       int s0_new = in0_new + e0, s1_new = in1_new + e1;
 
-      // Fast skip if neither side crosses {0, 1, 2} criticality boundary
+      // Skip when neither side crosses the {0, 1, 2} criticality boundary.
       if ((s0_old >= 3 && s0_new >= 3) && (s1_old >= 3 && s1_new >= 3)) continue;
 
       int64_t pb = pnet_pin_ptr[me], pe = pnet_pin_ptr[me + 1];
@@ -1467,8 +1467,7 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
               return false;
             }
 
-            // Launch CTA-per-pocket FM kernel (micro-slack floor enables heterogeneous-weight swaps
-            // on tight-eps partitions; global rebalance + monotonic guard enforces exact balance)
+            // One CTA per pocket. micro is the per-pocket slack floor.
             int64_t rem0 = std::max<int64_t>(0, cap - best_w0);
             int64_t rem1 = std::max<int64_t>(0, cap - best_w1);
             int64_t div_p = (int64_t)std::max(1, std::min(glob_Bw, 8));
@@ -2155,7 +2154,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
       }
       if (glob_Bw <= 0) continue;
 
-      // Gather wave vertices first so we can mask them out for exact net_has_excl
+      // Collect this wave's vertices, then mask them out of net_has_excl.
       int tot_wv = 0;
       ScratchBuf<int64_t> d_wp_v_ptr;
       ScratchBuf<uint64_t> d_vk_s;
@@ -2369,7 +2368,7 @@ bool device_localized_fm_bisect(const DeviceComm& dc, DeviceDistGraph* g,
                                 const RefineParams& params, const DeviceComm* self_dc_opt) {
   if (!g || g->n <= 1) return true;
 
-  // Regime A: replicate compact coarse/mid levels for zero rank-boundary friction + P-way multi-start
+  // Regime A: copy the coarse graph onto every rank and run one start per rank.
   if (dc.nranks > 1 &&
       device_can_replicate_coarsest(dc, *g, kFmReplicateMaxN, kFmReplicateMaxPins)) {
     const DeviceComm* sdc = self_dc_opt;
@@ -2450,7 +2449,7 @@ bool device_localized_fm_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
   if (k == 2) return device_localized_fm_bisect(dc, g, params, self_dc_opt);
   if (g->n <= 1) return true;
 
-  // Regime A: replicate compact coarse/mid levels for zero rank-boundary friction + P-way multi-start
+  // Regime A: copy the coarse graph onto every rank and run one start per rank.
   if (dc.nranks > 1 &&
       device_can_replicate_coarsest(dc, *g, kFmReplicateMaxN, kFmReplicateMaxPins)) {
     const DeviceComm* sdc = self_dc_opt;

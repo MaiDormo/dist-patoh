@@ -12,6 +12,15 @@
 #include "gpu/device_contract.hpp"
 #include "gpu/device_util.cuh"
 
+namespace gpu {
+namespace detail {
+int sort_end_bit_hi32(int64_t hi_count);
+bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
+                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                                bool trim_invalid, int end_bit);
+}  // namespace detail
+}  // namespace gpu
+
 namespace {
 
 using namespace gpu::detail;
@@ -290,7 +299,7 @@ __global__ void k_materialize_parent_attrs(
   if (pcomm_ext) pcomm_ext[eu] = -1;
 }
 
-// ---------- Coarsening kernels (100% rank-local [loc] + sparse halo/root tables) ----------
+// ---------- Coarsening kernels. Arrays are length loc, plus sparse halo and root tables. ----------
 
 __global__ void k_init_pw_loc(int loc, int v_lo, const int* __restrict__ vw_loc,
                               int* __restrict__ loc_parent, int* __restrict__ loc_weight) {
@@ -355,8 +364,8 @@ __global__ void k_scatter_active_list(int loc, const int* __restrict__ active_fl
   if (li < loc && active_flag[li]) active_li[(int)active_slot[li]] = li;
 }
 
-// Warp-level shared-memory open-addressed 2-hop rating for active local roots
-// `e_pins` stores pre-remapped extended vertex indices `eu in [0..ext_len)` (zero binary search!).
+// Warp shared-memory 2-hop rating for active local roots.
+// e_pins holds extended vertex indices eu in [0, ext_len).
 __global__ void k_propose_root_warp(
     int n_act, const int* __restrict__ act_li, int v_lo, int ext_len, int c_max, uint64_t seed,
     int round_id, bool sink_first, int wnorm_mode, bool top_nets,
@@ -384,8 +393,7 @@ __global__ void k_propose_root_warp(
   int r_comm = loc_comm_id ? loc_comm_id[li] : 0;
 
   int64_t mb = root_ptr[li], me = root_ptr[li + 1];
-  // Pre-route obviously high-degree unconstrained roots straight to the 4096-slot CTA kernel
-  // so they skip a guaranteed-to-overflow 256-slot warp traversal.
+  // Degree above 96, with no community ids, goes to the 4096-slot block kernel.
   if (!pcomm_ext) {
     int64_t tot_deg = 0;
     for (int64_t mi = mb; mi < me; ++mi) {
@@ -798,7 +806,7 @@ __global__ void k_ovf2_emit_pins(
   }
 }
 
-// Warp-parallel exact run-length reduction over sorted (bi, c) entries (32x faster per mega-root)
+// Warp run-length reduction over sorted (bi, c) entries.
 __global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2_li, int v_lo,
                                     uint64_t seed, int round_id, bool sink_first, int wnorm_mode,
                                     const int* __restrict__ loc_weight,
@@ -963,7 +971,7 @@ __global__ void k_anchor_large_owned(
   }
 }
 
-// ---------- Sharded hub anchor proposal kernels (zero [n], zero Allgather, zero bsearch!) ----------
+// ---------- Sharded hub anchor proposal ----------
 
 __global__ void k_hub_local_anchors(int n_hubs, int v_lo, int v_hi, uint64_t seed, int round_id,
                                     const int64_t* __restrict__ hub_ptr,
@@ -1136,7 +1144,7 @@ __global__ void k_commit_hub_anchors(int loc, const unsigned long long* __restri
   out_target[li] = (int)(~(uint32_t)(b & 0xffffffffULL));
 }
 
-// ---------- GPU mutual / star arbitration kernels (100% rank-local [loc]) ----------
+// ---------- Mutual and star arbitration. Arrays are length loc. ----------
 
 __global__ void k_arb_count_send(int loc, int nranks, const int* __restrict__ v0,
                                  const int* __restrict__ target, int* __restrict__ send_cnt) {
@@ -1190,7 +1198,7 @@ __global__ void k_arb_recv_keys_ordered(int n_in, const int* __restrict__ order_
   uint32_t lo = (uint32_t)recv_buf[ri * 5 + 2];
   uint32_t hi = (uint32_t)recv_buf[ri * 5 + 3];
   int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
-  // Encode (d asc, ~sc32 asc) -> stable sort preserves deterministic (pair_hash, s) order on ties
+  // Sort key is (destination, ~score).
   uint32_t sc32 =
       (sc > (int64_t)0xffffffffu) ? 0xffffffffu : (sc < 0 ? 0u : (uint32_t)sc);
   out_keys[pos] = ((uint64_t)(uint32_t)d << 32) | (uint64_t)(~sc32);
@@ -1518,8 +1526,7 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
         cudaMemsetAsync(d_acc_flag.ptr, 0, (size_t)n_in * sizeof(int), st) != cudaSuccess) {
       return false;
     }
-    // Pass 1: strict deterministic total order on (pair_hash(s,d), s) eliminates recv_buf arrival
-    // order before Pass 2 stable radix sort by (d asc, ~sc32 asc).
+    // Pass 1 orders proposals by (pair hash, source). Pass 2 orders by (destination, ~score).
     k_arb_recv_tie_keys<<<grid_for(n_in), kBlockSize, 0, st>>>(n_in, seed, round_id, d_recv_buf.ptr,
                                                                d_tk0.ptr, d_ti0.ptr);
     if (cudaGetLastError() != cudaSuccess ||
@@ -1589,9 +1596,7 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
     MPI_Allreduce(&got_loc, &got_all, 1, MPI_INT, MPI_SUM, dc.comm);
   }
 
-  // Maintain flat-root invariant in 1 sparse gather hop (zero [n] Allgatherv!):
-  // Before the round every parent[x] was a root; after the round targets remained roots, so
-  // parent[parent[x]] is guaranteed to be a root globally.
+  // parent[x] = parent[parent[x]], one sparse gather.
   if (got_all > 0) {
     gpu::DevBuf<int> d_p_flat(dc);
     if (!d_p_flat.ensure((size_t)loc) ||
@@ -1648,8 +1653,8 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   LocalSmallNets sn;
   if (!build_local_small_nets(dc, g, v_lo, v_hi, loc, &sn)) return false;
 
-  // Build one sparse peer-to-peer halo covering all remote pins in sn.e_pins U g.owned_data,
-  // then remap transient sn.e_pins in-place to extended indices [0..loc+n_ghost) (zero bsearch!).
+  // Halo over remote pins in sn.e_pins and g.owned_data.
+  // Remap sn.e_pins to extended indices [0, loc + n_ghost).
   DeviceVertexHalo coarsen_halo;
   if (!device_halo_build(dc, g.n, v_lo, v_hi, loc, g.v0, sn.e_pins.ptr, (int64_t)sn.e_pins.len,
                          &coarsen_halo, g.owned_data.ptr, (int64_t)g.owned_data.len)) {
@@ -1674,8 +1679,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     int round_id = params.pass_seed * 17 + pass;
     bool sink_first = (pass >= 1 && lvl_merges * 4 < g.n);
 
-    // Materialize direct-indexed parent_ext, pweight_ext, pcomm_ext [0..ext_len) once per pass
-    // so inner pin loops perform zero binary searches.
+    // Fill parent, weight, and community arrays indexed by extended vertex id.
     DevBuf<int> d_parent_ext(dc), d_pweight_halo(dc);
     ScratchBuf<int> d_pw_ext, d_pc_ext;
     const int* parent_ext_ptr = d_loc_parent.ptr;
@@ -1694,8 +1698,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
         pcomm_ext_ptr = has_comm ? d_pc_ext.ptr : nullptr;
       }
     } else if (pass == 0) {
-      // Pass 0 fast path: d_loc_parent[li] == v_lo + li identically -> zero NCCL for parent_ext,
-      // and direct halo pull for (weight, comm_id) with zero sort/unique/gather!
+      // Pass 0: parent is the vertex id. Pull weight and community id through the halo.
       if (!d_parent_ext.ensure((size_t)ext_len)) return false;
       if (ext_len > 0) {
         k_init_pass0_parent_ext<<<grid_for(ext_len), kBlockSize, 0, st>>>(
@@ -1806,7 +1809,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       if (cudaGetLastError() != cudaSuccess) return false;
       if (pass >= 1) {
         int64_t n_u = 0;
-        if (!cub_sort_unique_u64(st, &d_rm_keys, &d_rm_sorted, &n_u)) return false;
+        if (!detail::cub_sort_unique_u64_endbit(st, &d_rm_keys, &d_rm_sorted, &n_u, false,
+                                              detail::sort_end_bit_hi32(loc))) {
+          return false;
+        }
         k_unpack_root_members<<<grid_for(n_root_mem), kBlockSize, 0, st>>>(
             n_root_mem, d_rm_sorted.ptr, d_root_members.ptr);
       } else {
@@ -1960,8 +1966,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       }
     }
 
-    // Large-owned and sharded-hub fallback anchor proposals for unmatched roots (deterministic
-    // 64-bit atomicMax on (norm_score, ~target) eliminates thread-arrival races).
+    // Anchor proposals for unmatched roots on large owned nets and sharded hubs.
     ScratchBuf<unsigned long long> d_hub_best;
     if (loc > 0) {
       if (!d_hub_best.ensure((size_t)loc, st) ||
@@ -2001,8 +2006,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     }
     lvl_merges += got;
 
-    // Micro-round 2: retry c_max-rejected sources on their 2nd-best valid sink without rebuilding
-    // halos or re-traversing nets (Ronzani & Silvano top-Pi idea adapted for capacitated stars).
+    // Retry sources rejected by the weight cap on their second sink.
     if (top2_en && got > 0) {
       int loc_retry = 0;
       if (loc > 0) {
@@ -2043,7 +2047,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   sn = LocalSmallNets{};
   coarsen_halo.reset();
 
-  // Pair remaining small isolated local roots so stalled passes still shrink
+  // Pair remaining isolated local roots.
   if (lvl_merges * 8 < g.n) {
     int n_iso = 0;
     if (loc >= 2) {
@@ -2063,8 +2067,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
         return false;
       }
       if (n_iso >= 2) {
-        // Deterministically sort collected unmatched roots by (comm_id, weight, li) so fallback
-        // pairing has zero thread-arrival dependence and groups same-community light roots first.
+        // Sort unmatched roots by (community id, weight, local index).
         ScratchBuf<uint64_t> d_ik0, d_ik1;
         ScratchBuf<int> d_iso_sorted;
         if (!d_ik0.ensure((size_t)n_iso, st)) return false;
@@ -2100,7 +2103,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       MPI_Allreduce(MPI_IN_PLACE, &any_iso, 1, MPI_INT, MPI_MAX, dc.comm);
     }
     if (any_iso) {
-      // 1-hop flat-root compression so any remote vertex pointing at a paired root updates
+      // parent[x] = parent[parent[x]] after isolate pairing.
       DevBuf<int> d_p_flat(dc);
       if (!d_p_flat.ensure((size_t)loc) ||
           !device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_parent, d_loc_parent.ptr,
@@ -2111,7 +2114,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     }
   }
 
-  // Assign contiguous coarse IDs per rank + local new vw entirely on GPU (zero [n] Allgatherv!)
+  // Contiguous coarse ids per rank, and the new local vertex weights.
   ScratchBuf<int> d_is_root;
   ScratchBuf<int64_t> d_rslot_ptr;
   int64_t loc_roots64 = 0;
@@ -2173,7 +2176,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   d_v0_new.reset();
 
   if (ncoarse > 0) {
-    if (!device_dedup_compact_nets(dc, &res.coarse, /*majority_owner=*/true)) return false;
+    if (!device_dedup_compact_nets(dc, &res.coarse, /*majority_owner=*/true,
+                                   /*defer_incidence=*/true)) {
+      return false;
+    }
   }
   if (has_comm) {
     DevBuf<int> d_loc_comm;

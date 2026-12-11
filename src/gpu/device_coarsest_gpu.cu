@@ -1079,7 +1079,7 @@ __global__ void k_fresh_init_Y(int n, uint64_t seed, float* __restrict__ Y) {
 }
 
 // Step 1 of B*B^T: z_net[ni][c] = (w_eff[ni] / |e|^2) * sum_{v∈ni} inv_sqrt_dv[v] * Y[c][v]
-// Zero atomics, 100% bitwise deterministic.
+// No atomics. The sums are bitwise deterministic.
 __global__ void k_fresh_bipartite_step_e(int n, int m, const int64_t* __restrict__ e_ptr,
                                          const int* __restrict__ e_pins,
                                          const float* __restrict__ ew_eff,
@@ -2302,7 +2302,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     if (cudaGetLastError() != cudaSuccess) return false;
 
     // GPU FRESHPart-lite Stage 1: Base + Geometry-Feedback Bipartite Laplacian Embeddings
-    // Strictly appended at slots [B .. B + K_fresh) so zero existing Dipole/Fiedler/GGGP starts are displaced.
+    // Append fresh starts at slots [B, B + K_fresh). Existing starts stay in [0, B).
     ScratchBuf<uint8_t> d_net_ray_span;
     ScratchBuf<float> d_fresh_cent;
     int fresh_iters = (tot_pins > 1000000) ? 18 : ((tot_pins > 200000) ? 26 : 36);

@@ -66,8 +66,7 @@ inline bool should_try_two_tier_topo(const gpu::DeviceComm& dc) {
   return dc.nranks >= 16 && dc.num_nodes >= 2 && dc.node_size >= 2;
 }
 
-// Persistent one-sided RMA count exchange (block_len int64_t counts per peer).
-// Only non-zero peer blocks invoke MPI_Put, avoiding O(P^2) MPI_Alltoall control traffic.
+// RMA exchange of block_len int64 counts per peer. MPI_Put runs for non-zero blocks.
 bool exchange_count_blocks_i64(MPI_Comm comm, int rank, int nr, int block_len, int rma_mode,
                                MPI_Win* win_slot, int64_t** buf_slot,
                                const int64_t* send_blocks, const int64_t* peer_totals,
@@ -215,11 +214,9 @@ bool nccl_p2p_exchange(ncclComm_t comm, cudaStream_t stream, int rank, int nrank
   return true;
 }
 
-// Factorized 2-hop Alltoallv for homogeneous M-node x S-GPU clusters:
-//   Step 1 (NVLink node_comm, S peers): route (n_d, l_d) chunks to local lane l_d
-//   Step 2 (Multi-NIC bridge_comm, M peers): coalesce S source lanes per dest node n_d
-// Because Step 2 sends nodes in n_s=0..M-1 outer and local lanes l_s=0..S-1 inner,
-// chunks land at final destination (n_d, l_d) already in canonical source-rank order 0..P-1.
+// Two-hop alltoallv on an M-node by S-GPU cluster.
+// Step 1 routes each (dest node, dest lane) chunk onto the local lane.
+// Step 2 sends nodes outer and lanes inner. Arrival order is source rank 0..P-1.
 bool compute_two_tier_plan(const gpu::DeviceComm& dc, const std::vector<int64_t>& unit_send_counts,
                            bool compute_glob_sum, gpu::TwoTierA2APlan* plan) {
   if (!plan || (int)unit_send_counts.size() != dc.nranks) return false;
@@ -824,7 +821,7 @@ void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes) {
   size_t total = 0;
   for (const auto& s : dc->free_pool) total += s.second;
   while (total > kMaxDevPoolBytes && !dc->free_pool.empty()) {
-    // Evict largest cached slab first so giant transient buffers return immediately to CUDA.
+    // Free the largest cached slab first.
     int largest = 0;
     for (int i = 1; i < (int)dc->free_pool.size(); ++i) {
       if (dc->free_pool[(size_t)i].second > dc->free_pool[(size_t)largest].second) largest = i;

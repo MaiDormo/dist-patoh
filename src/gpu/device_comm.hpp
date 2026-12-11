@@ -188,9 +188,7 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
                       const std::vector<int64_t>& send_counts, DevBuf<int64_t>& recv,
                       std::vector<int64_t>& recv_counts);
 
-// Fast path when `recv_counts` is already known on every rank (e.g., precomputed halo,
-// boundary-net, or hub plans, or the reply phase of a symmetric gather). Skips the host
-// count-exchange collective on the flat path and reuses cached two-tier plans when supplied.
+// Alltoallv when recv_counts is already known on every rank.
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int>& send,
                             const std::vector<int64_t>& send_counts,
                             const std::vector<int64_t>& recv_counts, DevBuf<int>& recv,

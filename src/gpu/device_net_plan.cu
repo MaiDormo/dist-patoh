@@ -2,10 +2,21 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "gpu/device_contract.hpp"
 #include "gpu/device_util.cuh"
+
+namespace gpu {
+namespace detail {
+int sort_end_bit_hi32(int64_t hi_count);
+bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
+                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                                bool trim_invalid, int end_bit);
+}  // namespace detail
+}  // namespace gpu
 
 namespace {
 
@@ -145,12 +156,27 @@ __global__ void k_unpack_ve_pairs(int64_t n_pairs, int v_lo, int v_hi,
 
 __global__ void k_extract_inc(int64_t n_uniq, int loc, const uint64_t* __restrict__ uniq_keys,
                               int* __restrict__ deg, int* __restrict__ inc_data) {
-  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_uniq) return;
-  uint64_t kv = uniq_keys[i];
-  uint32_t lv = (uint32_t)(kv >> 32);
-  inc_data[i] = (int)(uint32_t)(kv & 0xffffffffULL);
-  if ((int)lv < loc) atomicAdd(&deg[lv], 1);
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int lane = threadIdx.x & 31;
+  const bool valid = i < n_uniq;
+  uint32_t lv = 0;
+  if (valid) {
+    const uint64_t kv = uniq_keys[i];
+    inc_data[i] = (int)(uint32_t)kv;
+    lv = (uint32_t)(kv >> 32);
+  }
+  // One atomicAdd per contiguous run of the same local vertex in this warp.
+  // Lane 0 starts a run. Lanes outside the local range use a unique key.
+  const bool in = valid && (int)lv < loc;
+  const uint32_t key = in ? lv : (0x80000000u | (uint32_t)lane);
+  const uint32_t prev = __shfl_up_sync(0xffffffffu, key, 1, 32);
+  const bool start = (lane == 0) || (prev != key);
+  const unsigned starts = __ballot_sync(0xffffffffu, start);
+  if (in && start) {
+    const unsigned higher = (lane == 31) ? 0u : (starts >> (lane + 1));
+    const int next = higher ? (lane + __ffs(higher)) : 32;
+    atomicAdd(&deg[(int)lv], next - lane);
+  }
 }
 
 }  // namespace
@@ -185,8 +211,7 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
   size_t n_owned = g->owned_ids.len;
   size_t n_hubs = g->hub_ids.len;
 
-  // Step A: Discover boundary owned nets pushed to remote ranks first so the local net table
-  // is built strictly in O(n_loc_nets) rather than O(tot_inc_pins).
+  // Boundary owned nets that this rank sends to other ranks.
   DevBuf<int> d_recv_gid(dc), d_recv_w(dc);
   if (dc.nranks <= 1) {
     g->net_send_cnt.assign(1, 0);
@@ -204,8 +229,9 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
           tot_owned, (int)n_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_ptr.ptr,
           g->owned_data.ptr, d_pairs.ptr);
       if (cudaGetLastError() != cudaSuccess ||
-          !cub_sort_unique_u64(st, &d_pairs, &d_uniq_pairs, &n_pairs,
-                               /*trim_invalid=*/true)) {
+          !detail::cub_sort_unique_u64_endbit(st, &d_pairs, &d_uniq_pairs, &n_pairs,
+                                             /*trim_invalid=*/true,
+                                             detail::sort_end_bit_hi32(dc.nranks))) {
         return false;
       }
       d_pairs.reset();
@@ -486,7 +512,7 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
   return cudaStreamSynchronize(st) == cudaSuccess;
 }
 
-bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
+bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer_incidence) {
   if (!g) return false;
   cudaStream_t st = dc.stream;
 
@@ -531,6 +557,41 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
   }
+
+  // Coarsen frames store the pin count and skip the incidence exchange.
+  // inc_byte_shadow is the byte size of the CSR this skip does not build.
+  if (defer_incidence && loc > 0) {
+    std::vector<int64_t> recv_counts((size_t)dc.nranks, 0);
+    if (dc.nranks > 1) {
+      ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Alltoall(send_counts.data(), 1, MPI_LONG_LONG, recv_counts.data(), 1, MPI_LONG_LONG,
+                       dc.comm) != MPI_SUCCESS) {
+        return false;
+      }
+    }
+    int64_t rem_elems = 0;
+    for (int r = 0; r < dc.nranks; ++r) rem_elems += recv_counts[(size_t)r];
+    int64_t n_pairs = loc_cnt + rem_elems / 2;
+    if (n_pairs > 0) {
+      g->inc_data.reset();
+      g->inc_loc_net.reset();
+      g->inc_ptr.reset();
+      g->inc_deferred = true;
+      g->inc_accounted_len = n_pairs;
+      g->inc_byte_shadow = (int64_t)(loc + 1) * (int64_t)sizeof(int64_t) +
+                           n_pairs * (int64_t)sizeof(int);
+      g->has_net_plan = false;
+      g->has_hub_plan = false;
+      g->net_fwd_2t_plan.reset();
+      g->hub_fwd_2t_plan.reset();
+      g->hub_rev_2t_plan.reset();
+      g->vtx_halo.ready = false;
+      return device_ensure_net_plans(dc, g);
+    }
+  }
+  g->inc_deferred = false;
+  g->inc_byte_shadow = 0;
+  g->inc_accounted_len = 0;
 
   std::vector<int64_t> sdisp((size_t)dc.nranks, 0);
   int64_t total_send = 0;
@@ -600,8 +661,9 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   d_recv_buf.reset();
 
   int64_t n_uniq = 0;
-  if (!cub_sort_unique_u64(st, &d_all_pairs, &d_uniq, &n_uniq,
-                           /*trim_invalid=*/true)) {
+  if (!detail::cub_sort_unique_u64_endbit(st, &d_all_pairs, &d_uniq, &n_uniq,
+                                        /*trim_invalid=*/true,
+                                        detail::sort_end_bit_hi32(loc))) {
     return false;
   }
   d_all_pairs.reset();
@@ -620,6 +682,21 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
 
   if (!build_csr_ptr_from_i32(st, d_deg.ptr, loc, &g->inc_ptr, nullptr)) return false;
   g->inc_data = std::move(d_inc_data);
+  g->inc_deferred = false;
+  g->inc_byte_shadow = 0;
+  g->inc_accounted_len = 0;
+  // Reuse the net plans already built for this frame and fill the CSR.
+  if (g->has_net_plan && g->has_hub_plan && g->vtx_halo.ready && g->n_loc_nets > 0 &&
+      g->loc_net_gid.len == (size_t)g->n_loc_nets) {
+    if (!g->inc_loc_net.ensure((size_t)n_uniq) ||
+        !lookup_sorted_i32(st, n_uniq, g->n_loc_nets, g->loc_net_gid.ptr, g->inc_data.ptr,
+                           g->inc_loc_net.ptr) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    g->inc_data.reset();
+    return true;
+  }
   g->has_net_plan = false;
   g->has_hub_plan = false;
   g->net_fwd_2t_plan.reset();
@@ -628,6 +705,11 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
   g->vtx_halo.ready = false;
   if (cudaStreamSynchronize(st) != cudaSuccess) return false;
   return device_ensure_net_plans(dc, g);
+}
+
+bool device_materialize_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
+  if (!g || !g->inc_deferred) return true;
+  return device_build_incidence(dc, g, false);
 }
 
 }  // namespace gpu

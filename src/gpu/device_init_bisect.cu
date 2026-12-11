@@ -534,7 +534,7 @@ bool device_init_bisect_impl(const DeviceComm& dc, DeviceDistGraph* g, const Ref
     return true;
   }
 
-  // 100% GPU CTA-per-seed batched coarsest solver (zero CPU graph transfers)
+  // Batched coarsest solver. One CTA per seed. The graph stays on the GPU.
   if (dc.nranks == 1 && g->hub_ids.len == 0 && g->n >= 2 && g->n <= 2048 &&
       g->owned_ids.len <= 2000000) {
     int64_t w0 = 0, w1 = 0, cut = 0;

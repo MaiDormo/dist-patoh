@@ -17,6 +17,19 @@ struct KWayScore {
 // part[v] in [0, k). Nets = CSR columns (hypergraph view).
 KWayScore score_kway(const CSR& a, const std::vector<int>& part, int k);
 
+// Communication volume in the row-net model (vertices = rows, nets = columns), unit net
+// weights: sum over nets of (valid pins - pins in the largest single part).  For a 1D
+// row-blocked SpMV / SpGEMM this is exactly the number of remote operand entries (x entries,
+// or B rows) a rank must fetch, so it is the cost a prepartition has to minimise.
+// It is NOT connectivity: a net spread evenly over k parts costs (k-1) messages but
+// (|e| - max_part_pins) words, and the two rank partitions differently on hub-heavy graphs.
+// Pins whose label is outside [0, k) are ignored, matching score_kway.
+long long comm_volume(const CSR& a, const std::vector<int>& part, int k);
+
+// Independent sort-based reference implementation of comm_volume, used only to self-check
+// the counting implementation (different mechanism: sort + run length vs counting array).
+long long comm_volume_ref(const CSR& a, const std::vector<int>& part, int k);
+
 // Block density at tile width W (Ch.4 §4.4.2): fraction of stored entries
 // inside nonzero WxW blocks that are true nonzeros. a_perm = reordered matrix.
 double block_density(const CSR& a_perm, int W);
