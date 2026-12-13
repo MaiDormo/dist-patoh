@@ -3,8 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -534,9 +533,11 @@ bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, const uint64_t* d_key
                                    ScratchBuf<int>* d_vals_out, int end_bit);
 
 bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
-                            int loc, LocalSmallNets* out, int min_sort_deg) {
+                            int loc, LocalSmallNets* out, int min_sort_deg,
+                            int max_small_override) {
   cudaStream_t st = dc.stream;
-  int max_small = std::min(g.tau_net, std::max(64, g.n / 4));
+  int max_small = (max_small_override > 0) ? max_small_override
+                                           : std::min(g.tau_net, std::max(64, g.n / 4));
   int n_owned = (int)g.owned_ids.len;
 
   ScratchBuf<int> d_rank_cnt, d_loc_cnt;

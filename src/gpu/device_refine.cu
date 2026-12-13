@@ -974,6 +974,8 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   if (g->n <= 1) return true;
+  StageSlot js = stage_slot(&StageAcc::jet_ms, &StageAcc::n_jet);
+  StageClock jet_clk(js.ms, js.n);
 
   int req_bins = std::max(2, bins);
   if (!(g->has_ghosts && g->ghost_bins == req_bins)) {
@@ -1080,6 +1082,8 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
                          const int* owned_ext, ScratchBuf<uint32_t>* opt_loc_sig_pk,
                          bool fill_ghosts) {
+  StageSlot rs = stage_slot(&StageAcc::refresh_ms, &StageAcc::n_refresh);
+  StageClock refresh_clk(rs.ms, rs.n);
   if (!g) return false;
   if (!gpu::device_ensure_net_plans(dc, g)) return false;
   cudaStream_t st = dc.stream;
@@ -1421,6 +1425,8 @@ bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int ove
 
 bool device_part_weights(const DeviceComm& dc, const DeviceDistGraph& g, int64_t* w0_out,
                          int64_t* w1_out) {
+  detail::StageSlot ws = detail::stage_slot(&detail::StageAcc::weights_ms, &detail::StageAcc::n_weights);
+  detail::StageClock weights_clk(ws.ms, ws.n);
   cudaStream_t st = dc.stream;
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, g, dc.rank, &v_lo, &v_hi, &loc)) return false;
@@ -1641,6 +1647,8 @@ bool rebalance_with_buckets(const DeviceComm& dc, DeviceDistGraph* g, const Refi
   if (!g) return false;
   if (moved_out) *moved_out = 0;
   if (g->n <= 1) return true;
+  detail::StageSlot rbs = detail::stage_slot(&detail::StageAcc::rebal_ms, &detail::StageAcc::n_rebal);
+  detail::StageClock rebal_clk(rbs.ms, rbs.n);
 
   int64_t w0 = 0, w1 = 0;
   if (!device_part_weights(dc, *g, &w0, &w1)) return false;
@@ -1669,6 +1677,7 @@ bool device_rebalance(const DeviceComm& dc, DeviceDistGraph* g, const RefinePara
 bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefineParams& params) {
   if (!g) return false;
   if (g->n <= 1) return true;
+  detail::StageScope stage_scope;
   if (!device_ensure_net_plans(dc, g)) return false;
   cudaStream_t st = dc.stream;
 
@@ -1700,8 +1709,10 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
       -std::max(1, (int)std::ceil(std::sqrt((double)std::max<int64_t>(1, best_cut)) * 0.25));
   int rounds = std::max(2, params.rounds);
   int stale = 0;
+  int ran_rounds = 0;
 
   for (int r = 0; r < rounds; ++r) {
+    ++ran_rounds;
     bool explore = (r % 2 == 0) && best_bal && r < rounds - 1;
     int p_q10 = 1024;
     int ghost_bins = kDefaultGhostBins;
@@ -1774,7 +1785,17 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
   }
   g->has_ghosts = false;
   g->ghost_bins = 0;
-  return refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, d_owned_ext.ptr);
+  if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, d_owned_ext.ptr)) return false;
+  if (stage_scope.on) {
+    const detail::StageAcc& a = stage_scope.acc;
+    std::fprintf(stderr,
+                 "[STAGE_JET] rank=%d n=%d nnets=%d loc=%d rounds=%d refresh=%.1f n_refresh=%d "
+                 "jet=%.1f n_jet=%d rebal=%.1f n_rebal=%d weights=%.1f n_weights=%d\n",
+                 detail::stage_world_rank(), g->n, g->nnets, loc, ran_rounds, a.refresh_ms,
+                 a.n_refresh, a.jet_ms, a.n_jet, a.rebal_ms, a.n_rebal, a.weights_ms, a.n_weights);
+    std::fflush(stderr);
+  }
+  return true;
 }
 
 }  // namespace gpu

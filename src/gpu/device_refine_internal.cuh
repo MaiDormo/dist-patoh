@@ -2,7 +2,9 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <cstdint>
 
 #include "gpu/device_comm.hpp"
@@ -79,6 +81,120 @@ bool sync_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<
 bool sync_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
                          int64_t* opt_km1_out, const int* owned_ext = nullptr);
+
+struct StageAcc {
+  double refresh_ms = 0;
+  int n_refresh = 0;
+  double jet_ms = 0;
+  int n_jet = 0;
+  double rebal_ms = 0;
+  int n_rebal = 0;
+  double weights_ms = 0;
+  int n_weights = 0;
+  double fm_build_ms = 0;
+  int n_build = 0;
+  double fm_color_ms = 0;
+  int n_color = 0;
+  double fm_wave_ms = 0;
+  int n_wave = 0;
+  double fm_kernel_ms = 0;
+  int n_kernel = 0;
+};
+
+inline bool stage_prof_on() {
+  static const int on = [] {
+    const char* e = std::getenv("DIST_PATOH_STAGE_PROF");
+    return (e && std::atoi(e) != 0) ? 1 : 0;
+  }();
+  return on != 0;
+}
+
+inline StageAcc*& stage_acc_ptr() {
+  static StageAcc* p = nullptr;
+  return p;
+}
+
+// Pauses an outer span so nested work is counted once, on the inner slot.
+struct StageClock {
+  double* slot = nullptr;
+  int* cnt = nullptr;
+  StageClock* outer = nullptr;
+  std::chrono::steady_clock::time_point t0{};
+  bool running = false;
+
+  static StageClock*& top() {
+    static StageClock* p = nullptr;
+    return p;
+  }
+
+  StageClock(double* s, int* c) : slot(s), cnt(c) {
+    if (!slot) return;
+    outer = top();
+    if (outer && outer->running && outer->slot) {
+      *outer->slot += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - outer->t0)
+                          .count();
+      outer->running = false;
+    }
+    t0 = std::chrono::steady_clock::now();
+    running = true;
+    top() = this;
+  }
+
+  ~StageClock() {
+    if (!slot) return;
+    if (running) {
+      *slot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                   .count();
+    }
+    if (cnt) ++*cnt;
+    top() = outer;
+    if (outer) {
+      outer->t0 = std::chrono::steady_clock::now();
+      outer->running = true;
+    }
+  }
+
+  StageClock(const StageClock&) = delete;
+  StageClock& operator=(const StageClock&) = delete;
+};
+
+struct StageSlot {
+  double* ms = nullptr;
+  int* n = nullptr;
+};
+
+inline StageSlot stage_slot(double StageAcc::* ms, int StageAcc::* n) {
+  StageAcc* a = stage_acc_ptr();
+  if (!a) return {};
+  return {&(a->*ms), &(a->*n)};
+}
+
+struct StageScope {
+  StageAcc acc{};
+  StageAcc* prev = nullptr;
+  bool on = false;
+
+  StageScope() {
+    on = stage_prof_on();
+    if (!on) return;
+    prev = stage_acc_ptr();
+    stage_acc_ptr() = &acc;
+  }
+
+  ~StageScope() {
+    if (on) stage_acc_ptr() = prev;
+  }
+
+  StageScope(const StageScope&) = delete;
+  StageScope& operator=(const StageScope&) = delete;
+};
+
+inline int stage_world_rank() {
+  int r = 0;
+  MPI_Comm_rank(MPI_COMM_WORLD, &r);
+  return r;
+}
 
 }  // namespace detail
 }  // namespace gpu

@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <mpi.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -119,12 +120,39 @@ __global__ void k_sum_vw_and_pow4(int n, const int* __restrict__ vw, double* __r
 
 // ---------- Shared CTA Hypergraph Primitives ----------
 
-__device__ int dev_cta_bfs_farthest(int n, const int64_t* __restrict__ e_ptr,
+__device__ __forceinline__ void dev_bfs_scan_net(int n, int ni, const int64_t* e_ptr,
+                                                      const int* e_pins, unsigned int* seen,
+                                                      uint32_t* sm_vis, uint32_t* sm_nxt,
+                                                      int* sm_vis_cnt) {
+  if (ni < 0) return;
+  if (seen != nullptr) {
+    unsigned int mask = 1u << (ni & 31);
+    unsigned int old = atomicOr(seen + (ni >> 5), mask);
+    if (old & mask) return;
+  }
+  int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+  for (int64_t p = eb; p < ee; ++p) {
+    int v = e_pins[p];
+    if (v < 0 || v >= n) continue;
+    uint32_t bit = 1u << (v & 31);
+    int widx = v >> 5;
+    if (!(sm_vis[widx] & bit)) {
+      uint32_t prev = atomicOr(&sm_vis[widx], bit);
+      if (!(prev & bit)) {
+        atomicOr(&sm_nxt[widx], bit);
+        atomicAdd(sm_vis_cnt, 1);
+      }
+    }
+  }
+}
+
+__device__ int dev_cta_bfs_farthest(int n, int m, const int64_t* __restrict__ e_ptr,
                                     const int* __restrict__ e_pins,
                                     const int64_t* __restrict__ v_ptr,
                                     const int* __restrict__ v_nets, int start, uint64_t seed,
                                     uint32_t* sm_vis, uint32_t* sm_cur, uint32_t* sm_nxt,
-                                    int16_t* sm_q, int* sm_qlen, int* sm_best_v) {
+                                    int16_t* sm_q, int* sm_qlen, int* sm_best_v,
+                                    unsigned int* seen) {
   __shared__ int sm_vis_cnt;
   __shared__ int sm_heavy_cnt;
   int tid = threadIdx.x;
@@ -177,27 +205,18 @@ __device__ int dev_cta_bfs_farthest(int n, const int64_t* __restrict__ e_ptr,
     __syncthreads();
     if (sm_vis_cnt >= n) break;
 
+    if (seen != nullptr) {
+      int nwords = (m + 31) >> 5;
+      for (int w = tid; w < nwords; w += kCtaThreads) seen[w] = 0u;
+      __syncthreads();
+    }
+
     if (flen < 16) {
       for (int qi = 0; qi < flen; ++qi) {
         int u = (int)sm_q[qi];
         int64_t vb = v_ptr[u], ve = v_ptr[u + 1];
         for (int64_t vi = vb + tid; vi < ve; vi += kCtaThreads) {
-          int ni = v_nets[vi];
-          if (ni < 0) continue;
-          int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
-          for (int64_t p = eb; p < ee; ++p) {
-            int v = e_pins[p];
-            if (v < 0 || v >= n) continue;
-            uint32_t bit = 1u << (v & 31);
-            int widx = v >> 5;
-            if (!(sm_vis[widx] & bit)) {
-              uint32_t old = atomicOr(&sm_vis[widx], bit);
-              if (!(old & bit)) {
-                atomicOr(&sm_nxt[widx], bit);
-                atomicAdd(&sm_vis_cnt, 1);
-              }
-            }
-          }
+          dev_bfs_scan_net(n, v_nets[vi], e_ptr, e_pins, seen, sm_vis, sm_nxt, &sm_vis_cnt);
         }
         __syncthreads();
         if (sm_vis_cnt >= n) break;
@@ -211,50 +230,21 @@ __device__ int dev_cta_bfs_farthest(int n, const int64_t* __restrict__ e_ptr,
           continue;
         }
         for (int64_t vi = vb; vi < ve; ++vi) {
-          int ni = v_nets[vi];
-          if (ni < 0) continue;
-          int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
-          for (int64_t p = eb; p < ee; ++p) {
-            int v = e_pins[p];
-            if (v < 0 || v >= n) continue;
-            uint32_t bit = 1u << (v & 31);
-            int widx = v >> 5;
-            if (!(sm_vis[widx] & bit)) {
-              uint32_t old = atomicOr(&sm_vis[widx], bit);
-              if (!(old & bit)) {
-                atomicOr(&sm_nxt[widx], bit);
-                atomicAdd(&sm_vis_cnt, 1);
-              }
-            }
-          }
+          dev_bfs_scan_net(n, v_nets[vi], e_ptr, e_pins, seen, sm_vis, sm_nxt, &sm_vis_cnt);
         }
       }
       __syncthreads();
       if (sm_heavy_cnt > 0 && sm_vis_cnt < n) {
-        for (int qi = 0; qi < flen; ++qi) {
-          if (sm_vis_cnt >= n) break;
+        int lane = tid & 31;
+        int wid = tid >> 5;
+        int nwarps = kCtaThreads >> 5;
+        for (int qi = wid; qi < flen; qi += nwarps) {
           int u = (int)sm_q[qi];
           int64_t vb = v_ptr[u], ve = v_ptr[u + 1];
           if (ve - vb <= 128) continue;
-          for (int64_t vi = vb + tid; vi < ve; vi += kCtaThreads) {
-            int ni = v_nets[vi];
-            if (ni < 0) continue;
-            int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
-            for (int64_t p = eb; p < ee; ++p) {
-              int v = e_pins[p];
-              if (v < 0 || v >= n) continue;
-              uint32_t bit = 1u << (v & 31);
-              int widx = v >> 5;
-              if (!(sm_vis[widx] & bit)) {
-                uint32_t old = atomicOr(&sm_vis[widx], bit);
-                if (!(old & bit)) {
-                  atomicOr(&sm_nxt[widx], bit);
-                  atomicAdd(&sm_vis_cnt, 1);
-                }
-              }
-            }
+          for (int64_t vi = vb + lane; vi < ve; vi += 32) {
+            dev_bfs_scan_net(n, v_nets[vi], e_ptr, e_pins, seen, sm_vis, sm_nxt, &sm_vis_cnt);
           }
-          __syncthreads();
         }
       }
     }
@@ -656,9 +646,9 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
 // ---------- Kernel 1: Multi-CTA GPU Spectral (Dipole + Fiedler) + Exact Diff-Array Sweep ----------
 
 __global__ void k_batched_spectral_init(
-    int n, const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
+    int n, int m, const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets, uint64_t base_seed,
-    float* __restrict__ spec_x, int* __restrict__ spec_pins) {
+    float* __restrict__ spec_x, int* __restrict__ spec_pins, unsigned int* __restrict__ bfs_seen) {
   __shared__ int16_t sm_ord[kMaxCoarseN];
   __shared__ uint32_t sm_vis[64];
   __shared__ uint32_t sm_cur[64];
@@ -671,13 +661,16 @@ __global__ void k_batched_spectral_init(
   bool dipole = ((b & 1) == 0);
   float* out_x = spec_x + (size_t)b * (size_t)n;
 
+  int bfs_words = (m + 31) >> 5;
+  unsigned int* seen = bfs_seen + (size_t)b * (size_t)bfs_words;
+
   if (dipole) {
     int r0 = (int)(dev_mix64(b, sseed) % (uint64_t)n);
-    int s0 = dev_cta_bfs_farthest(n, e_ptr, e_pins, v_ptr, v_nets, r0, sseed, sm_vis, sm_cur,
-                                  sm_nxt, sm_ord, &sm_qlen, &sm_s0);
-    int s1 =
-        dev_cta_bfs_farthest(n, e_ptr, e_pins, v_ptr, v_nets, s0, sseed ^ 0x55aa55aa55aa55aaULL,
-                             sm_vis, sm_cur, sm_nxt, sm_ord, &sm_qlen, &sm_s1);
+    int s0 = dev_cta_bfs_farthest(n, m, e_ptr, e_pins, v_ptr, v_nets, r0, sseed, sm_vis, sm_cur,
+                                  sm_nxt, sm_ord, &sm_qlen, &sm_s0, seen);
+    int s1 = dev_cta_bfs_farthest(n, m, e_ptr, e_pins, v_ptr, v_nets, s0,
+                                  sseed ^ 0x55aa55aa55aa55aaULL, sm_vis, sm_cur, sm_nxt, sm_ord,
+                                  &sm_qlen, &sm_s1, seen);
     if (tid == 0) {
       if (s1 == s0) s1 = (s0 + ((n / 2 > 1) ? (n / 2) : 1)) % n;
       sm_s0 = s0;
@@ -1682,8 +1675,8 @@ __global__ void k_batched_coarsest_solve(
     int r0 = (int)(dev_mix64(gi, bseed) % (uint64_t)n);
     int start_v = r0;
     if ((gi & 1) == 0) {
-      start_v = dev_cta_bfs_farthest(n, e_ptr, e_pins, v_ptr, v_nets, r0, bseed, sm_vis, sm_cur,
-                                     sm_nxt, sm_hist, &sm_qlen, &sm_best_v);
+      start_v = dev_cta_bfs_farthest(n, m, e_ptr, e_pins, v_ptr, v_nets, r0, bseed, sm_vis, sm_cur,
+                                     sm_nxt, sm_hist, &sm_qlen, &sm_best_v, nullptr);
     }
     int variant = ((gi % 3) == 2) ? 1 : 0;
 
@@ -2139,6 +2132,49 @@ __global__ void k_pick_best_block(int n, int K_top, int64_t tot_w, double eps,
   for (int v = tid; v < n; v += kCtaThreads) out_part[v] = (int)win_p[v];
 }
 
+constexpr int kCoarseMarks = 13;
+
+bool coarse_stage_prof() {
+  static int on = -1;
+  if (on < 0) {
+    const char* e = std::getenv("DIST_PATOH_STAGE_PROF");
+    on = (e && std::atoi(e) != 0) ? 1 : 0;
+  }
+  return on != 0;
+}
+
+struct CoarseEvents {
+  bool on = false;
+  cudaStream_t st = nullptr;
+  cudaEvent_t ev[kCoarseMarks]{};
+  int n = 0;
+
+  CoarseEvents(cudaStream_t stream, bool enable) : on(enable), st(stream) {}
+
+  ~CoarseEvents() {
+    if (n > 0) cudaStreamSynchronize(st);
+    for (int i = 0; i < n; ++i) cudaEventDestroy(ev[i]);
+  }
+
+  void mark() {
+    if (!on || n >= kCoarseMarks) return;
+    cudaEvent_t e = nullptr;
+    if (cudaEventCreate(&e) != cudaSuccess || cudaEventRecord(e, st) != cudaSuccess) {
+      if (e) cudaEventDestroy(e);
+      on = false;
+      return;
+    }
+    ev[n++] = e;
+  }
+
+  double ms(int a, int b) const {
+    float m = 0.f;
+    if (a < 0 || b <= a || b >= n) return -1.0;
+    if (cudaEventElapsedTime(&m, ev[a], ev[b]) != cudaSuccess) return -1.0;
+    return (double)m;
+  }
+};
+
 }  // namespace
 
 namespace gpu {
@@ -2153,6 +2189,8 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   }
 
   cudaStream_t st = self_dc.stream;
+  CoarseEvents stage(st, coarse_stage_prof());
+  stage.mark();
   int n = rep->n;
   int m = (int)rep->owned_ids.len;
   int64_t tot_pins = (int64_t)rep->owned_data.len;
@@ -2213,6 +2251,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   d_eid_to_idx.reset();
+  stage.mark();
 
   // Select CTA batch count B and pass counts within a 64 MiB shared scratch budget
   size_t bytes_per_block = (size_t)m_alloc * 2 * sizeof(uint16_t) + (size_t)n * sizeof(int64_t);
@@ -2227,6 +2266,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   int ktop_cap = (tot_pins > 500000) ? 2 : ((tot_pins > 100000) ? 4 : 8);
   int K_top = locked_part ? std::min(ktop_cap * 2, B) : std::min(ktop_cap, B);
   int s_blocks = locked_part ? K_top : B;
+  int prof_kspec = 0, prof_kfresh = 0, prof_ksf = 0;
 
   ScratchBuf<uint16_t> d_s0, d_s1;
   ScratchBuf<uint8_t> d_polish_parts;
@@ -2256,6 +2296,9 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     }
     int K_fresh = use_freshpart ? std::max(1, std::min(K_spec / 2, 4)) : 0;
     int K_sf = use_freshpart ? std::min(4, B) : 0;
+    prof_kspec = K_spec;
+    prof_kfresh = K_fresh;
+    prof_ksf = K_sf;
     int B_tot = B + K_fresh + K_sf;
 
     ScratchBuf<int64_t> d_conn_w, d_block_cut, d_block_w0, d_block_w1;
@@ -2272,9 +2315,15 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       return false;
     }
 
+    int bfs_words = (m + 31) >> 5;
+    ScratchBuf<unsigned int> d_bfs_seen;
+    if (bfs_words > 0 &&
+        !d_bfs_seen.ensure((size_t)K_spec * (size_t)bfs_words, st)) {
+      return false;
+    }
     k_batched_spectral_init<<<K_spec, kCtaThreads, 0, st>>>(
-        n, rep->owned_ptr.ptr, rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, seed,
-        d_spec_x.ptr, d_spec_pins.ptr);
+        n, m, rep->owned_ptr.ptr, rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, seed,
+        d_spec_x.ptr, d_spec_pins.ptr, d_bfs_seen.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (use_fused_spec) {
@@ -2295,11 +2344,13 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
         if (cudaGetLastError() != cudaSuccess) return false;
       }
     }
+    stage.mark();
 
     k_batched_spectral_finish<<<K_spec, kCtaThreads, 0, st>>>(
         n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_spec_x.ptr,
         eps, d_block_parts.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
+    stage.mark();
 
     // GPU FRESHPart-lite Stage 1: Base + Geometry-Feedback Bipartite Laplacian Embeddings
     // Append fresh starts at slots [B, B + K_fresh). Existing starts stay in [0, B).
@@ -2349,6 +2400,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
                                            d_X_geo.ptr)) {
         return false;
       }
+      stage.mark();
 
       // Batched 32-direction projection sweep (16 from Base + 16 from Geometry Feedback)
       int half_p = kFreshProjs / 2;
@@ -2366,6 +2418,10 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       k_copy_selected_parts<<<K_fresh, kCtaThreads, 0, st>>>(n, K_fresh, B, d_proj_sel.ptr,
                                                              d_proj_parts.ptr, d_block_parts.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
+      stage.mark();
+    } else {
+      stage.mark();
+      stage.mark();
     }
 
     k_batched_coarsest_solve<<<B, kCtaThreads, 0, st>>>(
@@ -2374,6 +2430,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
         seed, d_s0.ptr, d_s1.ptr, d_conn_w.ptr, d_block_parts.ptr, d_block_cut.ptr, d_block_w0.ptr,
         d_block_w1.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
+    stage.mark();
 
     if (use_freshpart && K_fresh > 0) {
       k_batched_coarsest_solve<<<K_fresh, kCtaThreads, 0, st>>>(
@@ -2383,6 +2440,9 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
           d_block_parts.ptr + (size_t)B * (size_t)n, d_block_cut.ptr + B, d_block_w0.ptr + B,
           d_block_w1.ptr + B);
       if (cudaGetLastError() != cudaSuccess) return false;
+      stage.mark();
+    } else {
+      stage.mark();
     }
 
     // GPU FRESHPart-lite Stage 2: Search Feedback from diverse Round-1 partitions (all B + K_fresh)
@@ -2418,6 +2478,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
                                            d_X_sf.ptr)) {
         return false;
       }
+      stage.mark();
 
       k_fresh_make_projs<<<kFreshProjs, kCtaThreads, 0, st>>>(n, kFreshProjs, 0, seed ^ 0x7777ULL,
                                                               d_X_sf.ptr, d_fresh_cent.ptr,
@@ -2430,6 +2491,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
                                             d_sf_proj_w0.ptr, d_sf_proj_w1.ptr, d_sf_sel.ptr);
       k_copy_selected_parts<<<K_sf, kCtaThreads, 0, st>>>(n, K_sf, B_r1, d_sf_sel.ptr,
                                                           d_sf_proj_parts.ptr, d_block_parts.ptr);
+      stage.mark();
       // Run FM polish on the K_sf Search-Feedback projections (appended at slots B_r1..B_tot-1)
       k_batched_coarsest_solve<<<K_sf, kCtaThreads, 0, st>>>(
           n, m, K_sf, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
@@ -2438,11 +2500,18 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
           d_block_parts.ptr + (size_t)B_r1 * (size_t)n, d_block_cut.ptr + B_r1,
           d_block_w0.ptr + B_r1, d_block_w1.ptr + B_r1);
       if (cudaGetLastError() != cudaSuccess) return false;
+      stage.mark();
+    } else {
+      stage.mark();
+      stage.mark();
+      stage.mark();
     }
 
     k_select_topk_blocks<<<1, 1, 0, st>>>(B_tot, K_top, tot_w, eps, d_block_cut.ptr, d_block_w0.ptr,
                                           d_block_w1.ptr, d_top_idx.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
+  } else {
+    for (int i = 0; i < 9; ++i) stage.mark();
   }
 
   k_batched_deep_polish<<<K_top, kCtaThreads, 0, st>>>(
@@ -2451,11 +2520,13 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, eps, seed, d_s0.ptr, d_s1.ptr,
       d_polish_parts.ptr, d_polish_cut.ptr, d_polish_w0.ptr, d_polish_w1.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
+  stage.mark();
 
   k_pick_best_block<<<1, kCtaThreads, 0, st>>>(n, K_top, tot_w, eps, d_polish_parts.ptr,
                                                d_polish_cut.ptr, d_polish_w0.ptr, d_polish_w1.ptr,
                                                rep->part.ptr, d_out_meta.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
+  stage.mark();
 
   int64_t meta[3] = {0, 0, 0};
   if (cudaMemcpyAsync(meta, d_out_meta.ptr, 3 * sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
@@ -2466,16 +2537,18 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   if (out_w0) *out_w0 = meta[0];
   if (out_w1) *out_w1 = meta[1];
   if (out_cut) *out_cut = meta[2];
-  if (std::getenv("DIST_PATOH_REFINE_TRACE") != nullptr) {
-    std::vector<int> h_vw((size_t)n, 1);
-    cudaMemcpy(h_vw.data(), rep->vw.ptr, (size_t)n * sizeof(int), cudaMemcpyDeviceToHost);
-    int max_vw = 0;
-    for (int v : h_vw) max_vw = std::max(max_vw, v);
+  if (stage.on && stage.n == kCoarseMarks) {
+    int world_rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
     std::fprintf(stderr,
-                 "[COARSEST_BATCH] locked=%d n=%d m=%d tot_pins=%lld B=%d K_top=%d tot_w=%lld "
-                 "max_vw=%d w0=%lld w1=%lld cut=%lld\n",
-                 (int)locked_part, n, m, (long long)tot_pins, B, K_top, (long long)tot_w, max_vw,
-                 (long long)meta[0], (long long)meta[1], (long long)meta[2]);
+                 "[STAGE_COARSE] rank=%d locked=%d n=%d m=%d pins=%lld B=%d Kspec=%d Kfresh=%d "
+                 "Ksf=%d Ktop=%d prep=%.1f spec_jac=%.1f spec_fin=%.1f fr_emb=%.1f fr_fin=%.1f "
+                 "base_fm=%.1f fr_fm=%.1f sf_emb=%.1f sf_fin=%.1f sf_fm=%.1f deep=%.1f pick=%.1f "
+                 "cut=%lld\n",
+                 world_rank, (int)locked_part, n, m, (long long)tot_pins, B, prof_kspec, prof_kfresh,
+                 prof_ksf, K_top, stage.ms(0, 1), stage.ms(1, 2), stage.ms(2, 3), stage.ms(3, 4),
+                 stage.ms(4, 5), stage.ms(5, 6), stage.ms(6, 7), stage.ms(7, 8), stage.ms(8, 9),
+                 stage.ms(9, 10), stage.ms(10, 11), stage.ms(11, 12), (long long)meta[2]);
     std::fflush(stderr);
   }
   rep->has_ghosts = false;

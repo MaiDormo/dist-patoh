@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Generate the README figures.
 
-Quality, scaling, and the kmer / sk-2005 / Friendster bars are main @ 5b59098.
-The GAP-twitter bar is optimization-and-improvements @ 0dccfbc (same cut).
+Quality, runtime, speed/quality, and the billion-pin bars use the adaptive
+V-cycle loop (balanced gain under 1% stops the loop; hard cap 12), eps=0.05,
+np=4, measured 2026-12-13. Strong scaling is still the 2026-12-12 two-cycle
+measurement. CPU rows are the 2026-12-12 archive and are not rerun.
 """
 
 import math
@@ -46,12 +48,12 @@ C_LIGHT = "#94a3b8"
 def plot_sota_quality():
     # Verified 5-seed SOTA data (np=4, eps=0.05, 4x H200 NVL) vs Zoltan PHG (np=4) & Mt-KaHyPar (8t)
     graphs = [
-        ("web-Google\n(k=2)", [5703, 5636, 5702, 5462, 4812], 6431, 6547, 4884),
-        ("web-Google\n(k=16, km1)", [23190, 23375, 24035, 23725, 23260], 34234, 23020, 21679),
-        ("as-Skitter\n(k=2)", [133381, 133403, 130043, 125089, 129985], 147037, 129886, 121123),
-        ("delaunay_n23\n(k=2)", [5699, 5621, 5664, 5538, 5973], 6113, 5617, 5532),
-        ("nlpkkt120\n(k=2)", [75585, 74677, 76705, 75807, 73175], 73939, 60566, 58560),
-        ("soc-LiveJournal1\n(k=2)", [683558, 703923, 710109, 722373, 685929], 907248, 694900, 688002),
+        ("web-Google\n(k=2)", [5562, 5444, 5368, 5400, 4663], 6431, 6547, 4884),
+        ("web-Google\n(k=16, km1)", [21950, 21945, 22576, 22096, 22509], 34234, 23020, 21679),
+        ("as-Skitter\n(k=2)", [132938, 133403, 130043, 125089, 129095], 147037, 129886, 121123),
+        ("delaunay_n23\n(k=2)", [5661, 5586, 5635, 5517, 5919], 6113, 5617, 5532),
+        ("nlpkkt120\n(k=2)", [74848, 73458, 76048, 74540, 71713], 73939, 60566, 58560),
+        ("soc-LiveJournal1\n(k=2)", [668421, 676909, 688599, 705375, 670688], 907248, 694900, 688002),
     ]
 
     labels = [g[0] for g in graphs] + ["Geomean\n(all 6)"]
@@ -65,7 +67,9 @@ def plot_sota_quality():
         mtk_q_ratios.append(mtk_q / zol)
 
     gm = lambda arr: math.exp(sum(math.log(x) for x in arr) / len(arr))
-    dp_ratios.append(gm(dp_ratios))
+    z_gm = gm(dp_ratios)
+    d_gm = gm([float(np.mean(vals)) / mtk_d for _, vals, _, mtk_d, _ in graphs])
+    dp_ratios.append(z_gm)
     dp_stds.append(0.0)
     mtk_d_ratios.append(gm(mtk_d_ratios))
     mtk_q_ratios.append(gm(mtk_q_ratios))
@@ -83,20 +87,27 @@ def plot_sota_quality():
     ax.axvline(len(labels) - 1.5, color="#cbd5e1", linestyle=":", linewidth=1.2, zorder=2)
 
     for bar, val, sd in zip(b1, dp_ratios, dp_stds):
-        ax.text(bar.get_x() + bar.get_width() / 2, val + sd + 0.018, f"{val:.2f}×",
+        ax.text(bar.get_x() + bar.get_width() / 2, val + sd + 0.012, f"{val:.2f}×",
                 ha="center", va="bottom", fontsize=8.3, fontweight="bold", color=C_NAVY)
-    for bar, val in zip(b2, mtk_d_ratios):
-        ax.text(bar.get_x() + bar.get_width() / 2, val + 0.015, f"{val:.2f}×",
+    for bar, val, dp, sd in zip(b2, mtk_d_ratios, dp_ratios, dp_stds):
+        y = val + 0.012
+        # The two means sit on top of each other on as-Skitter and delaunay.
+        if abs((dp + sd) - val) < 0.06:
+            y = max(dp + sd, val) + 0.12
+        ax.text(bar.get_x() + bar.get_width() / 2, y, f"{val:.2f}×",
                 ha="center", va="bottom", fontsize=7.5, color="#0f766e")
 
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_ylabel("Cut / km1 Relative to Zoltan PHG (lower is better)")
-    ax.set_ylim(0, 1.30)
+    ax.set_ylim(0, 1.45)
     ax.grid(axis="y", zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.set_title("Cut Quality vs. SOTA Baselines (ε = 0.05; 5-Seed Mean Geomean = 0.851× Zoltan, 1.014× MtK-Default)")
+    ax.set_title(
+        "Cut Quality vs. SOTA Baselines "
+        f"(ε = 0.05; 5-Seed Mean Geomean = {z_gm:.3f}× Zoltan, {d_gm:.3f}× MtK-Default)"
+    )
     ax.legend(loc="upper right", ncol=2, fontsize=8.5, framealpha=0.95)
 
     fig.tight_layout()
@@ -107,13 +118,15 @@ def plot_sota_quality():
 
 
 def plot_scaling_4gpu():
-    # Controlled np=1, 2, 4 scaling on main @ 5b59098 (4x H200 NVL, seed=1, eps=0.05)
+    # np=1, 2, 4 on the current main tree (4x H200 NVL, seed=1, eps=0.05, vcycles=2).
+    # Tuple: label, np1 total, np4 total, np1 coarsen, np4 coarsen, np1 refine, np4 refine,
+    # peak HBM GB at np=1, 2, 4.
     graphs = [
-        ("delaunay_n23\n(50M)", 1686.8, 1127.4, 905.0, 549.7, 715.3, 518.3, 2.504, 1.478, 0.733),
-        ("LiveJournal1\n(68M)", 10563.3, 5610.4, 4556.5, 2503.4, 5127.7, 2747.3, 5.314, 3.313, 2.266),
-        ("nlpkkt120\n(97M)", 3461.4, 1757.8, 1476.8, 637.5, 1863.9, 999.2, 2.898, 1.792, 0.893),
-        ("rmat23\n(627M)", 57433.2, 29012.2, 33383.6, 16729.5, 18429.7, 8992.2, 37.104, 23.887, 13.897),
-        ("sk-2005\n(1.94B)", 70394.4, 34219.1, 42008.0, 22997.9, 23042.0, 6914.9, 45.627, 22.063, 12.771),
+        ("delaunay_n23\n(50M)", 1661.2, 1158.2, 746.5, 555.7, 816.5, 522.5, 2.504, 1.478, 0.733),
+        ("LiveJournal1\n(68M)", 9532.9, 5303.6, 3857.8, 2008.3, 4932.3, 2804.3, 5.314, 3.313, 2.266),
+        ("nlpkkt120\n(97M)", 3203.1, 1717.8, 1794.5, 592.6, 1228.1, 972.2, 2.898, 1.792, 0.893),
+        ("rmat23\n(627M)", 42506.7, 18354.0, 18900.6, 8070.8, 16857.0, 7088.4, 37.104, 23.887, 13.897),
+        ("sk-2005\n(1.94B)", 67624.4, 26799.9, 37224.2, 15208.4, 23462.7, 7054.0, 45.627, 22.063, 12.771),
     ]
 
     labels = [g[0] for g in graphs]
@@ -182,14 +195,13 @@ def plot_scaling_4gpu():
 
 
 def plot_billion_pin_profile():
-    # Flagship billion-pin & high-k runs on 4x H200 NVL (np=4, eps=0.05, vcycles=2)
+    # Adaptive loop, np=4, eps=0.05, 2026-12-13. Friendster is seed 42.
+    # Phases and peak HBM come from that run's GPU_BENCH line. HBM is MiB/1024.
     items = [
-        ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 2.03, 4.25, 6.21, 12.52, 2.57, "km1 = 740,656"),
-        ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 23.00, 1.59, 6.91, 34.22, 12.77, "cut = 34,071"),
-        # 0dccfbc, seed 1, vcycles=2. Cut and peak HBM match 5b59098.
-        # Phases: coarsen 36.61 s, init 6.38 s, refine 14.29 s, total 60.39 s.
-        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 36.61, 6.38, 14.29, 60.39, 42.72, "cut = 1,902,786"),
-        ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 114.35, 16.43, 30.58, 161.86, 59.04, "cut = 12,457,106"),
+        ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 4.558, 4.500, 16.735, 26.022, 2.51, "km1 = 680,502"),
+        ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 80.272, 0.949, 35.860, 123.877, 12.59, "cut = 24,018"),
+        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 113.069, 6.377, 55.675, 186.305, 43.16, "cut = 565,203"),
+        ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 107.683, 14.500, 48.104, 183.066, 61.76, "cut = 12,438,987"),
     ]
 
     labels = [it[0] for it in items]
@@ -215,12 +227,12 @@ def plot_billion_pin_profile():
     ax1.set_yticklabels(labels, fontsize=8.6)
     ax1.invert_yaxis()
     ax1.set_xlabel("Partitioning Runtime on 4× H200 NVL (seconds, excl. I/O)")
-    ax1.set_xlim(0, 268)
+    ax1.set_xlim(0, 360)
     ax1.grid(axis="x", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
     ax1.set_title("A. Billion-Pin & High-k Phase Breakdown (np=4)")
-    ax1.legend(loc="upper right", fontsize=8.4)
+    ax1.legend(loc="center left", bbox_to_anchor=(0.50, 0.86), fontsize=8.2, framealpha=0.95)
 
     bars = ax2.barh(y, hbm, height=0.52, color=C_NAVY, alpha=0.92, zorder=3)
     ax2.axvline(141.0, color=C_ROSE, linestyle="--", linewidth=1.2, zorder=2, label="H200 HBM limit (141 GB)")
@@ -247,7 +259,236 @@ def plot_billion_pin_profile():
     print("Wrote", out)
 
 
+def plot_cpu_runtime():
+    # Copied from docs/data/cpu32_vs_gpu_2026-12-12.csv. Do not rerun the
+    # CPU rows to refresh this figure. A string is a missing-run label, not a time.
+    # sk-2005 Zoltan was OOM-killed. Quality finished at cut 27295 in 3928 s.
+    rows = [
+        ("web-Google", "k = 2", 2.291, 2.603, 1.580, 10.972),
+        ("web-Google", "k = 16", 5.057, 4.539, 1.711, 20.005),
+        ("as-Skitter", "k = 2", 4.486, 5.263, 5.473, 54.405),
+        ("delaunay_n23", "k = 2", 1.512, 9.908, 4.027, 6.314),
+        ("nlpkkt120", "k = 2", 2.351, 7.997, 3.816, 33.427),
+        ("soc-LiveJournal1", "k = 2", 9.319, 28.648, 38.237, 68.158),
+        ("kmer_V2a", "k = 64", 26.022, 111.473, 31.405, 96.683),
+        ("sk-2005", "k = 2", 123.877, "OOM", 7593.197, 3927.840),
+        ("GAP-twitter", "k = 2", 186.305, "skipped", 2462.066, 2931.637),
+    ]
+    # Top-to-bottom within a group matches this legend order.
+    series = [
+        ("dist-patoh, 4× H200", 2, C_NAVY),
+        ("Zoltan, 32 ranks", 3, C_ROSE),
+        ("Mt-KaHyPar Default, 32 threads", 4, C_TEAL),
+        ("Mt-KaHyPar Quality, 32 threads", 5, C_SLATE),
+    ]
+    offsets = {2: 1.5, 3: 0.5, 4: -0.5, 5: -1.5}
+
+    def time_label(seconds):
+        if seconds >= 1000:
+            return f"{seconds:,.0f} s"
+        if seconds >= 10:
+            return f"{seconds:.1f} s"
+        return f"{seconds:.2f} s"
+
+    def speedup_label(ratio):
+        if ratio >= 100:
+            return f"{ratio:.0f}×"
+        if ratio >= 10:
+            return f"{ratio:.1f}×"
+        return f"{ratio:.2f}×"
+
+    fig, ax = plt.subplots(figsize=(12.4, 11.2))
+    ax.set_xscale("log")
+    y = np.arange(len(rows))[::-1] * 2.8
+    pitch = 0.62
+    for i, yi in enumerate(y):
+        if i % 2 == 0:
+            ax.axhspan(yi - 1.28, yi + 1.28, color="#f1f5f9", zorder=0, linewidth=0)
+    handles = []
+    for name, idx, color in series:
+        ys, xs = [], []
+        for i, row in enumerate(rows):
+            gpu = row[2]
+            v = row[idx]
+            ypos = y[i] + offsets[idx] * pitch
+            y_top = y[i] + offsets[2] * pitch
+            y_bot = y[i] + offsets[5] * pitch
+            if idx == 2:
+                ax.plot([gpu, gpu], [y_bot, y_top], color="#cbd5e1", lw=0.8, zorder=1)
+                ax.text(gpu * 1.12, ypos, time_label(gpu), va="center", ha="left",
+                        fontsize=7.5, color="#0f172a", zorder=4)
+            if isinstance(v, str):
+                ax.text(0.95, ypos, v, va="center", ha="left", fontsize=8,
+                        color=color, fontstyle="italic", zorder=4)
+                continue
+            if isinstance(v, tuple) and v[0] == "cap":
+                ax.plot([gpu, v[1]], [ypos, ypos], color="#cbd5e1", lw=0.8,
+                        ls=(0, (2, 2)), zorder=1)
+                ax.scatter([v[1]], [ypos], s=46, facecolors="none", edgecolors=color,
+                           linewidths=1.3, zorder=4)
+                ax.text(v[1] * 1.06, ypos, f"cap {v[1]:,.0f} s", va="center", ha="left",
+                        fontsize=8, color=color, fontstyle="italic", zorder=4)
+                continue
+            if idx != 2:
+                ax.plot([gpu, v], [ypos, ypos], color="#cbd5e1", lw=0.9, zorder=1)
+                ratio = v / gpu
+                text = f"{time_label(v)}  ({speedup_label(ratio)})"
+                # A faster CPU dot sits left of dist-patoh. Keep its label on the
+                # right of the reference tick so it does not run into the row name.
+                anchor = gpu if v < gpu else v
+                ax.text(anchor * 1.14, ypos, text, va="center", ha="left",
+                        fontsize=7.5, color="#0f172a", zorder=4)
+            ys.append(ypos)
+            xs.append(v)
+        if xs:
+            handle = ax.scatter(xs, ys, s=42, color=color, zorder=3, linewidths=0)
+            handles.append(handle)
+
+    ax.set_xlim(0.7, 7.0e4)
+    ax.set_yticks(y)
+    ax.set_yticklabels([f"{name}    {k}" for name, k, *_ in rows], fontsize=9.5)
+    ax.set_xlabel("Partition time (s), load excluded")
+    ax.grid(axis="x", which="major", zorder=0)
+    ax.tick_params(axis="y", length=0)
+    ax.tick_params(axis="x", which="minor", length=0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.set_axisbelow(True)
+    fig.suptitle("Partition time, with the dist-patoh speedup on each CPU run",
+                 x=0.20, ha="left", y=0.965, fontsize=12, fontweight="bold")
+    fig.legend(handles, [name for name, _, _ in series],
+               loc="lower left", bbox_to_anchor=(0.20, 0.885),
+               ncol=4, fontsize=8.0, frameon=False, borderaxespad=0,
+               columnspacing=1.0, handletextpad=0.4)
+    fig.text(0.20, 0.015,
+             "Same node, seed 1, ε = 0.05.  "
+             "8.1× means dist-patoh is that many times faster than that run.",
+             fontsize=8, color="#64748b")
+    fig.subplots_adjust(left=0.20, right=0.97, top=0.84, bottom=0.10)
+    out = os.path.join(OUT_DIR, "runtime_vs_cpu.png")
+    fig.savefig(out, dpi=220)
+    plt.close(fig)
+    print("Wrote", out)
+
+
+def _geomean(vals):
+    return math.exp(sum(math.log(v) for v in vals) / len(vals))
+
+
+def _relative_to_best(rows, solvers):
+    """Geometric mean of per-graph ratios to the best time and best cut on that graph."""
+    rel_t = {name: [] for name, *_ in solvers}
+    rel_q = {name: [] for name, *_ in solvers}
+    used = 0
+    for row in rows:
+        present = []
+        for name, it, iq, _color, _marker in solvers:
+            if row[it] is None or row[iq] is None:
+                present = []
+                break
+            present.append((name, row[it], row[iq]))
+        if not present:
+            continue
+        best_t = min(t for _, t, _ in present)
+        best_q = min(q for _, _, q in present)
+        for name, t, q in present:
+            rel_t[name].append(t / best_t)
+            rel_q[name].append(q / best_q)
+        used += 1
+    return {name: (_geomean(rel_t[name]), _geomean(rel_q[name])) for name, *_ in solvers}, used
+
+
+def plot_tradeoff_quadrant():
+    # Finished rows from docs/data/cpu32_vs_gpu_2026-12-12.csv.
+    # (name, gpu_t, gpu_q, z_t, z_q, d_t, d_q, q_t, q_q)
+    # k>2 quality is km1. Zoltan does not report km1.
+    rows = [
+        ("web-Google k=2", 2.2914, 5562, 2.60297, 6632, 1.5801, 5642, 10.9716, 5690),
+        ("web-Google k=16", 5.0569, 21950, None, None, 1.7110, 23355, 20.0049, 20611),
+        ("as-Skitter", 4.4861, 132938, 5.26292, 171001, 5.4729, 124407, 54.4050, 127059),
+        ("delaunay_n23", 1.5124, 5661, 9.90839, 6856, 4.0267, 5462, 6.3144, 4904),
+        ("nlpkkt120", 2.3507, 74848, 7.99653, 66269, 3.8164, 68306, 33.4270, 58560),
+        ("soc-LiveJournal1", 9.3189, 668421, 28.648, 859435, 38.2367, 711221, 68.1576, 639582),
+        ("kmer_V2a k=64", 26.0217, 680502, None, None, 31.4050, 636491, 96.6832, 616218),
+        ("sk-2005", 123.8767, 24018, None, None, 7593.1969, 45245, 3927.8397, 27295),
+        ("GAP-twitter", 186.3051, 565203, None, None, 2462.0661, 637726, 2931.637, 660425),
+    ]
+    four = [
+        ("dist-patoh", 1, 2, C_NAVY, "o"),
+        ("Zoltan", 3, 4, "#15803d", "o"),
+        ("Mt-KaHyPar-D", 5, 6, "#0284c7", "s"),
+        ("Mt-KaHyPar-Q", 7, 8, "#7c3aed", "D"),
+    ]
+    three = [s for s in four if s[0] != "Zoltan"]
+    nudge = {
+        "A": {
+            "dist-patoh": (8, -11),
+            "Zoltan": (8, 7),
+            "Mt-KaHyPar-D": (8, 6),
+            "Mt-KaHyPar-Q": (8, -12),
+        },
+        "B": {
+            "dist-patoh": (8, -11),
+            "Mt-KaHyPar-D": (8, 7),
+            # Quality sits on the bottom edge once sk-2005 is included.
+            "Mt-KaHyPar-Q": (-6, 11),
+        },
+    }
+
+    def draw(ax, solvers, title, key):
+        points, n = _relative_to_best(rows, solvers)
+        print(key, "n=", n)
+        for name, (x, yv) in points.items():
+            print(f"  {name:16s}  time {x:.3f}  quality {yv:.3f}")
+        ax.set_xscale("log", base=2)
+        xmax = max(pt[0] for pt in points.values())
+        ymax = max(pt[1] for pt in points.values())
+        ax.set_xlim(0.8, max(6.0, xmax * 1.85))
+        ax.set_ylim(0.985, ymax + 0.055)
+        for name, _, _, color, marker in solvers:
+            x, yv = points[name]
+            ax.scatter([x], [yv], s=64, color=color, marker=marker, zorder=3,
+                       linewidths=0.6, edgecolors="white")
+            dx, dy = nudge[key][name]
+            ax.annotate(name, (x, yv), textcoords="offset points", xytext=(dx, dy),
+                        ha="left" if dx > 0 else "right", va="center",
+                        fontsize=8.5, color=color, zorder=4)
+        ax.set_xlabel("Relative running time to best")
+        ax.set_ylabel("Relative quality to best")
+        ax.set_title(title, loc="left", fontsize=11)
+        ax.grid(which="major", zorder=0)
+        ax.tick_params(which="minor", length=0)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.set_axisbelow(True)
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.6, 5.2))
+    draw(axes[0], four, "A.  Five k = 2 graphs, Zoltan included", "A")
+    draw(axes[1], three, "B.  Nine graphs, GPU and Mt-KaHyPar", "B")
+    handles = [
+        plt.Line2D([0], [0], marker=marker, color="none", markerfacecolor=color,
+                   markeredgecolor="white", markersize=8, label=name)
+        for name, _, _, color, marker in four
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False,
+               fontsize=9, bbox_to_anchor=(0.5, -0.04), handletextpad=0.35, columnspacing=1.5)
+    fig.suptitle("Speed and cut quality, relative to the best solver on each graph",
+                 fontsize=12.5, fontweight="bold", y=1.04)
+    fig.text(0.5, -0.12,
+             "Lower left is best.  Geometric mean of seed-1 runs, load excluded, ε = 0.05.  "
+             "k > 2 uses km1.  Panel A excludes sk-2005 and GAP-twitter because Zoltan did not finish.",
+             ha="center", fontsize=8, color="#64748b")
+    fig.tight_layout()
+    out = os.path.join(OUT_DIR, "speed_quality_quadrants.png")
+    fig.savefig(out, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print("Wrote", out)
+
+
+
 if __name__ == "__main__":
     plot_sota_quality()
     plot_scaling_4gpu()
     plot_billion_pin_profile()
+    plot_cpu_runtime()
+    plot_tradeoff_quadrant()

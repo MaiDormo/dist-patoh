@@ -24,7 +24,7 @@ struct VCycleParams {
   bool force_recursive = false;
   bool deep_mgp = true;  // Split MPI/NCCL communicators across recursive bisection branches
   bool prof = false;
-  int vcycles = 2;
+  int vcycles = 12;  // hard cap; a gain under 1% stops the loop earlier
   double min_shrink_pct = 0.04;
   uint64_t seed = 1;
 };

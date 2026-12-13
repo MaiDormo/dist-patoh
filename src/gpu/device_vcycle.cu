@@ -283,104 +283,6 @@ __global__ void k_assign_deg0_labels(int loc, int k, int sub_v_lo, int sub_v_hi,
   out_part[li] = p;
 }
 
-__global__ void k_trace_bnd_k2(int loc, const int64_t* __restrict__ inc_ptr,
-                               const uint8_t* __restrict__ g0, const uint8_t* __restrict__ g1,
-                               unsigned long long* __restrict__ out3) {
-  int li = blockIdx.x * blockDim.x + threadIdx.x;
-  int lane = threadIdx.x & 31;
-  int b_all = 0, b_crit = 0, b_le64 = 0;
-  if (li < loc) {
-    int64_t b = inc_ptr[li], e = inc_ptr[li + 1];
-    for (int64_t j = b; j < e; ++j) {
-      uint8_t s0 = g0[j], s1 = g1[j];
-      if (s0 > 0 && s1 > 0) {
-        b_all = 1;
-        if (s0 == 1 || s1 == 1) b_crit = 1;
-        if (s0 < 255 && s1 < 255 && (int)s0 + (int)s1 <= 64) b_le64 = 1;
-        if (b_all && b_crit && b_le64) break;
-      }
-    }
-  }
-  unsigned m_all = __ballot_sync(0xffffffffu, b_all);
-  unsigned m_crit = __ballot_sync(0xffffffffu, b_crit);
-  unsigned m_le64 = __ballot_sync(0xffffffffu, b_le64);
-  if (lane == 0) {
-    if (m_all) atomicAdd(out3 + 0, (unsigned long long)__popc(m_all));
-    if (m_crit) atomicAdd(out3 + 1, (unsigned long long)__popc(m_crit));
-    if (m_le64) atomicAdd(out3 + 2, (unsigned long long)__popc(m_le64));
-  }
-}
-
-__global__ void k_trace_nets_k2(int n_owned, const int64_t* __restrict__ owned_ptr,
-                                const int* __restrict__ s0, const int* __restrict__ s1,
-                                unsigned long long* __restrict__ out4) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int lane = threadIdx.x & 31;
-  int c_all = 0, c_crit = 0, c_le64 = 0;
-  if (i < n_owned) {
-    int a = s0[i], b = s1[i];
-    if (a > 0 && b > 0) {
-      c_all = 1;
-      if (a == 1 || b == 1) c_crit = 1;
-      if ((owned_ptr[i + 1] - owned_ptr[i]) <= 64) c_le64 = 1;
-    }
-  }
-  unsigned m0 = __ballot_sync(0xffffffffu, c_all);
-  unsigned m1 = __ballot_sync(0xffffffffu, c_crit);
-  unsigned m2 = __ballot_sync(0xffffffffu, c_le64);
-  if (lane == 0) {
-    if (m0) atomicAdd(out4 + 0, (unsigned long long)__popc(m0));
-    if (m1) atomicAdd(out4 + 1, (unsigned long long)__popc(m1));
-    if (m2) atomicAdd(out4 + 2, (unsigned long long)__popc(m2));
-  }
-}
-
-__global__ void k_trace_owned_kway(int n_owned, int n, int v_lo, int v_hi, int loc,
-                                   const int* __restrict__ ghost_gid, int n_ghost, int k,
-                                   const int64_t* __restrict__ owned_ptr,
-                                   const int* __restrict__ owned_data,
-                                   const int* __restrict__ part_ext, uint32_t* __restrict__ bnd_ext,
-                                   unsigned long long* __restrict__ out2) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_owned) return;
-  int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
-  int len = (int)(e - b);
-  if (len <= 1) return;
-  uint64_t mask = 0ULL;
-  for (int64_t p = b; p < e; ++p) {
-    int v = owned_data[p];
-    if (v < 0 || v >= n) continue;
-    int ev = dev_vtx_to_ext(v, v_lo, v_hi, loc, ghost_gid, n_ghost);
-    if (ev >= 0) {
-      int pr = part_ext[ev];
-      if (pr >= 0 && pr < k) mask |= (1ULL << pr);
-    }
-  }
-  if (__popcll(mask) <= 1) return;
-  atomicAdd(out2 + 0, 1ULL);
-  if (len <= 64) atomicAdd(out2 + 1, 1ULL);
-  uint32_t tag = (len <= 64) ? 3u : 1u;
-  for (int64_t p = b; p < e; ++p) {
-    int v = owned_data[p];
-    if (v < 0 || v >= n) continue;
-    int ev = dev_vtx_to_ext(v, v_lo, v_hi, loc, ghost_gid, n_ghost);
-    if (ev >= 0) atomicOr(&bnd_ext[ev], tag);
-  }
-}
-
-__global__ void k_trace_count_u32_bnd(int loc, const uint32_t* __restrict__ loc_bnd,
-                                      unsigned long long* __restrict__ out2) {
-  int li = blockIdx.x * blockDim.x + threadIdx.x;
-  int lane = threadIdx.x & 31;
-  uint32_t v = (li < loc) ? loc_bnd[li] : 0u;
-  unsigned m_all = __ballot_sync(0xffffffffu, (v & 1u) != 0u);
-  unsigned m_le64 = __ballot_sync(0xffffffffu, (v & 2u) != 0u);
-  if (lane == 0) {
-    if (m_all) atomicAdd(out2 + 0, (unsigned long long)__popc(m_all));
-    if (m_le64) atomicAdd(out2 + 1, (unsigned long long)__popc(m_le64));
-  }
-}
-
 __global__ void k_add_shift_part(int loc, int shift, int* __restrict__ part_loc) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li < loc) part_loc[li] += shift;
@@ -1571,6 +1473,9 @@ void accum_vcycle_phase_stats(const gpu::VCycleStats& src, bool append_levels, D
 }
 
 // Shared multi-V-cycle loop with partition locking and monotonic best-partition rollback.
+// params.vcycles is a hard cap. After the first cycle, a balanced improvement
+// starts another cycle only when the cut fell by at least 1%. A smaller gain is
+// kept and the loop stops. A worse or newly unbalanced cycle is restored.
 template <typename DstStats, typename EvalFn, typename RestoreFn>
 bool run_multi_vcycle_loop(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                            gpu::DeviceDistGraph* g, int k, const gpu::VCycleParams& params,
@@ -1606,7 +1511,10 @@ bool run_multi_vcycle_loop(const gpu::DeviceComm& dc, const gpu::DeviceComm* sel
     bool want_lvls = record_levels && (params.prof || vc == 0);
     accum_vcycle_phase_stats(st_vc, want_lvls, acc);
 
-    if (vc == 0 || (bal && !best_bal) || (bal == best_bal && obj < best_obj)) {
+    int64_t prev_obj = best_obj;
+    bool prev_bal = best_bal;
+    bool take = (vc == 0 || (bal && !best_bal) || (bal == best_bal && obj < best_obj));
+    if (take) {
       best_bal = bal;
       best_obj = obj;
       if (n_vc > 1) {
@@ -1615,6 +1523,12 @@ bool run_multi_vcycle_loop(const gpu::DeviceComm& dc, const gpu::DeviceComm* sel
                                         cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
           return false;
         }
+      }
+      // Already-balanced cycles continue only while the cut falls by at least 1%.
+      // A smaller gain is kept. params.vcycles is only the hard cap.
+      if (vc > 0 && prev_bal && bal && prev_obj > 0) {
+        int64_t drop = prev_obj - obj;
+        if (drop * 100 < prev_obj) break;
       }
     } else {
       // Restore monotonic best partition and stop extra V-cycles if stalled
@@ -1811,7 +1725,7 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
         gpu::DeviceComm sub_dc;
         if (sub_mpi == MPI_COMM_NULL ||
             !gpu::init_device_comm(sub_mpi, &sub_dc, /*forced_node_size=*/0, dc.rma_counts_mode,
-                                   dc.two_tier_mode)) {
+                                   dc.two_tier_mode, dc.host_comm)) {
           sub_ok = 0;
         } else {
           sub_dc.prof_enabled = params.prof;
@@ -2097,25 +2011,6 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   double ms_comm_det = 0.0, ms_refine_finest = 0.0;
   std::vector<gpu::LevelStat> lstats;
 
-  static const bool mem_trace = (std::getenv("DIST_PATOH_MEM_TRACE") != nullptr);
-  auto trace_mem = [&](const char* tag, int lvl) {
-    if (!mem_trace) return;
-    size_t f_b = 0, t_b = 0;
-    cudaMemGetInfo(&f_b, &t_b);
-    double used_gb = (double)(t_b - f_b) / (1024.0 * 1024.0 * 1024.0);
-    const auto& bg = stack.back().g;
-    std::fprintf(
-        stderr,
-        "[MEM r%d/%d k=%d vc=%d lv=%d %s] hbm=%.2fGiB live=%.2fGiB n=%d loc=%d nn=%d "
-        "gMB=%.1f own=%zu hub=%zu inc=%zu incl=%zu haloMB=%.1f\n",
-        dc.rank, dc.nranks, k, vc_idx, lvl, tag, used_gb,
-        (double)live_bytes / (1024.0 * 1024.0 * 1024.0), bg.n, bg.loc, bg.nnets,
-        (double)bg.device_bytes() / (1048576.0), bg.owned_data.len, bg.hub_data.len,
-        bg.inc_data.len, bg.inc_loc_net.len,
-        (double)(bg.vtx_halo.device_bytes() + bg.g0_flat.bytes() + bg.g1_flat.bytes()) / 1048576.0);
-  };
-  trace_mem("start", -1);
-
   // Optional GPU modularity-weighted community guidance for V-cycle 1 fine levels
   if (!locked_part && params.community_coarsen && stack.back().g.n >= 4096 &&
       !stack.back().g.has_comm_id) {
@@ -2123,7 +2018,6 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     if (!gpu::device_detect_communities(dc, &stack.back().g, 8, vc_seed)) return false;
     ms_comm_det = ms_since(tcom0);
     ms_coarsen += ms_comm_det;
-    trace_mem("comm_det", -1);
   }
 
   // --- Phase 1: GPU-Resident Coarsening Hierarchy ---
@@ -2294,8 +2188,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
 
     ++levels;
-    trace_mem("coarsen", levels);
-    // Clear community labels after early fine levels
+    // Drop community labels after the first fine levels so later matching is free.
     if (!locked_part && stack.back().g.has_comm_id &&
         (levels >= 3 || (double)stack.back().g.n > (double)prev_n * 0.85)) {
       stack.back().g.comm_id.reset();
@@ -2375,130 +2268,6 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   } else {
     ms_init = ms_since(ti0);
   }
-  trace_mem("init", levels);
-
-  static const bool refine_trace = (std::getenv("DIST_PATOH_REFINE_TRACE") != nullptr);
-  auto trace_refine = [&](gpu::DeviceDistGraph& tg, int lvl, const char* phase) {
-    if (!refine_trace) return;
-    if (!gpu::device_ensure_net_plans(dc, &tg)) return;
-    int v_lo = 0, v_hi = 0, tloc = 0;
-    if (!graph_v_range(st, tg, dc.rank, &v_lo, &v_hi, &tloc)) return;
-    if (k == 2) {
-      if (!gpu::device_refresh_ghosts(dc, &tg, 255)) return;
-      int64_t tcut = 0;
-      if (!gpu::device_cut_connectivity(dc, tg, &tcut)) return;
-      ScratchBuf<unsigned long long> d_v3, d_n3;
-      if (!d_v3.ensure(3, st) || !d_n3.ensure(3, st) ||
-          cudaMemsetAsync(d_v3.ptr, 0, 3 * sizeof(unsigned long long), st) != cudaSuccess ||
-          cudaMemsetAsync(d_n3.ptr, 0, 3 * sizeof(unsigned long long), st) != cudaSuccess) {
-        return;
-      }
-      if (tloc > 0) {
-        k_trace_bnd_k2<<<grid_for(tloc), kBlockSize, 0, st>>>(tloc, tg.inc_ptr.ptr, tg.g0_flat.ptr,
-                                                              tg.g1_flat.ptr, d_v3.ptr);
-      }
-      if (tg.owned_ids.len > 0) {
-        k_trace_nets_k2<<<grid_for((int64_t)tg.owned_ids.len), kBlockSize, 0, st>>>(
-            (int)tg.owned_ids.len, tg.owned_ptr.ptr, tg.owned_sig0.ptr, tg.owned_sig1.ptr,
-            d_n3.ptr);
-      }
-      unsigned long long hv3[3] = {}, hn3[3] = {};
-      if (cudaMemcpyAsync(hv3, d_v3.ptr, 3 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
-                          st) != cudaSuccess ||
-          cudaMemcpyAsync(hn3, d_n3.ptr, 3 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
-                          st) != cudaSuccess ||
-          cudaStreamSynchronize(st) != cudaSuccess) {
-        return;
-      }
-      int hcut_n = 0, hcrit_n = 0;
-      if (tg.any_sharded_hubs && tg.hub_ids.len > 0 && tg.hub_sig0.len == tg.hub_ids.len) {
-        std::vector<int> hs0, hs1, hown;
-        if (tg.hub_sig0.download(hs0) && tg.hub_sig1.download(hs1) && tg.hub_owner.download(hown)) {
-          for (size_t hi = 0; hi < hs0.size(); ++hi) {
-            if (hown[hi] == dc.rank && hs0[hi] > 0 && hs1[hi] > 0) {
-              ++hcut_n;
-              if (hs0[hi] == 1 || hs1[hi] == 1) ++hcrit_n;
-            }
-          }
-        }
-      }
-      long long g6[7] = {(long long)hv3[0], (long long)hv3[1], (long long)hv3[2],
-                         (long long)hn3[0], (long long)hn3[1], (long long)hn3[2],
-                         (long long)hcut_n};
-      if (dc.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, g6, 7, MPI_LONG_LONG, MPI_SUM, dc.comm);
-      if (dc.rank == 0) {
-        std::fprintf(
-            stderr,
-            "[REF_TRACE vc=%d lv=%d %-4s k=2] n=%d nn=%d cut=%lld "
-            "bnd_vtx=%lld crit1_vtx=%lld le64_vtx=%lld cut_own=%lld crit1_own=%lld "
-            "cut_le64=%lld cut_hub=%lld\n",
-            vc_idx, lvl, phase, tg.n, tg.nnets, (long long)tcut, g6[0], g6[1], g6[2], g6[3], g6[4],
-            g6[5], g6[6]);
-      }
-      tg.has_ghosts = false;
-      tg.ghost_bins = 0;
-    } else if (k <= 64) {
-      int64_t tcut = 0, tkm1 = 0;
-      double timb = 0.0;
-      bool tbal = false;
-      if (!gpu::device_kway_metrics(dc, tg, k, &tcut, &tkm1, &timb, &tbal, params.eps)) return;
-      gpu::DevBuf<int> d_part_ext(dc);
-      const int* part_ext_ptr = tg.part.ptr;
-      const int* ghost_gid_ptr = nullptr;
-      int n_ghost = 0;
-      if (dc.nranks > 1) {
-        if (!gpu::device_halo_pull(dc, tg.vtx_halo, tg.part, &d_part_ext)) return;
-        part_ext_ptr = d_part_ext.ptr;
-        ghost_gid_ptr = tg.vtx_halo.ghost_gid.ptr;
-        n_ghost = tg.vtx_halo.n_ghost;
-      }
-      int ext_len = tloc + n_ghost;
-      gpu::DevBuf<uint32_t> d_bnd_ext(dc), d_loc_bnd(dc);
-      ScratchBuf<unsigned long long> d_n2, d_v2;
-      if (!d_bnd_ext.ensure((size_t)ext_len) || !d_n2.ensure(2, st) || !d_v2.ensure(2, st) ||
-          (ext_len > 0 &&
-           cudaMemsetAsync(d_bnd_ext.ptr, 0, (size_t)ext_len * sizeof(uint32_t), st) !=
-               cudaSuccess) ||
-          cudaMemsetAsync(d_n2.ptr, 0, 2 * sizeof(unsigned long long), st) != cudaSuccess ||
-          cudaMemsetAsync(d_v2.ptr, 0, 2 * sizeof(unsigned long long), st) != cudaSuccess) {
-        return;
-      }
-      if (tg.owned_ids.len > 0) {
-        k_trace_owned_kway<<<grid_for((int64_t)tg.owned_ids.len), kBlockSize, 0, st>>>(
-            (int)tg.owned_ids.len, tg.n, v_lo, v_hi, tloc, ghost_gid_ptr, n_ghost, k,
-            tg.owned_ptr.ptr, tg.owned_data.ptr, part_ext_ptr, d_bnd_ext.ptr, d_n2.ptr);
-      }
-      const uint32_t* loc_bnd_ptr = d_bnd_ext.ptr;
-      if (dc.nranks > 1) {
-        if (!gpu::device_halo_push_or(dc, tg.vtx_halo, d_bnd_ext, &d_loc_bnd)) return;
-        loc_bnd_ptr = d_loc_bnd.ptr;
-      }
-      if (tloc > 0) {
-        k_trace_count_u32_bnd<<<grid_for(tloc), kBlockSize, 0, st>>>(tloc, loc_bnd_ptr, d_v2.ptr);
-      }
-      unsigned long long hv2[2] = {}, hn2[2] = {};
-      if (cudaMemcpyAsync(hv2, d_v2.ptr, 2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
-                          st) != cudaSuccess ||
-          cudaMemcpyAsync(hn2, d_n2.ptr, 2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
-                          st) != cudaSuccess ||
-          cudaStreamSynchronize(st) != cudaSuccess) {
-        return;
-      }
-      long long g4[4] = {(long long)hv2[0], (long long)hv2[1], (long long)hn2[0],
-                         (long long)hn2[1]};
-      if (dc.nranks > 1) MPI_Allreduce(MPI_IN_PLACE, g4, 4, MPI_LONG_LONG, MPI_SUM, dc.comm);
-      if (dc.rank == 0) {
-        std::fprintf(
-            stderr,
-            "[REF_TRACE vc=%d lv=%d %-4s k=%d] n=%d nn=%d cut=%lld km1=%lld "
-            "bnd_vtx_own=%lld le64_vtx_own=%lld cut_own=%lld cut_le64=%lld\n",
-            vc_idx, lvl, phase, k, tg.n, tg.nnets, (long long)tcut, (long long)tkm1, g4[0], g4[1],
-            g4[2], g4[3]);
-      }
-    }
-  };
-  trace_refine(stack.back().g, (int)stack.size() - 1, "init");
-
   // --- Phase 3: GPU-Resident Uncoarsening & Jet Refinement ---
   for (int l = (int)stack.size() - 2; l >= 0; --l) {
     auto tr0 = std::chrono::steady_clock::now();
@@ -2529,22 +2298,17 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       do_loc_fm = (std::atoi(fm_env) != 0);
     }
     if (k == 2) {
-      trace_refine(fine, l, "proj");
       if (!k2_refine_maybe_lse(dc, self_dc, fine, lrp, do_loc_fm, lse_mode_for_level(l), vc_idx)) {
         return false;
       }
-      trace_refine(fine, l, "post");
     } else {
-      trace_refine(fine, l, "proj");
       if (!gpu::device_kway_jet_refine(dc, &fine, k, lrp)) return false;
       if (do_loc_fm) {
         if (!gpu::device_localized_fm_kway(dc, &fine, k, lrp, self_dc)) return false;
       }
-      trace_refine(fine, l, "post");
     }
     double r_ms = ms_since(tr0);
     ms_refine += r_ms;
-    trace_mem("refine", l);
     int ls_idx = frame_lstat_idx[(size_t)l];
     if (ls_idx >= 0) {
       lstats[(size_t)ls_idx].ms_refine += r_ms;

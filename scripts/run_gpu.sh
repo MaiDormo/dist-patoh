@@ -2,7 +2,7 @@
 # Clean launcher for the pure-GPU multi-GPU partitioner (eval_gpu).
 #
 # Usage:
-#   scripts/run_gpu.sh -n 4 /path/to/graph.mtx --k 2 [--eps 0.05 --seed 1 --vcycles 2 --prof 1]
+#   scripts/run_gpu.sh -n 4 /path/to/graph.mtx --k 2 [--eps 0.05 --seed 1 --prof 1]
 #   scripts/run_gpu.sh -n 4 --rmat 23 --avg 80 --k 2
 #   scripts/run_gpu.sh -n 4 --test
 #   scripts/run_gpu.sh -n 4 --determinism

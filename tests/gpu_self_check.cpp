@@ -371,11 +371,59 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
     }
   }
 
-  int all_ok = 0;
+  int host_ok = 1;
+  if (nranks > 1) {
+    gpu::DeviceComm dc_host;
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_host, /*forced_node_size=*/0,
+                               /*rma_counts_mode=*/-1, /*two_tier_mode=*/0,
+                               /*host_comm=*/true)) {
+      host_ok = 0;
+    } else {
+      for (int pat = 0; pat < 5 && host_ok; ++pat) {
+        if (!verify_pattern(dc_host, pat)) host_ok = 0;
+      }
+      if (host_ok) {
+        std::vector<int> h_red((size_t)8, rank + 1);
+        std::vector<int> h_gat(3, rank);
+        std::vector<int> h_bc(4, rank == 0 ? 7 : 0);
+        gpu::DevBuf<int> d_red_h, d_red_n, d_gat_hs, d_gat_hr, d_gat_ns, d_gat_nr, d_bc_h, d_bc_n;
+        std::vector<int> red_h, red_n, gat_h, gat_n, bc_h, bc_n;
+        if (!d_red_h.upload(h_red) || !d_red_n.upload(h_red) || !d_gat_hs.upload(h_gat) ||
+            !d_gat_ns.upload(h_gat) || !d_bc_h.upload(h_bc) || !d_bc_n.upload(h_bc) ||
+            !gpu::device_allreduce_sum(dc_host, d_red_h) ||
+            !gpu::device_allreduce_sum(flat_dc, d_red_n) ||
+            !gpu::device_allgatherv(dc_host, d_gat_hs, d_gat_hr) ||
+            !gpu::device_allgatherv(flat_dc, d_gat_ns, d_gat_nr) ||
+            !gpu::device_broadcast(dc_host, d_bc_h, 0) || !gpu::device_broadcast(flat_dc, d_bc_n, 0) ||
+            !d_red_h.download(red_h) || !d_red_n.download(red_n) || !d_gat_hr.download(gat_h) ||
+            !d_gat_nr.download(gat_n) || !d_bc_h.download(bc_h) || !d_bc_n.download(bc_n) ||
+            red_h != red_n || gat_h != gat_n || bc_h != bc_n) {
+          host_ok = 0;
+        }
+      }
+    }
+  }
+  if (host_ok && nranks >= 4 && (nranks % 2 == 0)) {
+    gpu::DeviceComm dc_host_2t;
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_host_2t, /*forced_node_size=*/2,
+                               /*rma_counts_mode=*/-1, /*two_tier_mode=*/1,
+                               /*host_comm=*/true) ||
+        !dc_host_2t.homogeneous_nodes || dc_host_2t.node_comm == MPI_COMM_NULL) {
+      host_ok = 0;
+    } else {
+      for (int pat = 0; pat < 5 && host_ok; ++pat) {
+        if (!verify_pattern(dc_host_2t, pat)) host_ok = 0;
+      }
+    }
+  }
+  local_ok = local_ok && host_ok;
+
+  int all_ok = 0, host_all = 0;
   MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  MPI_Allreduce(&host_ok, &host_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   if (rank == 0) {
-    std::printf("%s comm_scalable_rma_2tier (ranks=%d two_tier_tested=%d)\n",
-                all_ok ? "[PASS]" : "[FAIL]", nranks, tested_2tier);
+    std::printf("%s comm_scalable_rma_2tier (ranks=%d two_tier_tested=%d host_comm=%d)\n",
+                all_ok ? "[PASS]" : "[FAIL]", nranks, tested_2tier, host_all);
   }
   return all_ok != 0;
 }

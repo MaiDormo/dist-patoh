@@ -34,4 +34,4 @@ cmake --build "$BUILD" -j 8
 ctest --test-dir "$BUILD" --output-on-failure
 
 # Example benchmark invocation via the unified launcher:
-# BIN="$BUILD/eval_gpu" "$ROOT/scripts/run_gpu.sh" -n 2 /path/to/graph.mtx --k 2 --eps 0.05 --seed 1 --vcycles 2
+# BIN="$BUILD/eval_gpu" "$ROOT/scripts/run_gpu.sh" -n 2 /path/to/graph.mtx --k 2 --eps 0.05 --seed 1

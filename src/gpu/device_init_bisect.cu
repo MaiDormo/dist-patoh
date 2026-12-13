@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <vector>
@@ -715,22 +714,6 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
 
   bool can_rep = locked_part ? device_can_replicate_coarsest(dc, *g, 4096, 16000000LL)
                              : device_can_replicate_coarsest(dc, *g, 8192, 16000000LL);
-  const bool trace_init = (std::getenv("DIST_PATOH_REFINE_TRACE") != nullptr);
-  if (trace_init) {
-    int64_t loc_pins = (int64_t)g->owned_data.len + (int64_t)g->hub_data.len;
-    int64_t tot_pins = loc_pins;
-    if (dc.nranks > 1) {
-      MPI_Allreduce(&loc_pins, &tot_pins, 1, MPI_LONG_LONG, MPI_SUM, dc.comm);
-    }
-    if (dc.rank == 0) {
-      std::fprintf(stderr,
-                   "[COARSEST_INIT] locked=%d n=%d nnets=%d tot_pins=%lld can_rep=%d "
-                   "owned0=%zu hubs0=%zu\n",
-                   (int)locked_part, g->n, g->nnets, (long long)tot_pins, (int)can_rep,
-                   g->owned_ids.len, g->hub_ids.len);
-      std::fflush(stderr);
-    }
-  }
   if (!can_rep) {
     if (locked_part) {
       RefineParams crp = params;

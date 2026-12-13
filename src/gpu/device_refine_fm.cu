@@ -1121,7 +1121,12 @@ static bool build_fm_pockets_and_waves(cudaStream_t st, const DeviceDistGraph& g
     }
   }
   int max_waves = (g.n <= 200000) ? kFmMaxColorWaves : ((g.n <= 2000000) ? 6 : 4);
-  *out_color_waves = build_color_waves(B, h_pedges, h_pocket_sizes, max_waves);
+  {
+    detail::StageSlot cs =
+        detail::stage_slot(&detail::StageAcc::fm_color_ms, &detail::StageAcc::n_color);
+    detail::StageClock color_clk(cs.ms, cs.n);
+    *out_color_waves = build_color_waves(B, h_pedges, h_pocket_sizes, max_waves);
+  }
   return true;
 }
 
@@ -1272,6 +1277,7 @@ static bool build_pocket_inv_csr(cudaStream_t st, int tot_wv, int64_t n_live,
 bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
                                   const RefineParams& params) {
   if (!g || g->n <= 1) return true;
+  detail::StageScope stage_scope;
   if (!device_ensure_net_plans(dc, g)) return false;
   cudaStream_t st = dc.stream;
 
@@ -1353,10 +1359,15 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
     int B = 0;
     ScratchBuf<int> d_pocket_id;
     std::vector<std::vector<int>> color_waves;
-    if (!build_fm_pockets_and_waves(st, *g, v_lo, v_hi, loc, n_seeds, pass_seed, kFmMaxPockets,
-                                    kFmMaxVtxDeg, d_is_seed, d_seed_key, &d_pocket_id, &B,
-                                    &color_waves)) {
-      return false;
+    {
+      detail::StageSlot bs =
+          detail::stage_slot(&detail::StageAcc::fm_build_ms, &detail::StageAcc::n_build);
+      detail::StageClock build_clk(bs.ms, bs.n);
+      if (!build_fm_pockets_and_waves(st, *g, v_lo, v_hi, loc, n_seeds, pass_seed, kFmMaxPockets,
+                                      kFmMaxVtxDeg, d_is_seed, d_seed_key, &d_pocket_id, &B,
+                                      &color_waves)) {
+        return false;
+      }
     }
 
     int loc_waves = (int)color_waves.size();
@@ -1369,6 +1380,9 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
     // 4. Execute conflict-free color waves with global sync & monotonic guard
     for (int cw = 0; cw < glob_waves; ++cw) {
+      detail::StageSlot wave_slot =
+          detail::stage_slot(&detail::StageAcc::fm_wave_ms, &detail::StageAcc::n_wave);
+      detail::StageClock wave_clk(wave_slot.ms, wave_slot.n);
       if (loc > 0 && cudaMemcpyAsync(d_wave_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
         return false;
@@ -1481,6 +1495,9 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
               return false;
             }
             uint64_t wseed = pass_seed ^ ((uint64_t)(cw + 1) * 0x517cc1b727220a95ULL);
+            detail::StageSlot ks =
+                detail::stage_slot(&detail::StageAcc::fm_kernel_ms, &detail::StageAcc::n_kernel);
+            detail::StageClock kernel_clk(ks.ms, ks.n);
             k_pocket_fm_bisect<<<B_w, kFmBlockSize, 0, st>>>(
                 B_w, max_stale, commit_slack0, commit_slack1, wseed, d_wp_v_ptr.ptr,
                 d_wp_v_loc.ptr, g->vw.ptr, d_wave_part.ptr, d_v_ext_bias.ptr, d_wp_net_ptr.ptr,
@@ -1556,7 +1573,19 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
   g->has_ghosts = false;
   g->ghost_bins = 0;
-  return device_refresh_ghosts(dc, g, kDefaultGhostBins);
+  if (!device_refresh_ghosts(dc, g, kDefaultGhostBins)) return false;
+  if (stage_scope.on) {
+    const detail::StageAcc& a = stage_scope.acc;
+    std::fprintf(stderr,
+                 "[STAGE_FM] rank=%d n=%d nnets=%d loc=%d refresh=%.1f n_refresh=%d "
+                 "weights=%.1f n_weights=%d rebal=%.1f n_rebal=%d build=%.1f n_build=%d "
+                 "color=%.1f n_color=%d wave=%.1f n_wave=%d kernel=%.1f n_kernel=%d\n",
+                 detail::stage_world_rank(), g->n, g->nnets, loc, a.refresh_ms, a.n_refresh,
+                 a.weights_ms, a.n_weights, a.rebal_ms, a.n_rebal, a.fm_build_ms, a.n_build,
+                 a.fm_color_ms, a.n_color, a.fm_wave_ms, a.n_wave, a.fm_kernel_ms, a.n_kernel);
+    std::fflush(stderr);
+  }
+  return true;
 }
 
 // ============================================================================

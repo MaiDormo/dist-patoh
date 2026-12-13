@@ -90,6 +90,13 @@ struct DeviceComm {
   // Collective routing controls: -1 = auto, 0 = off, 1 = force on
   int rma_counts_mode = -1;
   int two_tier_mode = -1;
+  // Move payloads through host memory and MPI instead of NCCL, so several ranks
+  // may share one GPU. Peer bytes are classified with node_size.
+  bool host_comm = false;
+  mutable int64_t host_intra_bytes = 0;
+  mutable int64_t host_inter_bytes = 0;
+  mutable std::vector<int64_t> host_peer_bytes;
+  mutable std::vector<int64_t> host_peer_msgs;
 
   // Persistent one-sided RMA windows for O(nnz) receive-count exchange
   mutable MPI_Win rma_win = MPI_WIN_NULL;
@@ -127,6 +134,11 @@ struct DeviceComm {
         homogeneous_nodes(std::exchange(other.homogeneous_nodes, false)),
         rma_counts_mode(std::exchange(other.rma_counts_mode, -1)),
         two_tier_mode(std::exchange(other.two_tier_mode, -1)),
+        host_comm(std::exchange(other.host_comm, false)),
+        host_intra_bytes(std::exchange(other.host_intra_bytes, 0)),
+        host_inter_bytes(std::exchange(other.host_inter_bytes, 0)),
+        host_peer_bytes(std::move(other.host_peer_bytes)),
+        host_peer_msgs(std::move(other.host_peer_msgs)),
         rma_win(std::exchange(other.rma_win, MPI_WIN_NULL)),
         rma_buf(std::exchange(other.rma_buf, nullptr)),
         rma_bridge_win(std::exchange(other.rma_bridge_win, MPI_WIN_NULL)),
@@ -154,6 +166,11 @@ struct DeviceComm {
       homogeneous_nodes = std::exchange(other.homogeneous_nodes, false);
       rma_counts_mode = std::exchange(other.rma_counts_mode, -1);
       two_tier_mode = std::exchange(other.two_tier_mode, -1);
+      host_comm = std::exchange(other.host_comm, false);
+      host_intra_bytes = std::exchange(other.host_intra_bytes, 0);
+      host_inter_bytes = std::exchange(other.host_inter_bytes, 0);
+      host_peer_bytes = std::move(other.host_peer_bytes);
+      host_peer_msgs = std::move(other.host_peer_msgs);
       rma_win = std::exchange(other.rma_win, MPI_WIN_NULL);
       rma_buf = std::exchange(other.rma_buf, nullptr);
       rma_bridge_win = std::exchange(other.rma_bridge_win, MPI_WIN_NULL);
@@ -171,7 +188,7 @@ struct DeviceComm {
 // Initialize GPU communicator from an MPI_Comm (must reset() / go out of scope
 // before MPI_Finalize). forced_node_size == 0 auto-detects via MPI_COMM_TYPE_SHARED.
 bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_size = 0,
-                      int rma_counts_mode = -1, int two_tier_mode = -1);
+                      int rma_counts_mode = -1, int two_tier_mode = -1, bool host_comm = false);
 
 // NCCL collective operations purely on GPU DevBufs (with np == 1 local copy
 // shortcut). Supports int64_t displacements, sparse RMA count windows, and

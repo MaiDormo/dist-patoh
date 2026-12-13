@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -46,7 +47,7 @@ struct LocalDeviceCheck {
   char detail[256] = {0};
 };
 
-LocalDeviceCheck check_local_devices(int local_rank, MPI_Comm shm) {
+LocalDeviceCheck check_local_devices(int local_rank, MPI_Comm shm, bool allow_shared_gpu) {
   LocalDeviceCheck r;
   int dev_count = 0;
   const cudaError_t err = cudaGetDeviceCount(&dev_count);
@@ -105,7 +106,8 @@ LocalDeviceCheck check_local_devices(int local_rank, MPI_Comm shm) {
       } else {
         for (int i = 0; i < lsize && !r.skip; ++i) {
           for (int j = i + 1; j < lsize; ++j) {
-            if (std::memcmp(&all[(size_t)i * kSlot], &all[(size_t)j * kSlot], kSlot) == 0) {
+            if (!allow_shared_gpu &&
+                std::memcmp(&all[(size_t)i * kSlot], &all[(size_t)j * kSlot], kSlot) == 0) {
               r.skip = 1;
               std::snprintf(r.detail, sizeof(r.detail),
                             "%d local MPI rank(s) bind the same CUDA device; use at most one "
@@ -200,12 +202,13 @@ struct BenchCfg {
   bool comm = true;
   bool force_rec = false;
   bool deep_mgp = true;
-  int vcycles = 2;
+  int vcycles = 12;  // hard cap; a gain under 1% stops the loop earlier
   bool prof = false;
   bool determinism = false;
   int node_size = 0;
   int rma_counts = -1;
   int two_tier = -1;
+  bool host_comm = false;
 };
 
 std::string stem(const std::string& p) {
@@ -254,33 +257,36 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   vp.prof = cfg.prof;
   vp.vcycles = cfg.vcycles;
 
+  auto fill_ks = [&](gpu::KWayStats* ks) -> bool {
+    gpu::VCycleStats vs{};
+    if (cfg.k == 2) {
+      if (!gpu::device_bisect_vcycle(dc, &dg, vp, &vs)) return false;
+      ks->k = 2;
+      ks->cut = vs.final_cut;
+      ks->km1 = vs.final_cut;
+      double avg = (double)(vs.w0 + vs.w1) / 2.0;
+      ks->imb = (avg > 0.0) ? ((double)std::max(vs.w0, vs.w1) / avg - 1.0) : 0.0;
+      ks->balanced = vs.balanced;
+      ks->coarse_n = vs.coarse_n;
+      ks->ms_coarsen = vs.ms_coarsen;
+      ks->ms_init = vs.ms_init;
+      ks->ms_refine = vs.ms_refine;
+      ks->ms_comm_det = vs.ms_comm_det;
+      ks->ms_refine_finest = vs.ms_refine_finest;
+      ks->ms_final_rebal = vs.ms_final_rebal;
+      ks->ms_total = vs.ms_total;
+      ks->peak_device_bytes = vs.peak_device_bytes;
+      ks->input_skew = vs.input_skew;
+      ks->comm_prof_self = vs.comm_prof_self;
+      ks->comm_prof_max = vs.comm_prof_max;
+      ks->level_stats = std::move(vs.level_stats);
+      return true;
+    }
+    return gpu::device_partition_kway(dc, &dg, cfg.k, vp, ks);
+  };
+
   gpu::KWayStats ks{};
-  gpu::VCycleStats vs{};
-  bool ok = true;
-  if (cfg.k == 2) {
-    ok = gpu::device_bisect_vcycle(dc, &dg, vp, &vs);
-    ks.k = 2;
-    ks.cut = vs.final_cut;
-    ks.km1 = vs.final_cut;
-    double avg = (double)(vs.w0 + vs.w1) / 2.0;
-    ks.imb = (avg > 0.0) ? ((double)std::max(vs.w0, vs.w1) / avg - 1.0) : 0.0;
-    ks.balanced = vs.balanced;
-    ks.coarse_n = vs.coarse_n;
-    ks.ms_coarsen = vs.ms_coarsen;
-    ks.ms_init = vs.ms_init;
-    ks.ms_refine = vs.ms_refine;
-    ks.ms_comm_det = vs.ms_comm_det;
-    ks.ms_refine_finest = vs.ms_refine_finest;
-    ks.ms_final_rebal = vs.ms_final_rebal;
-    ks.ms_total = vs.ms_total;
-    ks.peak_device_bytes = vs.peak_device_bytes;
-    ks.input_skew = vs.input_skew;
-    ks.comm_prof_self = vs.comm_prof_self;
-    ks.comm_prof_max = vs.comm_prof_max;
-    ks.level_stats = std::move(vs.level_stats);
-  } else {
-    ok = gpu::device_partition_kway(dc, &dg, cfg.k, vp, &ks);
-  }
+  bool ok = fill_ks(&ks);
 
   if (!ok) {
     std::fprintf(stderr, "[eval_gpu r%d/%d] partitioning failed (OOM or GPU error)\n", rank,
@@ -364,6 +370,64 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     if (cfg.prof) print_prof_telemetry(ks, nranks);
     std::fflush(stdout);
   }
+  if (cfg.host_comm) {
+    long long loc_b[2] = {(long long)dc.host_intra_bytes, (long long)dc.host_inter_bytes};
+    long long sum_b[2] = {0, 0};
+    if (MPI_Allreduce(loc_b, sum_b, 2, MPI_LONG_LONG, MPI_SUM, dc.comm) != MPI_SUCCESS) return 1;
+    std::vector<long long> row((size_t)nranks, 0), msgs((size_t)nranks, 0);
+    if ((int)dc.host_peer_bytes.size() == nranks) {
+      for (int d = 0; d < nranks; ++d) {
+        row[(size_t)d] = (long long)dc.host_peer_bytes[(size_t)d];
+        msgs[(size_t)d] = (long long)dc.host_peer_msgs[(size_t)d];
+      }
+    }
+    std::vector<long long> mat((size_t)nranks * (size_t)nranks, 0);
+    std::vector<long long> mat_m((size_t)nranks * (size_t)nranks, 0);
+    if (MPI_Gather(row.data(), nranks, MPI_LONG_LONG, mat.data(), nranks, MPI_LONG_LONG, 0,
+                   dc.comm) != MPI_SUCCESS ||
+        MPI_Gather(msgs.data(), nranks, MPI_LONG_LONG, mat_m.data(), nranks, MPI_LONG_LONG, 0,
+                   dc.comm) != MPI_SUCCESS) {
+      return 1;
+    }
+    if (rank == 0) {
+      std::printf("HOST_COMM node_size=%d num_nodes=%d intra_mb=%.2f inter_mb=%.2f\n", dc.node_size,
+                  dc.num_nodes, (double)sum_b[0] / (1024.0 * 1024.0),
+                  (double)sum_b[1] / (1024.0 * 1024.0));
+      std::error_code ec;
+      std::filesystem::create_directories("docs/data/host_comm", ec);
+      char fname[256];
+      std::snprintf(fname, sizeof(fname), "docs/data/host_comm/%s_np%d_ns%d_k%d_seed%llu%s.json",
+                    tag.c_str(), nranks, dc.node_size, cfg.k, (unsigned long long)cfg.seed,
+                    dc.two_tier_mode > 0 ? "_tt1" : "");
+      for (char* c = fname; *c; ++c) {
+        if (*c == '/' || *c == '.' || *c == '_' || *c == '-' || (*c >= 'a' && *c <= 'z') ||
+            (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')) {
+          continue;
+        }
+        *c = '_';
+      }
+      std::ofstream out(fname);
+      if (!out) return 1;
+      out << "{\n  \"graph\": \"" << tag << "\",\n  \"ranks\": " << nranks << ",\n  \"k\": " << cfg.k
+          << ",\n  \"seed\": " << (unsigned long long)cfg.seed << ",\n  \"vcycles\": " << cfg.vcycles
+          << ",\n  \"node_size\": " << dc.node_size << ",\n  \"num_nodes\": " << dc.num_nodes
+          << ",\n  \"cut\": " << (long long)ks.cut << ",\n  \"km1\": " << (long long)ks.km1
+          << ",\n  \"ms_total\": " << ks.ms_total << ",\n  \"part_hash\": \"";
+      char hex[32];
+      std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)part_hash);
+      out << hex << "\",\n  \"two_tier\": " << (dc.two_tier_mode > 0 ? 1 : 0)
+          << ",\n  \"intra_bytes\": " << sum_b[0] << ",\n  \"inter_bytes\": " << sum_b[1]
+          << ",\n  \"peer_bytes\": [";
+      for (size_t i = 0; i < mat.size(); ++i) out << (i ? ", " : "") << mat[i];
+      out << "],\n  \"peer_msgs\": [";
+      for (size_t i = 0; i < mat_m.size(); ++i) out << (i ? ", " : "") << mat_m[i];
+      out << "]\n}\n";
+      out.flush();
+      if (!out) return 1;
+      std::printf("HOST_COMM_JSON %s\n", fname);
+      std::fflush(stdout);
+    }
+  }
   return ok ? 0 : 1;
 }
 
@@ -375,6 +439,11 @@ int main(int argc, char** argv) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
+  bool host_comm = false;
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::string(argv[i]) == "--host-comm") host_comm = (std::atoi(argv[i + 1]) != 0);
+  }
+
   // One rank per GPU is a hard requirement (see check_local_devices).  CTest
   // treats 77 as SKIP, so a host where local ranks cannot bind distinct GPUs
   // does not report a spurious failure for np=3/8.  The decision is taken
@@ -382,7 +451,7 @@ int main(int argc, char** argv) {
   int local_size = 1;
   MPI_Comm shm = MPI_COMM_NULL;
   const int local_rank = get_local_node_rank(&local_size, &shm);
-  const LocalDeviceCheck dcheck = check_local_devices(local_rank, shm);
+  const LocalDeviceCheck dcheck = check_local_devices(local_rank, shm, host_comm);
   int shm_rank = 0;
   MPI_Comm_rank(shm, &shm_rank);
   if (dcheck.skip && shm_rank == 0) {
@@ -456,12 +525,15 @@ int main(int argc, char** argv) {
       cfg.rma_counts = std::atoi(next_s().c_str());
     else if (a == "--two-tier")
       cfg.two_tier = std::atoi(next_s().c_str());
+    else if (a == "--host-comm")
+      cfg.host_comm = (std::atoi(next_s().c_str()) != 0);
   }
 
   int rc = 0;
   {
     gpu::DeviceComm dc;
-    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, cfg.node_size, cfg.rma_counts, cfg.two_tier)) {
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, cfg.node_size, cfg.rma_counts, cfg.two_tier,
+                               cfg.host_comm)) {
       if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
       MPI_Finalize();
       return 1;

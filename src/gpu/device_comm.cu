@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -60,7 +61,9 @@ inline bool should_use_rma_counts(int mode, int comm_size) {
 constexpr int64_t kTwoTierMinBytes = 256LL << 10;
 
 inline bool should_try_two_tier_topo(const gpu::DeviceComm& dc) {
-  if (!dc.homogeneous_nodes || !dc.node_nccl || !dc.bridge_nccl) return false;
+  const bool rails = dc.host_comm ? (dc.node_comm != MPI_COMM_NULL && dc.bridge_comm != MPI_COMM_NULL)
+                                  : (dc.node_nccl && dc.bridge_nccl);
+  if (!dc.homogeneous_nodes || !rails) return false;
   if (dc.two_tier_mode == 0) return false;
   if (dc.two_tier_mode > 0) return true;
   return dc.nranks >= 16 && dc.num_nodes >= 2 && dc.node_size >= 2;
@@ -393,6 +396,12 @@ inline void scale_counts_if_needed(const std::vector<int64_t>& src, int mult,
   *out_ptr = scratch;
 }
 
+bool host_dev_p2p(const gpu::DeviceComm& dc, MPI_Comm comm, int lrank, int lsize, const void* send_ptr,
+                  const std::vector<int64_t>& sc_elems, const std::vector<int64_t>& sd_elems,
+                  void* recv_ptr, const std::vector<int64_t>& rc_elems,
+                  const std::vector<int64_t>& rd_elems, size_t esz, int world_base,
+                  int world_scale);
+
 bool exec_two_tier_plan(const gpu::DeviceComm& dc, const gpu::TwoTierA2APlan& plan, int mult,
                         const void* d_send, ElemKind kind,
                         bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr), void* recv_ctx,
@@ -441,10 +450,13 @@ bool exec_two_tier_plan(const gpu::DeviceComm& dc, const gpu::TwoTierA2APlan& pl
   if (total_send > 0 || total_mid > 0) {
     auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
-    if (!nccl_p2p_exchange(dc.node_nccl, dc.stream, lr, S, kind, d_s1_send.ptr, *s1_sc, *s1_sdisp,
-                           d_s1_recv.ptr, *s1_rc, *s1_rdisp)) {
-      return false;
-    }
+    const bool hop_ok =
+        dc.host_comm
+            ? host_dev_p2p(dc, dc.node_comm, lr, S, d_s1_send.ptr, *s1_sc, *s1_sdisp, d_s1_recv.ptr,
+                           *s1_rc, *s1_rdisp, esz, nr * S, 1)
+            : nccl_p2p_exchange(dc.node_nccl, dc.stream, lr, S, kind, d_s1_send.ptr, *s1_sc,
+                                *s1_sdisp, d_s1_recv.ptr, *s1_rc, *s1_rdisp);
+    if (!hop_ok) return false;
     if (dc.prof_enabled) {
       cudaStreamSynchronize(dc.stream);
       dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
@@ -481,10 +493,13 @@ bool exec_two_tier_plan(const gpu::DeviceComm& dc, const gpu::TwoTierA2APlan& pl
 
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
-  if (!nccl_p2p_exchange(dc.bridge_nccl, dc.stream, nr, M, kind, d_s2_send.ptr, *b_sc, *b_sdisp,
-                         d_recv, *b_rc, *b_rdisp)) {
-    return false;
-  }
+  const bool bridge_ok =
+      dc.host_comm
+          ? host_dev_p2p(dc, dc.bridge_comm, nr, M, d_s2_send.ptr, *b_sc, *b_sdisp, d_recv, *b_rc,
+                         *b_rdisp, esz, lr, S)
+          : nccl_p2p_exchange(dc.bridge_nccl, dc.stream, nr, M, kind, d_s2_send.ptr, *b_sc,
+                              *b_sdisp, d_recv, *b_rc, *b_rdisp);
+  if (!bridge_ok) return false;
   bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
   if (dc.prof_enabled) dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
   return ok;
@@ -503,6 +518,171 @@ bool alltoallv_two_tier(const gpu::DeviceComm& dc, const void* d_send,
   if (!compute_two_tier_plan(dc, send_counts, /*compute_glob_sum=*/false, &tmp)) return false;
   recv_counts = tmp.unit_recv_cnt;
   return exec_two_tier_plan(dc, tmp, 1, d_send, kind, ensure_recv, recv_ctx, count_known);
+}
+
+constexpr int64_t kHostMpiChunk = 1 << 30;
+
+void note_host_peer(const gpu::DeviceComm& dc, int dst, int64_t bytes) {
+  if (!dc.host_comm || bytes <= 0 || dst == dc.rank || dst < 0 || dst >= dc.nranks) return;
+  if ((int)dc.host_peer_bytes.size() != dc.nranks) {
+    dc.host_peer_bytes.assign((size_t)dc.nranks, 0);
+    dc.host_peer_msgs.assign((size_t)dc.nranks, 0);
+  }
+  dc.host_peer_bytes[(size_t)dst] += bytes;
+  dc.host_peer_msgs[(size_t)dst] += 1;
+  const int span = dc.node_size > 0 ? dc.node_size : 1;
+  if ((dst / span) == (dc.rank / span)) dc.host_intra_bytes += bytes;
+  else dc.host_inter_bytes += bytes;
+}
+
+bool mpi_sendrecv_bytes(MPI_Comm comm, int dst, const char* sbuf, int64_t slen, int src, char* rbuf,
+                        int64_t rlen, int tag) {
+  int64_t soff = 0, roff = 0;
+  while (soff < slen || roff < rlen) {
+    const int sc = (soff < slen) ? (int)std::min(kHostMpiChunk, slen - soff) : 0;
+    const int rc = (roff < rlen) ? (int)std::min(kHostMpiChunk, rlen - roff) : 0;
+    MPI_Request req[2];
+    int nreq = 0;
+    if (sc > 0) {
+      if (MPI_Isend(sbuf + soff, sc, MPI_BYTE, dst, tag, comm, &req[nreq]) != MPI_SUCCESS) {
+        return false;
+      }
+      ++nreq;
+    }
+    if (rc > 0) {
+      if (MPI_Irecv(rbuf + roff, rc, MPI_BYTE, src, tag, comm, &req[nreq]) != MPI_SUCCESS) {
+        return false;
+      }
+      ++nreq;
+    }
+    if (nreq > 0 && MPI_Waitall(nreq, req, MPI_STATUSES_IGNORE) != MPI_SUCCESS) return false;
+    soff += sc;
+    roff += rc;
+  }
+  return true;
+}
+
+bool host_pairwise_on(MPI_Comm comm, int rank, int nranks, const char* send,
+                      const std::vector<int64_t>& sc, const std::vector<int64_t>& sdisp, char* recv,
+                      const std::vector<int64_t>& rc, const std::vector<int64_t>& rdisp) {
+  if (rank < 0 || rank >= nranks) return false;
+  if (sc[(size_t)rank] > 0) {
+    std::memcpy(recv + rdisp[(size_t)rank], send + sdisp[(size_t)rank], (size_t)sc[(size_t)rank]);
+  }
+  for (int step = 1; step < nranks; ++step) {
+    const int dst = (rank + step) % nranks;
+    const int src = (rank + nranks - step) % nranks;
+    const char* sp = sc[(size_t)dst] > 0 ? send + sdisp[(size_t)dst] : nullptr;
+    char* rp = rc[(size_t)src] > 0 ? recv + rdisp[(size_t)src] : nullptr;
+    if (!mpi_sendrecv_bytes(comm, dst, sp, sc[(size_t)dst], src, rp, rc[(size_t)src], step)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool host_pairwise(const gpu::DeviceComm& dc, const char* send, const std::vector<int64_t>& sc,
+                   const std::vector<int64_t>& sdisp, char* recv, const std::vector<int64_t>& rc,
+                   const std::vector<int64_t>& rdisp) {
+  return host_pairwise_on(dc.comm, dc.rank, dc.nranks, send, sc, sdisp, recv, rc, rdisp);
+}
+
+bool scale_disp_bytes(const std::vector<int64_t>& counts, const std::vector<int64_t>& disp,
+                      size_t esz, std::vector<int64_t>* counts_b, std::vector<int64_t>* disp_b);
+
+// Move a packed all-to-all through host memory on `comm` (a node or a bridge).
+// `world_base + peer * world_scale` is the world rank of local peer `peer`.
+bool host_dev_p2p(const gpu::DeviceComm& dc, MPI_Comm comm, int lrank, int lsize, const void* send_ptr,
+                  const std::vector<int64_t>& sc_elems, const std::vector<int64_t>& sd_elems,
+                  void* recv_ptr, const std::vector<int64_t>& rc_elems,
+                  const std::vector<int64_t>& rd_elems, size_t esz, int world_base,
+                  int world_scale) {
+  if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
+  std::vector<int64_t> scb, sdb, rcb, rdb;
+  if (!scale_disp_bytes(sc_elems, sd_elems, esz, &scb, &sdb) ||
+      !scale_disp_bytes(rc_elems, rd_elems, esz, &rcb, &rdb)) {
+    return false;
+  }
+  int64_t send_b = 0, recv_b = 0;
+  for (int64_t v : scb) send_b += v;
+  for (int64_t v : rcb) recv_b += v;
+  std::vector<char> hsend((size_t)std::max<int64_t>(send_b, 0));
+  std::vector<char> hrecv((size_t)std::max<int64_t>(recv_b, 0));
+  if (send_b > 0 && send_ptr &&
+      cudaMemcpy(hsend.data(), send_ptr, hsend.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return false;
+  }
+  const char* sp = hsend.empty() ? nullptr : hsend.data();
+  char* rp = hrecv.empty() ? nullptr : hrecv.data();
+  if (!host_pairwise_on(comm, lrank, lsize, sp, scb, sdb, rp, rcb, rdb)) return false;
+  for (int p = 0; p < lsize; ++p) note_host_peer(dc, world_base + p * world_scale, scb[(size_t)p]);
+  if (recv_b > 0 && recv_ptr &&
+      cudaMemcpy(recv_ptr, hrecv.data(), hrecv.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+    return false;
+  }
+  return true;
+}
+
+bool scale_disp_bytes(const std::vector<int64_t>& counts, const std::vector<int64_t>& disp,
+                      size_t esz, std::vector<int64_t>* counts_b, std::vector<int64_t>* disp_b) {
+  counts_b->resize(counts.size());
+  disp_b->resize(disp.size());
+  for (size_t i = 0; i < counts.size(); ++i) {
+    if (esz != 0 && counts[i] > (int64_t)(std::numeric_limits<size_t>::max() / esz)) return false;
+    (*counts_b)[i] = counts[i] * (int64_t)esz;
+    (*disp_b)[i] = disp[i] * (int64_t)esz;
+  }
+  return true;
+}
+
+bool host_alltoallv_device(const gpu::DeviceComm& dc, const void* d_send,
+                           const std::vector<int64_t>& sc, const std::vector<int64_t>& sdisp,
+                           int64_t total_send, void* d_recv, const std::vector<int64_t>& rc,
+                           const std::vector<int64_t>& rdisp, int64_t total_recv, size_t esz) {
+  if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
+  if (esz != 0 && (total_send > (int64_t)(std::numeric_limits<size_t>::max() / esz) ||
+                   total_recv > (int64_t)(std::numeric_limits<size_t>::max() / esz))) {
+    return false;
+  }
+  std::vector<char> hsend((size_t)total_send * esz);
+  std::vector<char> hrecv((size_t)total_recv * esz);
+  if (total_send > 0 &&
+      cudaMemcpy(hsend.data(), d_send, hsend.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return false;
+  }
+  std::vector<int64_t> scb, sdb, rcb, rdb;
+  if (!scale_disp_bytes(sc, sdisp, esz, &scb, &sdb) || !scale_disp_bytes(rc, rdisp, esz, &rcb, &rdb)) {
+    return false;
+  }
+  const char* sp = hsend.empty() ? nullptr : hsend.data();
+  char* rp = hrecv.empty() ? nullptr : hrecv.data();
+  if (!host_pairwise(dc, sp, scb, sdb, rp, rcb, rdb)) return false;
+  for (int d = 0; d < dc.nranks; ++d) note_host_peer(dc, d, scb[(size_t)d]);
+  if (total_recv > 0 &&
+      cudaMemcpy(d_recv, hrecv.data(), hrecv.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+    return false;
+  }
+  return true;
+}
+
+bool host_allreduce_sum(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKind kind) {
+  if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
+  const size_t esz = elem_bytes(kind);
+  MPI_Datatype dt = MPI_INT;
+  if (kind == ElemKind::I64) dt = MPI_INT64_T;
+  else if (kind == ElemKind::F64) dt = MPI_DOUBLE;
+  std::vector<char> h(count * esz);
+  if (cudaMemcpy(h.data(), d_buf, h.size(), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+  size_t off = 0;
+  const size_t chunk = 1u << 20;
+  while (off < count) {
+    const int n = (int)std::min(chunk, count - off);
+    if (MPI_Allreduce(MPI_IN_PLACE, h.data() + off * esz, n, dt, MPI_SUM, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+    off += (size_t)n;
+  }
+  return cudaMemcpy(d_buf, h.data(), h.size(), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
 bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
@@ -592,6 +772,10 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
            cudaStreamSynchronize(dc.stream) == cudaSuccess;
   }
 
+  if (dc.host_comm) {
+    return host_alltoallv_device(dc, d_send, send_counts, sdisp, total_send, d_recv, recv_counts,
+                                 rdisp, total_recv, esz);
+  }
   if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
@@ -608,6 +792,11 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
 bool allreduce_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKind kind,
                    ncclRedOp_t op) {
   if (count == 0 || dc.nranks <= 1) return true;
+  if (dc.host_comm) {
+    if (!d_buf || op != ncclSum) return false;
+    if (dc.prof_enabled) dc.prof.allreduce_calls += 1;
+    return host_allreduce_sum(dc, d_buf, count, kind);
+  }
   if (!d_buf || !dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
@@ -654,6 +843,32 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
            cudaStreamSynchronize(dc.stream) == cudaSuccess;
   }
 
+  if (dc.host_comm) {
+    if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
+    std::vector<char> hsend((size_t)sc * esz);
+    std::vector<char> hrecv((size_t)total * esz);
+    if (sc > 0 && cudaMemcpy(hsend.data(), d_send, hsend.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+      return false;
+    }
+    if (sc > 0) {
+      std::memcpy(hrecv.data() + (size_t)rdisp[(size_t)dc.rank] * esz, hsend.data(), hsend.size());
+    }
+    for (int step = 1; step < dc.nranks; ++step) {
+      const int dst = (dc.rank + step) % dc.nranks;
+      const int src = (dc.rank + dc.nranks - step) % dc.nranks;
+      const int64_t slen = sc * (int64_t)esz;
+      const int64_t rlen = rc[(size_t)src] * (int64_t)esz;
+      char* rp = rlen > 0 ? hrecv.data() + (size_t)rdisp[(size_t)src] * esz : nullptr;
+      const char* sp = slen > 0 ? hsend.data() : nullptr;
+      if (!mpi_sendrecv_bytes(dc.comm, dst, sp, slen, src, rp, rlen, step)) return false;
+      note_host_peer(dc, dst, slen);
+    }
+    if (total > 0 &&
+        cudaMemcpy(d_recv, hrecv.data(), hrecv.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+      return false;
+    }
+    return true;
+  }
   if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
@@ -886,14 +1101,20 @@ void device_comm_destroy(DeviceComm* dc) {
   dc->homogeneous_nodes = false;
   dc->rma_counts_mode = -1;
   dc->two_tier_mode = -1;
+  dc->host_comm = false;
+  dc->host_intra_bytes = 0;
+  dc->host_inter_bytes = 0;
+  dc->host_peer_bytes.clear();
+  dc->host_peer_msgs.clear();
 }
 
 bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_size,
-                      int rma_counts_mode, int two_tier_mode) {
+                      int rma_counts_mode, int two_tier_mode, bool host_comm) {
   if (!out || parent_comm == MPI_COMM_NULL) return false;
   DeviceComm tmp;
   tmp.rma_counts_mode = rma_counts_mode;
   tmp.two_tier_mode = two_tier_mode;
+  tmp.host_comm = host_comm;
   if (MPI_Comm_dup(parent_comm, &tmp.comm) != MPI_SUCCESS) return false;
   MPI_Comm_rank(tmp.comm, &tmp.rank);
   MPI_Comm_size(tmp.comm, &tmp.nranks);
@@ -903,7 +1124,8 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
   }
 
   if (tmp.nranks > 1) {
-    if (!init_nccl_for_comm(tmp.comm, tmp.rank, tmp.nranks, tmp.stream, tmp, &tmp.nccl_comm)) {
+    if (!tmp.host_comm &&
+        !init_nccl_for_comm(tmp.comm, tmp.rank, tmp.nranks, tmp.stream, tmp, &tmp.nccl_comm)) {
       return false;
     }
 
@@ -965,10 +1187,11 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
           (MPI_Comm_split(tmp.comm, tmp.local_rank, tmp.node_id, &tmp.bridge_comm) == MPI_SUCCESS);
       if (!check_all_ranks(tmp.comm, tmp.nranks, split_ok)) return false;
 
-      if (!init_nccl_for_comm(tmp.node_comm, tmp.local_rank, tmp.node_size, tmp.stream, tmp,
-                              &tmp.node_nccl) ||
-          !init_nccl_for_comm(tmp.bridge_comm, tmp.node_id, tmp.num_nodes, tmp.stream, tmp,
-                              &tmp.bridge_nccl)) {
+      if (!tmp.host_comm &&
+          (!init_nccl_for_comm(tmp.node_comm, tmp.local_rank, tmp.node_size, tmp.stream, tmp,
+                               &tmp.node_nccl) ||
+           !init_nccl_for_comm(tmp.bridge_comm, tmp.node_id, tmp.num_nodes, tmp.stream, tmp,
+                               &tmp.bridge_nccl))) {
         return false;
       }
     }
@@ -1049,7 +1272,28 @@ bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf
 
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root) {
   if (buf.len == 0 || dc.nranks <= 1) return true;
-  if (!buf.ptr || !dc.nccl_comm || root < 0 || root >= dc.nranks) return false;
+  if (!buf.ptr || root < 0 || root >= dc.nranks) return false;
+  if (dc.host_comm) {
+    if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
+    std::vector<int> h(buf.len, 0);
+    if (dc.rank == root &&
+        cudaMemcpy(h.data(), buf.ptr, h.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+      return false;
+    }
+    size_t off = 0;
+    const size_t chunk = 1u << 20;
+    while (off < h.size()) {
+      const int n = (int)std::min(chunk, h.size() - off);
+      if (MPI_Bcast(h.data() + off, n, MPI_INT, root, dc.comm) != MPI_SUCCESS) return false;
+      off += (size_t)n;
+    }
+    if (dc.rank == root) {
+      for (int d = 0; d < dc.nranks; ++d) note_host_peer(dc, d, (int64_t)h.size() * (int64_t)sizeof(int));
+    }
+    if (dc.prof_enabled) dc.prof.bcast_calls += 1;
+    return cudaMemcpy(buf.ptr, h.data(), h.size() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
+  }
+  if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
