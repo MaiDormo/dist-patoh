@@ -2249,6 +2249,55 @@ bool test_phase3_overflows(const gpu::DeviceComm& dc, int rank, int nranks) {
   return all_ok != 0;
 }
 
+bool test_phase4_fixes(const gpu::DeviceComm& dc, int rank, int nranks) {
+  // Verify deg0-peel margin guard: heavy isolated vertices with tiny active core
+  // must not allow discrete deg0 rounding overshoot past max_part_w.
+  int local_ok = 1;
+  Hypergraph h;
+  h.nverts = 22;
+  h.nnets = 1;
+  h.v_w.assign(22, 100);
+  h.v_w[0] = 1;
+  h.v_w[1] = 1;
+  h.e_w = {1};
+  h.e_ptr = {0, 2};
+  h.e_pins = {0, 1};
+  h.v_ptr.assign(23, 0);
+  h.v_ptr[1] = 1;
+  for (int v = 1; v < 22; ++v) h.v_ptr[(size_t)v + 1] = 2;
+  h.v_nets = {0, 0};
+
+  DistGraph g = slice_hypergraph(h, rank, nranks, true, 64);
+  gpu::DeviceDistGraph dg;
+  gpu::VCycleParams vp;
+  vp.eps = 0.05;
+  vp.seed = 11;
+  gpu::KWayStats ks;
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, 4, vp, &ks)) {
+    local_ok = 0;
+  } else {
+    int64_t cut = 0, km1 = 0;
+    double imb = 0.0;
+    bool bal = false;
+    if (!gpu::device_kway_metrics(dc, dg, 4, &cut, &km1, &imb, &bal, vp.eps) || !bal) {
+      local_ok = 0;
+    }
+    std::vector<int> p;
+    if (!dg.part.download(p)) {
+      local_ok = 0;
+    } else {
+      for (int pv : p) {
+        if (pv < 0 || pv >= 4) local_ok = 0;
+      }
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s phase4_fixes\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
   ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
@@ -2275,6 +2324,7 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_phase1_safety(dc, rmat, rank) && ok;
   ok = test_phase2_deadlock_safety(dc, rank, nranks) && ok;
   ok = test_phase3_overflows(dc, rank, nranks) && ok;
+  ok = test_phase4_fixes(dc, rank, nranks) && ok;
 
   ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
   ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

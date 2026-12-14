@@ -295,8 +295,8 @@ __device__ __forceinline__ void dev_accum_slot_gain(
     const int* __restrict__ loc_net_w, const uint8_t* __restrict__ g0,
     const uint8_t* __restrict__ g1, PfLut9 lut, int64_t j, int64_t& gain_acc, uint32_t& bnd_acc) {
   uint8_t s0 = g0[j], s1 = g1[j];
-  if ((s0 > 0 && s1 > 0) || (p == 0 && s0 == 1) || (p == 1 && s1 == 1)) bnd_acc = 1u;
   if (s0 == 255 || s1 == 255) return;
+  if ((s0 > 0 && s1 > 0) || (p == 0 && s0 == 1) || (p == 1 && s1 == 1)) bnd_acc = 1u;
   int le = inc_loc_net ? inc_loc_net[j] : -1;
   int64_t w = (unit_net_w || !loc_net_w || le < 0 || le >= n_loc_nets) ? 1LL : (int64_t)loc_net_w[le];
   if (w < 1) w = 1;
@@ -1719,7 +1719,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
     int p_q10 = 1024;
     int ghost_bins = kDefaultGhostBins;
     if (params.pfanout && r < rounds - 1) {
-      ghost_bins = 8;
+      ghost_bins = 10;
       p_q10 = (r == 0) ? 512 : ((r == 1 && rounds >= 4) ? 768 : 1024);
     }
 

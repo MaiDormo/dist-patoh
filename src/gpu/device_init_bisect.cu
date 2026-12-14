@@ -496,20 +496,26 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
       fracs[i] = 0.5 + ((double)step / (double)half) * span;
     }
   }
+  double cap = (1.0 + eps) * (double)tot_w / 2.0;
   int64_t mid_w = tot_w / 2;
   int64_t best_thresh = std::max<int64_t>(1, mid_w);
+  bool best_bal = false;
   int64_t best_cut = std::numeric_limits<int64_t>::max();
   int64_t best_imb = std::numeric_limits<int64_t>::max();
   for (int ti = 0; ti < n_fracs; ++ti) {
     int64_t th = std::max<int64_t>(1, (int64_t)std::llround(fracs[ti] * (double)tot_w));
     k_assign_prefix_part<<<grid_for(n), kBlockSize, 0, st>>>(n, v_lo, v_hi, th, svals_ptr,
                                                              d_w_pref.ptr, g->part.ptr);
-    int64_t cut = 0;
-    if (cudaGetLastError() != cudaSuccess || !device_cut_connectivity(dc, *g, &cut)) {
+    int64_t cut = 0, w0 = 0, w1 = 0;
+    if (cudaGetLastError() != cudaSuccess || !device_cut_connectivity(dc, *g, &cut) ||
+        !device_part_weights(dc, *g, &w0, &w1)) {
       return false;
     }
-    int64_t imb = std::abs(th - mid_w);
-    if (cut < best_cut || (cut == best_cut && imb < best_imb)) {
+    bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
+    int64_t imb = std::abs(w0 - w1);
+    if ((bal && !best_bal) ||
+        (bal == best_bal && (cut < best_cut || (cut == best_cut && imb < best_imb)))) {
+      best_bal = bal;
       best_cut = cut;
       best_imb = imb;
       best_thresh = th;

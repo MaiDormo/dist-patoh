@@ -2357,20 +2357,24 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
 
     // GPU FRESHPart-lite Stage 1: Base + Geometry-Feedback Bipartite Laplacian Embeddings
     // Append fresh starts at slots [B, B + K_fresh). Existing starts stay in [0, B).
-    ScratchBuf<uint8_t> d_net_ray_span;
-    ScratchBuf<float> d_fresh_cent;
+    ScratchBuf<uint8_t> d_net_ray_span, d_ray;
+    ScratchBuf<float> d_fresh_cent, d_xhat;
     int fresh_iters = (tot_pins > 1000000) ? 18 : ((tot_pins > 200000) ? 26 : 36);
+    if (use_freshpart && (K_fresh > 0 || K_sf > 0)) {
+      if (!d_xhat.ensure((size_t)n * kFreshDim, st) || !d_ray.ensure((size_t)n, st) ||
+          !d_fresh_cent.ensure((size_t)kFreshRays * kFreshDim, st) ||
+          !d_net_ray_span.ensure((size_t)m, st)) {
+        return false;
+      }
+    }
     if (use_freshpart && K_fresh > 0) {
-      ScratchBuf<float> d_ew_eff, d_raw_w, d_X_base, d_X_geo, d_xhat, d_proj_x;
-      ScratchBuf<uint8_t> d_ray, d_proj_parts;
+      ScratchBuf<float> d_ew_eff, d_raw_w, d_X_base, d_X_geo, d_proj_x;
+      ScratchBuf<uint8_t> d_proj_parts;
       ScratchBuf<int64_t> d_proj_cut, d_proj_w0, d_proj_w1;
       ScratchBuf<int> d_proj_sel;
       if (!d_ew_eff.ensure((size_t)m, st) || !d_raw_w.ensure((size_t)m, st) ||
           !d_X_base.ensure((size_t)n * kFreshDim, st) ||
           !d_X_geo.ensure((size_t)n * kFreshDim, st) ||
-          !d_xhat.ensure((size_t)n * kFreshDim, st) || !d_ray.ensure((size_t)n, st) ||
-          !d_fresh_cent.ensure((size_t)kFreshRays * kFreshDim, st) ||
-          !d_net_ray_span.ensure((size_t)m, st) ||
           !d_proj_x.ensure((size_t)kFreshProjs * (size_t)n, st) ||
           !d_proj_parts.ensure((size_t)kFreshProjs * (size_t)n, st) ||
           !d_proj_cut.ensure((size_t)kFreshProjs, st) ||
@@ -2410,6 +2414,8 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       k_fresh_make_projs<<<half_p, kCtaThreads, 0, st>>>(n, half_p, 0, seed ^ 0x4444ULL,
                                                          d_X_base.ptr, d_fresh_cent.ptr,
                                                          d_proj_x.ptr);
+      k_fresh_spherical_kmeans<<<1, kCtaThreads, 0, st>>>(n, seed ^ 0x2223ULL, d_X_geo.ptr,
+                                                          d_xhat.ptr, d_ray.ptr, d_fresh_cent.ptr);
       k_fresh_make_projs<<<half_p, kCtaThreads, 0, st>>>(n, half_p, half_p, seed ^ 0x5555ULL,
                                                          d_X_geo.ptr, d_fresh_cent.ptr,
                                                          d_proj_x.ptr);
@@ -2483,6 +2489,8 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       }
       stage.mark();
 
+      k_fresh_spherical_kmeans<<<1, kCtaThreads, 0, st>>>(n, seed ^ 0x6667ULL, d_X_sf.ptr,
+                                                          d_xhat.ptr, d_ray.ptr, d_fresh_cent.ptr);
       k_fresh_make_projs<<<kFreshProjs, kCtaThreads, 0, st>>>(n, kFreshProjs, 0, seed ^ 0x7777ULL,
                                                               d_X_sf.ptr, d_fresh_cent.ptr,
                                                               d_sf_proj_x.ptr);

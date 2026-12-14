@@ -1393,6 +1393,10 @@ bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
     }
     g->has_ghosts = false;
     g->ghost_bins = 0;
+    if (shift != 0 && g->n > 0) {
+      k_add_shift_part<<<grid_for(g->n), kBlockSize, 0, dc.stream>>>(g->n, shift, g->part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
     return true;
   }
 
@@ -2517,9 +2521,10 @@ bool try_partition_with_deg0_peel(const gpu::DeviceComm& dc, const gpu::DeviceCo
       (int64_t)std::floor((1.0 + params.eps) * (double)glob_w_tot / (double)k + 1e-6);
   int64_t margin =
       (glob_max_iso > 1) ? (int64_t)(glob_max_iso - 1) * (int64_t)dc.nranks : 0LL;
+  int64_t ceil_avg_tot = (glob_w_tot + (int64_t)k - 1) / (int64_t)k;
   int64_t safe_part_w = max_part_w - margin;
   double avg_act = (glob_w_act > 0) ? ((double)glob_w_act / (double)k) : 0.0;
-  if (safe_part_w <= 0 ||
+  if (safe_part_w <= 0 || (margin > 0 && ceil_avg_tot + margin > max_part_w) ||
       (glob_w_act > 0 && (double)safe_part_w < (1.0 + params.eps) * avg_act - 1.0)) {
     return true;
   }
