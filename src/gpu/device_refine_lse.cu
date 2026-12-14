@@ -209,7 +209,7 @@ __global__ void k_lse_hub(int n_hubs, int n_loc_nets, int v_lo, int loc, float i
 }
 
 __global__ void k_lse_sum_wx(int loc, const float* __restrict__ x, const int* __restrict__ vw,
-                             double* __restrict__ acc) {
+                             double* __restrict__ blk_acc) {
   double local = 0.0;
   int stride = blockDim.x * gridDim.x;
   for (int li = blockIdx.x * blockDim.x + threadIdx.x; li < loc; li += stride) {
@@ -218,7 +218,15 @@ __global__ void k_lse_sum_wx(int loc, const float* __restrict__ x, const int* __
     local += (double)w * xv;
   }
   double tot = lse_block_sum_d(local);
-  if (threadIdx.x == 0) atomicAdd(acc, tot);
+  if (threadIdx.x == 0) blk_acc[blockIdx.x] = tot;
+}
+
+__global__ void k_lse_reduce_f64_det(int n, const double* __restrict__ blk_in,
+                                     double* __restrict__ out_sum) {
+  double local = 0.0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) local += blk_in[i];
+  double tot = lse_block_sum_d(local);
+  if (threadIdx.x == 0) *out_sum = tot;
 }
 
 __global__ void k_lse_step(int loc, int n_loc_nets, float inv_tau, float bal_coeff,
@@ -264,7 +272,7 @@ __global__ void k_lse_step(int loc, int n_loc_nets, float inv_tau, float bal_coe
 }
 
 __global__ void k_lse_motion(int loc, const float* __restrict__ x, const int* __restrict__ part,
-                             double* __restrict__ sum_x, int* __restrict__ n_move) {
+                             double* __restrict__ blk_sum_x, int* __restrict__ n_move) {
   double local = 0.0;
   int moved = 0;
   int stride = blockDim.x * gridDim.x;
@@ -293,7 +301,7 @@ __global__ void k_lse_motion(int loc, const float* __restrict__ x, const int* __
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    atomicAdd(sum_x, tot);
+    blk_sum_x[blockIdx.x] = tot;
     atomicAdd(n_move, smi[0]);
   }
 }
@@ -361,10 +369,13 @@ bool device_lse_range_refine(const DeviceComm& dc, DeviceDistGraph* g, const Ref
   }
 
   detail::ScratchBuf<float> x0, x1, max_pos, sum_pos, max_neg, sum_neg;
-  detail::ScratchBuf<double> bal;
+  detail::ScratchBuf<double> bal, blk_sum;
   detail::ScratchBuf<int> best_part;
   detail::ScratchBuf<int> n_move_buf;
+  int blocks_v = detail::grid_for((int64_t)loc);
+  int blocks_sum = sum_blocks(loc);
   if (!x0.ensure((size_t)loc, st) || !x1.ensure((size_t)loc, st) || !bal.ensure(2, st) ||
+      !blk_sum.ensure((size_t)std::max(1, blocks_sum), st) ||
       !best_part.ensure((size_t)loc, st) || !n_move_buf.ensure(1, st)) {
     return false;
   }
@@ -380,11 +391,10 @@ bool device_lse_range_refine(const DeviceComm& dc, DeviceDistGraph* g, const Ref
 
   const int* vw = (g->vw.ptr && g->vw.len >= (size_t)loc) ? g->vw.ptr : nullptr;
   const int* loc_w = (!g->unit_net_w && g->loc_net_w.ptr) ? g->loc_net_w.ptr : nullptr;
-  int blocks_v = detail::grid_for((int64_t)loc);
-  int blocks_sum = sum_blocks(loc);
 
   k_lse_init_x<<<blocks_v, kLseBlock, 0, st>>>(loc, g->part.ptr, x0.ptr);
-  k_lse_sum_wx<<<blocks_sum, kLseBlock, 0, st>>>(loc, nullptr, vw, bal.ptr + 1);
+  k_lse_sum_wx<<<blocks_sum, kLseBlock, 0, st>>>(loc, nullptr, vw, blk_sum.ptr);
+  k_lse_reduce_f64_det<<<1, kLseBlock, 0, st>>>(blocks_sum, blk_sum.ptr, bal.ptr + 1);
   if (!launch_ok("init")) return false;
 
   float* cur = x0.ptr;
@@ -402,8 +412,8 @@ bool device_lse_range_refine(const DeviceComm& dc, DeviceDistGraph* g, const Ref
           n_hubs, n_loc_nets, v_lo, loc, inv_tau, g->hub_ptr.ptr, g->hub_data.ptr,
           g->hub_loc_net.ptr, cur, max_pos.ptr, sum_pos.ptr, max_neg.ptr, sum_neg.ptr);
     }
-    if (cudaMemsetAsync(bal.ptr, 0, sizeof(double), st) != cudaSuccess) return false;
-    k_lse_sum_wx<<<blocks_sum, kLseBlock, 0, st>>>(loc, cur, vw, bal.ptr);
+    k_lse_sum_wx<<<blocks_sum, kLseBlock, 0, st>>>(loc, cur, vw, blk_sum.ptr);
+    k_lse_reduce_f64_det<<<1, kLseBlock, 0, st>>>(blocks_sum, blk_sum.ptr, bal.ptr);
     if (!launch_ok("lse-stats")) return false;
     double bw[2] = {0.0, 0.0};
     if (cudaMemcpyAsync(bw, bal.ptr, 2 * sizeof(double), cudaMemcpyDeviceToHost, st) !=
@@ -422,11 +432,12 @@ bool device_lse_range_refine(const DeviceComm& dc, DeviceDistGraph* g, const Ref
     std::swap(cur, nxt);
   }
 
-  if (cudaMemsetAsync(bal.ptr, 0, sizeof(double), st) != cudaSuccess ||
-      cudaMemsetAsync(n_move_buf.ptr, 0, sizeof(int), st) != cudaSuccess) {
+  if (cudaMemsetAsync(n_move_buf.ptr, 0, sizeof(int), st) != cudaSuccess) {
     return false;
   }
-  k_lse_motion<<<blocks_sum, kLseBlock, 0, st>>>(loc, cur, g->part.ptr, bal.ptr, n_move_buf.ptr);
+  k_lse_motion<<<blocks_sum, kLseBlock, 0, st>>>(loc, cur, g->part.ptr, blk_sum.ptr,
+                                                 n_move_buf.ptr);
+  k_lse_reduce_f64_det<<<1, kLseBlock, 0, st>>>(blocks_sum, blk_sum.ptr, bal.ptr);
   double sum_x = 0.0;
   int n_moved = 0;
   if (!launch_ok("lse-motion") ||

@@ -643,10 +643,9 @@ __global__ void k_rep_count_vdeg(int64_t tot_pins, int n_sub, const int* __restr
   if (u >= 0 && u < n_sub) atomicAdd(&v_deg[u], 1);
 }
 
-__global__ void k_rep_fill_inc(int m_sub, int n_sub, const int64_t* __restrict__ owned_ptr,
-                               const int* __restrict__ owned_data,
-                               const int64_t* __restrict__ inc_ptr, int* __restrict__ v_cur,
-                               int* __restrict__ inc_data) {
+__global__ void k_rep_emit_inc_pairs(int m_sub, int n_sub, const int64_t* __restrict__ owned_ptr,
+                                     const int* __restrict__ owned_data,
+                                     uint64_t* __restrict__ pairs) {
   int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int ai = (int)(tid >> 5);
   int lane = (int)(tid & 31);
@@ -655,10 +654,8 @@ __global__ void k_rep_fill_inc(int m_sub, int n_sub, const int64_t* __restrict__
   int64_t ee = owned_ptr[ai + 1];
   for (int64_t p = eb + lane; p < ee; p += 32) {
     int u = owned_data[p];
-    if (u >= 0 && u < n_sub) {
-      int pos = atomicAdd(&v_cur[u], 1);
-      inc_data[inc_ptr[u] + (int64_t)pos] = ai;
-    }
+    pairs[p] = (u >= 0 && u < n_sub) ? (((uint64_t)(uint32_t)u << 32) | (uint64_t)(uint32_t)ai)
+                                     : gpu::detail::kInvalidKey;
   }
 }
 
@@ -835,6 +832,7 @@ bool extract_replicated_side_subgraph(const gpu::DeviceComm& dc, const gpu::Devi
     }
   } else {
     ScratchBuf<int> d_vdeg;
+    ScratchBuf<uint64_t> d_inc_raw, d_inc_sorted;
     if (!d_vdeg.ensure((size_t)n_sub, st) ||
         cudaMemsetAsync(d_vdeg.ptr, 0, (size_t)n_sub * sizeof(int), st) != cudaSuccess) {
       return false;
@@ -843,14 +841,16 @@ bool extract_replicated_side_subgraph(const gpu::DeviceComm& dc, const gpu::Devi
                                                                 d_vdeg.ptr);
     if (cudaGetLastError() != cudaSuccess ||
         !build_csr_ptr_from_i32(st, d_vdeg.ptr, n_sub, &sub.inc_ptr, nullptr) ||
-        cudaMemsetAsync(d_vdeg.ptr, 0, (size_t)n_sub * sizeof(int), st) != cudaSuccess ||
-        !sub.inc_data.ensure((size_t)tot_pins)) {
+        !d_inc_raw.ensure((size_t)tot_pins, st) || !sub.inc_data.ensure((size_t)tot_pins)) {
       return false;
     }
-    k_rep_fill_inc<<<grid_for((int64_t)m_sub * 32LL), kBlockSize, 0, st>>>(
-        m_sub, n_sub, sub.owned_ptr.ptr, sub.owned_data.ptr, sub.inc_ptr.ptr, d_vdeg.ptr,
-        sub.inc_data.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    k_rep_emit_inc_pairs<<<grid_for((int64_t)m_sub * 32LL), kBlockSize, 0, st>>>(
+        m_sub, n_sub, sub.owned_ptr.ptr, sub.owned_data.ptr, d_inc_raw.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !gpu::detail::cub_sort_u64_endbit(st, tot_pins, d_inc_raw.ptr, &d_inc_sorted, 64) ||
+        !gpu::detail::extract_u64_lo32(st, tot_pins, d_inc_sorted.ptr, sub.inc_data.ptr)) {
+      return false;
+    }
   }
 
   if (cudaStreamSynchronize(st) != cudaSuccess) return false;

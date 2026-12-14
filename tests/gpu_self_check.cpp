@@ -1855,12 +1855,16 @@ bool test_partition_determinism(const gpu::DeviceComm& dc, const DistGraph& g, i
   }
 
   int local_stable = 0;
+  int diff = 0;
   if (all_ok) {
-    const int64_t lo_km1 = std::max<int64_t>(8, std::min(a.ks.km1, b.ks.km1));
-    const int64_t hi_km1 = std::max(a.ks.km1, b.ks.km1);
-    const bool within_band = (hi_km1 <= (int64_t)std::ceil(1.35 * (double)lo_km1));
+    if ((int)a.g.part.size() == g.n && (int)b.g.part.size() == g.n) {
+      for (int v = 0; v < g.n; ++v) {
+        if (a.g.part[(size_t)v] != b.g.part[(size_t)v]) ++diff;
+      }
+    }
+    const bool exact_det = (diff == 0 && a.ks.cut == b.ks.cut && a.ks.km1 == b.ks.km1);
     local_stable = ((int)a.g.part.size() == g.n && (int)b.g.part.size() == g.n && a.ks.balanced &&
-                    b.ks.balanced && within_band)
+                    b.ks.balanced && exact_det)
                        ? 1
                        : 0;
   }
@@ -1868,12 +1872,6 @@ bool test_partition_determinism(const gpu::DeviceComm& dc, const DistGraph& g, i
   MPI_Allreduce(&local_stable, &all_stable, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
   const int combined = all_ok && quality_ok && all_stable ? 1 : 0;
   if (g.rank == 0) {
-    int diff = 0;
-    if (all_ok && (int)a.g.part.size() == g.n && (int)b.g.part.size() == g.n) {
-      for (int v = 0; v < g.n; ++v) {
-        if (a.g.part[(size_t)v] != b.g.part[(size_t)v]) ++diff;
-      }
-    }
     std::printf(
         "%s repeatability_%s (k=%d deep=%d diff=%d cut=%lld/%lld km1=%lld/%lld quality=%d)\n",
         combined ? "[PASS]" : "[FAIL]", tag, k, (int)deep_mgp, diff, (long long)a.ks.cut,

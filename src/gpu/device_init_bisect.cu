@@ -66,21 +66,24 @@ __global__ void k_set_single_vertex(int target_v, int val, int* __restrict__ par
   if (threadIdx.x == 0 && blockIdx.x == 0) part[target_v] = val;
 }
 
+constexpr double kDiffQ = 67108864.0;
+constexpr double kInvDiffQ = 1.0 / 67108864.0;
+
 __global__ void k_diff_init_deg_owned(int n_owned, int n, bool unit_net_w,
                                       const int* __restrict__ owned_w,
                                       const int64_t* __restrict__ owned_ptr,
                                       const int* __restrict__ owned_data,
-                                      double* __restrict__ den) {
+                                      int64_t* __restrict__ den) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t b = owned_ptr[i], end = owned_ptr[i + 1];
   int len = (int)(end - b);
   if (len < 2) return;
   int wi = (unit_net_w || !owned_w) ? 1 : owned_w[i];
-  double w = (wi > 1) ? (double)wi : 1.0;
+  unsigned long long w = (unsigned long long)(wi > 1 ? wi : 1);
   for (int64_t p = b; p < end; ++p) {
     int u = owned_data[p];
-    if (u >= 0 && u < n) atomicAdd(&den[u], w);
+    if (u >= 0 && u < n) atomicAdd(reinterpret_cast<unsigned long long*>(&den[u]), w);
   }
 }
 
@@ -88,7 +91,7 @@ __global__ void k_diff_init_deg_hubs(int64_t tot_hp, int n_hubs, int n, bool uni
                                      const int* __restrict__ hub_w,
                                      const int* __restrict__ hub_size,
                                      const int64_t* __restrict__ hub_ptr,
-                                     const int* __restrict__ hub_data, double* __restrict__ den) {
+                                     const int* __restrict__ hub_data, int64_t* __restrict__ den) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_hp, p);
   if (hi < 0) return;
@@ -97,15 +100,15 @@ __global__ void k_diff_init_deg_hubs(int64_t tot_hp, int n_hubs, int n, bool uni
   int sz = hub_size ? hub_size[hi] : 2;
   if (sz < 2) return;
   int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
-  double w = (wi > 1) ? (double)wi : 1.0;
-  atomicAdd(&den[u], w);
+  unsigned long long w = (unsigned long long)(wi > 1 ? wi : 1);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&den[u]), w);
 }
 
 __global__ void k_diff_step_owned(int n_owned, int n, bool unit_net_w,
                                   const int* __restrict__ owned_w,
                                   const int64_t* __restrict__ owned_ptr,
                                   const int* __restrict__ owned_data, const double* __restrict__ x,
-                                  double* __restrict__ num) {
+                                  int64_t* __restrict__ num) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t b = owned_ptr[i], end = owned_ptr[i + 1];
@@ -121,58 +124,70 @@ __global__ void k_diff_step_owned(int n_owned, int n, bool unit_net_w,
   double scale = w / (double)(len - 1);
   for (int64_t p = b; p < end; ++p) {
     int u = owned_data[p];
-    if (u >= 0 && u < n) atomicAdd(&num[u], scale * (sum - x[u]));
+    if (u >= 0 && u < n) {
+      int64_t q = (int64_t)llround(scale * (sum - x[u]) * kDiffQ);
+      atomicAdd(reinterpret_cast<unsigned long long*>(&num[u]), static_cast<unsigned long long>(q));
+    }
   }
 }
 
 __global__ void k_diff_hub_local_sums(int64_t tot_hp, int n_hubs, int n,
                                       const int64_t* __restrict__ hub_ptr,
                                       const int* __restrict__ hub_data,
-                                      const double* __restrict__ x, double* __restrict__ loc_hsum) {
+                                      const double* __restrict__ x,
+                                      int64_t* __restrict__ loc_hsum) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_hp, p);
   if (hi < 0) return;
   int u = hub_data[p];
-  if (u >= 0 && u < n) atomicAdd(&loc_hsum[hi], x[u]);
+  if (u >= 0 && u < n) {
+    int64_t q = (int64_t)llround(x[u] * kDiffQ);
+    atomicAdd(reinterpret_cast<unsigned long long*>(&loc_hsum[hi]),
+              static_cast<unsigned long long>(q));
+  }
 }
 
-__global__ void k_pack_hub_d64_send(int n, const int* __restrict__ send_idx,
-                                    const double* __restrict__ loc_val, int64_t* __restrict__ out) {
+__global__ void k_pack_hub_i64_send(int n, const int* __restrict__ send_idx,
+                                    const int64_t* __restrict__ loc_val,
+                                    int64_t* __restrict__ out) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < n) out[k] = __double_as_longlong(loc_val[send_idx[k]]);
+  if (k < n) out[k] = loc_val[send_idx[k]];
 }
 
-__global__ void k_accum_own_hub_d64(int n_recv, const int* __restrict__ recv_slot,
+__global__ void k_accum_own_hub_i64(int n_recv, const int* __restrict__ recv_slot,
                                     const int64_t* __restrict__ recv_bits,
-                                    double* __restrict__ own_sum) {
+                                    int64_t* __restrict__ own_sum) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_recv) return;
   int s = recv_slot[k];
-  if (s >= 0) atomicAdd(&own_sum[s], __longlong_as_double(recv_bits[k]));
+  if (s >= 0) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(&own_sum[s]),
+              static_cast<unsigned long long>(recv_bits[k]));
+  }
 }
 
-__global__ void k_gather_own_hub_d64(int n_recv, const int* __restrict__ recv_slot,
-                                     const double* __restrict__ own_sum,
+__global__ void k_gather_own_hub_i64(int n_recv, const int* __restrict__ recv_slot,
+                                     const int64_t* __restrict__ own_sum,
                                      int64_t* __restrict__ reply_bits) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_recv) return;
   int s = recv_slot[k];
-  reply_bits[k] = __double_as_longlong((s >= 0) ? own_sum[s] : 0.0);
+  reply_bits[k] = (s >= 0) ? own_sum[s] : 0LL;
 }
 
-__global__ void k_unpack_hub_d64(int n, const int* __restrict__ send_idx,
+__global__ void k_unpack_hub_i64(int n, const int* __restrict__ send_idx,
                                  const int64_t* __restrict__ recv_bits,
-                                 double* __restrict__ out_val) {
+                                 int64_t* __restrict__ out_val) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < n) out_val[send_idx[k]] = __longlong_as_double(recv_bits[k]);
+  if (k < n) out_val[send_idx[k]] = recv_bits[k];
 }
 
 __global__ void k_diff_step_hubs(int64_t tot_hp, int n_hubs, int n, bool unit_net_w,
                                  const int* __restrict__ hub_w, const int* __restrict__ hub_size,
                                  const int64_t* __restrict__ hub_ptr,
                                  const int* __restrict__ hub_data,
-                                 const double* __restrict__ hub_sum, const double* __restrict__ x,
-                                 double* __restrict__ num) {
+                                 const int64_t* __restrict__ hub_sum_q,
+                                 const double* __restrict__ x, int64_t* __restrict__ num) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_hp, p);
   if (hi < 0) return;
@@ -183,8 +198,9 @@ __global__ void k_diff_step_hubs(int64_t tot_hp, int n_hubs, int n, bool unit_ne
   int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
   double w = (wi > 1) ? (double)wi : 1.0;
   double scale = w / (double)(sz - 1);
-  double S = hub_sum[hi];
-  atomicAdd(&num[u], scale * (S - x[u]));
+  double S = (double)hub_sum_q[hi] * kInvDiffQ;
+  int64_t q = (int64_t)llround(scale * (S - x[u]) * kDiffQ);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&num[u]), static_cast<unsigned long long>(q));
 }
 
 __global__ void k_diff_init_x_random(int n, uint64_t seed, double* __restrict__ x) {
@@ -200,8 +216,8 @@ __global__ void k_diff_init_x_dipole(int n, int s0, int s1, double* __restrict__
 }
 
 __global__ void k_diff_jacobi_update(int n, bool dipole, int s0, int s1,
-                                     const double* __restrict__ den, const double* __restrict__ num,
-                                     double* __restrict__ x) {
+                                     const int64_t* __restrict__ den,
+                                     const int64_t* __restrict__ num_q, double* __restrict__ x) {
   int v = blockIdx.x * blockDim.x + threadIdx.x;
   if (v >= n) return;
   if (dipole && v == s0) {
@@ -212,8 +228,8 @@ __global__ void k_diff_jacobi_update(int n, bool dipole, int s0, int s1,
     x[v] = 1.0;
     return;
   }
-  double d = den[v];
-  if (d > 0.0) x[v] = 0.5 * x[v] + 0.5 * (num[v] / d);
+  double d = (double)den[v];
+  if (d > 0.0) x[v] = 0.5 * x[v] + 0.5 * (((double)num_q[v] * kInvDiffQ) / d);
 }
 
 __global__ void k_diff_orth_norm_block(int n, const int* __restrict__ vw, double* __restrict__ x) {
@@ -352,7 +368,7 @@ bool find_peripheral_seed_gpu(const DeviceComm& dc, DeviceDistGraph* g, int r0, 
 // GPU Hypergraph Normalized Laplacian Diffusion (Fiedler or Harmonic Dipole between (s0, s1)).
 // Produces a smooth 1D spectral ordering on GPU and selects the lowest-cut balanced prefix split.
 bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipole, int s0, int s1,
-                             uint64_t seed, double eps, const DevBuf<double>& d_den,
+                             uint64_t seed, double eps, const DevBuf<int64_t>& d_den,
                              const DevBuf<int>& d_vw_glob) {
   cudaStream_t st = dc.stream;
   int n = g->n;
@@ -362,8 +378,9 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
   int n_hubs = (int)g->hub_ids.len;
   int64_t tot_hp = (int64_t)g->hub_data.len;
 
-  ScratchBuf<double> d_x, d_loc_hsum, d_own_hsum;
-  DevBuf<double> d_num(dc);
+  ScratchBuf<double> d_x;
+  ScratchBuf<int64_t> d_loc_hsum, d_own_hsum;
+  DevBuf<int64_t> d_num(dc);
   if (!d_x.ensure((size_t)n, st) || !d_num.ensure((size_t)n)) return false;
   if (g->any_sharded_hubs && n_hubs > 0 && !d_loc_hsum.ensure((size_t)n_hubs, st)) return false;
   if (g->any_sharded_hubs && g->n_owned_hubs > 0 && !d_own_hsum.ensure((size_t)g->n_owned_hubs, st)) {
@@ -379,7 +396,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
 
   int sweeps = (g->nnets > 1000000) ? 16 : ((g->nnets > 200000) ? 20 : (dipole ? 64 : 48));
   for (int it = 0; it < sweeps; ++it) {
-    if (cudaMemsetAsync(d_num.ptr, 0, (size_t)n * sizeof(double), st) != cudaSuccess) return false;
+    if (cudaMemsetAsync(d_num.ptr, 0, (size_t)n * sizeof(int64_t), st) != cudaSuccess) return false;
     if (n_owned > 0) {
       k_diff_step_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
           n_owned, n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr, d_x.ptr,
@@ -387,7 +404,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
     }
     if (g->any_sharded_hubs) {
       if (n_hubs > 0) {
-        if (cudaMemsetAsync(d_loc_hsum.ptr, 0, (size_t)n_hubs * sizeof(double), st) !=
+        if (cudaMemsetAsync(d_loc_hsum.ptr, 0, (size_t)n_hubs * sizeof(int64_t), st) !=
             cudaSuccess) {
           return false;
         }
@@ -401,7 +418,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
         DevBuf<int64_t> d_send_b(dc), d_recv_b(dc), d_reply_b(dc), d_back_b(dc);
         if (n_hubs > 0) {
           if (!d_send_b.ensure((size_t)n_hubs)) return false;
-          k_pack_hub_d64_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
+          k_pack_hub_i64_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
               n_hubs, g->hub_send_idx.ptr, d_loc_hsum.ptr, d_send_b.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
         }
@@ -411,18 +428,18 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
         }
         int n_recv = (int)d_recv_b.len;
         if (g->n_owned_hubs > 0) {
-          if (cudaMemsetAsync(d_own_hsum.ptr, 0, (size_t)g->n_owned_hubs * sizeof(double), st) !=
+          if (cudaMemsetAsync(d_own_hsum.ptr, 0, (size_t)g->n_owned_hubs * sizeof(int64_t), st) !=
               cudaSuccess) {
             return false;
           }
           if (n_recv > 0) {
-            k_accum_own_hub_d64<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            k_accum_own_hub_i64<<<grid_for(n_recv), kBlockSize, 0, st>>>(
                 n_recv, g->hub_recv_slot.ptr, d_recv_b.ptr, d_own_hsum.ptr);
           }
         }
         if (n_recv > 0) {
           if (!d_reply_b.ensure((size_t)n_recv)) return false;
-          k_gather_own_hub_d64<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+          k_gather_own_hub_i64<<<grid_for(n_recv), kBlockSize, 0, st>>>(
               n_recv, g->hub_recv_slot.ptr, d_own_hsum.ptr, d_reply_b.ptr);
         }
         if (cudaGetLastError() != cudaSuccess ||
@@ -431,7 +448,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
           return false;
         }
         if (n_hubs > 0 && d_back_b.len == (size_t)n_hubs) {
-          k_unpack_hub_d64<<<grid_for(n_hubs), kBlockSize, 0, st>>>(n_hubs, g->hub_send_idx.ptr,
+          k_unpack_hub_i64<<<grid_for(n_hubs), kBlockSize, 0, st>>>(n_hubs, g->hub_send_idx.ptr,
                                                                     d_back_b.ptr, d_loc_hsum.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
         }
@@ -578,7 +595,7 @@ bool device_init_bisect_impl(const DeviceComm& dc, DeviceDistGraph* g, const Ref
   bool can_spectral = (g->n <= 8192 && g->nnets > 0);
 
   if (!device_ensure_net_plans(dc, g)) return false;
-  DevBuf<double> d_spec_den(dc);
+  DevBuf<int64_t> d_spec_den(dc);
   DevBuf<int> d_vw_glob(dc);
   if (can_spectral) {
     if (dc.nranks <= 1) {
@@ -591,7 +608,7 @@ bool device_init_bisect_impl(const DeviceComm& dc, DeviceDistGraph* g, const Ref
       if (!device_allgatherv(dc, g->vw, d_vw_glob)) return false;
     }
     if (!d_spec_den.ensure((size_t)g->n) ||
-        cudaMemsetAsync(d_spec_den.ptr, 0, (size_t)g->n * sizeof(double), st) != cudaSuccess) {
+        cudaMemsetAsync(d_spec_den.ptr, 0, (size_t)g->n * sizeof(int64_t), st) != cudaSuccess) {
       return false;
     }
     int n_owned = (int)g->owned_ids.len;

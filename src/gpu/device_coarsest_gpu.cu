@@ -46,13 +46,16 @@ __device__ __forceinline__ bool is_better_part(bool bal_a, int64_t cut_a, int64_
 
 // ---------- Compact GPU View Prep Kernels ----------
 
+constexpr float kSpecQ = 1048576.0f;
+constexpr float kInvSpecQ = 1.0f / 1048576.0f;
+
 __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
                                       const int* __restrict__ owned_w,
                                       const int* __restrict__ owned_ids,
                                       const int64_t* __restrict__ owned_ptr,
                                       const int* __restrict__ owned_data, int* __restrict__ e_w_out,
                                       int* __restrict__ eid_to_idx, float* __restrict__ inv_sz_m1,
-                                      float* __restrict__ spec_den) {
+                                      int64_t* __restrict__ spec_den) {
   int ni = blockIdx.x * blockDim.x + threadIdx.x;
   if (ni >= m) return;
   int64_t eb = owned_ptr[ni];
@@ -69,10 +72,10 @@ __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
   e_w_out[ni] = w;
   if (e >= 0 && e < nnets) eid_to_idx[e] = ni;
   inv_sz_m1[ni] = (float)w / (float)(sz - 1);
-  float wf = (float)w;
+  unsigned long long wu = (unsigned long long)(uint32_t)w;
   for (int64_t p = eb; p < ee; ++p) {
     int u = owned_data[p];
-    if (u >= 0 && u < n) atomicAdd(&spec_den[u], wf);
+    if (u >= 0 && u < n) atomicAdd(reinterpret_cast<unsigned long long*>(&spec_den[u]), wu);
   }
 }
 
@@ -699,7 +702,7 @@ __device__ __forceinline__ void dev_cta_spectral_accum_range(
     int n, int m, int start_ni, int stride_ni, int tid, bool use_warp,
     const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const float* __restrict__ inv_sz_m1, const float* __restrict__ sm_x,
-    float* __restrict__ sm_num) {
+    int64_t* __restrict__ sm_num) {
   if (use_warp) {
     int lane = tid & 31;
     int wid = tid >> 5;
@@ -719,7 +722,11 @@ __device__ __forceinline__ void dev_cta_spectral_accum_range(
       float sum = __shfl_sync(0xffffffffu, lsum, 0);
       for (int64_t p = eb + lane; p < ee; p += 32) {
         int u = e_pins[p];
-        if (u >= 0 && u < n) atomicAdd(&sm_num[u], sc * (sum - sm_x[u]));
+        if (u >= 0 && u < n) {
+          int64_t q = (int64_t)llrintf((sc * (sum - sm_x[u])) * kSpecQ);
+          atomicAdd(reinterpret_cast<unsigned long long*>(&sm_num[u]),
+                    static_cast<unsigned long long>(q));
+        }
       }
     }
   } else {
@@ -736,7 +743,11 @@ __device__ __forceinline__ void dev_cta_spectral_accum_range(
       }
       for (int64_t p = eb; p < ee; ++p) {
         int u = e_pins[p];
-        if (u >= 0 && u < n) atomicAdd(&sm_num[u], sc * (sum - sm_x[u]));
+        if (u >= 0 && u < n) {
+          int64_t q = (int64_t)llrintf((sc * (sum - sm_x[u])) * kSpecQ);
+          atomicAdd(reinterpret_cast<unsigned long long*>(&sm_num[u]),
+                    static_cast<unsigned long long>(q));
+        }
       }
     }
   }
@@ -783,14 +794,14 @@ __device__ __forceinline__ void dev_cta_spectral_normalize(
 
 __global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp,
                                          const int* __restrict__ vw,
-                                         const float* __restrict__ spec_den,
+                                         const int64_t* __restrict__ spec_den,
                                          const int* __restrict__ spec_pins,
                                          const int64_t* __restrict__ e_ptr,
                                          const int* __restrict__ e_pins,
                                          const float* __restrict__ inv_sz_m1,
                                          float* __restrict__ spec_x) {
   __shared__ float sm_x[kMaxCoarseN];
-  __shared__ float sm_num[kMaxCoarseN];
+  __shared__ int64_t sm_num[kMaxCoarseN];
   __shared__ float sm_r0[kCtaThreads];
   __shared__ float sm_r1[kCtaThreads];
 
@@ -805,7 +816,7 @@ __global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp
   __syncthreads();
 
   for (int it = 0; it < sweeps; ++it) {
-    for (int v = tid; v < n; v += kCtaThreads) sm_num[v] = 0.0f;
+    for (int v = tid; v < n; v += kCtaThreads) sm_num[v] = 0LL;
     __syncthreads();
 
     dev_cta_spectral_accum_range(n, m, 0, 1, tid, use_warp, e_ptr, e_pins, inv_sz_m1, sm_x,
@@ -819,8 +830,8 @@ __global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp
       } else if (dipole && v == pin1) {
         xv = 1.0f;
       } else {
-        float d = spec_den[v];
-        if (d > 0.0f) xv = 0.5f * xv + 0.5f * (sm_num[v] / d);
+        float d = (float)spec_den[v];
+        if (d > 0.0f) xv = 0.5f * xv + 0.5f * (((float)sm_num[v] * kInvSpecQ) / d);
       }
       sm_x[v] = xv;
     }
@@ -839,7 +850,7 @@ __global__ void k_batched_spectral_accum(int n, int m, bool use_warp,
                                          const float* __restrict__ spec_x,
                                          float* __restrict__ spec_part_num) {
   __shared__ float sm_x[kMaxCoarseN];
-  __shared__ float sm_num[kMaxCoarseN];
+  __shared__ int64_t sm_num[kMaxCoarseN];
 
   int g = blockIdx.x;
   int G = gridDim.x;
@@ -848,7 +859,7 @@ __global__ void k_batched_spectral_accum(int n, int m, bool use_warp,
   const float* in_x = spec_x + (size_t)b * (size_t)n;
   for (int v = tid; v < n; v += kCtaThreads) {
     sm_x[v] = in_x[v];
-    sm_num[v] = 0.0f;
+    sm_num[v] = 0LL;
   }
   __syncthreads();
 
@@ -856,11 +867,11 @@ __global__ void k_batched_spectral_accum(int n, int m, bool use_warp,
   __syncthreads();
 
   float* out_part = spec_part_num + ((size_t)b * (size_t)G + (size_t)g) * (size_t)n;
-  for (int v = tid; v < n; v += kCtaThreads) out_part[v] = sm_num[v];
+  for (int v = tid; v < n; v += kCtaThreads) out_part[v] = (float)sm_num[v] * kInvSpecQ;
 }
 
 __global__ void k_batched_spectral_step(int n, int G, const int* __restrict__ vw,
-                                        const float* __restrict__ spec_den,
+                                        const int64_t* __restrict__ spec_den,
                                         const int* __restrict__ spec_pins,
                                         const float* __restrict__ spec_part_num,
                                         float* __restrict__ spec_x) {
@@ -885,7 +896,7 @@ __global__ void k_batched_spectral_step(int n, int G, const int* __restrict__ vw
     } else {
       float num = 0.0f;
       for (int g = 0; g < G; ++g) num += p_base[(size_t)g * (size_t)n + (size_t)v];
-      float d = spec_den[v];
+      float d = (float)spec_den[v];
       if (d > 0.0f) xv = 0.5f * xv + 0.5f * (num / d);
     }
     sm_x[v] = xv;
@@ -2205,13 +2216,13 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
 
   // Build compact GPU-resident coarsest view in HBM
   ScratchBuf<int> d_ew, d_eid_to_idx, d_v_nets;
-  ScratchBuf<float> d_inv_sz_m1, d_spec_den;
+  ScratchBuf<float> d_inv_sz_m1;
   ScratchBuf<double> d_w_pow4, d_inv_w_pow4;
-  ScratchBuf<int64_t> d_tot_w;
+  ScratchBuf<int64_t> d_tot_w, d_spec_den;
 
   if (!d_w_pow4.ensure((size_t)n, st) || !d_inv_w_pow4.ensure((size_t)n, st) ||
       !d_spec_den.ensure((size_t)n, st) || !d_tot_w.ensure(1, st) ||
-      cudaMemsetAsync(d_spec_den.ptr, 0, (size_t)n * sizeof(float), st) != cudaSuccess) {
+      cudaMemsetAsync(d_spec_den.ptr, 0, (size_t)n * sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
 

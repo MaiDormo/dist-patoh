@@ -433,6 +433,31 @@ bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io
                                   end_bit);
 }
 
+bool cub_sort_u64_endbit(cudaStream_t st, int64_t count, const uint64_t* d_keys_in,
+                         ScratchBuf<uint64_t>* d_keys_out, int end_bit) {
+  if (count <= 0) {
+    d_keys_out->reset();
+    return true;
+  }
+  end_bit = clamp_sort_end_bit(end_bit);
+  if (!d_keys_out->ensure((size_t)count, st)) return false;
+  size_t b_sort = 0;
+  if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys_in, d_keys_out->ptr, count, 0,
+                                     end_bit, st) != cudaSuccess) {
+    return false;
+  }
+  ScratchBuf<uint8_t> d_tmp;
+  if (!d_tmp.ensure(std::max<size_t>(1, b_sort), st)) return false;
+  return cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys_in, d_keys_out->ptr, count, 0,
+                                        end_bit, st) == cudaSuccess;
+}
+
+bool extract_u64_lo32(cudaStream_t st, int64_t n, const uint64_t* d_in, int* d_out) {
+  if (n <= 0) return true;
+  k_extract_low32_util<<<grid_for(n), kBlockSize, 0, st>>>(n, d_in, d_out);
+  return cudaGetLastError() == cudaSuccess;
+}
+
 bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, const uint64_t* d_keys_in,
                                    ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
                                    ScratchBuf<int>* d_vals_out, int end_bit) {

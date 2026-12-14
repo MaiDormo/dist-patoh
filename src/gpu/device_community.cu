@@ -469,7 +469,7 @@ __global__ void k_lp_modularity_warp(
       int c = comm_ext[eu];
       if (c < 0 || c >= n) continue;
       uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kCoarsenWarpHashSlots - 1);
-      for (int probe = 0; probe < 12; ++probe) {
+      for (int probe = 0; probe < kCoarsenWarpHashSlots; ++probe) {
         int old = atomicCAS(&sm_keys[wid][slot], -1, c);
         if (old == -1 || old == c) {
           atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
@@ -499,8 +499,8 @@ __global__ void k_lp_modularity_warp(
                       : (double)dev_lookup_attr<int64_t>(c, v_lo, v_hi, loc_cvol, rem_c_gid,
                                                          rem_c_vol, n_rem_c, 0LL);
       double q = sc - dv * vc * inv_tot_vol;
-      if (q > best_q + 1e-9 ||
-          (fabs(q - best_q) <= 1e-9 &&
+      if (q > best_q ||
+          (q == best_q &&
            dev_mix64(c, seed ^ (uint64_t)sweep) < dev_mix64(best_c, seed ^ (uint64_t)sweep))) {
         best_c = c;
         best_q = q;
@@ -510,8 +510,8 @@ __global__ void k_lp_modularity_warp(
   for (int off = 16; off > 0; off >>= 1) {
     int oc = __shfl_down_sync(0xffffffffu, best_c, off);
     double oq = __shfl_down_sync(0xffffffffu, best_q, off);
-    if (oq > best_q + 1e-9 ||
-        (fabs(oq - best_q) <= 1e-9 &&
+    if (oq > best_q ||
+        (oq == best_q &&
          dev_mix64(oc, seed ^ (uint64_t)sweep) < dev_mix64(best_c, seed ^ (uint64_t)sweep))) {
       best_c = oc;
       best_q = oq;
