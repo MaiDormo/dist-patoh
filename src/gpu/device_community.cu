@@ -659,7 +659,8 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
     }
   }
 
-  std::vector<int> send_meta_cnt((size_t)dc.nranks, 0), send_pin_cnt;
+  std::vector<int> send_meta_cnt((size_t)dc.nranks, 0);
+  std::vector<int64_t> send_pin_cnt;
   for (int r = 0; r < dc.nranks; ++r) {
     if (r != dc.rank) send_meta_cnt[(size_t)r] = rank_cnt[(size_t)r] * 2;
   }
@@ -669,7 +670,8 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
   }
 
   DevBuf<int> d_recv_meta(dc), d_recv_pins(dc);
-  std::vector<int> rmeta_cnt, rpin_cnt;
+  std::vector<int> rmeta_cnt;
+  std::vector<int64_t> rpin_cnt;
   if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, rmeta_cnt) ||
       !device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, rpin_cnt)) {
     return false;

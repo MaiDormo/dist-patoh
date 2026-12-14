@@ -536,6 +536,10 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
   int64_t tot_hubs = (int64_t)g->hub_data.len;
 
   size_t sm_cnt_bytes = (size_t)(dc.nranks + 1) * sizeof(int);
+  if (((tot_owned > 0 || tot_hubs > 0) && g->n > 0) &&
+      !detail::ensure_dyn_smem((const void*)k_inc_count_pins, sm_cnt_bytes)) {
+    return false;
+  }
   if (tot_owned > 0 && g->n > 0) {
     k_inc_count_pins<<<grid_for(tot_owned), kBlockSize, sm_cnt_bytes, st>>>(
         tot_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_data.ptr, d_send_cnt.ptr,
@@ -618,6 +622,10 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
   }
 
   size_t sm_pack_bytes = (size_t)(dc.nranks + 1) * (sizeof(int64_t) + sizeof(int));
+  if (((tot_owned > 0 && n_owned > 0) || (tot_hubs > 0 && n_hubs > 0)) && g->n > 0 &&
+      !detail::ensure_dyn_smem((const void*)k_inc_pack_csr, sm_pack_bytes)) {
+    return false;
+  }
   if (tot_owned > 0 && n_owned > 0 && g->n > 0) {
     k_inc_pack_csr<<<grid_for(tot_owned), kBlockSize, sm_pack_bytes, st>>>(
         tot_owned, n_owned, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->owned_ids.ptr,

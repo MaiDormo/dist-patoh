@@ -21,6 +21,7 @@ using detail::clamp_gain_i32;
 using detail::dev_block_find_seg;
 using detail::dev_bucket_for_loss;
 using detail::dev_mix64;
+using detail::dev_mix64_u64;
 using detail::dev_vtx_to_ext;
 using detail::graph_v_range;
 using detail::grid_for;
@@ -104,7 +105,7 @@ __global__ void k_pack_boundary_kway_masks(int n_send, const int* __restrict__ s
                                            const int64_t* __restrict__ owned_has,
                                            const int64_t* __restrict__ owned_two,
                                            int64_t* __restrict__ send_ht) {
-  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_send) return;
   int i = send_owned_idx[k];
   send_ht[k * 2 + 0] = owned_has[i];
@@ -115,7 +116,7 @@ __global__ void k_scatter_boundary_kway_masks(int n_recv, const int* __restrict_
                                               const int64_t* __restrict__ recv_ht,
                                               int64_t* __restrict__ loc_net_has,
                                               int64_t* __restrict__ loc_net_two) {
-  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_recv) return;
   int le = recv_loc_idx[k];
   if (le >= 0) {
@@ -311,7 +312,8 @@ __global__ void k_kway_eval_gains_warp(
       int ok = ((double)(pwp + wv) <= wave_cap + 1e-6) ? 1 : 0;
       if (!strict_cap || ok) {
         int64_t g = base_g + sm_conn[wid][p];
-        uint32_t tie = (uint32_t)(dev_mix64(v * 64 + p, wave_seed) >> 32);
+        uint32_t tie =
+            (uint32_t)(dev_mix64_u64((uint64_t)(uint32_t)v * 64ULL + (uint64_t)p, wave_seed) >> 32);
         bool take = (best_p < 0) || (ok > best_ok) ||
                     (ok == best_ok &&
                      (g > best_g ||

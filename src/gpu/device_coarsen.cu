@@ -1147,18 +1147,18 @@ __global__ void k_commit_hub_anchors(int loc, const unsigned long long* __restri
 // ---------- Mutual and star arbitration. Arrays are length loc. ----------
 
 __global__ void k_arb_count_send(int loc, int nranks, const int* __restrict__ v0,
-                                 const int* __restrict__ target, int* __restrict__ send_cnt) {
+                                 const int* __restrict__ target, int64_t* __restrict__ send_cnt) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li >= loc) return;
   int d = target[li];
   if (d < 0) return;
   int dest = dev_block_owner(d, nranks, v0);
-  atomicAdd(&send_cnt[dest], 5);
+  atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[dest]), 5ULL);
 }
 
 __global__ void k_arb_pack_send(int loc, int v_lo, int nranks, const int* __restrict__ v0,
                                 const int* __restrict__ target, const int64_t* __restrict__ score,
-                                const int* __restrict__ loc_weight, int* __restrict__ send_cur,
+                                const int* __restrict__ loc_weight, int64_t* __restrict__ send_cur,
                                 int* __restrict__ send_buf) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li >= loc) return;
@@ -1166,7 +1166,8 @@ __global__ void k_arb_pack_send(int loc, int v_lo, int nranks, const int* __rest
   if (d < 0) return;
   int s = v_lo + li;
   int dest = dev_block_owner(d, nranks, v0);
-  int pos = atomicAdd(&send_cur[dest], 5);
+  int64_t pos =
+      (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(&send_cur[dest]), 5ULL);
   uint64_t usc = (uint64_t)score[li];
   send_buf[pos + 0] = s;
   send_buf[pos + 1] = d;
@@ -1180,8 +1181,9 @@ __global__ void k_arb_recv_tie_keys(int n_in, uint64_t seed, int round_id,
                                     uint64_t* __restrict__ out_keys, int* __restrict__ out_idx) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_in) return;
-  int s = recv_buf[i * 5 + 0];
-  int d = recv_buf[i * 5 + 1];
+  int64_t base = (int64_t)i * 5;
+  int s = recv_buf[base + 0];
+  int d = recv_buf[base + 1];
   uint32_t h32 = (uint32_t)(dev_pair_hash64(s, d, seed, round_id) >> 32);
   out_keys[i] = ((uint64_t)h32 << 32) | (uint64_t)(uint32_t)s;
   out_idx[i] = i;
@@ -1194,9 +1196,10 @@ __global__ void k_arb_recv_keys_ordered(int n_in, const int* __restrict__ order_
   int pos = blockIdx.x * blockDim.x + threadIdx.x;
   if (pos >= n_in) return;
   int ri = order_idx[pos];
-  int d = recv_buf[ri * 5 + 1];
-  uint32_t lo = (uint32_t)recv_buf[ri * 5 + 2];
-  uint32_t hi = (uint32_t)recv_buf[ri * 5 + 3];
+  int64_t base = (int64_t)ri * 5;
+  int d = recv_buf[base + 1];
+  uint32_t lo = (uint32_t)recv_buf[base + 2];
+  uint32_t hi = (uint32_t)recv_buf[base + 3];
   int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
   // Sort key is (destination, ~score).
   uint32_t sc32 =
@@ -1213,7 +1216,7 @@ __global__ void k_arb_accept_count(int n_in, int v_lo, int v_hi, int nranks, int
                                    const int* __restrict__ loc_parent,
                                    const int* __restrict__ target,
                                    const int* __restrict__ loc_weight, int* __restrict__ acc_flag,
-                                   int* __restrict__ conf_cnt) {
+                                   int64_t* __restrict__ conf_cnt) {
   int pos = blockIdx.x * blockDim.x + threadIdx.x;
   if (pos >= n_in) return;
   int d = (int)(uint32_t)(sorted_keys[pos] >> 32);
@@ -1229,35 +1232,38 @@ __global__ void k_arb_accept_count(int n_in, int v_lo, int v_hi, int nranks, int
   int64_t cap_w = loc_weight[d_li];
   for (int k = pos; k < end; ++k) {
     int ri = sorted_idx[k];
-    int s = recv_buf[ri * 5 + 0];
-    int ws = recv_buf[ri * 5 + 4];
+    int64_t base = (int64_t)ri * 5;
+    int s = recv_buf[base + 0];
+    int ws = recv_buf[base + 4];
     if (cap_w + (int64_t)ws > (int64_t)c_max) continue;
     acc_flag[ri] = 1;
     cap_w += (int64_t)ws;
     int dest = dev_block_owner(s, nranks, v0);
-    atomicAdd(&conf_cnt[dest], 2);
+    atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]), 2ULL);
   }
 }
 
 __global__ void k_arb_accept_pack(int n_in, int v_lo, int v_hi, int nranks,
                                   const int* __restrict__ v0, const int* __restrict__ acc_flag,
                                   const int* __restrict__ recv_buf, int* __restrict__ loc_weight,
-                                  int* __restrict__ conf_cur, int* __restrict__ conf_buf) {
+                                  int64_t* __restrict__ conf_cur, int* __restrict__ conf_buf) {
   int ri = blockIdx.x * blockDim.x + threadIdx.x;
   if (ri >= n_in || !acc_flag[ri]) return;
-  int s = recv_buf[ri * 5 + 0];
-  int d = recv_buf[ri * 5 + 1];
-  int ws = recv_buf[ri * 5 + 4];
+  int64_t base = (int64_t)ri * 5;
+  int s = recv_buf[base + 0];
+  int d = recv_buf[base + 1];
+  int ws = recv_buf[base + 4];
   if (d >= v_lo && d < v_hi) atomicAdd(&loc_weight[d - v_lo], ws);
   int dest = dev_block_owner(s, nranks, v0);
-  int pos = atomicAdd(&conf_cur[dest], 2);
+  int64_t pos =
+      (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cur[dest]), 2ULL);
   conf_buf[pos + 0] = s;
   conf_buf[pos + 1] = d;
 }
 
-__global__ void k_arb_apply_confirm(int n_conf, int v_lo, int v_hi, const int* __restrict__ conf,
+__global__ void k_arb_apply_confirm(int64_t n_conf, int v_lo, int v_hi, const int* __restrict__ conf,
                                     int* __restrict__ loc_parent, int* __restrict__ got_cnt) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_conf) return;
   int s = conf[i * 2 + 0];
   int d = conf[i * 2 + 1];
@@ -1276,7 +1282,7 @@ __global__ void k_collect_iso_roots(int loc, int v_lo, int c_max,
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li >= loc) return;
   int v = v_lo + li;
-  if (loc_parent[li] == v && loc_weight[li] * 2 <= c_max) {
+  if (loc_parent[li] == v && (int64_t)loc_weight[li] * 2 <= (int64_t)c_max) {
     int p = atomicAdd(iso_cnt, 1);
     iso_list[p] = li;
   }
@@ -1476,9 +1482,10 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
                          gpu::DevBuf<int>* d_loc_parent, gpu::DevBuf<int>* d_loc_weight,
                          int* out_got) {
   cudaStream_t st = dc.stream;
-  ScratchBuf<int> d_send_cnt;
+  ScratchBuf<int64_t> d_send_cnt;
   if (!d_send_cnt.ensure((size_t)dc.nranks, st) ||
-      cudaMemsetAsync(d_send_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess) {
+      cudaMemsetAsync(d_send_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int64_t), st) !=
+          cudaSuccess) {
     return false;
   }
   if (loc > 0) {
@@ -1486,16 +1493,16 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
                                                            d_send_cnt.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  std::vector<int> send_cnt;
+  std::vector<int64_t> send_cnt;
   if (!d_send_cnt.download(send_cnt)) return false;
 
-  std::vector<int> sdisp((size_t)dc.nranks, 0);
-  int tot_send = 0;
+  std::vector<int64_t> sdisp((size_t)dc.nranks, 0);
+  int64_t tot_send = 0;
   for (int r = 0; r < dc.nranks; ++r) {
     sdisp[(size_t)r] = tot_send;
     tot_send += send_cnt[(size_t)r];
   }
-  ScratchBuf<int> d_send_cur;
+  ScratchBuf<int64_t> d_send_cur;
   gpu::DevBuf<int> d_send_buf(dc);  // NCCL send buffer
   if (!d_send_cur.upload(sdisp, st) || !d_send_buf.ensure((size_t)tot_send)) return false;
   if (loc > 0 && tot_send > 0) {
@@ -1507,14 +1514,16 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   }
 
   gpu::DevBuf<int> d_recv_buf(dc);
-  std::vector<int> recv_cnt;
+  std::vector<int64_t> recv_cnt;
   if (!gpu::device_alltoallv(dc, d_send_buf, send_cnt, d_recv_buf, recv_cnt)) return false;
   d_send_buf.reset();
 
   int n_in = (int)(d_recv_buf.len / 5);
-  ScratchBuf<int> d_conf_cnt, d_acc_flag;
+  ScratchBuf<int> d_acc_flag;
+  ScratchBuf<int64_t> d_conf_cnt;
   if (!d_conf_cnt.ensure((size_t)dc.nranks, st) ||
-      cudaMemsetAsync(d_conf_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess) {
+      cudaMemsetAsync(d_conf_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int64_t), st) !=
+          cudaSuccess) {
     return false;
   }
   if (n_in > 0) {
@@ -1548,15 +1557,15 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
-  std::vector<int> conf_cnt;
+  std::vector<int64_t> conf_cnt;
   if (!d_conf_cnt.download(conf_cnt)) return false;
-  std::vector<int> cdisp((size_t)dc.nranks, 0);
-  int tot_conf = 0;
+  std::vector<int64_t> cdisp((size_t)dc.nranks, 0);
+  int64_t tot_conf = 0;
   for (int r = 0; r < dc.nranks; ++r) {
     cdisp[(size_t)r] = tot_conf;
     tot_conf += conf_cnt[(size_t)r];
   }
-  ScratchBuf<int> d_conf_cur;
+  ScratchBuf<int64_t> d_conf_cur;
   gpu::DevBuf<int> d_conf_send(dc);  // NCCL send buffer
   if (!d_conf_cur.upload(cdisp, st) || !d_conf_send.ensure((size_t)tot_conf)) return false;
   if (n_in > 0 && tot_conf > 0) {
@@ -1568,11 +1577,11 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   d_recv_buf.reset();
 
   gpu::DevBuf<int> d_conf_recv(dc);
-  std::vector<int> conf_rcnt;
+  std::vector<int64_t> conf_rcnt;
   if (!gpu::device_alltoallv(dc, d_conf_send, conf_cnt, d_conf_recv, conf_rcnt)) return false;
   d_conf_send.reset();
 
-  int n_conf = (int)(d_conf_recv.len / 2);
+  int64_t n_conf = (int64_t)(d_conf_recv.len / 2);
   int got_loc = 0;
   if (n_conf > 0) {
     ScratchBuf<int> d_got;
@@ -1677,7 +1686,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   int lvl_merges = 0;
   for (int pass = 0; pass < 3; ++pass) {
     int round_id = params.pass_seed * 17 + pass;
-    bool sink_first = (pass >= 1 && lvl_merges * 4 < g.n);
+    bool sink_first = (pass >= 1 && (int64_t)lvl_merges * 4 < (int64_t)g.n);
 
     // Fill parent, weight, and community arrays indexed by extended vertex id.
     DevBuf<int> d_parent_ext(dc), d_pweight_halo(dc);
@@ -2042,13 +2051,13 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       }
     }
     if (earlystop_en && pass == 1 && (int64_t)lvl_merges * 10 >= (int64_t)g.n * 4) break;
-    if (got == 0 && (pass >= 2 || lvl_merges * 4 >= g.n)) break;
+    if (got == 0 && (pass >= 2 || (int64_t)lvl_merges * 4 >= (int64_t)g.n)) break;
   }
   sn = LocalSmallNets{};
   coarsen_halo.reset();
 
   // Pair remaining isolated local roots.
-  if (lvl_merges * 8 < g.n) {
+  if ((int64_t)lvl_merges * 8 < (int64_t)g.n) {
     int n_iso = 0;
     if (loc >= 2) {
       ScratchBuf<int> d_iso_cnt, d_iso_list;

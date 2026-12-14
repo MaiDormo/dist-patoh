@@ -25,6 +25,7 @@ using detail::dev_cta_reserve_bases;
 using detail::dev_lookup_u64_hi32;
 using detail::dev_lower_bound_i32;
 using detail::dev_vtx_to_ext;
+using detail::ensure_dyn_smem;
 using detail::extract_hub_runs_from_keys;
 using detail::fetch_v_range;
 using detail::gather_i32;
@@ -798,6 +799,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
           cudaMemsetAsync(d_pcnt.ptr, 0, (size_t)nranks * sizeof(int64_t), st) != cudaSuccess) {
         return false;
       }
+      if (!ensure_dyn_smem((const void*)k_frag_count_owner, sm1) ||
+          !ensure_dyn_smem((const void*)k_frag_pack_owner, sm2)) {
+        return false;
+      }
       k_frag_count_owner<<<grid_for(tot_pins), kBlockSize, sm1, st>>>(
           tot_pins, n_src_hubs, n_new, nranks, o->v0.ptr, rem_ptr.ptr, rem_data.ptr, d_pcnt.ptr);
       std::vector<int64_t> h_pcnt;
@@ -906,6 +911,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
     ScratchBuf<int64_t> d_ucnt;
     if (!d_ucnt.ensure((size_t)nranks, st) ||
         cudaMemsetAsync(d_ucnt.ptr, 0, (size_t)nranks * sizeof(int64_t), st) != cudaSuccess) {
+      return false;
+    }
+    if (!ensure_dyn_smem((const void*)k_unsh_count_owner, sm1) ||
+        !ensure_dyn_smem((const void*)k_unsh_pack_owner, sm2)) {
       return false;
     }
     k_unsh_count_owner<<<grid_for(loc_pins), kBlockSize, sm1, st>>>(
@@ -1235,6 +1244,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
     size_t sm_pack_bytes = (size_t)(dc.nranks + 1) * (sizeof(int64_t) + sizeof(int));
     int64_t rem_tot_hp = (int64_t)rem_hub_data.len;
     if (n_hubs > 0 && rem_tot_hp > 0) {
+      if (!ensure_dyn_smem((const void*)k_hub_asm_count, sm_cnt_bytes)) return false;
       k_hub_asm_count<<<grid_for(rem_tot_hp), kBlockSize, sm_cnt_bytes, st>>>(
           rem_tot_hp, n_hubs, dc.rank, dc.nranks, rem_hub_ptr.ptr, g.hub_owner.ptr, d_send_cnt.ptr,
           d_loc_cnt.ptr);
@@ -1267,6 +1277,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
       return false;
     }
     if (n_hubs > 0 && rem_tot_hp > 0) {
+      if (!ensure_dyn_smem((const void*)k_hub_asm_pack, sm_pack_bytes)) return false;
       k_hub_asm_pack<<<grid_for(rem_tot_hp), kBlockSize, sm_pack_bytes, st>>>(
           rem_tot_hp, n_hubs, dc.rank, dc.nranks, rem_hub_ids.ptr, rem_hub_ptr.ptr,
           rem_hub_data.ptr, g.hub_owner.ptr, d_loc_cur.ptr, d_loc_asm_keys.ptr, d_send_cur.ptr,
@@ -1326,9 +1337,8 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
         if (cudaGetLastError() != cudaSuccess) return false;
 
         int64_t n_unsh64 = 0, n_sh64 = 0;
-        if (!build_csr_ptr_from_i32(st, unsh_flag.ptr, (int)n_asm_uniq, &unsh_slot_ptr,
-                                    &n_unsh64) ||
-            !build_csr_ptr_from_i32(st, sh_flag.ptr, (int)n_asm_uniq, &sh_slot_ptr, &n_sh64)) {
+        if (!build_csr_ptr_from_i32(st, unsh_flag.ptr, n_asm_uniq, &unsh_slot_ptr, &n_unsh64) ||
+            !build_csr_ptr_from_i32(st, sh_flag.ptr, n_asm_uniq, &sh_slot_ptr, &n_sh64)) {
           return false;
         }
         int n_unsh = (int)n_unsh64;
@@ -1429,6 +1439,10 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
             cudaMemsetAsync(d_pcnt.ptr, 0, (size_t)dc.nranks * sizeof(int64_t), st) !=
                 cudaSuccess ||
             !d_ds_pairs.ensure((size_t)tot_sh_pins, st)) {
+          return false;
+        }
+        if (!ensure_dyn_smem((const void*)k_reshard_count_pins, sm_r1) ||
+            !ensure_dyn_smem((const void*)k_reshard_pack_pins, sm_r2)) {
           return false;
         }
         k_reshard_count_pins<<<grid_for(tot_sh_pins), kBlockSize, sm_r1, st>>>(

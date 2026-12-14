@@ -376,7 +376,7 @@ __global__ void k_count_pocket_conflicts(int n_owned, int v_lo, int v_hi, int hu
                                          const int64_t* __restrict__ owned_ptr,
                                          const int* __restrict__ owned_data,
                                          const int* __restrict__ pocket_id,
-                                         int* __restrict__ edge_cnt) {
+                                         int64_t* __restrict__ edge_cnt) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t eb = owned_ptr[i], ee = owned_ptr[i + 1];
@@ -399,14 +399,17 @@ __global__ void k_count_pocket_conflicts(int n_owned, int v_lo, int v_hi, int hu
     }
     if (!dup && nu < 64) uniq[nu++] = b;
   }
-  if (nu >= 2) atomicAdd(edge_cnt, (nu * (nu - 1)) / 2);
+  if (nu >= 2) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(edge_cnt),
+              (unsigned long long)(((int64_t)nu * (int64_t)(nu - 1)) / 2));
+  }
 }
 
 __global__ void k_emit_pocket_conflicts(int n_owned, int v_lo, int v_hi, int hub_cap,
                                         const int64_t* __restrict__ owned_ptr,
                                         const int* __restrict__ owned_data,
-                                        const int* __restrict__ pocket_id, int* __restrict__ pos,
-                                        uint64_t* __restrict__ edges_out) {
+                                        const int* __restrict__ pocket_id,
+                                        int64_t* __restrict__ pos, uint64_t* __restrict__ edges_out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t eb = owned_ptr[i], ee = owned_ptr[i + 1];
@@ -430,9 +433,10 @@ __global__ void k_emit_pocket_conflicts(int n_owned, int v_lo, int v_hi, int hub
     if (!dup && nu < 64) uniq[nu++] = b;
   }
   if (nu < 2) return;
-  int need = (nu * (nu - 1)) / 2;
-  int base = atomicAdd(pos, need);
-  int w = 0;
+  int64_t need = ((int64_t)nu * (int64_t)(nu - 1)) / 2;
+  int64_t base = (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(pos),
+                                    (unsigned long long)need);
+  int64_t w = 0;
   for (int a = 0; a < nu; ++a) {
     for (int c = a + 1; c < nu; ++c) {
       int u = uniq[a], v = uniq[c];
@@ -1087,25 +1091,29 @@ static bool build_fm_pockets_and_waves(cudaStream_t st, const DeviceDistGraph& g
 
   std::vector<uint64_t> h_pedges;
   if (B > 1 && n_owned > 0) {
-    if (cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) return false;
+    ScratchBuf<int64_t> d_cnt64;
+    if (!d_cnt64.ensure(1, st) || cudaMemsetAsync(d_cnt64.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
+      return false;
+    }
     k_count_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
         n_owned, v_lo, v_hi, g.hub_cap, g.owned_ptr.ptr, g.owned_data.ptr, d_pocket_id->ptr,
-        d_cnt1.ptr);
-    int n_pe = 0;
+        d_cnt64.ptr);
+    int64_t n_pe = 0;
     if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(&n_pe, d_cnt1.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(&n_pe, d_cnt64.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess) {
       return false;
     }
     if (n_pe > 0) {
       ScratchBuf<uint64_t> d_pe, d_pe_u;
       if (!d_pe.ensure((size_t)n_pe, st) ||
-          cudaMemsetAsync(d_cnt1.ptr, 0, sizeof(int), st) != cudaSuccess) {
+          cudaMemsetAsync(d_cnt64.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
         return false;
       }
       k_emit_pocket_conflicts<<<grid_for(n_owned), kBlockSize, 0, st>>>(
           n_owned, v_lo, v_hi, g.hub_cap, g.owned_ptr.ptr, g.owned_data.ptr, d_pocket_id->ptr,
-          d_cnt1.ptr, d_pe.ptr);
+          d_cnt64.ptr, d_pe.ptr);
       int64_t n_u = 0;
       if (cudaGetLastError() != cudaSuccess ||
           !cub_sort_unique_u64(st, &d_pe, &d_pe_u, &n_u, false)) {
@@ -1216,7 +1224,7 @@ static bool build_wave_net_runs(cudaStream_t st, int tot_wv, int n_loc_nets,
                                                                  d_is_start.ptr);
   int64_t n_runs = 0;
   if (cudaGetLastError() != cudaSuccess ||
-      !build_csr_ptr_from_i32(st, d_is_start.ptr, (int)n_uniq, &d_run_scan, &n_runs)) {
+      !build_csr_ptr_from_i32(st, d_is_start.ptr, n_uniq, &d_run_scan, &n_runs)) {
     return false;
   }
   if (!d_run_ptr->ensure((size_t)n_runs + 1, st)) return false;
@@ -1449,7 +1457,7 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
             ScratchBuf<int64_t> d_keep_scan, d_wp_net_ptr;
             int64_t n_live = 0, check_n_live = 0;
             if (cudaGetLastError() != cudaSuccess ||
-                !build_csr_ptr_from_i32(st, d_run_keep.ptr, (int)n_runs, &d_keep_scan, &n_live) ||
+                !build_csr_ptr_from_i32(st, d_run_keep.ptr, n_runs, &d_keep_scan, &n_live) ||
                 !build_csr_ptr_from_i32(st, d_wp_net_cnt.ptr, B_w, &d_wp_net_ptr,
                                         &check_n_live)) {
               return false;
@@ -1477,7 +1485,7 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
                   d_pnet_wp.ptr, d_pnet_w.ptr, d_pnet_em.ptr, d_pnet_in0.ptr, d_pnet_in1.ptr,
                   d_pnet_deg.ptr);
               if (cudaGetLastError() != cudaSuccess ||
-                  !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, (int)n_live, &d_pnet_pin_ptr,
+                  !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, n_live, &d_pnet_pin_ptr,
                                           &tot_live_pins)) {
                 return false;
               }
@@ -2258,7 +2266,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
           ScratchBuf<int64_t> d_keep_scan;
           int64_t n_live = 0;
           if (cudaGetLastError() != cudaSuccess ||
-              !build_csr_ptr_from_i32(st, d_run_keep.ptr, (int)n_runs, &d_keep_scan, &n_live)) {
+              !build_csr_ptr_from_i32(st, d_run_keep.ptr, n_runs, &d_keep_scan, &n_live)) {
             return false;
           }
 
@@ -2283,7 +2291,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
                   d_run_w.ptr, d_run_eh.ptr, d_live_src_run.ptr, d_pnet_wp.ptr, d_pnet_w.ptr,
                   d_pnet_eh.ptr, d_pnet_deg.ptr);
               if (cudaGetLastError() != cudaSuccess ||
-                  !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, (int)n_live, &d_pnet_pin_ptr,
+                  !build_csr_ptr_from_i32(st, d_pnet_deg.ptr, n_live, &d_pnet_pin_ptr,
                                           &tot_live_pins)) {
                 return false;
               }

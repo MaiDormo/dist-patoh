@@ -2852,12 +2852,11 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
           b.push_back((int64_t)h_masks[(size_t)i * (size_t)W + (size_t)w]);
         }
       }
-      std::vector<int> sc((size_t)dc.nranks, 0), sdisp((size_t)dc.nranks, 0),
-          rc((size_t)dc.nranks, 0), rdisp((size_t)dc.nranks, 0);
-      int tot_s = 0;
+      std::vector<int64_t> sc((size_t)dc.nranks, 0), sdisp((size_t)dc.nranks, 0), rc;
+      int64_t tot_s = 0;
       for (int r = 0; r < dc.nranks; ++r) {
         sdisp[(size_t)r] = tot_s;
-        sc[(size_t)r] = (int)buckets[(size_t)r].size();
+        sc[(size_t)r] = (int64_t)buckets[(size_t)r].size();
         tot_s += sc[(size_t)r];
       }
       std::vector<int64_t> sbuf((size_t)tot_s);
@@ -2867,24 +2866,22 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
                     sbuf.begin() + sdisp[(size_t)r]);
         }
       }
-      MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, dc.comm);
-      int tot_r = 0;
-      for (int r = 0; r < dc.nranks; ++r) {
-        rdisp[(size_t)r] = tot_r;
-        tot_r += rc[(size_t)r];
+      DevBuf<int64_t> d_hs(dc), d_hr(dc);
+      std::vector<int64_t> rbuf;
+      if (!d_hs.upload(sbuf) || !device_alltoallv(dc, d_hs, sc, d_hr, rc) ||
+          !d_hr.download(rbuf)) {
+        return false;
       }
-      std::vector<int64_t> rbuf((size_t)tot_r);
-      MPI_Alltoallv(sbuf.data(), sc.data(), sdisp.data(), MPI_LONG_LONG, rbuf.data(), rc.data(),
-                    rdisp.data(), MPI_LONG_LONG, dc.comm);
-      int n_rec = tot_r / stride;
-      std::vector<int> ord((size_t)n_rec);
-      for (int i = 0; i < n_rec; ++i) ord[(size_t)i] = i;
-      std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+      int64_t tot_r = (int64_t)rbuf.size();
+      int64_t n_rec = tot_r / (int64_t)stride;
+      std::vector<int64_t> ord((size_t)n_rec);
+      for (int64_t i = 0; i < n_rec; ++i) ord[(size_t)i] = i;
+      std::sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
         return rbuf[(size_t)a * (size_t)stride] < rbuf[(size_t)b * (size_t)stride];
       });
       int64_t hcut = 0, hkm1 = 0;
       std::vector<uint64_t> acc((size_t)W, 0ULL);
-      for (int i = 0; i < n_rec;) {
+      for (int64_t i = 0; i < n_rec;) {
         int64_t e = rbuf[(size_t)ord[(size_t)i] * (size_t)stride];
         int64_t wt = rbuf[(size_t)ord[(size_t)i] * (size_t)stride + 1];
         std::fill(acc.begin(), acc.end(), 0ULL);

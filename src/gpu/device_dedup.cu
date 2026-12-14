@@ -342,7 +342,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   ScratchBuf<int> d_kept_w, d_kept_len, d_kept_pins;
   ScratchBuf<int64_t> d_kept_off;
   DevBuf<int> d_ship_meta(dc), d_ship_pins(dc);
-  std::vector<int> send_meta_cnt((size_t)dc.nranks, 0), send_pin_cnt((size_t)dc.nranks, 0);
+  std::vector<int64_t> send_meta_cnt((size_t)dc.nranks, 0), send_pin_cnt((size_t)dc.nranks, 0);
   int64_t kept_tot_pins = 0;
 
   if (n_owned > 0) {
@@ -390,7 +390,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
     }
 
     for (int r = 0; r < dc.nranks; ++r) {
-      if (r != dc.rank) send_meta_cnt[(size_t)r] = rank_net_cnt[(size_t)r] * 4;
+      if (r != dc.rank) send_meta_cnt[(size_t)r] = (int64_t)rank_net_cnt[(size_t)r] * 4LL;
     }
     if (!compute_rank_pin_counts(st, dc.nranks, dc.rank, rank_net_cnt, ship_net_disp,
                                  d_ship_off.ptr, &send_pin_cnt)) {
@@ -406,7 +406,7 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
 
   // Step 3: Exchange candidate headers and pins
   DevBuf<int> d_recv_meta(dc), d_recv_pins(dc);
-  std::vector<int> recv_meta_cnt, recv_pin_cnt;
+  std::vector<int64_t> recv_meta_cnt, recv_pin_cnt;
   if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, recv_meta_cnt)) return false;
   d_ship_meta.reset();
   if (!device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, recv_pin_cnt)) return false;

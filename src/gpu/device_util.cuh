@@ -214,11 +214,30 @@ __device__ __forceinline__ int dev_block_find_seg(const int64_t* __restrict__ pt
   return a;
 }
 
-__device__ __forceinline__ uint64_t dev_mix64(int v, uint64_t seed) {
-  uint64_t x = (uint64_t)(uint32_t)v ^ (seed + 0x9e3779b97f4a7c15ull);
+__device__ __forceinline__ uint64_t dev_mix64_u64(uint64_t v, uint64_t seed) {
+  uint64_t x = v ^ (seed + 0x9e3779b97f4a7c15ull);
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
   x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
   return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ uint64_t dev_mix64(int v, uint64_t seed) {
+  return dev_mix64_u64((uint64_t)(uint32_t)v, seed);
+}
+
+// Opt in to extended dynamic shared memory above 48 KiB when needed (returns false if hardware cap exceeded).
+inline bool ensure_dyn_smem(const void* kernel, size_t bytes) {
+  if (bytes <= 49152) return true;
+  int dev = 0;
+  int max_optin = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+          cudaSuccess ||
+      bytes > (size_t)max_optin) {
+    return false;
+  }
+  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) ==
+         cudaSuccess;
 }
 
 // Fetch this rank's vertex range [v_lo, v_hi) and local count from device `v0` array.
@@ -249,9 +268,9 @@ inline bool graph_v_range(cudaStream_t st, const DeviceDistGraph& g, int rank, i
 }
 
 // Shared CUB / array utilities defined in device_util.cu
-bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n, DevBuf<int64_t>* out_ptr,
-                            int64_t* total_out);
-bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int n,
+bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int64_t n,
+                            DevBuf<int64_t>* out_ptr, int64_t* total_out);
+bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int64_t n,
                             ScratchBuf<int64_t>* out_ptr, int64_t* total_out);
 bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
                          ScratchBuf<int>* d_uniq, int64_t* out_nuniq,
@@ -283,7 +302,7 @@ bool pack_subset_pins(cudaStream_t st, int64_t tot_out_pins, int n_keep, const i
 bool compute_rank_pin_counts(cudaStream_t st, int nranks, int rank,
                              const std::vector<int>& rank_net_cnt,
                              const std::vector<int>& ship_net_disp, const int64_t* d_ship_off,
-                             std::vector<int>* send_pin_cnt);
+                             std::vector<int64_t>* send_pin_cnt);
 bool extract_unique_remote_gids(cudaStream_t st, int n, int v_lo, int v_hi, const int* d_pins_a,
                                 int64_t n_pins_a, ScratchBuf<int>* out_uniq, int* out_n,
                                 const int* d_pins_b = nullptr, int64_t n_pins_b = 0);

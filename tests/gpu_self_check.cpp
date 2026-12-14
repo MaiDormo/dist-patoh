@@ -2207,6 +2207,48 @@ bool test_phase2_deadlock_safety(const gpu::DeviceComm& dc, int rank, int nranks
   return all_ok != 0;
 }
 
+bool test_phase3_overflows(const gpu::DeviceComm& dc, int rank, int nranks) {
+  // Verify k_collect_iso_roots (int64_t)loc_weight[li]*2 <= (int64_t)c_max guard:
+  // with loc_weight == (1<<30) and c_max == (1<<30) + 10, 32-bit *2 would overflow
+  // to INT_MIN <= c_max and falsely merge heavy isolated roots past c_max.
+  int local_ok = 1;
+  Hypergraph h;
+  h.nverts = 8;
+  h.nnets = 1;
+  h.v_w.assign(8, 1 << 30);
+  h.e_w = {1};
+  h.e_ptr = {0, 2};
+  h.e_pins = {0, 1};
+  h.v_ptr.assign(9, 0);
+  h.v_ptr[1] = 1;
+  for (int v = 1; v < 8; ++v) h.v_ptr[(size_t)v + 1] = 2;
+  h.v_nets = {0, 0};
+
+  DistGraph g = slice_hypergraph(h, rank, nranks, true, 64);
+  gpu::DeviceDistGraph dg;
+  gpu::CoarsenParams cp;
+  cp.c_max = (1 << 30) + 10;
+  cp.seed = 3;
+  gpu::CoarsenOutput cout;
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_coarsen_once(dc, dg, cp, &cout)) {
+    local_ok = 0;
+  } else if (cout.shrunk) {
+    std::vector<int> cw;
+    if (!cout.coarse.vw.download(cw)) {
+      local_ok = 0;
+    } else {
+      for (int w : cw) {
+        if (w <= 0 || w > cp.c_max) local_ok = 0;
+      }
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s phase3_overflows\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
   ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
@@ -2232,6 +2274,7 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_vertex_halo(dc, hub, "hub512_weighted") && ok;
   ok = test_phase1_safety(dc, rmat, rank) && ok;
   ok = test_phase2_deadlock_safety(dc, rank, nranks) && ok;
+  ok = test_phase3_overflows(dc, rank, nranks) && ok;
 
   ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
   ok = test_build_incidence_parity(dc, hub, "hub512") && ok;
