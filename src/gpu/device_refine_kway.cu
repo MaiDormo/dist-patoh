@@ -2086,13 +2086,29 @@ namespace detail {
 
 bool sync_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
                   std::vector<int64_t>* h_pw) {
+  StageSlot sl = stage_slot(&StageAcc::weights_ms, &StageAcc::n_weights);
+  StageClock clk(sl.ms, sl.n);
   return compute_kway_pw(dc, g, k, d_pw, h_pw);
 }
 
 bool sync_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
                          int64_t* opt_km1_out, const int* owned_ext) {
+  StageSlot sl = stage_slot(&StageAcc::refresh_ms, &StageAcc::n_refresh);
+  StageClock clk(sl.ms, sl.n);
   return compute_kway_net_masks(dc, g, k, d_net_has, d_net_two, opt_km1_out, owned_ext);
+}
+
+bool kway_rebalance_with_state(const DeviceComm& dc, DeviceDistGraph* g, int k, double eps,
+                               DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
+                               bool* masks_valid, const int* owned_ext,
+                               const JetDegBuckets* buckets, DevBuf<int64_t>* io_d_pw,
+                               std::vector<int64_t>* io_h_pw, int* moved_out) {
+  StageSlot sl = stage_slot(&StageAcc::rebal_ms, &StageAcc::n_rebal);
+  StageClock clk(sl.ms, sl.n);
+  KWayWork work;
+  return kway_rebalance_impl(dc, g, k, eps, d_net_has, d_net_two, masks_valid, &work, moved_out,
+                             owned_ext, buckets, io_d_pw, io_h_pw);
 }
 
 }  // namespace detail

@@ -85,6 +85,12 @@ bool sync_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
                          int64_t* opt_km1_out, const int* owned_ext = nullptr);
 
+bool kway_rebalance_with_state(const DeviceComm& dc, DeviceDistGraph* g, int k, double eps,
+                               DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
+                               bool* masks_valid, const int* owned_ext,
+                               const JetDegBuckets* buckets, DevBuf<int64_t>* io_d_pw,
+                               std::vector<int64_t>* io_h_pw, int* moved_out = nullptr);
+
 struct StageAcc {
   double refresh_ms = 0;
   int n_refresh = 0;
@@ -100,6 +106,8 @@ struct StageAcc {
   int n_color = 0;
   double fm_wave_ms = 0;
   int n_wave = 0;
+  double fm_excl_ms = 0;
+  int n_excl = 0;
   double fm_kernel_ms = 0;
   int n_kernel = 0;
 };
