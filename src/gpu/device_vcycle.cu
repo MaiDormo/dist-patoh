@@ -847,7 +847,8 @@ bool extract_replicated_side_subgraph(const gpu::DeviceComm& dc, const gpu::Devi
     k_rep_emit_inc_pairs<<<grid_for((int64_t)m_sub * 32LL), kBlockSize, 0, st>>>(
         m_sub, n_sub, sub.owned_ptr.ptr, sub.owned_data.ptr, d_inc_raw.ptr);
     if (cudaGetLastError() != cudaSuccess ||
-        !gpu::detail::cub_sort_u64_endbit(st, tot_pins, d_inc_raw.ptr, &d_inc_sorted, 64) ||
+        !gpu::detail::cub_sort_u64_endbit(st, tot_pins, d_inc_raw.ptr, &d_inc_sorted,
+                                          gpu::detail::sort_end_bit_hi32(n_sub)) ||
         !gpu::detail::extract_u64_lo32(st, tot_pins, d_inc_sorted.ptr, sub.inc_data.ptr)) {
       return false;
     }

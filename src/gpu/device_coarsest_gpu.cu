@@ -44,10 +44,62 @@ __device__ __forceinline__ bool is_better_part(bool bal_a, int64_t cut_a, int64_
   return imb_a < imb_b;
 }
 
+__device__ __forceinline__ int64_t dev_block_sum_i64(int64_t val, int64_t* sm_w) {
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+  if (lane == 0) sm_w[wid] = val;
+  __syncthreads();
+  if (wid == 0) {
+    constexpr int kW = kCtaThreads >> 5;
+    int64_t s = (lane < kW) ? sm_w[lane] : 0LL;
+    for (int off = kW >> 1; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) sm_w[0] = s;
+  }
+  __syncthreads();
+  return sm_w[0];
+}
+
+__device__ __forceinline__ float dev_block_sum_f32(float val, float* sm_w) {
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+  if (lane == 0) sm_w[wid] = val;
+  __syncthreads();
+  if (wid == 0) {
+    constexpr int kW = kCtaThreads >> 5;
+    float s = (lane < kW) ? sm_w[lane] : 0.0f;
+    for (int off = kW >> 1; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) sm_w[0] = s;
+  }
+  __syncthreads();
+  return sm_w[0];
+}
+
+__device__ __forceinline__ double dev_block_sum_f64(double val, double* sm_w) {
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+  if (lane == 0) sm_w[wid] = val;
+  __syncthreads();
+  if (wid == 0) {
+    constexpr int kW = kCtaThreads >> 5;
+    double s = (lane < kW) ? sm_w[lane] : 0.0;
+    for (int off = kW >> 1; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) sm_w[0] = s;
+  }
+  __syncthreads();
+  return sm_w[0];
+}
+
 // ---------- Compact GPU View Prep Kernels ----------
 
 constexpr float kSpecQ = 1048576.0f;
 constexpr float kInvSpecQ = 1.0f / 1048576.0f;
+constexpr int kHeavyNetThresh = 64;
 
 __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
                                       const int* __restrict__ owned_w,
@@ -55,7 +107,8 @@ __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
                                       const int64_t* __restrict__ owned_ptr,
                                       const int* __restrict__ owned_data, int* __restrict__ e_w_out,
                                       int* __restrict__ eid_to_idx, float* __restrict__ inv_sz_m1,
-                                      int64_t* __restrict__ spec_den) {
+                                      int64_t* __restrict__ spec_den,
+                                      int* __restrict__ bucket_cnt2) {
   int ni = blockIdx.x * blockDim.x + threadIdx.x;
   if (ni >= m) return;
   int64_t eb = owned_ptr[ni];
@@ -72,10 +125,27 @@ __global__ void k_prepare_coarse_nets(int m, int n, int nnets, bool unit_net_w,
   e_w_out[ni] = w;
   if (e >= 0 && e < nnets) eid_to_idx[e] = ni;
   inv_sz_m1[ni] = (float)w / (float)(sz - 1);
+  if (bucket_cnt2) atomicAdd(&bucket_cnt2[(sz > kHeavyNetThresh) ? 1 : 0], 1);
   unsigned long long wu = (unsigned long long)(uint32_t)w;
   for (int64_t p = eb; p < ee; ++p) {
     int u = owned_data[p];
     if (u >= 0 && u < n) atomicAdd(reinterpret_cast<unsigned long long*>(&spec_den[u]), wu);
+  }
+}
+
+__global__ void k_scatter_coarse_net_buckets(int m, const int* __restrict__ e_w,
+                                             const int64_t* __restrict__ e_ptr,
+                                             int* __restrict__ cursors,
+                                             int* __restrict__ small_nets,
+                                             int* __restrict__ heavy_nets) {
+  int ni = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ni >= m || e_w[ni] <= 0) return;
+  int sz = (int)(e_ptr[ni + 1] - e_ptr[ni]);
+  if (sz < 2) return;
+  if (sz > kHeavyNetThresh) {
+    heavy_nets[atomicAdd(&cursors[1], 1)] = ni;
+  } else {
+    small_nets[atomicAdd(&cursors[0], 1)] = ni;
   }
 }
 
@@ -263,7 +333,7 @@ __device__ void dev_cta_init_fm_state(int n, int m, const int* __restrict__ vw,
                                       const int* __restrict__ e_w,
                                       const int64_t* __restrict__ e_ptr,
                                       const int* __restrict__ e_pins, const uint8_t* sm_part,
-                                      uint16_t* s0, uint16_t* s1, int64_t* sm_gain, int64_t* sm_rg,
+                                      uint32_t* s01, int64_t* sm_gain, int64_t* sm_rg,
                                       int64_t* sm_rd, int64_t* sm_w0, int64_t* sm_w1,
                                       int64_t* sm_cut) {
   int tid = threadIdx.x;
@@ -276,50 +346,38 @@ __device__ void dev_cta_init_fm_state(int n, int m, const int* __restrict__ vw,
     else
       lw1 += w;
   }
-  sm_rg[tid] = lw0;
-  sm_rd[tid] = lw1;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) {
-      sm_rg[tid] += sm_rg[tid + s];
-      sm_rd[tid] += sm_rd[tid + s];
-    }
-    __syncthreads();
-  }
+  int64_t tw0 = dev_block_sum_i64(lw0, sm_rg);
+  int64_t tw1 = dev_block_sum_i64(lw1, sm_rd);
   if (tid == 0) {
-    *sm_w0 = sm_rg[0];
-    *sm_w1 = sm_rd[0];
+    *sm_w0 = tw0;
+    *sm_w1 = tw1;
   }
 
   int64_t lcut = 0;
   for (int ni = tid; ni < m; ni += kCtaThreads) {
     int64_t w = (int64_t)e_w[ni];
     if (w <= 0) {
-      s0[ni] = 0;
-      s1[ni] = 0;
+      s01[ni] = 0u;
       continue;
     }
     int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
     int c0 = 0, c1 = 0;
+    int last0 = -1, last1 = -1;
     for (int64_t p = eb; p < ee; ++p) {
       int u = e_pins[p];
       if (u < 0 || u >= n) continue;
-      if (sm_part[u] == 0)
+      if (sm_part[u] == 0) {
         ++c0;
-      else
+        last0 = u;
+      } else {
         ++c1;
+        last1 = u;
+      }
     }
-    s0[ni] = (uint16_t)c0;
-    s1[ni] = (uint16_t)c1;
+    s01[ni] = ((uint32_t)(uint16_t)c0 << 16) | (uint32_t)(uint16_t)c1;
     if (c0 > 0 && c1 > 0) lcut += w;
     if (c0 == 1) {
-      for (int64_t p = eb; p < ee; ++p) {
-        int u = e_pins[p];
-        if (u >= 0 && u < n && sm_part[u] == 0) {
-          sm_add_i64(&sm_gain[u], w);
-          break;
-        }
-      }
+      sm_add_i64(&sm_gain[last0], w);
     } else if (c0 == 0) {
       for (int64_t p = eb; p < ee; ++p) {
         int u = e_pins[p];
@@ -327,13 +385,7 @@ __device__ void dev_cta_init_fm_state(int n, int m, const int* __restrict__ vw,
       }
     }
     if (c1 == 1) {
-      for (int64_t p = eb; p < ee; ++p) {
-        int u = e_pins[p];
-        if (u >= 0 && u < n && sm_part[u] == 1) {
-          sm_add_i64(&sm_gain[u], w);
-          break;
-        }
-      }
+      sm_add_i64(&sm_gain[last1], w);
     } else if (c1 == 0) {
       for (int64_t p = eb; p < ee; ++p) {
         int u = e_pins[p];
@@ -341,13 +393,8 @@ __device__ void dev_cta_init_fm_state(int n, int m, const int* __restrict__ vw,
       }
     }
   }
-  sm_rg[tid] = lcut;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) sm_rg[tid] += sm_rg[tid + s];
-    __syncthreads();
-  }
-  if (tid == 0) *sm_cut = sm_rg[0];
+  int64_t tcut = dev_block_sum_i64(lcut, sm_rg);
+  if (tid == 0) *sm_cut = tcut;
   __syncthreads();
 }
 
@@ -356,8 +403,8 @@ __device__ void dev_cta_move_update(int n, int moved_v, int from, int to,
                                     const int* __restrict__ e_pins,
                                     const int64_t* __restrict__ v_ptr,
                                     const int* __restrict__ v_nets, const uint8_t* sm_locked,
-                                    const uint8_t* sm_part, uint16_t* s0, uint16_t* s1,
-                                    int64_t* sm_gain, int64_t* conn_w) {
+                                    const uint8_t* sm_part, uint32_t* s01, int64_t* sm_gain,
+                                    int64_t* conn_w) {
   int tid = threadIdx.x;
   int64_t vb = v_ptr[moved_v], ve = v_ptr[moved_v + 1];
   for (int64_t vi = vb + tid; vi < ve; vi += kCtaThreads) {
@@ -365,11 +412,22 @@ __device__ void dev_cta_move_update(int n, int moved_v, int from, int to,
     if (ni < 0) continue;
     int64_t w = (int64_t)e_w[ni];
     if (w <= 0) continue;
-    int sf = (from == 0) ? (int)s0[ni] : (int)s1[ni];
-    int st_cnt = (from == 0) ? (int)s1[ni] : (int)s0[ni];
+    uint32_t pk = s01[ni];
+    int c0 = (int)(pk >> 16);
+    int c1 = (int)(pk & 0xffffu);
+    int sf = (from == 0) ? c0 : c1;
+    int st_cnt = (from == 0) ? c1 : c0;
+    int sf_new = (sf > 0) ? (sf - 1) : 0;
+    int st_new = st_cnt + 1;
+    s01[ni] = (from == 0) ? (((uint32_t)(uint16_t)sf_new << 16) | (uint32_t)(uint16_t)st_new)
+                          : (((uint32_t)(uint16_t)st_new << 16) | (uint32_t)(uint16_t)sf_new);
+
+    bool need_conn = (conn_w != nullptr && to == 0 && c0 == 0);
+    if (!need_conn && st_cnt >= 2 && sf_new >= 2) continue;
+
     int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
 
-    if (conn_w != nullptr && to == 0 && s0[ni] == 0) {
+    if (need_conn) {
       for (int64_t p = eb; p < ee; ++p) {
         int u = e_pins[p];
         if (u >= 0 && u < n && u != moved_v) {
@@ -394,15 +452,6 @@ __device__ void dev_cta_move_update(int n, int moved_v, int from, int to,
       }
     }
 
-    if (from == 0) {
-      s0[ni] = (uint16_t)(sf > 0 ? sf - 1 : 0);
-      s1[ni] = (uint16_t)(st_cnt + 1);
-    } else {
-      s1[ni] = (uint16_t)(sf > 0 ? sf - 1 : 0);
-      s0[ni] = (uint16_t)(st_cnt + 1);
-    }
-
-    int sf_new = (sf > 0) ? (sf - 1) : 0;
     if (sf_new == 0) {
       for (int64_t p = eb; p < ee; ++p) {
         int u = e_pins[p];
@@ -421,83 +470,27 @@ __device__ void dev_cta_move_update(int n, int moved_v, int from, int to,
   __syncthreads();
 }
 
-__device__ void dev_cta_eval_part(int n, int m, const int* __restrict__ vw,
-                                  const int* __restrict__ e_w, const int64_t* __restrict__ e_ptr,
-                                  const int* __restrict__ e_pins, const uint8_t* sm_part,
-                                  int64_t* sm_rg, int64_t* sm_rd, int64_t* sm_w0, int64_t* sm_w1,
-                                  int64_t* sm_cut) {
-  int tid = threadIdx.x;
-  int64_t lw0 = 0, lw1 = 0;
-  for (int v = tid; v < n; v += kCtaThreads) {
-    int64_t w = (int64_t)dev_vw(vw, v);
-    if (sm_part[v] == 0)
-      lw0 += w;
-    else
-      lw1 += w;
-  }
-  sm_rg[tid] = lw0;
-  sm_rd[tid] = lw1;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) {
-      sm_rg[tid] += sm_rg[tid + s];
-      sm_rd[tid] += sm_rd[tid + s];
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    *sm_w0 = sm_rg[0];
-    *sm_w1 = sm_rd[0];
-  }
-
-  int64_t lcut = 0;
-  for (int ni = tid; ni < m; ni += kCtaThreads) {
-    int64_t w = (int64_t)e_w[ni];
-    if (w <= 0) continue;
-    int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
-    bool has0 = false, has1 = false;
-    for (int64_t p = eb; p < ee; ++p) {
-      int u = e_pins[p];
-      if (u < 0 || u >= n) continue;
-      if (sm_part[u] == 0)
-        has0 = true;
-      else
-        has1 = true;
-      if (has0 && has1) {
-        lcut += w;
-        break;
-      }
-    }
-  }
-  sm_rg[tid] = lcut;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) sm_rg[tid] += sm_rg[tid + s];
-    __syncthreads();
-  }
-  if (tid == 0) *sm_cut = sm_rg[0];
-  __syncthreads();
-}
-
 __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
                                   const int* __restrict__ vw, const int* __restrict__ e_w,
                                   const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
                                   const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
                                   double eps, uint64_t seed, int max_passes, uint8_t* sm_part,
                                   uint8_t* sm_locked, int16_t* sm_hist, int64_t* sm_gain,
-                                  uint16_t* s0, uint16_t* s1, int* sm_rv, int64_t* sm_rg,
-                                  int64_t* sm_rd, uint64_t* sm_rt, int64_t* sm_w0, int64_t* sm_w1,
-                                  int64_t* sm_cut, int* sm_best_v, int* sm_stop, int* sm_best_step,
+                                  uint32_t* s01, int* sm_rv, int64_t* sm_rg, int64_t* sm_rd,
+                                  uint64_t* sm_rt, int64_t* sm_w0, int64_t* sm_w1, int64_t* sm_cut,
+                                  int* sm_best_v, int* sm_stop, int* sm_best_step,
                                   int* sm_hist_len) {
   int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
   double cap = (1.0 + eps) * (double)tot_w / 2.0;
   int max_no_imp = (tot_pins <= 2000000) ? ((n / 3 > 64) ? (n / 3) : 64)
                                          : ((n / 4 < 128) ? ((n / 4 > 48) ? (n / 4) : 48) : 128);
   int zero_gain_passes = 0;
 
   for (int pass = 0; pass < max_passes; ++pass) {
-    dev_cta_init_fm_state(n, m, vw, e_w, e_ptr, e_pins, sm_part, s0, s1, sm_gain, sm_rg, sm_rd,
-                          sm_w0, sm_w1, sm_cut);
+    dev_cta_init_fm_state(n, m, vw, e_w, e_ptr, e_pins, sm_part, s01, sm_gain, sm_rg, sm_rd, sm_w0,
+                          sm_w1, sm_cut);
     for (int v = tid; v < n; v += kCtaThreads) sm_locked[v] = 0;
     __syncthreads();
 
@@ -505,6 +498,7 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
     bool init_bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
     int64_t init_cut = cur_cut;
     int64_t best_cut = cur_cut;
+    int64_t best_w0 = w0, best_w1 = w1;
     bool best_bal = init_bal;
     int64_t best_imb = dev_abs64(w0 - w1);
     int no_imp = 0;
@@ -546,30 +540,54 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
           lt = tu;
         }
       }
-      sm_rv[tid] = lv;
-      sm_rg[tid] = lg;
-      sm_rd[tid] = ld;
-      sm_rt[tid] = lt;
+      for (int off = 16; off > 0; off >>= 1) {
+        int ov = __shfl_down_sync(0xffffffffu, lv, off);
+        int64_t og = __shfl_down_sync(0xffffffffu, lg, off);
+        int64_t od = __shfl_down_sync(0xffffffffu, ld, off);
+        uint64_t ot = __shfl_down_sync(0xffffffffu, lt, off);
+        if (ov >= 0 &&
+            (lv < 0 || og > lg || (og == lg && (od < ld || (od == ld && ot < lt))))) {
+          lv = ov;
+          lg = og;
+          ld = od;
+          lt = ot;
+        }
+      }
+      if (lane == 0) {
+        sm_rv[wid] = lv;
+        sm_rg[wid] = lg;
+        sm_rd[wid] = ld;
+        sm_rt[wid] = lt;
+      }
       __syncthreads();
 
-      for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-        if (tid < s) {
-          int rv2 = sm_rv[tid + s];
-          if (rv2 >= 0) {
-            int rv1 = sm_rv[tid];
-            int64_t rg1 = sm_rg[tid], rg2 = sm_rg[tid + s];
-            int64_t rd1 = sm_rd[tid], rd2 = sm_rd[tid + s];
-            uint64_t rt1 = sm_rt[tid], rt2 = sm_rt[tid + s];
-            if (rv1 < 0 || rg2 > rg1 || (rg2 == rg1 && (rd2 < rd1 || (rd2 == rd1 && rt2 < rt1)))) {
-              sm_rv[tid] = rv2;
-              sm_rg[tid] = rg2;
-              sm_rd[tid] = rd2;
-              sm_rt[tid] = rt2;
-            }
+      if (wid == 0) {
+        constexpr int kW = kCtaThreads >> 5;
+        int wv = (lane < kW) ? sm_rv[lane] : -1;
+        int64_t wg = (lane < kW) ? sm_rg[lane] : INT64_MIN;
+        int64_t wd = (lane < kW) ? sm_rd[lane] : INT64_MAX;
+        uint64_t wt = (lane < kW) ? sm_rt[lane] : ~0ULL;
+        for (int off = kW >> 1; off > 0; off >>= 1) {
+          int ov = __shfl_down_sync(0xffffffffu, wv, off);
+          int64_t og = __shfl_down_sync(0xffffffffu, wg, off);
+          int64_t od = __shfl_down_sync(0xffffffffu, wd, off);
+          uint64_t ot = __shfl_down_sync(0xffffffffu, wt, off);
+          if (ov >= 0 &&
+              (wv < 0 || og > wg || (og == wg && (od < wd || (od == wd && ot < wt))))) {
+            wv = ov;
+            wg = og;
+            wd = od;
+            wt = ot;
           }
         }
-        __syncthreads();
+        if (lane == 0) {
+          sm_rv[0] = wv;
+          sm_rg[0] = wg;
+          sm_rd[0] = wd;
+          sm_rt[0] = wt;
+        }
       }
+      __syncthreads();
 
       if (tid == 0) {
         int bv = sm_rv[0];
@@ -601,6 +619,8 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
           if (is_better_part(bal, cur_cut, imb, best_bal, best_cut, best_imb)) {
             best_bal = bal;
             best_cut = cur_cut;
+            best_w0 = w0;
+            best_w1 = w1;
             best_imb = imb;
             *sm_best_step = step + 1;
             no_imp = 0;
@@ -617,7 +637,7 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
       int to = (int)sm_part[bv];
       int from = 1 - to;
       dev_cta_move_update(n, bv, from, to, e_w, e_ptr, e_pins, v_ptr, v_nets, sm_locked, sm_part,
-                          s0, s1, sm_gain, nullptr);
+                          s01, sm_gain, nullptr);
       if (*sm_stop) break;
     }
 
@@ -629,6 +649,9 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
     __syncthreads();
 
     if (tid == 0) {
+      *sm_w0 = best_w0;
+      *sm_w1 = best_w1;
+      *sm_cut = best_cut;
       if ((best_bal && !init_bal) || (best_bal == init_bal && best_cut < init_cut)) {
         zero_gain_passes = 0;
         *sm_stop = 0;
@@ -642,8 +665,6 @@ __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t tot_pins,
     __syncthreads();
     if (*sm_stop) break;
   }
-
-  dev_cta_eval_part(n, m, vw, e_w, e_ptr, e_pins, sm_part, sm_rg, sm_rd, sm_w0, sm_w1, sm_cut);
 }
 
 // ---------- Kernel 1: Multi-CTA GPU Spectral (Dipole + Fiedler) + Exact Diff-Array Sweep ----------
@@ -699,17 +720,42 @@ __global__ void k_batched_spectral_init(
 }
 
 __device__ __forceinline__ void dev_cta_spectral_accum_range(
-    int n, int m, int start_ni, int stride_ni, int tid, bool use_warp,
+    int n, int n_small, const int* __restrict__ small_nets, int n_heavy,
+    const int* __restrict__ heavy_nets, int start_blk, int stride_blk, int tid,
     const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const float* __restrict__ inv_sz_m1, const float* __restrict__ sm_x,
     int64_t* __restrict__ sm_num) {
-  if (use_warp) {
+  // Small nets (sz <= 16): 1 thread per net
+  int base = start_blk * kCtaThreads + tid;
+  int step = stride_blk * kCtaThreads;
+  for (int idx = base; idx < n_small; idx += step) {
+    int ni = small_nets[idx];
+    float sc = inv_sz_m1[ni];
+    if (sc <= 0.0f) continue;
+    int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+    float sum = 0.0f;
+    for (int64_t p = eb; p < ee; ++p) {
+      int u = e_pins[p];
+      if (u >= 0 && u < n) sum += sm_x[u];
+    }
+    for (int64_t p = eb; p < ee; ++p) {
+      int u = e_pins[p];
+      if (u >= 0 && u < n) {
+        int64_t q = (int64_t)llrintf((sc * (sum - sm_x[u])) * kSpecQ);
+        atomicAdd(reinterpret_cast<unsigned long long*>(&sm_num[u]),
+                  static_cast<unsigned long long>(q));
+      }
+    }
+  }
+  // Heavy nets (sz > 16): 1 warp per net
+  if (n_heavy > 0) {
     int lane = tid & 31;
     int wid = tid >> 5;
     int nwarps = kCtaThreads >> 5;
-    int base_w = start_ni * nwarps + wid;
-    int step_w = stride_ni * nwarps;
-    for (int ni = base_w; ni < m; ni += step_w) {
+    int base_w = start_blk * nwarps + wid;
+    int step_w = stride_blk * nwarps;
+    for (int idx = base_w; idx < n_heavy; idx += step_w) {
+      int ni = heavy_nets[idx];
       float sc = inv_sz_m1[ni];
       if (sc <= 0.0f) continue;
       int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
@@ -721,27 +767,6 @@ __device__ __forceinline__ void dev_cta_spectral_accum_range(
       for (int off = 16; off > 0; off >>= 1) lsum += __shfl_down_sync(0xffffffffu, lsum, off);
       float sum = __shfl_sync(0xffffffffu, lsum, 0);
       for (int64_t p = eb + lane; p < ee; p += 32) {
-        int u = e_pins[p];
-        if (u >= 0 && u < n) {
-          int64_t q = (int64_t)llrintf((sc * (sum - sm_x[u])) * kSpecQ);
-          atomicAdd(reinterpret_cast<unsigned long long*>(&sm_num[u]),
-                    static_cast<unsigned long long>(q));
-        }
-      }
-    }
-  } else {
-    int base = start_ni * kCtaThreads + tid;
-    int step = stride_ni * kCtaThreads;
-    for (int ni = base; ni < m; ni += step) {
-      float sc = inv_sz_m1[ni];
-      if (sc <= 0.0f) continue;
-      int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
-      float sum = 0.0f;
-      for (int64_t p = eb; p < ee; ++p) {
-        int u = e_pins[p];
-        if (u >= 0 && u < n) sum += sm_x[u];
-      }
-      for (int64_t p = eb; p < ee; ++p) {
         int u = e_pins[p];
         if (u >= 0 && u < n) {
           int64_t q = (int64_t)llrintf((sc * (sum - sm_x[u])) * kSpecQ);
@@ -763,37 +788,24 @@ __device__ __forceinline__ void dev_cta_spectral_normalize(
     lsw += w;
     lswx += w * sm_x[v];
   }
-  sm_r0[tid] = lsw;
-  sm_r1[tid] = lswx;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) {
-      sm_r0[tid] += sm_r0[tid + s];
-      sm_r1[tid] += sm_r1[tid + s];
-    }
-    __syncthreads();
-  }
-  float mean = (sm_r0[0] > 0.0f) ? (sm_r1[0] / sm_r0[0]) : 0.0f;
-  __syncthreads();
+  float tsw = dev_block_sum_f32(lsw, sm_r0);
+  float tswx = dev_block_sum_f32(lswx, sm_r1);
+  float mean = (tsw > 0.0f) ? (tswx / tsw) : 0.0f;
   float lssq = 0.0f;
   for (int v = tid; v < n; v += kCtaThreads) {
     float xv = sm_x[v] - mean;
     sm_x[v] = xv;
     lssq += xv * xv;
   }
-  sm_r0[tid] = lssq;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) sm_r0[tid] += sm_r0[tid + s];
-    __syncthreads();
-  }
-  float inv = (sm_r0[0] > 1e-20f) ? rsqrtf(sm_r0[0]) : 1.0f;
+  float tssq = dev_block_sum_f32(lssq, sm_r0);
+  float inv = (tssq > 1e-20f) ? rsqrtf(tssq) : 1.0f;
   for (int v = tid; v < n; v += kCtaThreads) sm_x[v] *= inv;
   __syncthreads();
 }
 
-__global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp,
-                                         const int* __restrict__ vw,
+__global__ void k_batched_spectral_fused(int n, int n_small, const int* __restrict__ small_nets,
+                                         int n_heavy, const int* __restrict__ heavy_nets,
+                                         int sweeps, const int* __restrict__ vw,
                                          const int64_t* __restrict__ spec_den,
                                          const int* __restrict__ spec_pins,
                                          const int64_t* __restrict__ e_ptr,
@@ -802,8 +814,8 @@ __global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp
                                          float* __restrict__ spec_x) {
   __shared__ float sm_x[kMaxCoarseN];
   __shared__ int64_t sm_num[kMaxCoarseN];
-  __shared__ float sm_r0[kCtaThreads];
-  __shared__ float sm_r1[kCtaThreads];
+  __shared__ float sm_r0[kCtaThreads / 32];
+  __shared__ float sm_r1[kCtaThreads / 32];
 
   int b = blockIdx.x;
   int tid = threadIdx.x;
@@ -819,8 +831,8 @@ __global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp
     for (int v = tid; v < n; v += kCtaThreads) sm_num[v] = 0LL;
     __syncthreads();
 
-    dev_cta_spectral_accum_range(n, m, 0, 1, tid, use_warp, e_ptr, e_pins, inv_sz_m1, sm_x,
-                                 sm_num);
+    dev_cta_spectral_accum_range(n, n_small, small_nets, n_heavy, heavy_nets, 0, 1, tid, e_ptr,
+                                 e_pins, inv_sz_m1, sm_x, sm_num);
     __syncthreads();
 
     for (int v = tid; v < n; v += kCtaThreads) {
@@ -843,7 +855,8 @@ __global__ void k_batched_spectral_fused(int n, int m, int sweeps, bool use_warp
   for (int v = tid; v < n; v += kCtaThreads) x_buf[v] = sm_x[v];
 }
 
-__global__ void k_batched_spectral_accum(int n, int m, bool use_warp,
+__global__ void k_batched_spectral_accum(int n, int n_small, const int* __restrict__ small_nets,
+                                         int n_heavy, const int* __restrict__ heavy_nets,
                                          const int64_t* __restrict__ e_ptr,
                                          const int* __restrict__ e_pins,
                                          const float* __restrict__ inv_sz_m1,
@@ -863,7 +876,8 @@ __global__ void k_batched_spectral_accum(int n, int m, bool use_warp,
   }
   __syncthreads();
 
-  dev_cta_spectral_accum_range(n, m, g, G, tid, use_warp, e_ptr, e_pins, inv_sz_m1, sm_x, sm_num);
+  dev_cta_spectral_accum_range(n, n_small, small_nets, n_heavy, heavy_nets, g, G, tid, e_ptr,
+                               e_pins, inv_sz_m1, sm_x, sm_num);
   __syncthreads();
 
   float* out_part = spec_part_num + ((size_t)b * (size_t)G + (size_t)g) * (size_t)n;
@@ -1083,35 +1097,89 @@ __global__ void k_fresh_init_Y(int n, uint64_t seed, float* __restrict__ Y) {
   Y[idx] = u * 2.0f - 1.0f;
 }
 
-// Step 1 of B*B^T: z_net[ni][c] = (w_eff[ni] / |e|^2) * sum_{v∈ni} inv_sqrt_dv[v] * Y[c][v]
-// No atomics. The sums are bitwise deterministic.
-__global__ void k_fresh_bipartite_step_e(int n, int m, const int64_t* __restrict__ e_ptr,
-                                         const int* __restrict__ e_pins,
-                                         const float* __restrict__ ew_eff,
-                                         const float* __restrict__ inv_sqrt_dv,
-                                         const float* __restrict__ Y, float* __restrict__ z_net) {
-  int ni = blockIdx.x * blockDim.x + threadIdx.x;
-  if (ni >= m) return;
+// Pre-scale and transpose Y[c][v] -> Y_sc[v][c] = inv_sqrt_dv[v] * Y[c][v] for contiguous loads.
+__global__ void k_fresh_pack_y_scaled(int n, const float* __restrict__ inv_sqrt_dv,
+                                      const float* __restrict__ Y, float* __restrict__ Y_sc) {
+  int v = blockIdx.x * blockDim.x + threadIdx.x;
+  if (v >= n) return;
+  float isd = inv_sqrt_dv[v];
+  float* dst = Y_sc + (size_t)v * kFreshDim;
+#pragma unroll
+  for (int c = 0; c < kFreshDim; ++c) dst[c] = isd * Y[(size_t)c * (size_t)n + (size_t)v];
+}
+
+// Step 1a (small nets, sz <= 16): 1 thread per net
+__global__ void k_fresh_bipartite_step_e_small(int n, int n_small,
+                                               const int* __restrict__ small_nets,
+                                               const int64_t* __restrict__ e_ptr,
+                                               const int* __restrict__ e_pins,
+                                               const float* __restrict__ ew_eff,
+                                               const float* __restrict__ Y_sc,
+                                               float* __restrict__ z_net) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n_small) return;
+  int ni = small_nets[idx];
   float w = ew_eff[ni];
   int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
   int64_t sz = ee - eb;
   float* out = z_net + (size_t)ni * kFreshDim;
   if (w <= 0.0f || sz < 2) {
+#pragma unroll
     for (int c = 0; c < kFreshDim; ++c) out[c] = 0.0f;
     return;
   }
   float acc[kFreshDim];
+#pragma unroll
   for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0f;
   for (int64_t p = eb; p < ee; ++p) {
     int v = e_pins[p];
     if (v < 0 || v >= n) continue;
-    float isd = inv_sqrt_dv[v];
-    for (int c = 0; c < kFreshDim; ++c) {
-      acc[c] += isd * Y[(size_t)c * (size_t)n + (size_t)v];
-    }
+    const float* yv = Y_sc + (size_t)v * kFreshDim;
+#pragma unroll
+    for (int c = 0; c < kFreshDim; ++c) acc[c] += yv[c];
   }
   float sc = w / ((float)sz * (float)sz);
+#pragma unroll
   for (int c = 0; c < kFreshDim; ++c) out[c] = acc[c] * sc;
+}
+
+// Step 1b (heavy nets, sz > 16): 1 warp per net
+__global__ void k_fresh_bipartite_step_e_heavy(int n, int n_heavy,
+                                               const int* __restrict__ heavy_nets,
+                                               const int64_t* __restrict__ e_ptr,
+                                               const int* __restrict__ e_pins,
+                                               const float* __restrict__ ew_eff,
+                                               const float* __restrict__ Y_sc,
+                                               float* __restrict__ z_net) {
+  int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (warp_id >= n_heavy) return;
+  int ni = heavy_nets[warp_id];
+  float w = ew_eff[ni];
+  int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
+  int64_t sz = ee - eb;
+  float* out = z_net + (size_t)ni * kFreshDim;
+  if (w <= 0.0f || sz < 2) {
+    if (lane < kFreshDim) out[lane] = 0.0f;
+    return;
+  }
+  float acc[kFreshDim];
+#pragma unroll
+  for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0f;
+  for (int64_t p = eb + lane; p < ee; p += 32) {
+    int v = e_pins[p];
+    if (v < 0 || v >= n) continue;
+    const float* yv = Y_sc + (size_t)v * kFreshDim;
+#pragma unroll
+    for (int c = 0; c < kFreshDim; ++c) acc[c] += yv[c];
+  }
+  float sc = w / ((float)sz * (float)sz);
+#pragma unroll
+  for (int c = 0; c < kFreshDim; ++c) {
+    float val = acc[c];
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+    if (lane == 0) out[c] = val * sc;
+  }
 }
 
 // Step 2 of B*B^T: Z[c][v] = sum_{ni∋v} z_net[ni][c] (1 warp per vertex, zero atomics, deterministic)
@@ -1125,13 +1193,16 @@ __global__ void k_fresh_bipartite_step_v(int n, int m, const int64_t* __restrict
   int v = warp_id;
   int64_t vb = v_ptr[v], ve = v_ptr[v + 1];
   float acc[kFreshDim];
+#pragma unroll
   for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0f;
   for (int64_t vi = vb + lane; vi < ve; vi += 32) {
     int ni = v_nets[vi];
     if (ni < 0 || ni >= m) continue;
     const float* zn = z_net + (size_t)ni * kFreshDim;
+#pragma unroll
     for (int c = 0; c < kFreshDim; ++c) acc[c] += zn[c];
   }
+#pragma unroll
   for (int c = 0; c < kFreshDim; ++c) {
     float val = acc[c];
     for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
@@ -1139,12 +1210,48 @@ __global__ void k_fresh_bipartite_step_v(int n, int m, const int64_t* __restrict
   }
 }
 
+// Step 2 (dense coarse graphs): 1 block (256 threads) per vertex
+__global__ void k_fresh_bipartite_step_v_block(int n, int m, const int64_t* __restrict__ v_ptr,
+                                               const int* __restrict__ v_nets,
+                                               const float* __restrict__ z_net,
+                                               float* __restrict__ Z) {
+  __shared__ float sm_w[kCtaThreads / 32][kFreshDim];
+  int v = blockIdx.x;
+  if (v >= n) return;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int64_t vb = v_ptr[v], ve = v_ptr[v + 1];
+  float acc[kFreshDim];
+#pragma unroll
+  for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0f;
+  for (int64_t vi = vb + tid; vi < ve; vi += kCtaThreads) {
+    int ni = v_nets[vi];
+    if (ni < 0 || ni >= m) continue;
+    const float* zn = z_net + (size_t)ni * kFreshDim;
+#pragma unroll
+    for (int c = 0; c < kFreshDim; ++c) acc[c] += zn[c];
+  }
+#pragma unroll
+  for (int c = 0; c < kFreshDim; ++c) {
+    float val = acc[c];
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+    if (lane == 0) sm_w[wid][c] = val;
+  }
+  __syncthreads();
+  if (wid == 0 && lane < kFreshDim) {
+    float s = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kCtaThreads / 32; ++w) s += sm_w[w][lane];
+    Z[(size_t)lane * (size_t)n + (size_t)v] = s;
+  }
+}
+
 // Lazy step Y <- 0.5*Y + 0.5*D_v^{-1/2}*Z, project out y_0 = sqrt_dv, Modified Gram-Schmidt
 __global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__ sqrt_dv,
                                    const float* __restrict__ inv_sqrt_dv,
                                    const float* __restrict__ Z, float* __restrict__ Y) {
-  __shared__ double sm_r0[kCtaThreads];
-  __shared__ double sm_r1[kCtaThreads];
+  __shared__ double sm_r0[kCtaThreads / 32];
   int tid = threadIdx.x;
 
   // Compute ||y_0||^2
@@ -1153,14 +1260,8 @@ __global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__
     double s = (double)sqrt_dv[v];
     lnorm0 += s * s;
   }
-  sm_r0[tid] = lnorm0;
-  __syncthreads();
-  for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-    if (tid < s) sm_r0[tid] += sm_r0[tid + s];
-    __syncthreads();
-  }
-  double inv_norm0 = (sm_r0[0] > 1e-20) ? (1.0 / sm_r0[0]) : 0.0;
-  __syncthreads();
+  double norm0 = dev_block_sum_f64(lnorm0, sm_r0);
+  double inv_norm0 = (norm0 > 1e-20) ? (1.0 / norm0) : 0.0;
 
   for (int c = 0; c < kFreshDim; ++c) {
     float* yc = Y + (size_t)c * (size_t)n;
@@ -1175,13 +1276,7 @@ __global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__
     // Orthogonalize against y_0 = sqrt_dv
     double ldot = 0.0;
     for (int v = tid; v < n; v += kCtaThreads) ldot += (double)yc[v] * (double)sqrt_dv[v];
-    sm_r0[tid] = ldot;
-    __syncthreads();
-    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-      if (tid < s) sm_r0[tid] += sm_r0[tid + s];
-      __syncthreads();
-    }
-    float coeff0 = (float)(sm_r0[0] * inv_norm0);
+    float coeff0 = (float)(dev_block_sum_f64(ldot, sm_r0) * inv_norm0);
     for (int v = tid; v < n; v += kCtaThreads) yc[v] -= coeff0 * sqrt_dv[v];
     __syncthreads();
 
@@ -1190,13 +1285,7 @@ __global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__
       const float* yj = Y + (size_t)j * (size_t)n;
       double ld = 0.0;
       for (int v = tid; v < n; v += kCtaThreads) ld += (double)yc[v] * (double)yj[v];
-      sm_r0[tid] = ld;
-      __syncthreads();
-      for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-        if (tid < s) sm_r0[tid] += sm_r0[tid + s];
-        __syncthreads();
-      }
-      float cj = (float)sm_r0[0];
+      float cj = (float)dev_block_sum_f64(ld, sm_r0);
       for (int v = tid; v < n; v += kCtaThreads) yc[v] -= cj * yj[v];
       __syncthreads();
     }
@@ -1207,13 +1296,8 @@ __global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__
       double val = (double)yc[v];
       lsq += val * val;
     }
-    sm_r1[tid] = lsq;
-    __syncthreads();
-    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-      if (tid < s) sm_r1[tid] += sm_r1[tid + s];
-      __syncthreads();
-    }
-    float inv_n = (sm_r1[0] > 1e-20) ? (float)(1.0 / sqrt(sm_r1[0])) : 0.0f;
+    double tsq = dev_block_sum_f64(lsq, sm_r0);
+    float inv_n = (tsq > 1e-20) ? (float)(1.0 / sqrt(tsq)) : 0.0f;
     for (int v = tid; v < n; v += kCtaThreads) yc[v] *= inv_n;
     __syncthreads();
   }
@@ -1238,11 +1322,13 @@ __global__ void k_fresh_spherical_kmeans(int n, uint64_t seed, const float* __re
   __shared__ float sm_cent[kFreshRays][kFreshDim];
   __shared__ float sm_best_sim[kMaxCoarseN];
   __shared__ uint8_t sm_ray[kMaxCoarseN];
-  __shared__ float sm_rf[kCtaThreads];
-  __shared__ int sm_ri[kCtaThreads];
-  __shared__ double sm_sum[kCtaThreads];
+  __shared__ float sm_rf[kCtaThreads / 32];
+  __shared__ int sm_ri[kCtaThreads / 32];
+  __shared__ double sm_sum[kCtaThreads / 32][kFreshDim];
 
   int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
   int Kr = (n < kFreshRays) ? n : kFreshRays;
 
   for (int v = tid; v < n; v += kCtaThreads) {
@@ -1279,22 +1365,34 @@ __global__ void k_fresh_spherical_kmeans(int n, uint64_t seed, const float* __re
         far_v = v;
       }
     }
-    sm_rf[tid] = min_s;
-    sm_ri[tid] = far_v;
+    for (int off = 16; off > 0; off >>= 1) {
+      float os = __shfl_down_sync(0xffffffffu, min_s, off);
+      int ov = __shfl_down_sync(0xffffffffu, far_v, off);
+      if (ov >= 0 && (far_v < 0 || os < min_s || (os == min_s && ov < far_v))) {
+        min_s = os;
+        far_v = ov;
+      }
+    }
+    if (lane == 0) {
+      sm_rf[wid] = min_s;
+      sm_ri[wid] = far_v;
+    }
     __syncthreads();
-    for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-      if (tid < s) {
-        int ov = sm_ri[tid + s];
-        if (ov >= 0) {
-          if (sm_ri[tid] < 0 || sm_rf[tid + s] < sm_rf[tid] ||
-              (sm_rf[tid + s] == sm_rf[tid] && ov < sm_ri[tid])) {
-            sm_rf[tid] = sm_rf[tid + s];
-            sm_ri[tid] = ov;
-          }
+    if (wid == 0) {
+      constexpr int kW = kCtaThreads >> 5;
+      float ws = (lane < kW) ? sm_rf[lane] : 2.0f;
+      int wv = (lane < kW) ? sm_ri[lane] : -1;
+      for (int off = kW >> 1; off > 0; off >>= 1) {
+        float os = __shfl_down_sync(0xffffffffu, ws, off);
+        int ov = __shfl_down_sync(0xffffffffu, wv, off);
+        if (ov >= 0 && (wv < 0 || os < ws || (os == ws && ov < wv))) {
+          ws = os;
+          wv = ov;
         }
       }
-      __syncthreads();
+      if (lane == 0) sm_ri[0] = wv;
     }
+    __syncthreads();
     int pick = (sm_ri[0] >= 0) ? sm_ri[0] : (r % n);
     if (tid < kFreshDim) sm_cent[r][tid] = xhat_buf[(size_t)pick * kFreshDim + tid];
     __syncthreads();
@@ -1308,6 +1406,7 @@ __global__ void k_fresh_spherical_kmeans(int n, uint64_t seed, const float* __re
       const float* xv = xhat_buf + (size_t)v * kFreshDim;
       for (int r = 0; r < Kr; ++r) {
         float dot = 0.0f;
+#pragma unroll
         for (int c = 0; c < kFreshDim; ++c) dot += xv[c] * sm_cent[r][c];
         if (dot > bs) {
           bs = dot;
@@ -1319,26 +1418,38 @@ __global__ void k_fresh_spherical_kmeans(int n, uint64_t seed, const float* __re
     __syncthreads();
 
     for (int r = 0; r < Kr; ++r) {
-      double cvec[kFreshDim];
-      for (int c = 0; c < kFreshDim; ++c) {
-        double acc = 0.0;
-        for (int v = tid; v < n; v += kCtaThreads) {
-          if ((int)sm_ray[v] == r) acc += (double)xhat_buf[(size_t)v * kFreshDim + c];
+      double acc[kFreshDim];
+#pragma unroll
+      for (int c = 0; c < kFreshDim; ++c) acc[c] = 0.0;
+      for (int v = tid; v < n; v += kCtaThreads) {
+        if ((int)sm_ray[v] == r) {
+          const float* xv = xhat_buf + (size_t)v * kFreshDim;
+#pragma unroll
+          for (int c = 0; c < kFreshDim; ++c) acc[c] += (double)xv[c];
         }
-        sm_sum[tid] = acc;
-        __syncthreads();
-        for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-          if (tid < s) sm_sum[tid] += sm_sum[tid + s];
-          __syncthreads();
-        }
-        if (tid == 0) cvec[c] = sm_sum[0];
-        __syncthreads();
       }
+#pragma unroll
+      for (int c = 0; c < kFreshDim; ++c) {
+        double val = acc[c];
+        for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+        if (lane == 0) sm_sum[wid][c] = val;
+      }
+      __syncthreads();
       if (tid == 0) {
+        double cvec[kFreshDim];
         double sq = 0.0;
-        for (int c = 0; c < kFreshDim; ++c) sq += cvec[c] * cvec[c];
+        constexpr int kW = kCtaThreads >> 5;
+#pragma unroll
+        for (int c = 0; c < kFreshDim; ++c) {
+          double s = 0.0;
+#pragma unroll
+          for (int w = 0; w < kW; ++w) s += sm_sum[w][c];
+          cvec[c] = s;
+          sq += s * s;
+        }
         if (sq > 1e-20) {
           double inv = 1.0 / sqrt(sq);
+#pragma unroll
           for (int c = 0; c < kFreshDim; ++c) sm_cent[r][c] = (float)(cvec[c] * inv);
         }
       }
@@ -1493,59 +1604,79 @@ __global__ void k_copy_selected_parts(int n, int K_sel, int dst_off,
   for (int v = tid; v < n; v += kCtaThreads) dp[v] = sp[v];
 }
 
-// Select up to max_div diverse top partitions from B candidates (min flip-invariant Hamming dist)
+// Select up to max_div diverse top partitions from B candidates (parallel Hamming distance)
 __global__ void k_fresh_select_diverse(int n, int B, int max_div, int64_t tot_w, double eps,
                                        const uint8_t* __restrict__ parts,
                                        const int64_t* __restrict__ cuts,
                                        const int64_t* __restrict__ w0s,
                                        const int64_t* __restrict__ w1s,
                                        int* __restrict__ out_idx, int* __restrict__ out_cnt) {
-  if (threadIdx.x != 0) return;
-  double cap = (1.0 + eps) * (double)tot_w / 2.0;
-  int order[256];
+  __shared__ int sm_order[256];
+  __shared__ int sm_sel[16];
+  __shared__ int64_t sm_red[kCtaThreads / 32];
+  __shared__ int sm_sel_cnt;
+  int tid = threadIdx.x;
   int Bc = (B < 256) ? B : 256;
-  for (int i = 0; i < Bc; ++i) order[i] = i;
-  // Deterministic insertion sort by (balanced, cut, imb, idx)
-  for (int i = 1; i < Bc; ++i) {
-    int key = order[i];
-    bool kb = ((double)w0s[key] <= cap + 1e-6 && (double)w1s[key] <= cap + 1e-6);
-    int64_t kc = cuts[key], ki = dev_abs64(w0s[key] - w1s[key]);
-    int j = i - 1;
-    while (j >= 0) {
-      int cur = order[j];
-      bool cb = ((double)w0s[cur] <= cap + 1e-6 && (double)w1s[cur] <= cap + 1e-6);
-      int64_t cc = cuts[cur], ci = dev_abs64(w0s[cur] - w1s[cur]);
-      if (is_better_part(kb, kc, ki, cb, cc, ci)) {
-        order[j + 1] = cur;
-        --j;
-      } else {
-        break;
+  if (tid == 0) {
+    double cap = (1.0 + eps) * (double)tot_w / 2.0;
+    for (int i = 0; i < Bc; ++i) sm_order[i] = i;
+    for (int i = 1; i < Bc; ++i) {
+      int key = sm_order[i];
+      bool kb = ((double)w0s[key] <= cap + 1e-6 && (double)w1s[key] <= cap + 1e-6);
+      int64_t kc = cuts[key], ki = dev_abs64(w0s[key] - w1s[key]);
+      int j = i - 1;
+      while (j >= 0) {
+        int cur = sm_order[j];
+        bool cb = ((double)w0s[cur] <= cap + 1e-6 && (double)w1s[cur] <= cap + 1e-6);
+        int64_t cc = cuts[cur], ci = dev_abs64(w0s[cur] - w1s[cur]);
+        if (is_better_part(kb, kc, ki, cb, cc, ci)) {
+          sm_order[j + 1] = cur;
+          --j;
+        } else {
+          break;
+        }
       }
+      sm_order[j + 1] = key;
     }
-    order[j + 1] = key;
+    sm_sel_cnt = 0;
   }
+  __syncthreads();
 
   int min_ham = n / 50;
   if (min_ham < 1) min_ham = 1;
-  int sel = 0;
-  for (int i = 0; i < Bc && sel < max_div; ++i) {
-    int b = order[i];
+  int lim = (max_div < 16) ? max_div : 16;
+  for (int i = 0; i < Bc; ++i) {
+    int cur_sel = sm_sel_cnt;
+    if (cur_sel >= lim) break;
+    int b = sm_order[i];
     const uint8_t* pb = parts + (size_t)b * (size_t)n;
     bool ok = true;
-    for (int s = 0; s < sel; ++s) {
-      const uint8_t* ps = parts + (size_t)out_idx[s] * (size_t)n;
-      int diff = 0;
-      for (int v = 0; v < n; ++v) diff += (pb[v] != ps[v]) ? 1 : 0;
+    for (int s = 0; s < cur_sel; ++s) {
+      const uint8_t* ps = parts + (size_t)sm_sel[s] * (size_t)n;
+      int64_t ldiff = 0;
+      for (int v = tid; v < n; v += kCtaThreads) ldiff += (pb[v] != ps[v]) ? 1 : 0;
+      int diff = (int)dev_block_sum_i64(ldiff, sm_red);
       int hdist = (diff < n - diff) ? diff : (n - diff);
       if (hdist < min_ham) {
         ok = false;
         break;
       }
     }
-    if (ok) out_idx[sel++] = b;
+    if (tid == 0 && ok) {
+      sm_sel[cur_sel] = b;
+      out_idx[cur_sel] = b;
+      sm_sel_cnt = cur_sel + 1;
+    }
+    __syncthreads();
   }
-  if (sel == 0 && Bc > 0) out_idx[sel++] = order[0];
-  *out_cnt = sel;
+  if (tid == 0) {
+    int sel = sm_sel_cnt;
+    if (sel == 0 && Bc > 0) {
+      out_idx[0] = sm_order[0];
+      sel = 1;
+    }
+    *out_cnt = sel;
+  }
 }
 
 // Search Feedback (Section 4.2): cut frequency f(e) + ray span R(e) -> w_s(e)
@@ -1598,19 +1729,28 @@ __global__ void k_fresh_search_weights(int n, int m, const int* __restrict__ e_w
   raw_ws[ni] = ws;
 }
 
-bool compute_bipartite_embedding_gpu(cudaStream_t st, int n, int m, int iters, uint64_t seed,
-                                     const int64_t* e_ptr, const int* e_pins,
-                                     const int64_t* v_ptr, const int* v_nets,
+bool compute_bipartite_embedding_gpu(cudaStream_t st, int n, int m, int64_t tot_pins, int n_small,
+                                     const int* d_small_nets, int n_heavy, const int* d_heavy_nets,
+                                     int iters, uint64_t seed, const int64_t* e_ptr,
+                                     const int* e_pins, const int64_t* v_ptr, const int* v_nets,
                                      const float* ew_eff, float* d_X_out) {
-  ScratchBuf<float> d_sqrt_dv, d_inv_sqrt_dv, d_Y, d_Z, d_z_net;
+  ScratchBuf<float> d_sqrt_dv, d_inv_sqrt_dv, d_Y, d_Y_sc, d_Z, d_z_net;
   if (!d_sqrt_dv.ensure((size_t)n, st) || !d_inv_sqrt_dv.ensure((size_t)n, st) ||
-      !d_Y.ensure((size_t)n * kFreshDim, st) || !d_Z.ensure((size_t)n * kFreshDim, st) ||
+      !d_Y.ensure((size_t)n * kFreshDim, st) || !d_Y_sc.ensure((size_t)n * kFreshDim, st) ||
+      !d_Z.ensure((size_t)n * kFreshDim, st) ||
       !d_z_net.ensure((size_t)std::max(1, m) * kFreshDim, st)) {
     return false;
+  }
+  if (m > 0 && (n_small + n_heavy < m)) {
+    if (cudaMemsetAsync(d_z_net.ptr, 0, (size_t)m * kFreshDim * sizeof(float), st) != cudaSuccess) {
+      return false;
+    }
   }
 
   int warps_per_blk = kBlockSize / 32;
   int nblk_v = (n + warps_per_blk - 1) / warps_per_blk;
+  int nblk_heavy = (n_heavy + warps_per_blk - 1) / warps_per_blk;
+  bool use_block_v = (n > 0 && (tot_pins / n) > 1024);
   k_fresh_bipartite_dv<<<nblk_v, kBlockSize, 0, st>>>(n, m, v_ptr, v_nets, e_ptr, ew_eff,
                                                       d_sqrt_dv.ptr, d_inv_sqrt_dv.ptr);
   k_fresh_init_Y<<<grid_for((int64_t)n * kFreshDim), kBlockSize, 0, st>>>(n, seed, d_Y.ptr);
@@ -1619,10 +1759,23 @@ bool compute_bipartite_embedding_gpu(cudaStream_t st, int n, int m, int iters, u
   if (cudaGetLastError() != cudaSuccess) return false;
 
   for (int it = 0; it < iters; ++it) {
-    k_fresh_bipartite_step_e<<<grid_for(m), kBlockSize, 0, st>>>(
-        n, m, e_ptr, e_pins, ew_eff, d_inv_sqrt_dv.ptr, d_Y.ptr, d_z_net.ptr);
-    k_fresh_bipartite_step_v<<<nblk_v, kBlockSize, 0, st>>>(n, m, v_ptr, v_nets, d_z_net.ptr,
-                                                            d_Z.ptr);
+    k_fresh_pack_y_scaled<<<grid_for(n), kBlockSize, 0, st>>>(n, d_inv_sqrt_dv.ptr, d_Y.ptr,
+                                                              d_Y_sc.ptr);
+    if (n_small > 0) {
+      k_fresh_bipartite_step_e_small<<<grid_for(n_small), kBlockSize, 0, st>>>(
+          n, n_small, d_small_nets, e_ptr, e_pins, ew_eff, d_Y_sc.ptr, d_z_net.ptr);
+    }
+    if (n_heavy > 0) {
+      k_fresh_bipartite_step_e_heavy<<<nblk_heavy, kBlockSize, 0, st>>>(
+          n, n_heavy, d_heavy_nets, e_ptr, e_pins, ew_eff, d_Y_sc.ptr, d_z_net.ptr);
+    }
+    if (use_block_v) {
+      k_fresh_bipartite_step_v_block<<<n, kCtaThreads, 0, st>>>(n, m, v_ptr, v_nets, d_z_net.ptr,
+                                                                d_Z.ptr);
+    } else {
+      k_fresh_bipartite_step_v<<<nblk_v, kBlockSize, 0, st>>>(n, m, v_ptr, v_nets, d_z_net.ptr,
+                                                              d_Z.ptr);
+    }
     k_fresh_ortho_step<<<1, kCtaThreads, 0, st>>>(n, true, d_sqrt_dv.ptr, d_inv_sqrt_dv.ptr,
                                                   d_Z.ptr, d_Y.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -1648,14 +1801,15 @@ bool normalize_and_apply_weights_gpu(cudaStream_t st, int m, const int* d_ew,
 // ---------- Kernel 2: Batched GPU GGGP + Exact Sequential 2-Way FM ----------
 
 __global__ void k_batched_coarsest_solve(
-    int n, int m, int K_spec, int fm_passes_gggp, int64_t tot_w, int64_t tot_pins,
+    int n, int m, int K_spec, int B_base, int fm_passes_gggp, int64_t tot_w, int64_t tot_pins,
     const int* __restrict__ vw, const int* __restrict__ e_w, const int64_t* __restrict__ e_ptr,
     const int* __restrict__ e_pins, const int64_t* __restrict__ v_ptr,
     const int* __restrict__ v_nets, const double* __restrict__ w_pow4,
-    const double* __restrict__ inv_w_pow4, double eps, uint64_t base_seed,
-    uint16_t* __restrict__ d_s0, uint16_t* __restrict__ d_s1, int64_t* __restrict__ d_conn_w,
-    uint8_t* __restrict__ block_parts, int64_t* __restrict__ block_cut,
-    int64_t* __restrict__ block_w0, int64_t* __restrict__ block_w1) {
+    const double* __restrict__ inv_w_pow4, double eps, uint64_t base_seed, uint64_t fresh_seed,
+    unsigned int* __restrict__ bfs_seen, uint32_t* __restrict__ d_s01,
+    int64_t* __restrict__ d_conn_w, uint8_t* __restrict__ block_parts,
+    int64_t* __restrict__ block_cut, int64_t* __restrict__ block_w0,
+    int64_t* __restrict__ block_w1) {
   __shared__ uint8_t sm_part[kMaxCoarseN];
   __shared__ uint8_t sm_locked[kMaxCoarseN];
   __shared__ int16_t sm_hist[kMaxCoarseN];
@@ -1663,34 +1817,42 @@ __global__ void k_batched_coarsest_solve(
   __shared__ uint32_t sm_vis[64];
   __shared__ uint32_t sm_cur[64];
   __shared__ uint32_t sm_nxt[64];
-  __shared__ int sm_rv[kCtaThreads];
-  __shared__ int64_t sm_rg[kCtaThreads];
-  __shared__ int64_t sm_rd[kCtaThreads];
-  __shared__ uint64_t sm_rt[kCtaThreads];
-  __shared__ uint8_t sm_rf[kCtaThreads];
-  __shared__ double sm_rs[kCtaThreads];
+  __shared__ int sm_rv[kCtaThreads / 32];
+  __shared__ int64_t sm_rg[kCtaThreads / 32];
+  __shared__ int64_t sm_rd[kCtaThreads / 32];
+  __shared__ uint64_t sm_rt[kCtaThreads / 32];
+  __shared__ uint8_t sm_rf[kCtaThreads / 32];
+  __shared__ double sm_rs[kCtaThreads / 32];
   __shared__ int64_t sm_w0, sm_w1, sm_cut;
   __shared__ int sm_best_v, sm_qlen, sm_stop, sm_best_step, sm_hist_len;
 
   int b = blockIdx.x;
   int tid = threadIdx.x;
-  uint16_t* s0 = d_s0 + (size_t)b * (size_t)((m > 0) ? m : 1);
-  uint16_t* s1 = d_s1 + (size_t)b * (size_t)((m > 0) ? m : 1);
-  int64_t* conn_w = d_conn_w + (size_t)b * (size_t)n;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  uint32_t* s01 = d_s01 + (size_t)b * (size_t)((m > 0) ? m : 1);
   uint8_t* b_part = block_parts + (size_t)b * (size_t)n;
 
-  uint64_t bseed = base_seed ^ ((uint64_t)(b + 101) * 0xbf58476d1ce4e5b9ULL);
+  bool is_preinit = (b < K_spec || b >= B_base);
+  uint64_t bseed = (b < B_base)
+                       ? (base_seed ^ ((uint64_t)(b + 101) * 0xbf58476d1ce4e5b9ULL))
+                       : (fresh_seed ^ ((uint64_t)(b - B_base + 101) * 0xbf58476d1ce4e5b9ULL));
 
-  if (b < K_spec) {
+  if (is_preinit) {
     for (int v = tid; v < n; v += kCtaThreads) sm_part[v] = b_part[v];
     __syncthreads();
   } else {
+    int64_t* conn_w = d_conn_w + (size_t)b * (size_t)n;
     int gi = b - K_spec;
     int r0 = (int)(dev_mix64(gi, bseed) % (uint64_t)n);
     int start_v = r0;
     if ((gi & 1) == 0) {
+      int bfs_words = (m + 31) >> 5;
+      unsigned int* seen = (bfs_seen && bfs_words > 0)
+                               ? (bfs_seen + (size_t)b * (size_t)bfs_words)
+                               : nullptr;
       start_v = dev_cta_bfs_farthest(n, m, e_ptr, e_pins, v_ptr, v_nets, r0, bseed, sm_vis, sm_cur,
-                                     sm_nxt, sm_hist, &sm_qlen, &sm_best_v, nullptr);
+                                     sm_nxt, sm_hist, &sm_qlen, &sm_best_v, seen);
     }
     int variant = ((gi % 3) == 2) ? 1 : 0;
 
@@ -1701,8 +1863,8 @@ __global__ void k_batched_coarsest_solve(
     }
     __syncthreads();
 
-    dev_cta_init_fm_state(n, m, vw, e_w, e_ptr, e_pins, sm_part, s0, s1, sm_gain, sm_rg, sm_rd,
-                          &sm_w0, &sm_w1, &sm_cut);
+    dev_cta_init_fm_state(n, m, vw, e_w, e_ptr, e_pins, sm_part, s01, sm_gain, sm_rg, sm_rd, &sm_w0,
+                          &sm_w1, &sm_cut);
 
     // Initialize conn_w from start_v's incident nets
     int64_t vb = v_ptr[start_v], ve = v_ptr[start_v + 1];
@@ -1757,39 +1919,69 @@ __global__ void k_batched_coarsest_solve(
           lt = tu;
         }
       }
-      sm_rv[tid] = lv;
-      sm_rf[tid] = lfront;
-      sm_rs[tid] = lsc;
-      sm_rd[tid] = lcw;
-      sm_rt[tid] = lt;
+      for (int off = 16; off > 0; off >>= 1) {
+        int ov = __shfl_down_sync(0xffffffffu, lv, off);
+        int of = __shfl_down_sync(0xffffffffu, (int)lfront, off);
+        double os = __shfl_down_sync(0xffffffffu, lsc, off);
+        int64_t oc = __shfl_down_sync(0xffffffffu, lcw, off);
+        uint64_t ot = __shfl_down_sync(0xffffffffu, lt, off);
+        if (ov >= 0) {
+          bool take = false;
+          if (lv < 0 || (of && !lfront) || (of == (int)lfront && os > lsc + 1e-9)) {
+            take = true;
+          } else if (of == (int)lfront && fabs(os - lsc) <= 1e-9) {
+            if (oc > lcw || (oc == lcw && ot < lt)) take = true;
+          }
+          if (take) {
+            lv = ov;
+            lfront = (uint8_t)of;
+            lsc = os;
+            lcw = oc;
+            lt = ot;
+          }
+        }
+      }
+      if (lane == 0) {
+        sm_rv[wid] = lv;
+        sm_rf[wid] = lfront;
+        sm_rs[wid] = lsc;
+        sm_rd[wid] = lcw;
+        sm_rt[wid] = lt;
+      }
       __syncthreads();
 
-      for (int s = kCtaThreads >> 1; s > 0; s >>= 1) {
-        if (tid < s) {
-          int rv2 = sm_rv[tid + s];
-          if (rv2 >= 0) {
-            int rv1 = sm_rv[tid];
-            uint8_t f1 = sm_rf[tid], f2 = sm_rf[tid + s];
-            double s1v = sm_rs[tid], s2v = sm_rs[tid + s];
-            int64_t c1 = sm_rd[tid], c2 = sm_rd[tid + s];
-            uint64_t t1 = sm_rt[tid], t2 = sm_rt[tid + s];
+      if (wid == 0) {
+        constexpr int kW = kCtaThreads >> 5;
+        int wv = (lane < kW) ? sm_rv[lane] : -1;
+        int wf = (lane < kW) ? (int)sm_rf[lane] : 0;
+        double ws = (lane < kW) ? sm_rs[lane] : -1e30;
+        int64_t wc = (lane < kW) ? sm_rd[lane] : -1;
+        uint64_t wt = (lane < kW) ? sm_rt[lane] : ~0ULL;
+        for (int off = kW >> 1; off > 0; off >>= 1) {
+          int ov = __shfl_down_sync(0xffffffffu, wv, off);
+          int of = __shfl_down_sync(0xffffffffu, wf, off);
+          double os = __shfl_down_sync(0xffffffffu, ws, off);
+          int64_t oc = __shfl_down_sync(0xffffffffu, wc, off);
+          uint64_t ot = __shfl_down_sync(0xffffffffu, wt, off);
+          if (ov >= 0) {
             bool take = false;
-            if (rv1 < 0 || (f2 && !f1) || (f1 == f2 && s2v > s1v + 1e-9)) {
+            if (wv < 0 || (of && !wf) || (of == wf && os > ws + 1e-9)) {
               take = true;
-            } else if (f1 == f2 && fabs(s2v - s1v) <= 1e-9) {
-              if (c2 > c1 || (c2 == c1 && t2 < t1)) take = true;
+            } else if (of == wf && fabs(os - ws) <= 1e-9) {
+              if (oc > wc || (oc == wc && ot < wt)) take = true;
             }
             if (take) {
-              sm_rv[tid] = rv2;
-              sm_rf[tid] = f2;
-              sm_rs[tid] = s2v;
-              sm_rd[tid] = c2;
-              sm_rt[tid] = t2;
+              wv = ov;
+              wf = of;
+              ws = os;
+              wc = oc;
+              wt = ot;
             }
           }
         }
-        __syncthreads();
+        if (lane == 0) sm_rv[0] = wv;
       }
+      __syncthreads();
 
       if (tid == 0) {
         int bv = sm_rv[0];
@@ -1811,13 +2003,13 @@ __global__ void k_batched_coarsest_solve(
       __syncthreads();
       if (sm_stop) break;
       dev_cta_move_update(n, sm_best_v, 1, 0, e_w, e_ptr, e_pins, v_ptr, v_nets, sm_locked, sm_part,
-                          s0, s1, sm_gain, conn_w);
+                          s01, sm_gain, conn_w);
     }
   }
 
-  int fm_passes = (b < K_spec) ? (fm_passes_gggp + 2) : fm_passes_gggp;
+  int fm_passes = is_preinit ? (fm_passes_gggp + 2) : fm_passes_gggp;
   dev_cta_fm_polish(n, m, tot_w, tot_pins, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, eps, bseed,
-                    fm_passes, sm_part, sm_locked, sm_hist, sm_gain, s0, s1, sm_rv, sm_rg, sm_rd,
+                    fm_passes, sm_part, sm_locked, sm_hist, sm_gain, s01, sm_rv, sm_rg, sm_rd,
                     sm_rt, &sm_w0, &sm_w1, &sm_cut, &sm_best_v, &sm_stop, &sm_best_step,
                     &sm_hist_len);
 
@@ -1868,17 +2060,17 @@ __device__ void dev_cta_pair_swap(int n, int m, int64_t tot_w, int max_iters,
                                   const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
                                   const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
                                   double eps, uint8_t* sm_part, uint8_t* sm_locked,
-                                  int64_t* sm_gain, uint16_t* s0, uint16_t* s1, int8_t* sm_c1_idx,
-                                  int* sm_c0, int* sm_c1, int64_t* sm_pen, int64_t* sm_rg,
-                                  int64_t* sm_rd, int64_t* sm_w0, int64_t* sm_w1, int64_t* sm_cut,
-                                  int* sm_k0, int* sm_k1, int* sm_best_u, int* sm_best_v,
-                                  int64_t* sm_best_dg, int64_t* sm_best_imb, int* sm_stop) {
+                                  int64_t* sm_gain, uint32_t* s01, int8_t* sm_c1_idx, int* sm_c0,
+                                  int* sm_c1, int64_t* sm_pen, int64_t* sm_rg, int64_t* sm_rd,
+                                  int64_t* sm_w0, int64_t* sm_w1, int64_t* sm_cut, int* sm_k0,
+                                  int* sm_k1, int* sm_best_u, int* sm_best_v, int64_t* sm_best_dg,
+                                  int64_t* sm_best_imb, int* sm_stop) {
   int tid = threadIdx.x;
   double cap = (1.0 + eps) * (double)tot_w / 2.0;
   for (int v = tid; v < n; v += kCtaThreads) sm_locked[v] = 0u;
   __syncthreads();
 
-  dev_cta_init_fm_state(n, m, vw, e_w, e_ptr, e_pins, sm_part, s0, s1, sm_gain, sm_rg, sm_rd, sm_w0,
+  dev_cta_init_fm_state(n, m, vw, e_w, e_ptr, e_pins, sm_part, s01, sm_gain, sm_rg, sm_rd, sm_w0,
                         sm_w1, sm_cut);
   if ((double)(*sm_w0) > cap + 1e-6 || (double)(*sm_w1) > cap + 1e-6) return;
 
@@ -1936,7 +2128,8 @@ __device__ void dev_cta_pair_swap(int n, int m, int64_t tot_w, int max_iters,
         if (ni < 0) continue;
         int64_t w = (int64_t)e_w[ni];
         if (w <= 0) continue;
-        int64_t pen = ((s0[ni] == 1) ? w : 0LL) + ((s1[ni] == 1) ? w : 0LL);
+        uint32_t pk = s01[ni];
+        int64_t pen = (((pk >> 16) == 1u) ? w : 0LL) + (((pk & 0xffffu) == 1u) ? w : 0LL);
         if (pen == 0) continue;
         int64_t eb = e_ptr[ni], ee = e_ptr[ni + 1];
         for (int64_t p = eb; p < ee; ++p) {
@@ -1995,17 +2188,15 @@ __device__ void dev_cta_pair_swap(int n, int m, int64_t tot_w, int max_iters,
     if (*sm_stop) break;
 
     dev_cta_move_update(n, *sm_best_u, 0, 1, e_w, e_ptr, e_pins, v_ptr, v_nets, sm_locked, sm_part,
-                        s0, s1, sm_gain, nullptr);
+                        s01, sm_gain, nullptr);
     if (tid == 0) {
       sm_part[*sm_best_v] = 0u;
       sm_gain[*sm_best_v] = -sm_gain[*sm_best_v];
     }
     __syncthreads();
     dev_cta_move_update(n, *sm_best_v, 1, 0, e_w, e_ptr, e_pins, v_ptr, v_nets, sm_locked, sm_part,
-                        s0, s1, sm_gain, nullptr);
+                        s01, sm_gain, nullptr);
   }
-
-  dev_cta_eval_part(n, m, vw, e_w, e_ptr, e_pins, sm_part, sm_rg, sm_rd, sm_w0, sm_w1, sm_cut);
 }
 
 __global__ void k_batched_deep_polish(
@@ -2014,9 +2205,8 @@ __global__ void k_batched_deep_polish(
     const uint8_t* __restrict__ src_block_parts, const int* __restrict__ vw,
     const int* __restrict__ e_w, const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets, double eps,
-    uint64_t base_seed, uint16_t* __restrict__ d_s0, uint16_t* __restrict__ d_s1,
-    uint8_t* __restrict__ out_parts, int64_t* __restrict__ out_cut, int64_t* __restrict__ out_w0,
-    int64_t* __restrict__ out_w1) {
+    uint64_t base_seed, uint32_t* __restrict__ d_s01, uint8_t* __restrict__ out_parts,
+    int64_t* __restrict__ out_cut, int64_t* __restrict__ out_w0, int64_t* __restrict__ out_w1) {
   __shared__ uint8_t sm_part[kMaxCoarseN];
   __shared__ uint8_t sm_locked[kMaxCoarseN];
   __shared__ int16_t sm_hist[kMaxCoarseN];
@@ -2025,18 +2215,17 @@ __global__ void k_batched_deep_polish(
   __shared__ int sm_c0[kTopPairSide];
   __shared__ int sm_c1[kTopPairSide];
   __shared__ int64_t sm_pen[kTopPairSide];
-  __shared__ int sm_rv[kCtaThreads];
-  __shared__ int64_t sm_rg[kCtaThreads];
-  __shared__ int64_t sm_rd[kCtaThreads];
-  __shared__ uint64_t sm_rt[kCtaThreads];
+  __shared__ int sm_rv[kCtaThreads / 32];
+  __shared__ int64_t sm_rg[kCtaThreads / 32];
+  __shared__ int64_t sm_rd[kCtaThreads / 32];
+  __shared__ uint64_t sm_rt[kCtaThreads / 32];
   __shared__ int64_t sm_w0, sm_w1, sm_cut, sm_best_dg, sm_best_imb;
   __shared__ int sm_best_u, sm_best_v, sm_stop, sm_best_step, sm_hist_len, sm_k0, sm_k1;
   __shared__ int64_t sm_saved_cut, sm_saved_w0, sm_saved_w1;
 
   int t = blockIdx.x;
   int tid = threadIdx.x;
-  uint16_t* s0 = d_s0 + (size_t)t * (size_t)((m > 0) ? m : 1);
-  uint16_t* s1 = d_s1 + (size_t)t * (size_t)((m > 0) ? m : 1);
+  uint32_t* s01 = d_s01 + (size_t)t * (size_t)((m > 0) ? m : 1);
   uint8_t* my_out = out_parts + (size_t)t * (size_t)n;
 
   if (from_locked_part) {
@@ -2053,12 +2242,12 @@ __global__ void k_batched_deep_polish(
 
   // Initial deep FM + 2-opt pair swap
   dev_cta_fm_polish(n, m, tot_w, tot_pins, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, eps, pseed,
-                    deep_fm_passes, sm_part, sm_locked, sm_hist, sm_gain, s0, s1, sm_rv, sm_rg,
-                    sm_rd, sm_rt, &sm_w0, &sm_w1, &sm_cut, &sm_best_v, &sm_stop, &sm_best_step,
+                    deep_fm_passes, sm_part, sm_locked, sm_hist, sm_gain, s01, sm_rv, sm_rg, sm_rd,
+                    sm_rt, &sm_w0, &sm_w1, &sm_cut, &sm_best_v, &sm_stop, &sm_best_step,
                     &sm_hist_len);
   dev_cta_pair_swap(n, m, tot_w, pair_iters, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, eps, sm_part,
-                    sm_locked, sm_gain, s0, s1, sm_c1_idx, sm_c0, sm_c1, sm_pen, sm_rg, sm_rd,
-                    &sm_w0, &sm_w1, &sm_cut, &sm_k0, &sm_k1, &sm_best_u, &sm_best_v, &sm_best_dg,
+                    sm_locked, sm_gain, s01, sm_c1_idx, sm_c0, sm_c1, sm_pen, sm_rg, sm_rd, &sm_w0,
+                    &sm_w1, &sm_cut, &sm_k0, &sm_k1, &sm_best_u, &sm_best_v, &sm_best_dg,
                     &sm_best_imb, &sm_stop);
 
   for (int v = tid; v < n; v += kCtaThreads) my_out[v] = sm_part[v];
@@ -2078,14 +2267,14 @@ __global__ void k_batched_deep_polish(
     __syncthreads();
     uint64_t ks = pseed ^ ((uint64_t)(kick + 7) * 0xbf58476d1ce4e5b9ULL);
     dev_cta_fm_polish(n, m, tot_w, tot_pins, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, wide_eps, ks, 1,
-                      sm_part, sm_locked, sm_hist, sm_gain, s0, s1, sm_rv, sm_rg, sm_rd, sm_rt,
-                      &sm_w0, &sm_w1, &sm_cut, &sm_best_v, &sm_stop, &sm_best_step, &sm_hist_len);
+                      sm_part, sm_locked, sm_hist, sm_gain, s01, sm_rv, sm_rg, sm_rd, sm_rt, &sm_w0,
+                      &sm_w1, &sm_cut, &sm_best_v, &sm_stop, &sm_best_step, &sm_hist_len);
     dev_cta_fm_polish(n, m, tot_w, tot_pins, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, eps, ks + 17ULL,
-                      kick_fm, sm_part, sm_locked, sm_hist, sm_gain, s0, s1, sm_rv, sm_rg, sm_rd,
+                      kick_fm, sm_part, sm_locked, sm_hist, sm_gain, s01, sm_rv, sm_rg, sm_rd,
                       sm_rt, &sm_w0, &sm_w1, &sm_cut, &sm_best_v, &sm_stop, &sm_best_step,
                       &sm_hist_len);
     dev_cta_pair_swap(n, m, tot_w, pair_iters, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, eps, sm_part,
-                      sm_locked, sm_gain, s0, s1, sm_c1_idx, sm_c0, sm_c1, sm_pen, sm_rg, sm_rd,
+                      sm_locked, sm_gain, s01, sm_c1_idx, sm_c0, sm_c1, sm_pen, sm_rg, sm_rd,
                       &sm_w0, &sm_w1, &sm_cut, &sm_k0, &sm_k1, &sm_best_u, &sm_best_v, &sm_best_dg,
                       &sm_best_imb, &sm_stop);
 
@@ -2219,27 +2408,21 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   if (!rep->part.ensure((size_t)n)) return false;
 
   // Build compact GPU-resident coarsest view in HBM
-  ScratchBuf<int> d_ew, d_eid_to_idx, d_v_nets;
+  ScratchBuf<int> d_ew, d_eid_to_idx, d_v_nets, d_bcnt2, d_small_nets, d_heavy_nets;
   ScratchBuf<float> d_inv_sz_m1;
   ScratchBuf<double> d_w_pow4, d_inv_w_pow4;
   ScratchBuf<int64_t> d_tot_w, d_spec_den;
 
   if (!d_w_pow4.ensure((size_t)n, st) || !d_inv_w_pow4.ensure((size_t)n, st) ||
-      !d_spec_den.ensure((size_t)n, st) || !d_tot_w.ensure(1, st) ||
-      cudaMemsetAsync(d_spec_den.ptr, 0, (size_t)n * sizeof(int64_t), st) != cudaSuccess) {
+      !d_spec_den.ensure((size_t)n, st) || !d_tot_w.ensure(1, st) || !d_bcnt2.ensure(2, st) ||
+      cudaMemsetAsync(d_spec_den.ptr, 0, (size_t)n * sizeof(int64_t), st) != cudaSuccess ||
+      cudaMemsetAsync(d_bcnt2.ptr, 0, 2 * sizeof(int), st) != cudaSuccess) {
     return false;
   }
 
   k_sum_vw_and_pow4<<<1, kCtaThreads, 0, st>>>(n, rep->vw.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr,
                                                d_tot_w.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
-
-  int64_t tot_w = 0;
-  if (cudaMemcpyAsync(&tot_w, d_tot_w.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
-  }
 
   size_t inc_len = (rep->inc_data.len > 0) ? rep->inc_data.len : rep->inc_loc_net.len;
   int m_alloc = std::max(1, m);
@@ -2255,7 +2438,8 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   if (m > 0) {
     k_prepare_coarse_nets<<<grid_for(m), kBlockSize, 0, st>>>(
         m, n, rep->nnets, rep->unit_net_w, rep->owned_w.ptr, rep->owned_ids.ptr, rep->owned_ptr.ptr,
-        rep->owned_data.ptr, d_ew.ptr, d_eid_to_idx.ptr, d_inv_sz_m1.ptr, d_spec_den.ptr);
+        rep->owned_data.ptr, d_ew.ptr, d_eid_to_idx.ptr, d_inv_sz_m1.ptr, d_spec_den.ptr,
+        d_bcnt2.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (rep->inc_data.len > 0) {
@@ -2268,11 +2452,33 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
         rep->loc_net_gid.ptr, d_eid_to_idx.ptr, d_v_nets.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
+  int64_t tot_w = 0;
+  int h_bcnt2[2] = {0, 0};
+  if (cudaMemcpyAsync(&tot_w, d_tot_w.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaMemcpyAsync(h_bcnt2, d_bcnt2.ptr, 2 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
   d_eid_to_idx.reset();
+
+  int n_small_nets = h_bcnt2[0];
+  int n_heavy_nets = h_bcnt2[1];
+  if (m > 0 && (n_small_nets > 0 || n_heavy_nets > 0)) {
+    if ((n_small_nets > 0 && !d_small_nets.ensure((size_t)n_small_nets, st)) ||
+        (n_heavy_nets > 0 && !d_heavy_nets.ensure((size_t)n_heavy_nets, st)) ||
+        cudaMemsetAsync(d_bcnt2.ptr, 0, 2 * sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_scatter_coarse_net_buckets<<<grid_for(m), kBlockSize, 0, st>>>(
+        m, d_ew.ptr, rep->owned_ptr.ptr, d_bcnt2.ptr, d_small_nets.ptr, d_heavy_nets.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
   stage.mark();
 
   // Select CTA batch count B and pass counts within a 64 MiB shared scratch budget
-  size_t bytes_per_block = (size_t)m_alloc * 2 * sizeof(uint16_t) + (size_t)n * sizeof(int64_t);
+  size_t bytes_per_block = (size_t)m_alloc * sizeof(uint32_t) + (size_t)n * sizeof(int64_t);
   size_t b_cap = (tot_pins > 500000) ? 16 : ((tot_pins > 100000) ? 32 : 128);
   int B = (int)std::min<size_t>(
       b_cap, std::max<size_t>(8, (64ULL << 20) / std::max<size_t>(1, bytes_per_block)));
@@ -2283,14 +2489,23 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   int pair_iters = (tot_pins > 500000) ? 12 : 32;
   int ktop_cap = (tot_pins > 500000) ? 2 : ((tot_pins > 100000) ? 4 : 8);
   int K_top = locked_part ? std::min(ktop_cap * 2, B) : std::min(ktop_cap, B);
-  int s_blocks = locked_part ? K_top : B;
   int prof_kspec = 0, prof_kfresh = 0, prof_ksf = 0;
 
-  ScratchBuf<uint16_t> d_s0, d_s1;
+  int K_spec = std::min(16, std::max(2, B / 4));
+  if (K_spec & 1) ++K_spec;
+  if (K_spec > B) K_spec = B;
+  bool use_freshpart = !locked_part && (n >= 64 && m > 0);
+  if (const char* fp_env = std::getenv("DIST_PATOH_FRESHPART")) {
+    use_freshpart = use_freshpart && (std::atoi(fp_env) != 0);
+  }
+  int K_fresh = use_freshpart ? std::max(1, std::min(K_spec / 2, 4)) : 0;
+  int K_sf = use_freshpart ? std::min(4, B) : 0;
+  int s_blocks = locked_part ? K_top : (B + K_fresh);
+
+  ScratchBuf<uint32_t> d_s01;
   ScratchBuf<uint8_t> d_polish_parts;
   ScratchBuf<int64_t> d_polish_cut, d_polish_w0, d_polish_w1, d_out_meta;
-  if (!d_s0.ensure((size_t)s_blocks * (size_t)m_alloc, st) ||
-      !d_s1.ensure((size_t)s_blocks * (size_t)m_alloc, st) ||
+  if (!d_s01.ensure((size_t)s_blocks * (size_t)m_alloc, st) ||
       !d_polish_parts.ensure((size_t)K_top * (size_t)n, st) ||
       !d_polish_cut.ensure((size_t)K_top, st) || !d_polish_w0.ensure((size_t)K_top, st) ||
       !d_polish_w1.ensure((size_t)K_top, st) || !d_out_meta.ensure(3, st)) {
@@ -2300,20 +2515,10 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   ScratchBuf<uint8_t> d_block_parts;
   ScratchBuf<int> d_top_idx;
   if (!locked_part) {
-    int K_spec = std::min(16, std::max(2, B / 4));
-    if (K_spec & 1) ++K_spec;
-    if (K_spec > B) K_spec = B;
-    bool use_warp_spec = (m > 0 && (tot_pins / (int64_t)m) > 16);
-    bool use_fused_spec = (tot_pins <= 500000 || m <= 16384);
-    int G_spec = use_fused_spec ? 1 : 32;
+    bool use_fused_spec = (tot_pins <= 40000);
+    int G_spec = use_fused_spec ? 1 : ((tot_pins <= 500000) ? 16 : 32);
     int sweeps = (tot_pins <= 200000) ? 120 : ((tot_pins <= 1000000) ? 60 : 32);
 
-    bool use_freshpart = (n >= 64 && m > 0);
-    if (const char* fp_env = std::getenv("DIST_PATOH_FRESHPART")) {
-      use_freshpart = use_freshpart && (std::atoi(fp_env) != 0);
-    }
-    int K_fresh = use_freshpart ? std::max(1, std::min(K_spec / 2, 4)) : 0;
-    int K_sf = use_freshpart ? std::min(4, B) : 0;
     prof_kspec = K_spec;
     prof_kfresh = K_fresh;
     prof_ksf = K_sf;
@@ -2335,8 +2540,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
 
     int bfs_words = (m + 31) >> 5;
     ScratchBuf<unsigned int> d_bfs_seen;
-    if (bfs_words > 0 &&
-        !d_bfs_seen.ensure((size_t)K_spec * (size_t)bfs_words, st)) {
+    if (bfs_words > 0 && !d_bfs_seen.ensure((size_t)B * (size_t)bfs_words, st)) {
       return false;
     }
     k_batched_spectral_init<<<K_spec, kCtaThreads, 0, st>>>(
@@ -2346,15 +2550,16 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
 
     if (use_fused_spec) {
       k_batched_spectral_fused<<<K_spec, kCtaThreads, 0, st>>>(
-          n, m, sweeps, use_warp_spec, rep->vw.ptr, d_spec_den.ptr, d_spec_pins.ptr,
-          rep->owned_ptr.ptr, rep->owned_data.ptr, d_inv_sz_m1.ptr, d_spec_x.ptr);
+          n, n_small_nets, d_small_nets.ptr, n_heavy_nets, d_heavy_nets.ptr, sweeps, rep->vw.ptr,
+          d_spec_den.ptr, d_spec_pins.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_inv_sz_m1.ptr,
+          d_spec_x.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     } else {
       dim3 grid_spec(G_spec, K_spec, 1);
       for (int it = 0; it < sweeps; ++it) {
         k_batched_spectral_accum<<<grid_spec, kCtaThreads, 0, st>>>(
-            n, m, use_warp_spec, rep->owned_ptr.ptr, rep->owned_data.ptr, d_inv_sz_m1.ptr,
-            d_spec_x.ptr, d_spec_part_num.ptr);
+            n, n_small_nets, d_small_nets.ptr, n_heavy_nets, d_heavy_nets.ptr, rep->owned_ptr.ptr,
+            rep->owned_data.ptr, d_inv_sz_m1.ptr, d_spec_x.ptr, d_spec_part_num.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
         k_batched_spectral_step<<<K_spec, kCtaThreads, 0, st>>>(
             n, G_spec, rep->vw.ptr, d_spec_den.ptr, d_spec_pins.ptr, d_spec_part_num.ptr,
@@ -2401,10 +2606,11 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       // Base normalized bipartite Laplacian embedding (8 dims)
       k_fresh_init_ew<<<grid_for(m), kBlockSize, 0, st>>>(m, d_ew.ptr, d_ew_eff.ptr);
       if (cudaGetLastError() != cudaSuccess ||
-          !compute_bipartite_embedding_gpu(st, n, m, fresh_iters, seed ^ 0x1111ULL,
-                                           rep->owned_ptr.ptr, rep->owned_data.ptr,
-                                           rep->inc_ptr.ptr, d_v_nets.ptr, d_ew_eff.ptr,
-                                           d_X_base.ptr)) {
+          !compute_bipartite_embedding_gpu(st, n, m, tot_pins, n_small_nets, d_small_nets.ptr,
+                                           n_heavy_nets, d_heavy_nets.ptr, fresh_iters,
+                                           seed ^ 0x1111ULL, rep->owned_ptr.ptr,
+                                           rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr,
+                                           d_ew_eff.ptr, d_X_base.ptr)) {
         return false;
       }
 
@@ -2416,10 +2622,11 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
           d_raw_w.ptr);
       if (cudaGetLastError() != cudaSuccess ||
           !normalize_and_apply_weights_gpu(st, m, d_ew.ptr, d_raw_w.ptr, d_ew_eff.ptr) ||
-          !compute_bipartite_embedding_gpu(st, n, m, fresh_iters, seed ^ 0x3333ULL,
-                                           rep->owned_ptr.ptr, rep->owned_data.ptr,
-                                           rep->inc_ptr.ptr, d_v_nets.ptr, d_ew_eff.ptr,
-                                           d_X_geo.ptr)) {
+          !compute_bipartite_embedding_gpu(st, n, m, tot_pins, n_small_nets, d_small_nets.ptr,
+                                           n_heavy_nets, d_heavy_nets.ptr, fresh_iters,
+                                           seed ^ 0x3333ULL, rep->owned_ptr.ptr,
+                                           rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr,
+                                           d_ew_eff.ptr, d_X_geo.ptr)) {
         return false;
       }
       stage.mark();
@@ -2448,26 +2655,16 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       stage.mark();
     }
 
-    k_batched_coarsest_solve<<<B, kCtaThreads, 0, st>>>(
-        n, m, K_spec, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
+    // Fused launch: B base (spectral + GGGP) starts AND K_fresh starts execute in parallel!
+    int B_r1 = B + K_fresh;
+    k_batched_coarsest_solve<<<B_r1, kCtaThreads, 0, st>>>(
+        n, m, K_spec, B, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
         rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps,
-        seed, d_s0.ptr, d_s1.ptr, d_conn_w.ptr, d_block_parts.ptr, d_block_cut.ptr, d_block_w0.ptr,
-        d_block_w1.ptr);
+        seed, seed ^ 0x44448888ULL, d_bfs_seen.ptr, d_s01.ptr, d_conn_w.ptr, d_block_parts.ptr,
+        d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
     stage.mark();
-
-    if (use_freshpart && K_fresh > 0) {
-      k_batched_coarsest_solve<<<K_fresh, kCtaThreads, 0, st>>>(
-          n, m, K_fresh, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
-          rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps,
-          seed ^ 0x44448888ULL, d_s0.ptr, d_s1.ptr, d_conn_w.ptr,
-          d_block_parts.ptr + (size_t)B * (size_t)n, d_block_cut.ptr + B, d_block_w0.ptr + B,
-          d_block_w1.ptr + B);
-      if (cudaGetLastError() != cudaSuccess) return false;
-      stage.mark();
-    } else {
-      stage.mark();
-    }
+    stage.mark();  // fr_fm fused into base_fm
 
     // GPU FRESHPart-lite Stage 2: Search Feedback from diverse Round-1 partitions (all B + K_fresh)
     if (use_freshpart && K_sf > 0) {
@@ -2475,7 +2672,6 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       ScratchBuf<float> d_raw_ws, d_ew_sf, d_X_sf, d_sf_proj_x;
       ScratchBuf<uint8_t> d_sf_proj_parts;
       ScratchBuf<int64_t> d_sf_proj_cut, d_sf_proj_w0, d_sf_proj_w1;
-      int B_r1 = B + K_fresh;
       int max_div = std::min(8, B_r1);
       if (!d_div_idx.ensure((size_t)max_div, st) || !d_div_cnt.ensure(1, st) ||
           !d_raw_ws.ensure((size_t)m, st) || !d_ew_sf.ensure((size_t)m, st) ||
@@ -2488,18 +2684,20 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
         return false;
       }
 
-      k_fresh_select_diverse<<<1, 1, 0, st>>>(n, B_r1, max_div, tot_w, eps, d_block_parts.ptr,
-                                              d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr,
-                                              d_div_idx.ptr, d_div_cnt.ptr);
+      k_fresh_select_diverse<<<1, kCtaThreads, 0, st>>>(n, B_r1, max_div, tot_w, eps,
+                                                        d_block_parts.ptr, d_block_cut.ptr,
+                                                        d_block_w0.ptr, d_block_w1.ptr,
+                                                        d_div_idx.ptr, d_div_cnt.ptr);
       k_fresh_search_weights<<<grid_for(m), kBlockSize, 0, st>>>(
           n, m, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_net_ray_span.ptr,
           d_block_parts.ptr, d_div_idx.ptr, d_div_cnt.ptr, d_raw_ws.ptr);
       if (cudaGetLastError() != cudaSuccess ||
           !normalize_and_apply_weights_gpu(st, m, d_ew.ptr, d_raw_ws.ptr, d_ew_sf.ptr) ||
-          !compute_bipartite_embedding_gpu(st, n, m, fresh_iters, seed ^ 0x6666ULL,
-                                           rep->owned_ptr.ptr, rep->owned_data.ptr,
-                                           rep->inc_ptr.ptr, d_v_nets.ptr, d_ew_sf.ptr,
-                                           d_X_sf.ptr)) {
+          !compute_bipartite_embedding_gpu(st, n, m, tot_pins, n_small_nets, d_small_nets.ptr,
+                                           n_heavy_nets, d_heavy_nets.ptr, fresh_iters,
+                                           seed ^ 0x6666ULL, rep->owned_ptr.ptr,
+                                           rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr,
+                                           d_ew_sf.ptr, d_X_sf.ptr)) {
         return false;
       }
       stage.mark();
@@ -2520,10 +2718,10 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       stage.mark();
       // Run FM polish on the K_sf Search-Feedback projections (appended at slots B_r1..B_tot-1)
       k_batched_coarsest_solve<<<K_sf, kCtaThreads, 0, st>>>(
-          n, m, K_sf, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
-          rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps,
-          seed ^ 0x8888ULL, d_s0.ptr, d_s1.ptr, d_conn_w.ptr,
-          d_block_parts.ptr + (size_t)B_r1 * (size_t)n, d_block_cut.ptr + B_r1,
+          n, m, K_sf, K_sf, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr,
+          rep->owned_ptr.ptr, rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr,
+          d_inv_w_pow4.ptr, eps, seed ^ 0x8888ULL, seed ^ 0x8888ULL, nullptr, d_s01.ptr,
+          d_conn_w.ptr, d_block_parts.ptr + (size_t)B_r1 * (size_t)n, d_block_cut.ptr + B_r1,
           d_block_w0.ptr + B_r1, d_block_w1.ptr + B_r1);
       if (cudaGetLastError() != cudaSuccess) return false;
       stage.mark();
@@ -2543,7 +2741,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   k_batched_deep_polish<<<K_top, kCtaThreads, 0, st>>>(
       n, m, tot_w, tot_pins, deep_fm_passes, n_kicks, pair_iters, locked_part, rep->part.ptr,
       d_top_idx.ptr, d_block_parts.ptr, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr,
-      rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, eps, seed, d_s0.ptr, d_s1.ptr,
+      rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, eps, seed, d_s01.ptr,
       d_polish_parts.ptr, d_polish_cut.ptr, d_polish_w0.ptr, d_polish_w1.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   stage.mark();
