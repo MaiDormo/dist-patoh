@@ -286,16 +286,20 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   };
 
   gpu::KWayStats ks{};
-  bool ok = fill_ks(&ks);
-
+  bool vcycle_ok = fill_ks(&ks);
+  int loc_ok = vcycle_ok ? 1 : 0;
+  int all_ok = loc_ok;
+  if (nranks > 1) {
+    MPI_Allreduce(&loc_ok, &all_ok, 1, MPI_INT, MPI_MIN, dc.comm);
+  }
+  bool ok = (all_ok != 0);
   if (!ok) {
-    std::fprintf(stderr, "[eval_gpu r%d/%d] partitioning failed (OOM or GPU error)\n", rank,
-                 nranks);
-    std::fflush(stderr);
-    if (nranks > 1) {
-      std::fflush(stdout);
-      MPI_Abort(MPI_COMM_WORLD, 1);
+    if (!vcycle_ok) {
+      std::fprintf(stderr, "[eval_gpu r%d/%d] partitioning failed (OOM or GPU error)\n", rank,
+                   nranks);
+      std::fflush(stderr);
     }
+    return 1;
   }
   // A/B verification aid: a fingerprint of the final partition.  Each rank FNV-1a hashes its
   // local part block and rank 0 folds the per-rank hashes in rank order, so the printed value
@@ -482,51 +486,82 @@ int main(int argc, char** argv) {
   }
 
   BenchCfg cfg;
+  bool self_check = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    auto next_s = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
-    if (a == "--mtx")
-      cfg.mtx = next_s();
+    auto next_s = [&](const char* flag) -> std::string {
+      if (i + 1 >= argc) {
+        if (rank == 0) std::fprintf(stderr, "error: %s requires a value\n", flag);
+        MPI_Finalize();
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (a == "-h" || a == "--help") {
+      if (rank == 0) {
+        std::printf(
+            "Usage: eval_gpu [--mtx <path> | --rmat <scale>] [--k <parts>] [--eps <tol>] "
+            "[--seed <s>]\n"
+            "                [--fold-at <n>] [--stack-stride <f>] [--pfanout 0|1] [--comm 0|1]\n"
+            "                [--vcycles <n>] [--rec 0|1] [--deep-mgp 0|1] [--prof 0|1]\n"
+            "                [--part-out <path>] [--name <tag>] [--self-check] [--determinism]\n");
+      }
+      MPI_Finalize();
+      return 0;
+    } else if (a == "--mtx")
+      cfg.mtx = next_s("--mtx");
     else if (a == "--name")
-      cfg.name = next_s();
+      cfg.name = next_s("--name");
     else if (a == "--part-out")
-      cfg.part_out = next_s();
+      cfg.part_out = next_s("--part-out");
     else if (a == "--rmat")
-      cfg.synth_scale = std::atoi(next_s().c_str());
+      cfg.synth_scale = std::atoi(next_s("--rmat").c_str());
     else if (a == "--avg")
-      cfg.synth_avg = std::atoi(next_s().c_str());
+      cfg.synth_avg = std::atoi(next_s("--avg").c_str());
     else if (a == "--k")
-      cfg.k = std::atoi(next_s().c_str());
+      cfg.k = std::atoi(next_s("--k").c_str());
     else if (a == "--eps")
-      cfg.eps = std::atof(next_s().c_str());
+      cfg.eps = std::atof(next_s("--eps").c_str());
     else if (a == "--seed")
-      cfg.seed = std::strtoull(next_s().c_str(), nullptr, 10);
+      cfg.seed = std::strtoull(next_s("--seed").c_str(), nullptr, 10);
     else if (a == "--fold-at")
-      cfg.fold_at = std::atoi(next_s().c_str());
+      cfg.fold_at = std::atoi(next_s("--fold-at").c_str());
     else if (a == "--stack-stride")
-      cfg.stack_stride = std::atof(next_s().c_str());
+      cfg.stack_stride = std::atof(next_s("--stack-stride").c_str());
     else if (a == "--pfanout")
-      cfg.pfanout = (std::atoi(next_s().c_str()) != 0);
+      cfg.pfanout = (std::atoi(next_s("--pfanout").c_str()) != 0);
     else if (a == "--comm")
-      cfg.comm = (std::atoi(next_s().c_str()) != 0);
+      cfg.comm = (std::atoi(next_s("--comm").c_str()) != 0);
     else if (a == "--vcycles")
-      cfg.vcycles = std::atoi(next_s().c_str());
+      cfg.vcycles = std::atoi(next_s("--vcycles").c_str());
     else if (a == "--rec")
-      cfg.force_rec = (std::atoi(next_s().c_str()) != 0);
+      cfg.force_rec = (std::atoi(next_s("--rec").c_str()) != 0);
     else if (a == "--deep-mgp")
-      cfg.deep_mgp = (std::atoi(next_s().c_str()) != 0);
+      cfg.deep_mgp = (std::atoi(next_s("--deep-mgp").c_str()) != 0);
     else if (a == "--prof")
-      cfg.prof = (std::atoi(next_s().c_str()) != 0);
+      cfg.prof = (std::atoi(next_s("--prof").c_str()) != 0);
     else if (a == "--determinism")
       cfg.determinism = true;
+    else if (a == "--self-check")
+      self_check = true;
     else if (a == "--node-size")
-      cfg.node_size = std::atoi(next_s().c_str());
+      cfg.node_size = std::atoi(next_s("--node-size").c_str());
     else if (a == "--rma-counts")
-      cfg.rma_counts = std::atoi(next_s().c_str());
+      cfg.rma_counts = std::atoi(next_s("--rma-counts").c_str());
     else if (a == "--two-tier")
-      cfg.two_tier = std::atoi(next_s().c_str());
+      cfg.two_tier = std::atoi(next_s("--two-tier").c_str());
     else if (a == "--host-comm")
-      cfg.host_comm = (std::atoi(next_s().c_str()) != 0);
+      cfg.host_comm = (std::atoi(next_s("--host-comm").c_str()) != 0);
+    else {
+      if (rank == 0) std::fprintf(stderr, "error: unknown argument '%s'\n", a.c_str());
+      MPI_Finalize();
+      return 2;
+    }
+  }
+  if (self_check && (!cfg.mtx.empty() || cfg.synth_scale > 0)) {
+    if (rank == 0) std::fprintf(stderr, "error: --self-check cannot be combined with --mtx/--rmat\n");
+    MPI_Finalize();
+    return 2;
   }
 
   int rc = 0;

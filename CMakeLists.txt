@@ -4,14 +4,22 @@ project(dist_patoh CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Performance flags restricted to CXX so nvcc never receives GCC-only OpenMP/arch flags.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(DIST_PATOH_MARCH_NATIVE "Enable -march=native on C++ sources" ON)
+
+# Performance flags restricted to CXX/CUDA (gated for Debug builds).
 add_compile_options(
-  $<$<COMPILE_LANGUAGE:CXX>:-O3>
-  $<$<COMPILE_LANGUAGE:CXX>:-march=native>
-  $<$<COMPILE_LANGUAGE:CXX>:-funroll-loops>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-O3>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-funroll-loops>
   $<$<COMPILE_LANGUAGE:CXX>:-fopenmp>
   $<$<COMPILE_LANGUAGE:CXX>:-include>
   $<$<COMPILE_LANGUAGE:CXX>:stddef.h>)
+if(DIST_PATOH_MARCH_NATIVE)
+  add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-march=native>)
+endif()
 add_link_options(-fopenmp)
 
 find_package(OpenMP REQUIRED)
@@ -76,6 +84,11 @@ target_compile_options(check_dist_patoh PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall 
 add_executable(bench_dist_patoh apps/bench_dist_patoh.cpp ${COMMON_SOURCES})
 target_link_libraries(bench_dist_patoh OpenMP::OpenMP_CXX)
 
+if(USE_METIS AND METIS_LIB)
+  target_link_libraries(check_dist_patoh ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
+  target_link_libraries(bench_dist_patoh ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
+endif()
+
 option(USE_CUDA "Build the pure-GPU NCCL engine (eval_gpu)" ON)
 option(DIST_PATOH_USE_NCCL "Enable NCCL collectives when NCCL headers and library are found" ON)
 set(DIST_PATOH_CUDA_ARCHES "80;89;90" CACHE STRING
@@ -83,6 +96,8 @@ set(DIST_PATOH_CUDA_ARCHES "80;89;90" CACHE STRING
 set(DIST_PATOH_NCCL_FOUND FALSE)
 if(USE_CUDA)
   enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   find_package(CUDAToolkit QUIET)
   if(CUDAToolkit_FOUND AND DIST_PATOH_USE_NCCL)
     set(_nccl_local "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nccl")
@@ -152,7 +167,11 @@ function(dist_patoh_attach_nccl tgt def_name)
   endif()
 endfunction()
 
-find_package(MPI REQUIRED COMPONENTS CXX)
+if(USE_CUDA OR USE_ZOLTAN)
+  find_package(MPI REQUIRED COMPONENTS CXX)
+else()
+  find_package(MPI QUIET COMPONENTS CXX)
+endif()
 
 # Host DistGraph loader/slice helpers used only to ingest Level-0 onto the GPU.
 # The multilevel V-cycle itself lives entirely in src/gpu/ (eval_gpu).
@@ -184,6 +203,7 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   target_link_libraries(eval_gpu OpenMP::OpenMP_CXX MPI::MPI_CXX CUDA::cudart)
   target_compile_options(eval_gpu PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3 -Xcompiler=-O3>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
   target_compile_definitions(eval_gpu PRIVATE DIST_MPI_CUDA)
   dist_patoh_attach_nccl(eval_gpu DIST_MPI_NCCL)
@@ -238,7 +258,19 @@ if(BUILD_TESTING)
   add_test(NAME serial_selftest_wire COMMAND check_dist_patoh --selftest-wire)
   set_tests_properties(serial_selftest_wire PROPERTIES LABELS "serial;quick")
   if(TARGET eval_gpu)
+    if(USE_METIS AND METIS_LIB)
+      target_link_libraries(eval_gpu ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
+    endif()
     set(_gpu_ref_cache_dir "${CMAKE_CURRENT_BINARY_DIR}/Testing/serial_ref_cache")
+    set(_mpi_np_flag "${MPIEXEC_NUMPROC_FLAG}")
+    if(NOT _mpi_np_flag)
+      set(_mpi_np_flag "-np")
+    endif()
+    set(DIST_PATOH_MPIEXEC_FLAGS "" CACHE STRING "Extra flags passed to mpiexec in CTest")
+    set(_mpi_extra_flags ${DIST_PATOH_MPIEXEC_FLAGS})
+    if(NOT _mpi_extra_flags AND MPIEXEC_EXECUTABLE MATCHES "(openmpi|ompi|hpcx)")
+      set(_mpi_extra_flags --oversubscribe --bind-to none)
+    endif()
     # The engine assumes one rank per GPU (device_dist_graph.cu binds
     # local_rank % device_count).  eval_gpu returns 77 when the local ranks
     # cannot bind distinct physical devices (including per-rank
@@ -246,7 +278,7 @@ if(BUILD_TESTING)
     # instead of a bogus failure.
     foreach(NP 1 2 3 4 8)
       add_test(NAME gpu_self_check_np${NP}
-        COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${_mpi_extra_flags} ${_mpi_np_flag} ${NP}
                 $<TARGET_FILE:eval_gpu>)
       if(NP EQUAL 8)
         set(_lbl "gpu;multinode")
@@ -262,7 +294,7 @@ if(BUILD_TESTING)
     endforeach()
     foreach(NP 1 2 4 8)
       add_test(NAME gpu_determinism_np${NP}
-        COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np ${NP}
+        COMMAND ${MPIEXEC_EXECUTABLE} ${_mpi_extra_flags} ${_mpi_np_flag} ${NP}
                 $<TARGET_FILE:eval_gpu> --determinism)
       if(NP EQUAL 8)
         set(_lbl "gpu;repeatability;multinode")

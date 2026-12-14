@@ -101,7 +101,12 @@ void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
     st64 += sc64[r];
     rt64 += rc64[r];
   }
-  if (st64 <= (int64_t)INT_MAX && rt64 <= (int64_t)INT_MAX) {
+  int loc_fits = (st64 <= (int64_t)INT_MAX && rt64 <= (int64_t)INT_MAX) ? 1 : 0;
+  int all_fits = loc_fits;
+  if (nr > 1) {
+    MPI_Allreduce(&loc_fits, &all_fits, 1, MPI_INT, MPI_MIN, comm);
+  }
+  if (all_fits) {
     std::vector<int> sc(nr), rc(nr), sd(nr), rd(nr);
     int st = 0, rt = 0;
     for (int r = 0; r < nr; ++r) {
@@ -472,10 +477,14 @@ bool parse_mtx_to_csc_root(const std::string& path, int& nrows, int& ncols,
 
   bool symmetric = false;
   std::string line;
+  bool first_banner = true;
   while (reader.next_line(line)) {
-    std::string low = line;
-    for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
-    if (low.find("symmetric") != std::string::npos) symmetric = true;
+    if (first_banner && line.rfind("%%MatrixMarket", 0) == 0) {
+      std::string low = line;
+      for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+      if (low.find(" symmetric") != std::string::npos) symmetric = true;
+    }
+    first_banner = false;
     if (!line.empty() && line[0] != '%') break;
   }
   if (line.empty()) return false;
@@ -872,10 +881,14 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
     } else {
       bool symmetric = false;
       std::string line;
+      bool first_banner = true;
       while (reader.next_line(line)) {
-        std::string low = line;
-        for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
-        if (low.find("symmetric") != std::string::npos) symmetric = true;
+        if (first_banner && line.rfind("%%MatrixMarket", 0) == 0) {
+          std::string low = line;
+          for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+          if (low.find(" symmetric") != std::string::npos) symmetric = true;
+        }
+        first_banner = false;
         if (!line.empty() && line[0] != '%') break;
       }
       int64_t nrows64 = 0, ncols64 = 0, nnz64 = 0;
@@ -943,7 +956,12 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
   std::vector<int64_t> loc_e_ptr((size_t)loc_c + 1, 0);
   {
     FastLineReader reader(path);
-    bool active = open_window_reader(reader);
+    int open_ok = (b_lo >= b_hi || reader.ok()) ? 1 : 0;
+    bool active = (b_lo < b_hi) && open_window_reader(reader);
+    if (b_lo < b_hi && !active) open_ok = 0;
+    int all_open_ok = open_ok;
+    MPI_Allreduce(&open_ok, &all_open_ok, 1, MPI_INT, MPI_MIN, c);
+    if (!all_open_ok) throw std::runtime_error("non-root rank failed to open mtx window: " + path);
     std::string line;
     std::vector<std::vector<int>> send_cols(nranks);
     while (true) {
@@ -988,7 +1006,12 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
   {
     std::vector<int64_t> fill = loc_e_ptr;
     FastLineReader reader(path);
-    bool active = open_window_reader(reader);
+    int open_ok = (b_lo >= b_hi || reader.ok()) ? 1 : 0;
+    bool active = (b_lo < b_hi) && open_window_reader(reader);
+    if (b_lo < b_hi && !active) open_ok = 0;
+    int all_open_ok = open_ok;
+    MPI_Allreduce(&open_ok, &all_open_ok, 1, MPI_INT, MPI_MIN, c);
+    if (!all_open_ok) throw std::runtime_error("non-root rank failed to open mtx window (pass 2): " + path);
     std::string line;
     std::vector<std::vector<int>> send_pairs(nranks);
     while (true) {
@@ -1060,12 +1083,12 @@ void rmat_pair(std::mt19937_64& rng, int scale, int& u, int& v) {
   }
 }
 
-int64_t per_rank_ram_budget_bytes(int nranks) {
+int64_t per_rank_ram_budget_bytes(int local_ranks) {
   long pages = ::sysconf(_SC_PHYS_PAGES);
   long page_sz = ::sysconf(_SC_PAGE_SIZE);
   if (pages > 0 && page_sz > 0) {
     int64_t node_ram = (int64_t)pages * (int64_t)page_sz;
-    return std::max<int64_t>(2LL << 30, (node_ram * 3 / 4) / std::max(1, nranks));
+    return std::max<int64_t>(2LL << 30, (node_ram * 3 / 4) / std::max(1, local_ranks));
   }
   return 2LL << 30;
 }
@@ -1084,9 +1107,24 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   if (scale < 1) scale = 1;
   if (scale > 28) scale = 28;
   int64_t n64 = 1LL << scale;
+  int local_ranks = 1;
+  MPI_Comm c = (comm == MPI_COMM_NULL) ? MPI_COMM_WORLD : comm;
+  if (nranks > 1) {
+    MPI_Comm shm = MPI_COMM_NULL;
+    if (MPI_Comm_split_type(c, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shm) == MPI_SUCCESS &&
+        shm != MPI_COMM_NULL) {
+      MPI_Comm_size(shm, &local_ranks);
+      MPI_Comm_free(&shm);
+    }
+  }
   int64_t est = n64 * 32 + (n64 / std::max(1, nranks)) * (int64_t)std::max(1, avg) * 24;
-  int64_t budget = per_rank_ram_budget_bytes(nranks);
-  if (n64 > (int64_t)INT_MAX || est > budget) {
+  int64_t budget = per_rank_ram_budget_bytes(local_ranks);
+  int loc_fit = (n64 <= (int64_t)INT_MAX && est <= budget) ? 1 : 0;
+  int all_fit = loc_fit;
+  if (nranks > 1) {
+    MPI_Allreduce(&loc_fit, &all_fit, 1, MPI_INT, MPI_MIN, c);
+  }
+  if (!all_fit) {
     if (fit) *fit = 0;
     g.n = 0;
     g.v0.assign(nranks + 1, 0);
@@ -1240,6 +1278,7 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
       i += len;
     }
   }
+  std::vector<std::vector<int>> reshard(o.nranks);
   for (auto& kv : acc) {
     int e = kv.first;
     unique_sorted(kv.second);
@@ -1251,6 +1290,34 @@ void assemble_sharded_coarse_nets(DistGraph& o, std::vector<int>& local_size) {
       // Assemble on the coordinator and drop the per-rank fragments.
       o.set_net_sz_sharded(e, sz, false);
       o.append_owned_net(e, kv.second.data(), sz);
+    } else if (shard && sz > 1) {
+      for (size_t t = 0; t < kv.second.size();) {
+        int r = block_owner(o, kv.second[t]);
+        size_t t_end = t + 1;
+        int v_hi = o.v0[(size_t)r + 1];
+        while (t_end < kv.second.size() && kv.second[t_end] < v_hi) ++t_end;
+        auto& out = reshard[(size_t)r];
+        out.push_back(e);
+        out.push_back((int)(t_end - t));
+        out.insert(out.end(), kv.second.begin() + (ptrdiff_t)t,
+                   kv.second.begin() + (ptrdiff_t)t_end);
+        t = t_end;
+      }
+    }
+  }
+  std::vector<std::vector<int>> recv_reshard;
+  alltoallv_ints(o, reshard, recv_reshard);
+  o.hub_ids.clear();
+  o.hub_pins.clear();
+  for (int r = 0; r < o.nranks; ++r) {
+    const auto& buf = recv_reshard[(size_t)r];
+    for (size_t i = 0; i < buf.size();) {
+      int e = buf[i++];
+      int len = buf[i++];
+      if (i + (size_t)len > buf.size()) break;
+      o.hub_ids.push_back(e);
+      o.hub_pins.emplace_back(buf.begin() + (ptrdiff_t)i, buf.begin() + (ptrdiff_t)i + len);
+      i += (size_t)len;
     }
   }
 }
@@ -1800,13 +1867,13 @@ LocalNetSlotIndex build_local_net_slot_index(const DistGraph& g, int loc) {
   int64_t total_slots = idx.net_ptr.empty() ? 0 : idx.net_ptr.back();
   idx.slot_li.resize((size_t)total_slots);
   idx.slot_j.resize((size_t)total_slots);
-  std::vector<int> cursor(idx.net_ptr.begin(), idx.net_ptr.end() - 1);
+  std::vector<int64_t> cursor(idx.net_ptr.begin(), idx.net_ptr.end() - 1);
   for (int li = 0; li < loc; ++li) {
     auto sp = g.inc_span(li);
     for (int j = 0; j < (int)sp.size(); ++j) {
       int e = sp[j];
       if (e < 0 || e >= g.nnets) continue;
-      int p = cursor[(size_t)e]++;
+      int64_t p = cursor[(size_t)e]++;
       idx.slot_li[(size_t)p] = li;
       idx.slot_j[(size_t)p] = j;
     }
@@ -1817,7 +1884,7 @@ LocalNetSlotIndex build_local_net_slot_index(const DistGraph& g, int loc) {
 void apply_slot_net(DistGraph& g, const LocalNetSlotIndex& idx, int e, uint8_t n0, uint8_t n1) {
   int slot_id = e;
   if (slot_id < 0 || slot_id + 1 >= (int)idx.net_ptr.size()) return;
-  for (int p = idx.net_ptr[(size_t)slot_id]; p < idx.net_ptr[(size_t)slot_id + 1]; ++p) {
+  for (int64_t p = idx.net_ptr[(size_t)slot_id]; p < idx.net_ptr[(size_t)slot_id + 1]; ++p) {
     int li = idx.slot_li[(size_t)p];
     int j = idx.slot_j[(size_t)p];
     if (!g.has_ghost_slot(li, j)) continue;
@@ -1927,9 +1994,9 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
       }
     }
   }
-  if (need_ghost_alloc || (int)g.g0_flat.size() != (g.g_ptr.empty() ? 0 : g.g_ptr.back())) {
+  if (need_ghost_alloc || (int64_t)g.g0_flat.size() != (g.g_ptr.empty() ? 0 : g.g_ptr.back())) {
     g.g_ptr.assign((size_t)loc + 1, 0);
-    for (int i = 0; i < loc; ++i) g.g_ptr[i + 1] = g.g_ptr[i] + (int)g.inc_span(i).size();
+    for (int i = 0; i < loc; ++i) g.g_ptr[i + 1] = g.g_ptr[i] + (int64_t)g.inc_span(i).size();
     g.g0_flat.assign((size_t)g.g_ptr[loc], 255);
     g.g1_flat.assign((size_t)g.g_ptr[loc], 255);
   }
@@ -2069,8 +2136,8 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
           }
         }
       }
-      MPI_Allreduce(local_mask.data(), all_mask.data(), S * words, MPI_UNSIGNED_LONG_LONG,
-                    MPI_BOR, g.comm);
+      MPI_Allreduce(local_mask.data(), all_mask.data(), (int)((int64_t)S * words),
+                    MPI_UNSIGNED_LONG_LONG, MPI_BOR, g.comm);
       for (int i = 0; i < (int)g.hub_ids.size(); ++i) {
         int e = g.hub_ids[i];
         if (g.net_own(e) != g.rank) continue;
@@ -2092,8 +2159,8 @@ int64_t eval_cut_metric(const DistGraph& g, int k, bool soed, int label_div = 1)
 
 }  // namespace
 
-int distributed_connectivity(const DistGraph& g, int k) {
-  return (int)eval_cut_metric(g, k, false, 1);
+int64_t distributed_connectivity(const DistGraph& g, int k) {
+  return eval_cut_metric(g, k, false, 1);
 }
 
 void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k) {

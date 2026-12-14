@@ -1509,7 +1509,9 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   DistGraph cg_host;
   std::vector<int> map_loc;
   if (!gpu::upload_from_host(g, &dg) || !gpu::device_coarsen_once(dc, dg, cp, &cout) ||
-      !cout.shrunk || cout.ncoarse >= g.n || !gpu::download_to_host(cout.coarse, &cg_host, &dc) ||
+      !cout.shrunk || cout.ncoarse >= g.n ||
+      !gpu::device_materialize_incidence(dc, &cout.coarse) ||
+      !gpu::download_to_host(cout.coarse, &cg_host, &dc) ||
       !cout.coarse_of.download(map_loc)) {
     local_ok = 0;
   } else {
@@ -2015,8 +2017,85 @@ bool run_gpu_determinism_checks(const gpu::DeviceComm& dc, int rank, int nranks)
   return ok;
 }
 
+bool test_mtx_and_mpi_fixes(int rank, int nranks) {
+  int local_ok = 1;
+  // 1) Unsymmetric MatrixMarket comment must not trigger symmetric mirroring.
+  char tmppath[128];
+  std::snprintf(tmppath, sizeof(tmppath), "/tmp/dist_patoh_unsym_test_%d.mtx", (int)getpid());
+  int root_pid = (int)getpid();
+  MPI_Bcast(&root_pid, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  std::snprintf(tmppath, sizeof(tmppath), "/tmp/dist_patoh_unsym_test_%d.mtx", root_pid);
+  if (rank == 0) {
+    FILE* fp = std::fopen(tmppath, "w");
+    if (!fp) {
+      local_ok = 0;
+    } else {
+      std::fprintf(fp,
+                   "%%%%MatrixMarket matrix coordinate pattern general\n"
+                   "%% This is an unsymmetric / non-symmetric test matrix\n"
+                   "4 4 3\n"
+                   "1 2\n"
+                   "2 3\n"
+                   "3 4\n");
+      std::fclose(fp);
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  int all_file_ok = 0;
+  MPI_Allreduce(&local_ok, &all_file_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (all_file_ok) {
+    DistGraph g_par = load_and_slice_mtx_parallel(tmppath, rank, nranks, true, 64);
+    DistGraph g_ser = load_and_slice_mtx(tmppath, rank, nranks, true, 64);
+    if (global_pins(g_par) != global_pins(g_ser) || g_par.nnets != 4) local_ok = 0;
+    for (int e = 0; e < g_par.nnets; ++e) {
+      if (g_par.net_sz(e) != g_ser.net_sz(e) || g_par.net_sz(e) > 1) local_ok = 0;
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  if (rank == 0) std::remove(tmppath);
+
+  // 2) int64_t distributed_connectivity must not truncate > INT_MAX weights.
+  {
+    DistGraph hg = make_hub(8, 3, rank, nranks, true, 4);
+    hg.unit_net_w = false;
+    hg.net_w.assign((size_t)hg.nnets, 1000000000);
+    hg.part.assign((size_t)hg.n, 0);
+    for (int v = 0; v < hg.n; ++v) hg.part[(size_t)v] = v & 1;
+    refresh_ghosts(hg, 2, true);
+    int64_t conn = distributed_connectivity(hg, 2);
+    if (conn != 3000000000LL) local_ok = 0;
+  }
+
+  // 3) remap_graph keeps surviving hub pins strictly local to new vertex owners.
+  if (nranks > 1) {
+    DistGraph hg = make_hub(256, 4, rank, nranks, true, 8);
+    std::vector<int> map((size_t)hg.n);
+    int n_new = hg.n / 2;
+    for (int v = 0; v < hg.n; ++v) map[(size_t)v] = (hg.n - 1 - v) / 2;
+    std::vector<int> v0_new = block_starts(n_new, nranks);
+    std::vector<int> vw_new((size_t)n_new, 2);
+    DistGraph cg = remap_graph(hg, map, n_new, v0_new, vw_new, true);
+    int v_lo = v0_new[(size_t)rank], v_hi = v0_new[(size_t)rank + 1];
+    for (const auto& hp : cg.hub_pins) {
+      for (int v : hp) {
+        if (v < v_lo || v >= v_hi) local_ok = 0;
+      }
+    }
+    cg.part.resize((size_t)cg.n);
+    for (int v = 0; v < cg.n; ++v) cg.part[(size_t)v] = v & 1;
+    refresh_ghosts(cg, 2, true);
+    if (distributed_connectivity(cg, 2) <= 0) local_ok = 0;
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s mtx_and_mpi_fixes\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
+  ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
   int fit = 1;
   DistGraph rmat = make_rmat(14, 12, 1, rank, nranks, true, 64, &fit);
   ok = test_roundtrip(dc, rmat, "rmat14_unit", rank) && ok;

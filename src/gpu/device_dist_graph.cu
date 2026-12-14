@@ -283,7 +283,7 @@ bool download_to_host(const DeviceDistGraph& d, DistGraph* h, const DeviceComm* 
     ok = ok && d.g1_flat.download(tmp.g1_flat);
     if (ok && !tmp.inc_ptr.empty()) {
       tmp.g_ptr.resize(tmp.inc_ptr.size());
-      for (size_t i = 0; i < tmp.inc_ptr.size(); ++i) tmp.g_ptr[i] = (int)tmp.inc_ptr[i];
+      for (size_t i = 0; i < tmp.inc_ptr.size(); ++i) tmp.g_ptr[i] = tmp.inc_ptr[i];
     }
   }
 

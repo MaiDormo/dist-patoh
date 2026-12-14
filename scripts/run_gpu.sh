@@ -59,11 +59,16 @@ export NCCL_NET_GDR_DISABLE="${NCCL_NET_GDR_DISABLE:-1}"
 NP=1
 RUN_CTEST=0
 RUN_TEST=0
+HAS_WORKLOAD=0
 ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -n|-np|--np)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires an integer rank count" >&2
+        exit 2
+      fi
       NP="$2"
       shift 2
       ;;
@@ -79,7 +84,17 @@ while [[ $# -gt 0 ]]; do
       sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
+    --mtx|--rmat)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires an argument" >&2
+        exit 2
+      fi
+      HAS_WORKLOAD=1
+      ARGS+=("$1" "$2")
+      shift 2
+      ;;
     *.mtx)
+      HAS_WORKLOAD=1
       ARGS+=(--mtx "$1")
       shift
       ;;
@@ -90,6 +105,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$RUN_TEST" -eq 1 && "$HAS_WORKLOAD" -eq 1 ]]; then
+  echo "error: --test cannot be combined with --mtx or --rmat" >&2
+  exit 2
+fi
+
 if [[ "$RUN_CTEST" -eq 1 ]]; then
   BDIR="${BUILD_DIR:-$ROOT/build}"
   [[ -d "$BDIR" ]] || BDIR="$ROOT/build/cluster-cuda"
@@ -99,8 +119,13 @@ fi
 MPI="$(find_mpiexec)"
 EVAL_BIN="$(find_bin)"
 
-if [[ "$RUN_TEST" -eq 1 ]]; then
-  exec "$MPI" --oversubscribe --bind-to none -np "$NP" "$EVAL_BIN" "${ARGS[@]}"
+MPI_FLAGS=()
+if [[ "$MPI" == *openmpi* || "$MPI" == *ompi* || "$MPI" == *hpcx* ]]; then
+  MPI_FLAGS=(--oversubscribe --bind-to none)
 fi
 
-exec "$MPI" --oversubscribe --bind-to none -np "$NP" "$EVAL_BIN" "${ARGS[@]}"
+if [[ "$RUN_TEST" -eq 1 ]]; then
+  exec "$MPI" "${MPI_FLAGS[@]}" -np "$NP" "$EVAL_BIN" --self-check "${ARGS[@]}"
+fi
+
+exec "$MPI" "${MPI_FLAGS[@]}" -np "$NP" "$EVAL_BIN" "${ARGS[@]}"

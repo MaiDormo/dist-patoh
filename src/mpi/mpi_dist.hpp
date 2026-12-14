@@ -12,7 +12,8 @@
 #include "serial/hypergraph.hpp"
 
 struct LocalNetSlotIndex {
-  std::vector<int> net_ptr, slot_li, slot_j;
+  std::vector<int64_t> net_ptr;
+  std::vector<int> slot_li, slot_j;
 };
 
 struct IntSpan {
@@ -62,7 +63,7 @@ struct DistGraph {
   std::vector<int> inc_data;
 
   // Host ghost partition counts (used by host-vs-GPU parity self-checks):
-  std::vector<int> g_ptr;
+  std::vector<int64_t> g_ptr;
   std::vector<uint8_t> g0_flat, g1_flat;
   std::vector<int> owned_sig0, owned_sig1;
   std::vector<int> hub_sig0, hub_sig1;
@@ -159,7 +160,7 @@ struct DistGraph {
     slot_idx.reset();
     std::vector<int64_t>().swap(inc_ptr);
     std::vector<int>().swap(inc_data);
-    std::vector<int>().swap(g_ptr);
+    std::vector<int64_t>().swap(g_ptr);
     std::vector<uint8_t>().swap(g0_flat);
     std::vector<uint8_t>().swap(g1_flat);
     std::vector<int>().swap(owned_sig0);
@@ -174,8 +175,8 @@ struct DistGraph {
            (size_t)(g_ptr[li] + j) < g0_flat.size() &&
            (size_t)(g_ptr[li] + j) < g1_flat.size();
   }
-  uint8_t ghost0(int li, int j) const { return g0_flat[(size_t)g_ptr[li] + j]; }
-  uint8_t ghost1(int li, int j) const { return g1_flat[(size_t)g_ptr[li] + j]; }
+  uint8_t ghost0(int li, int j) const { return g0_flat[(size_t)g_ptr[li] + (size_t)j]; }
+  uint8_t ghost1(int li, int j) const { return g1_flat[(size_t)g_ptr[li] + (size_t)j]; }
 };
 
 std::vector<int> block_starts(int n, int nranks);
@@ -205,5 +206,5 @@ void dedup_compact_nets(DistGraph& g, bool majority_owner = false);
 void refresh_ghosts(DistGraph& g, int bins, bool slack_filter);
 
 int64_t global_pins(const DistGraph& g);
-int distributed_connectivity(const DistGraph& g, int k);
+int64_t distributed_connectivity(const DistGraph& g, int k);
 void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k);
