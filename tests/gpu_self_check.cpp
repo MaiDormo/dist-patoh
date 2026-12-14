@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gpu/device_coarsen.hpp"
+#include "gpu/device_coarsest_gpu.hpp"
 #include "gpu/device_comm.hpp"
 #include "gpu/device_contract.hpp"
 #include "gpu/device_dist_graph.hpp"
@@ -2287,6 +2288,50 @@ bool test_phase4_fixes(const gpu::DeviceComm& dc, int rank, int nranks) {
       for (int pv : p) {
         if (pv < 0 || pv >= 4) local_ok = 0;
       }
+    }
+  }
+
+  // Verify dev_cta_pair_swap gain sign update: two disjoint 4-cliques with one swapped pair
+  // under strict eps=0.0 balance (single-vertex moves blocked even at wide_eps=0.20 since 4.8<5).
+  // Without negating sm_gain[bu]/sm_gain[bv], even pair_iters oscillates back to cut=60.
+  if (nranks == 1) {
+    Hypergraph h2;
+    h2.nverts = 8;
+    h2.nnets = 12;
+    h2.v_w.assign(8, 1);
+    h2.e_w.assign(12, 10);
+    h2.e_ptr.push_back(0);
+    for (int base : {0, 4}) {
+      for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+          h2.e_pins.push_back(base + i);
+          h2.e_pins.push_back(base + j);
+          h2.e_ptr.push_back((int)h2.e_pins.size());
+        }
+      }
+    }
+    h2.v_ptr.assign(9, 0);
+    std::vector<std::vector<int>> vnets(8);
+    for (int e = 0; e < 12; ++e) {
+      for (int p = h2.e_ptr[e]; p < h2.e_ptr[e + 1]; ++p) {
+        vnets[(size_t)h2.e_pins[(size_t)p]].push_back(e);
+      }
+    }
+    for (int v = 0; v < 8; ++v) {
+      for (int e : vnets[(size_t)v]) h2.v_nets.push_back(e);
+      h2.v_ptr[(size_t)v + 1] = (int)h2.v_nets.size();
+    }
+    DistGraph g2 = slice_hypergraph(h2, 0, 1, true, 64);
+    g2.part = {0, 0, 0, 1, 1, 1, 1, 0};
+    gpu::DeviceDistGraph dg2;
+    int64_t w0 = 0, w1 = 0, cut = -1;
+    if (!gpu::upload_from_host(g2, &dg2) ||
+        !gpu::detail::solve_coarsest_batched_gpu(dc, &dg2, 0.0, 1, /*locked_part=*/true, &w0, &w1,
+                                                 &cut) ||
+        w0 != 4 || w1 != 4 || cut != 0) {
+      std::fprintf(stderr, "[phase4_fixes] pair_swap_2opt failed: w0=%lld w1=%lld cut=%lld\n",
+                   (long long)w0, (long long)w1, (long long)cut);
+      local_ok = 0;
     }
   }
 

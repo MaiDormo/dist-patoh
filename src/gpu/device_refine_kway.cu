@@ -1488,6 +1488,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
   }
   double cap = (1.0 + params.eps) * (double)tot_w / (double)k;
   bool best_bal = ((double)max_pw <= cap + 1e-6);
+  bool cur_bal = best_bal;
 
   int loc = 0;
   if (!graph_v_range(st, *g, dc.rank, nullptr, nullptr, &loc)) return false;
@@ -1517,7 +1518,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
       return false;
     }
     round_moved += mv;
-    if (mv > 0 || !best_bal) {
+    if (mv > 0 || !cur_bal) {
       int rmv = 0;
       if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
                                &rmv, d_owned_ext.ptr)) {
@@ -1558,6 +1559,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
     max_pw = 0;
     for (int p = 0; p < k; ++p) max_pw = std::max(max_pw, h_pw[(size_t)p]);
     bool bal = ((double)max_pw <= cap + 1e-6);
+    cur_bal = bal;
 
     if ((bal && !best_bal) || (bal == best_bal && cur_km1 < best_km1)) {
       best_bal = bal;
@@ -1573,6 +1575,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
           return false;
         }
+        cur_bal = best_bal;
         masks_valid = false;
         cur_km1 = best_km1;
         if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;

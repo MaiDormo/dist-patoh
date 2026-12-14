@@ -1700,6 +1700,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
   int64_t tot = w0 + w1;
   double cap = (1.0 + params.eps) * (double)tot / 2.0;
   bool best_bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
+  bool cur_bal = best_bal;
 
   int loc = 0;
   if (!graph_v_range(st, *g, dc.rank, nullptr, nullptr, &loc)) return false;
@@ -1730,12 +1731,14 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
     }
 
     int round_moved = 0, mv = 0;
+    // Note: when p_q10 < 1024, PfLut9 gains are Q10-scaled (1024x), so unscaled min_gain acts
+    // as a tight Q10 threshold (1 => any strictly positive expected gain; neg_floor => mild explore).
     if (!run_jet_wave(dc, g, explore ? neg_floor : 1, params.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
                       p_q10, ghost_bins, &deg_buckets, d_owned_ext.ptr, &mv)) {
       return false;
     }
     round_moved += mv;
-    if (mv > 0 || !best_bal) {
+    if (mv > 0 || !cur_bal) {
       int rmv = 0;
       if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv)) {
         return false;
@@ -1765,6 +1768,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
       return false;
     }
     bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
+    cur_bal = bal;
     if ((bal && !best_bal) || (bal == best_bal && cur_cut < best_cut)) {
       best_bal = bal;
       best_cut = cur_cut;
@@ -1779,6 +1783,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
           return false;
         }
+        cur_bal = best_bal;
         g->has_ghosts = false;
         g->ghost_bins = 0;
       }

@@ -1502,8 +1502,8 @@ __global__ void k_fresh_select_diverse(int n, int B, int max_div, int64_t tot_w,
                                        int* __restrict__ out_idx, int* __restrict__ out_cnt) {
   if (threadIdx.x != 0) return;
   double cap = (1.0 + eps) * (double)tot_w / 2.0;
-  int order[128];
-  int Bc = (B < 128) ? B : 128;
+  int order[256];
+  int Bc = (B < 256) ? B : 256;
   for (int i = 0; i < Bc; ++i) order[i] = i;
   // Deterministic insertion sort by (balanced, cut, imb, idx)
   for (int i = 1; i < Bc; ++i) {
@@ -1988,6 +1988,7 @@ __device__ void dev_cta_pair_swap(int n, int m, int64_t tot_w, int max_iters,
         *sm_w1 = tot_w - *sm_w0;
         *sm_cut -= bdg;
         sm_part[bu] = 1u;
+        sm_gain[bu] = -sm_gain[bu];
       }
     }
     __syncthreads();
@@ -1995,7 +1996,10 @@ __device__ void dev_cta_pair_swap(int n, int m, int64_t tot_w, int max_iters,
 
     dev_cta_move_update(n, *sm_best_u, 0, 1, e_w, e_ptr, e_pins, v_ptr, v_nets, sm_locked, sm_part,
                         s0, s1, sm_gain, nullptr);
-    if (tid == 0) sm_part[*sm_best_v] = 0u;
+    if (tid == 0) {
+      sm_part[*sm_best_v] = 0u;
+      sm_gain[*sm_best_v] = -sm_gain[*sm_best_v];
+    }
     __syncthreads();
     dev_cta_move_update(n, *sm_best_v, 1, 0, e_w, e_ptr, e_pins, v_ptr, v_nets, sm_locked, sm_part,
                         s0, s1, sm_gain, nullptr);
