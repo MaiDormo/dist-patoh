@@ -199,6 +199,8 @@ struct BenchCfg {
   int fold_at = 512;
   double stack_stride = 1.5;
   bool pfanout = true;
+  bool loc_fm = true;
+  int lse_mode = -1;
   bool comm = true;
   bool force_rec = false;
   bool deep_mgp = true;
@@ -251,6 +253,8 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   vp.seed = cfg.seed;
   vp.stack_stride = cfg.stack_stride;
   vp.pfanout = cfg.pfanout;
+  vp.use_localized_fm = cfg.loc_fm;
+  vp.lse_mode = cfg.lse_mode;
   vp.community_coarsen = cfg.comm;
   vp.force_recursive = cfg.force_rec;
   vp.deep_mgp = cfg.deep_mgp;
@@ -503,6 +507,7 @@ int main(int argc, char** argv) {
             "Usage: eval_gpu [--mtx <path> | --rmat <scale>] [--k <parts>] [--eps <tol>] "
             "[--seed <s>]\n"
             "                [--fold-at <n>] [--stack-stride <f>] [--pfanout 0|1] [--comm 0|1]\n"
+            "                [--loc-fm 0|1] [--lse off|compare|polish]\n"
             "                [--vcycles <n>] [--rec 0|1] [--deep-mgp 0|1] [--prof 0|1]\n"
             "                [--part-out <path>] [--name <tag>] [--self-check] [--determinism]\n");
       }
@@ -530,7 +535,22 @@ int main(int argc, char** argv) {
       cfg.stack_stride = std::atof(next_s("--stack-stride").c_str());
     else if (a == "--pfanout")
       cfg.pfanout = (std::atoi(next_s("--pfanout").c_str()) != 0);
-    else if (a == "--comm")
+    else if (a == "--loc-fm")
+      cfg.loc_fm = (std::atoi(next_s("--loc-fm").c_str()) != 0);
+    else if (a == "--lse") {
+      std::string lm = next_s("--lse");
+      if (lm == "off" || lm == "0")
+        cfg.lse_mode = 0;
+      else if (lm == "compare" || lm == "1")
+        cfg.lse_mode = 1;
+      else if (lm == "polish" || lm == "2")
+        cfg.lse_mode = 2;
+      else {
+        if (rank == 0) std::fprintf(stderr, "error: unknown --lse value '%s'\n", lm.c_str());
+        MPI_Finalize();
+        return 2;
+      }
+    } else if (a == "--comm")
       cfg.comm = (std::atoi(next_s("--comm").c_str()) != 0);
     else if (a == "--vcycles")
       cfg.vcycles = std::atoi(next_s("--vcycles").c_str());

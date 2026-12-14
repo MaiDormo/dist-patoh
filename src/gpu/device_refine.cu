@@ -318,21 +318,22 @@ __device__ __forceinline__ void dev_accum_slot_gain(
   }
 }
 
-// Count local vertices per incident-degree bucket (<32, 32..511, >=512)
+// Count local vertices per incident-degree bucket (<32, 32..511, >=512) plus monster count (>=8192)
 __global__ void k_count_deg_buckets(int loc, const int64_t* __restrict__ inc_ptr,
-                                    int* __restrict__ g_cnt3) {
-  __shared__ int sm[3];
+                                    int monster_deg, int* __restrict__ g_cnt4) {
+  __shared__ int sm[4];
   int tid = threadIdx.x;
-  if (tid < 3) sm[tid] = 0;
+  if (tid < 4) sm[tid] = 0;
   __syncthreads();
   int li = blockIdx.x * blockDim.x + tid;
   if (li < loc) {
     int64_t deg = inc_ptr[li + 1] - inc_ptr[li];
     int b = (deg >= 512) ? 2 : ((deg >= 32) ? 1 : 0);
     atomicAdd(&sm[b], 1);
+    if (deg >= (int64_t)monster_deg) atomicAdd(&sm[3], 1);
   }
   __syncthreads();
-  if (tid < 3 && sm[tid] > 0) atomicAdd(&g_cnt3[tid], sm[tid]);
+  if (tid < 4 && sm[tid] > 0) atomicAdd(&g_cnt4[tid], sm[tid]);
 }
 
 // Scatter local vertex indices into contiguous small/medium/huge degree ranges
@@ -628,26 +629,35 @@ __global__ void k_gggp_tag_frontier(int loc, bool fallback_all, const int* __res
 
 // ---------- Host helpers ----------
 
+// Degree >= kJetMonsterDeg is split into chunks of kJetGainChunk. Chunk gains sum with atomicAdd.
+constexpr int kJetMonsterDeg = 8192;
+constexpr int kJetGainChunk = 4096;
+constexpr int kJetMaxChunks = 262144;
+
 bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, JetDegBuckets* out) {
   out->n_small = out->n_med = out->n_huge = 0;
   out->identity = true;
   out->ready = true;
+  out->has_monster = false;
   if (loc <= 0) return true;
 
-  ScratchBuf<int> d_cnt3;
-  if (!d_cnt3.ensure(3, st) || cudaMemsetAsync(d_cnt3.ptr, 0, 3 * sizeof(int), st) != cudaSuccess) {
+  ScratchBuf<int> d_cnt4;
+  if (!d_cnt4.ensure(4, st) || cudaMemsetAsync(d_cnt4.ptr, 0, 4 * sizeof(int), st) != cudaSuccess) {
     return false;
   }
-  k_count_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, d_cnt3.ptr);
-  int cnt[3] = {0, 0, 0};
+  k_count_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, kJetMonsterDeg,
+                                                            d_cnt4.ptr);
+  int cnt[4] = {0, 0, 0, 0};
   if (cudaGetLastError() != cudaSuccess ||
-      cudaMemcpyAsync(cnt, d_cnt3.ptr, 3 * sizeof(int), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+      cudaMemcpyAsync(cnt, d_cnt4.ptr, 4 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
   }
   out->n_small = cnt[0];
   out->n_med = cnt[1];
   out->n_huge = cnt[2];
+  out->has_monster = (cnt[3] > 0);
 
   int non_empty = (cnt[0] > 0) + (cnt[1] > 0) + (cnt[2] > 0);
   if (non_empty <= 1) {
@@ -657,10 +667,11 @@ bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, Jet
   out->identity = false;
   int off[3] = {0, cnt[0], cnt[0] + cnt[1]};
   if (!out->d_ids.ensure((size_t)loc, st) ||
-      cudaMemcpyAsync(d_cnt3.ptr, off, 3 * sizeof(int), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+      cudaMemcpyAsync(d_cnt4.ptr, off, 3 * sizeof(int), cudaMemcpyHostToDevice, st) !=
+          cudaSuccess) {
     return false;
   }
-  k_scatter_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, d_cnt3.ptr,
+  k_scatter_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, d_cnt4.ptr,
                                                               out->d_ids.ptr);
   return cudaGetLastError() == cudaSuccess;
 }
@@ -669,11 +680,6 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
                          const int* owned_ext = nullptr,
                          ScratchBuf<uint32_t>* opt_loc_sig_pk = nullptr,
                          bool fill_ghosts = true);
-
-// Degree >= kJetMonsterDeg is split into chunks of kJetGainChunk. Chunk gains sum with atomicAdd.
-constexpr int kJetMonsterDeg = 8192;
-constexpr int kJetGainChunk = 4096;
-constexpr int kJetMaxChunks = 262144;
 
 __global__ void k_reserve_monster_chunks(int n_huge, const int* __restrict__ v_list,
                                          const int64_t* __restrict__ inc_ptr, int monster_deg,
@@ -790,7 +796,7 @@ bool launch_eval_gains(const gpu::DeviceDistGraph& g, cudaStream_t st, const Jet
   int n_chunks = 0;
   ScratchBuf<int> d_flag, d_chunk_i, d_partial_bnd;
   ScratchBuf<int64_t> d_chunk_lo, d_chunk_hi, d_partial_gain;
-  if (b.n_huge > 0) {
+  if (b.n_huge > 0 && b.has_monster) {
     if (!d_flag.ensure(2, st) || !d_chunk_i.ensure((size_t)kJetMaxChunks, st) ||
         !d_chunk_lo.ensure((size_t)kJetMaxChunks, st) ||
         !d_chunk_hi.ensure((size_t)kJetMaxChunks, st) ||
@@ -980,7 +986,7 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   StageClock jet_clk(js.ms, js.n);
 
   int req_bins = std::max(2, bins);
-  if (!(g->has_ghosts && g->ghost_bins == req_bins)) {
+  if (!(g->has_ghosts && g->ghost_bins >= req_bins)) {
     if (!refresh_ghosts_impl(dc, g, req_bins, nullptr, owned_ext)) return false;
   }
   int v_lo = 0, v_hi = 0, loc = 0;
@@ -1663,7 +1669,7 @@ bool rebalance_with_buckets(const DeviceComm& dc, DeviceDistGraph* g, const Refi
     over_p = 1;
   if (over_p < 0) return true;
 
-  if (!(g->has_ghosts && g->ghost_bins == kDefaultGhostBins)) {
+  if (!(g->has_ghosts && g->ghost_bins >= kDefaultGhostBins)) {
     if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, owned_ext)) return false;
   }
   int64_t excess = std::max<int64_t>(1, ((over_p == 0) ? w0 : w1) - (int64_t)std::floor(cap));

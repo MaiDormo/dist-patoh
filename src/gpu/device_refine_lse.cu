@@ -229,7 +229,22 @@ __global__ void k_lse_reduce_f64_det(int n, const double* __restrict__ blk_in,
   if (threadIdx.x == 0) *out_sum = tot;
 }
 
-__global__ void k_lse_step(int loc, int n_loc_nets, float inv_tau, float bal_coeff,
+__global__ void k_lse_reduce_bal_coeff(int n, const double* __restrict__ blk_in,
+                                       const double* __restrict__ tot_w_ptr, float lambda,
+                                       float* __restrict__ out_coeff) {
+  double local = 0.0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) local += blk_in[i];
+  double tot = lse_block_sum_d(local);
+  if (threadIdx.x == 0) {
+    double raw_tot = *tot_w_ptr;
+    double total_w = (raw_tot > 0.0) ? raw_tot : 1.0;
+    double target = 0.5 * raw_tot;
+    *out_coeff = (float)((double)lambda * (tot - target) / total_w);
+  }
+}
+
+__global__ void k_lse_step(int loc, int n_loc_nets, float inv_tau,
+                           const float* __restrict__ bal_coeff_ptr,
                            const float* __restrict__ x, const int* __restrict__ vw,
                            const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
                            const int* __restrict__ loc_net_w, int unit_net_w,
@@ -260,7 +275,7 @@ __global__ void k_lse_step(int loc, int n_loc_nets, float inv_tau, float bal_coe
     ++deg;
   }
   int wv = (vw && vw[li] > 0) ? vw[li] : 1;
-  grad += bal_coeff * (float)wv;
+  grad += (*bal_coeff_ptr) * (float)wv;
   float inv_deg = 1.f / (float)(deg > 0 ? deg : 1);
   float delta = kLseStep * grad * inv_deg;
   if (delta > kLseClamp) delta = kLseClamp;
@@ -368,14 +383,14 @@ bool device_lse_range_refine(const DeviceComm& dc, DeviceDistGraph* g, const Ref
     return false;
   }
 
-  detail::ScratchBuf<float> x0, x1, max_pos, sum_pos, max_neg, sum_neg;
+  detail::ScratchBuf<float> x0, x1, max_pos, sum_pos, max_neg, sum_neg, d_bal_coeff;
   detail::ScratchBuf<double> bal, blk_sum;
   detail::ScratchBuf<int> best_part;
   detail::ScratchBuf<int> n_move_buf;
   int blocks_v = detail::grid_for((int64_t)loc);
   int blocks_sum = sum_blocks(loc);
   if (!x0.ensure((size_t)loc, st) || !x1.ensure((size_t)loc, st) || !bal.ensure(2, st) ||
-      !blk_sum.ensure((size_t)std::max(1, blocks_sum), st) ||
+      !blk_sum.ensure((size_t)std::max(1, blocks_sum), st) || !d_bal_coeff.ensure(1, st) ||
       !best_part.ensure((size_t)loc, st) || !n_move_buf.ensure(1, st)) {
     return false;
   }
@@ -413,21 +428,11 @@ bool device_lse_range_refine(const DeviceComm& dc, DeviceDistGraph* g, const Ref
           g->hub_loc_net.ptr, cur, max_pos.ptr, sum_pos.ptr, max_neg.ptr, sum_neg.ptr);
     }
     k_lse_sum_wx<<<blocks_sum, kLseBlock, 0, st>>>(loc, cur, vw, blk_sum.ptr);
-    k_lse_reduce_f64_det<<<1, kLseBlock, 0, st>>>(blocks_sum, blk_sum.ptr, bal.ptr);
-    if (!launch_ok("lse-stats")) return false;
-    double bw[2] = {0.0, 0.0};
-    if (cudaMemcpyAsync(bw, bal.ptr, 2 * sizeof(double), cudaMemcpyDeviceToHost, st) !=
-            cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-      return false;
-    }
-    double total_w = bw[1];
-    if (!(total_w > 0.0)) total_w = 1.0;
-    double target = 0.5 * bw[1];
-    float bal_coeff = (float)(kLseLambda * (bw[0] - target) / total_w);
+    k_lse_reduce_bal_coeff<<<1, kLseBlock, 0, st>>>(blocks_sum, blk_sum.ptr, bal.ptr + 1,
+                                                    kLseLambda, d_bal_coeff.ptr);
     k_lse_step<<<blocks_v, kLseBlock, 0, st>>>(
-        loc, n_loc_nets, inv_tau, bal_coeff, cur, vw, g->inc_ptr.ptr, g->inc_loc_net.ptr, loc_w,
-        g->unit_net_w ? 1 : 0, max_pos.ptr, sum_pos.ptr, max_neg.ptr, sum_neg.ptr, nxt);
+        loc, n_loc_nets, inv_tau, d_bal_coeff.ptr, cur, vw, g->inc_ptr.ptr, g->inc_loc_net.ptr,
+        loc_w, g->unit_net_w ? 1 : 0, max_pos.ptr, sum_pos.ptr, max_neg.ptr, sum_neg.ptr, nxt);
     if (!launch_ok("lse-step")) return false;
     std::swap(cur, nxt);
   }

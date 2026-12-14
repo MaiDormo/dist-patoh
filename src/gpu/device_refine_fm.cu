@@ -2417,6 +2417,33 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
   return true;
 }
 
+static bool broadcast_rep_part_to_dist(const DeviceComm& dc, const DeviceComm* sdc,
+                                       const DeviceDistGraph& rep, int win_rank,
+                                       DeviceDistGraph* g) {
+  DevBuf<int> d_bcast_part(dc);
+  bool prep_ok = d_bcast_part.ensure((size_t)g->n);
+  if (prep_ok && dc.rank == win_rank) {
+    if (cudaStreamSynchronize(sdc->stream) != cudaSuccess ||
+        (g->n > 0 && cudaMemcpyAsync(d_bcast_part.ptr, rep.part.ptr, (size_t)g->n * sizeof(int),
+                                     cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess)) {
+      prep_ok = false;
+    }
+  }
+  if (!all_ranks_ok(dc, prep_ok)) return false;
+  if (!device_broadcast(dc, d_bcast_part, win_rank)) return false;
+  int v_lo = 0, loc = 0;
+  if (!graph_v_range(dc.stream, *g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  if (!g->part.ensure((size_t)loc) ||
+      (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_bcast_part.ptr + v_lo, (size_t)loc * sizeof(int),
+                                  cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess) ||
+      cudaStreamSynchronize(dc.stream) != cudaSuccess) {
+    return false;
+  }
+  g->has_ghosts = false;
+  g->ghost_bins = 0;
+  return true;
+}
+
 }  // namespace
 
 bool device_localized_fm_bisect(const DeviceComm& dc, DeviceDistGraph* g,
@@ -2469,30 +2496,7 @@ bool device_localized_fm_bisect(const DeviceComm& dc, DeviceDistGraph* g,
       }
     }
 
-    std::vector<int> h_part((size_t)g->n, 0);
-    bool copy_ok = true;
-    if (dc.rank == win_rank) {
-      if (cudaMemcpyAsync(h_part.data(), rep.part.ptr, (size_t)g->n * sizeof(int),
-                          cudaMemcpyDeviceToHost, sdc->stream) != cudaSuccess ||
-          cudaStreamSynchronize(sdc->stream) != cudaSuccess) {
-        copy_ok = false;
-      }
-    }
-    if (!all_ranks_ok(dc, copy_ok)) return false;
-    {
-      gpu::ScopedMpiCtrlProf _mp(dc);
-      if (MPI_Bcast(h_part.data(), g->n, MPI_INT, win_rank, dc.comm) != MPI_SUCCESS) return false;
-    }
-    int v_lo = 0, v_hi = 0, loc = 0;
-    if (!graph_v_range(dc.stream, *g, dc.rank, &v_lo, &v_hi, &loc)) return false;
-    if (!g->part.ensure((size_t)loc) ||
-        (loc > 0 && cudaMemcpyAsync(g->part.ptr, h_part.data() + v_lo, (size_t)loc * sizeof(int),
-                                    cudaMemcpyHostToDevice, dc.stream) != cudaSuccess) ||
-        cudaStreamSynchronize(dc.stream) != cudaSuccess) {
-      return false;
-    }
-    g->has_ghosts = false;
-    g->ghost_bins = 0;
+    if (!broadcast_rep_part_to_dist(dc, sdc, rep, win_rank, g)) return false;
     return device_refresh_ghosts(dc, g, kDefaultGhostBins);
   }
 
@@ -2561,31 +2565,7 @@ bool device_localized_fm_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
       }
     }
 
-    std::vector<int> h_part((size_t)g->n, 0);
-    bool copy_ok = true;
-    if (dc.rank == win_rank) {
-      if (cudaMemcpyAsync(h_part.data(), rep.part.ptr, (size_t)g->n * sizeof(int),
-                          cudaMemcpyDeviceToHost, sdc->stream) != cudaSuccess ||
-          cudaStreamSynchronize(sdc->stream) != cudaSuccess) {
-        copy_ok = false;
-      }
-    }
-    if (!all_ranks_ok(dc, copy_ok)) return false;
-    {
-      gpu::ScopedMpiCtrlProf _mp(dc);
-      if (MPI_Bcast(h_part.data(), g->n, MPI_INT, win_rank, dc.comm) != MPI_SUCCESS) return false;
-    }
-    int v_lo = 0, v_hi = 0, loc = 0;
-    if (!graph_v_range(dc.stream, *g, dc.rank, &v_lo, &v_hi, &loc)) return false;
-    if (!g->part.ensure((size_t)loc) ||
-        (loc > 0 && cudaMemcpyAsync(g->part.ptr, h_part.data() + v_lo, (size_t)loc * sizeof(int),
-                                    cudaMemcpyHostToDevice, dc.stream) != cudaSuccess) ||
-        cudaStreamSynchronize(dc.stream) != cudaSuccess) {
-      return false;
-    }
-    g->has_ghosts = false;
-    g->ghost_bins = 0;
-    return true;
+    return broadcast_rep_part_to_dist(dc, sdc, rep, win_rank, g);
   }
 
   return run_localized_fm_kway_core(dc, g, k, params);

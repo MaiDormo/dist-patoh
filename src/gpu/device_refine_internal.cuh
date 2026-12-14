@@ -43,6 +43,7 @@ struct JetDegBuckets {
   int n_huge = 0;
   bool identity = false;
   bool ready = false;
+  bool has_monster = false;
 
   const int* small_ptr() const { return identity ? nullptr : d_ids.ptr; }
   const int* med_ptr() const { return identity ? nullptr : (d_ids.ptr + n_small); }

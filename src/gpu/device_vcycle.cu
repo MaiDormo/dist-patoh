@@ -1897,8 +1897,9 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   return true;
 }
 
-int lse_mode_for_level(int level) {
+int lse_mode_for_level(int level, int param_mode) {
   if (level != 0) return 0;
+  if (param_mode >= 0) return param_mode;
   const char* e = std::getenv("DIST_PATOH_LSE");
   if (!e || e[0] == '\0' || e[0] == '0') return 0;
   if (std::strcmp(e, "polish") == 0) return 2;
@@ -2307,7 +2308,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       do_loc_fm = (std::atoi(fm_env) != 0);
     }
     if (k == 2) {
-      if (!k2_refine_maybe_lse(dc, self_dc, fine, lrp, do_loc_fm, lse_mode_for_level(l), vc_idx)) {
+      if (!k2_refine_maybe_lse(dc, self_dc, fine, lrp, do_loc_fm,
+                               lse_mode_for_level(l, params.lse_mode), vc_idx)) {
         return false;
       }
     } else {

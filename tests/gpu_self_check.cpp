@@ -2296,6 +2296,162 @@ bool test_phase4_fixes(const gpu::DeviceComm& dc, int rank, int nranks) {
   return all_ok != 0;
 }
 
+bool test_phase6_coverage(const gpu::DeviceComm& dc, const DistGraph& rmat14, int rank, int nranks) {
+  int local_ok = 1;
+  auto fail = [&](const char* msg, int64_t a = -1, int64_t b = -1, double d = -1.0) {
+    std::fprintf(stderr, "[phase6_coverage r%d] fail: %s (a=%lld b=%lld d=%.5f)\n", rank, msg,
+                 (long long)a, (long long)b, d);
+    local_ok = 0;
+  };
+
+  // 1. Degenerate n=0 and n=1 hypergraphs via device_bisect_vcycle & device_partition_kway.
+  for (int nv = 0; nv <= 1; ++nv) {
+    Hypergraph h;
+    h.nverts = nv;
+    h.nnets = 0;
+    h.v_w.assign((size_t)nv, 1);
+    h.v_ptr.assign((size_t)nv + 1, 0);
+    h.e_ptr = {0};
+    DistGraph g = slice_hypergraph(h, rank, nranks, true, 64);
+    for (int k : {2, 4}) {
+      gpu::DeviceDistGraph dg;
+      gpu::VCycleParams vp;
+      vp.eps = 0.05;
+      vp.seed = 3 + nv + k;
+      bool ok = gpu::upload_from_host(g, &dg);
+      if (ok) {
+        if (k == 2) {
+          ok = gpu::device_bisect_vcycle(dc, &dg, vp, nullptr);
+        } else {
+          ok = gpu::device_partition_kway(dc, &dg, k, vp, nullptr);
+        }
+      }
+      if (!ok) {
+        fail(nv == 0 ? "nv0_run" : "nv1_run", nv, k);
+      } else {
+        std::vector<int> p;
+        if (!dg.part.download(p) || (int)p.size() < dg.loc) {
+          fail("nv_download", (int64_t)p.size(), dg.loc);
+        } else {
+          for (int i = 0; i < dg.loc; ++i) {
+            if (p[i] < 0 || p[i] >= k) fail("nv_part_range", p[i], k);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Direct device_bisect_vcycle on rmat14 with lse_mode=1 (compare).
+  {
+    gpu::DeviceDistGraph dg;
+    gpu::VCycleParams vp;
+    vp.eps = 0.05;
+    vp.seed = 7;
+    vp.lse_mode = 1;
+    if (!gpu::upload_from_host(rmat14, &dg) || !gpu::device_bisect_vcycle(dc, &dg, vp, nullptr)) {
+      fail("bisect_lse_run");
+    } else {
+      int64_t cut = 0, km1 = 0;
+      double imb = 0.0;
+      bool bal = false;
+      if (!gpu::device_kway_metrics(dc, dg, 2, &cut, &km1, &imb, &bal, vp.eps) || !bal || cut < 0) {
+        fail("bisect_lse_metrics", cut, bal ? 1 : 0, imb);
+      }
+      std::vector<int> p;
+      if (!dg.part.download(p) || (int)p.size() < dg.loc) {
+        fail("bisect_lse_dl", (int64_t)p.size(), dg.loc);
+      } else {
+        for (int i = 0; i < dg.loc; ++i) {
+          if (p[i] < 0 || p[i] >= 2) fail("bisect_lse_range", p[i], 2);
+        }
+      }
+    }
+  }
+
+  // 3. Active deg0-peel path: 32 connected path vertices + 32 unit-weight deg0 vertices.
+  {
+    Hypergraph h;
+    h.nverts = 64;
+    h.nnets = 31;
+    h.v_w.assign(64, 1);
+    h.e_w.assign(31, 1);
+    h.e_ptr.resize(32);
+    h.e_pins.resize(62);
+    for (int e = 0; e < 31; ++e) {
+      h.e_ptr[e] = 2 * e;
+      h.e_pins[2 * e] = e;
+      h.e_pins[2 * e + 1] = e + 1;
+    }
+    h.e_ptr[31] = 62;
+    h.v_ptr.assign(65, 0);
+    for (int v = 0; v < 32; ++v) {
+      if (v > 0) h.v_nets.push_back(v - 1);
+      if (v < 31) h.v_nets.push_back(v);
+      h.v_ptr[v + 1] = (int)h.v_nets.size();
+    }
+    for (int v = 32; v < 64; ++v) h.v_ptr[v + 1] = h.v_ptr[v];
+
+    DistGraph g = slice_hypergraph(h, rank, nranks, true, 64);
+    gpu::DeviceDistGraph dg;
+    gpu::VCycleParams vp;
+    vp.eps = 0.05;
+    vp.seed = 13;
+    if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, 4, vp, nullptr)) {
+      fail("deg0_run");
+    } else {
+      int64_t cut = 0, km1 = 0;
+      double imb = 0.0;
+      bool bal = false;
+      if (!gpu::device_kway_metrics(dc, dg, 4, &cut, &km1, &imb, &bal, vp.eps) || !bal) {
+        fail("deg0_metrics_or_bal", cut, bal ? 1 : 0, imb);
+      }
+      std::vector<int> p;
+      if (!dg.part.download(p) || (int)p.size() < dg.loc) {
+        fail("deg0_dl", (int64_t)p.size(), dg.loc);
+      } else {
+        for (int i = 0; i < dg.loc; ++i) {
+          if (p[i] < 0 || p[i] >= 4) fail("deg0_range", p[i], 4);
+        }
+      }
+    }
+  }
+
+  // 4. Odd k=5 and k=65 (>64) on small RMAT12 (avg weight ~63 so eps=0.05 is feasible).
+  {
+    int fit = 1;
+    DistGraph rmat12 = make_rmat(12, 8, 1, rank, nranks, true, 64, &fit);
+    for (int k : {5, 65}) {
+      gpu::DeviceDistGraph dg;
+      gpu::VCycleParams vp;
+      vp.eps = 0.05;
+      vp.seed = 17 + k;
+      if (!gpu::upload_from_host(rmat12, &dg) || !gpu::device_partition_kway(dc, &dg, k, vp, nullptr)) {
+        fail(k == 5 ? "k5_run" : "k65_run", k);
+      } else {
+        int64_t cut = 0, km1 = 0;
+        double imb = 0.0;
+        bool bal = false;
+        if (!gpu::device_kway_metrics(dc, dg, k, &cut, &km1, &imb, &bal, vp.eps) || !bal) {
+          fail(k == 5 ? "k5_bal" : "k65_bal", cut, bal ? 1 : 0, imb);
+        }
+        std::vector<int> p;
+        if (!dg.part.download(p) || (int)p.size() < dg.loc) {
+          fail("k_dl", (int64_t)p.size(), dg.loc);
+        } else {
+          for (int i = 0; i < dg.loc; ++i) {
+            if (p[i] < 0 || p[i] >= k) fail("k_range", p[i], k);
+          }
+        }
+      }
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s phase6_coverage\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
   ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
@@ -2323,6 +2479,7 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_phase2_deadlock_safety(dc, rank, nranks) && ok;
   ok = test_phase3_overflows(dc, rank, nranks) && ok;
   ok = test_phase4_fixes(dc, rank, nranks) && ok;
+  ok = test_phase6_coverage(dc, rmat, rank, nranks) && ok;
 
   ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
   ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

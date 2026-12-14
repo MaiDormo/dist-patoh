@@ -259,7 +259,7 @@ bool halo_pull_typed(const gpu::DeviceComm& dc, const gpu::DeviceVertexHalo& hal
       return false;
     }
   }
-  return cudaStreamSynchronize(st) == cudaSuccess;
+  return true;
 }
 
 }  // namespace

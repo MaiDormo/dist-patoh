@@ -509,7 +509,7 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
   }
 
   g->has_hub_plan = true;
-  return cudaStreamSynchronize(st) == cudaSuccess;
+  return true;
 }
 
 bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer_incidence) {

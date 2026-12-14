@@ -380,7 +380,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
 
   ScratchBuf<double> d_x;
   ScratchBuf<int64_t> d_loc_hsum, d_own_hsum;
-  DevBuf<int64_t> d_num(dc);
+  DevBuf<int64_t> d_num(dc), d_send_b(dc), d_recv_b(dc), d_reply_b(dc), d_back_b(dc);
   if (!d_x.ensure((size_t)n, st) || !d_num.ensure((size_t)n)) return false;
   if (g->any_sharded_hubs && n_hubs > 0 && !d_loc_hsum.ensure((size_t)n_hubs, st)) return false;
   if (g->any_sharded_hubs && g->n_owned_hubs > 0 && !d_own_hsum.ensure((size_t)g->n_owned_hubs, st)) {
@@ -415,7 +415,6 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
         }
       }
       if (dc.nranks > 1) {
-        DevBuf<int64_t> d_send_b(dc), d_recv_b(dc), d_reply_b(dc), d_back_b(dc);
         if (n_hubs > 0) {
           if (!d_send_b.ensure((size_t)n_hubs)) return false;
           k_pack_hub_i64_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
