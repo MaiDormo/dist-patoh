@@ -37,8 +37,6 @@ using detail::pack_subset_pins;
 using detail::ScratchBuf;
 using detail::shift_i64_arr;
 
-thread_local bool tl_locked_direct = false;
-
 __global__ void k_remap_owned_small(int n_owned, int n, int v_lo, int v_hi, int loc,
                                     const int* __restrict__ ghost_gid, int n_ghost, int n_new,
                                     const int* __restrict__ map_ext,
@@ -992,12 +990,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
 
 }  // namespace
 
-void device_set_locked_direct(bool on) { tl_locked_direct = on; }
-
 bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
                         const DevBuf<int>& d_map_loc, int n_new, const DevBuf<int>& d_v0_new,
                         const DevBuf<int>& d_vw_new_loc, bool fanout, bool build_inc,
-                        DeviceDistGraph* out) {
+                        DeviceDistGraph* out, bool locked_direct) {
   if (!out || n_new < 0 || d_v0_new.len != (size_t)dc.nranks + 1) return false;
   cudaStream_t st = dc.stream;
 
@@ -1189,7 +1185,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
       }
     }
 
-    if (tl_locked_direct && dc.nranks > 1 && fanout) {
+    if (locked_direct && dc.nranks > 1 && fanout) {
       if (!remap_hubs_direct(dc, g, rem_hub_ids, rem_hub_ptr, rem_hub_data, n_hubs, &o, &unsh_ids,
                              &unsh_ptr, &unsh_data, &unsh_w)) {
         return false;

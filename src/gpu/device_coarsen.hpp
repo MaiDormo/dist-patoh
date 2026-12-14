@@ -11,6 +11,7 @@ struct CoarsenParams {
   int c_max = 16;
   uint64_t seed = 1;
   int pass_seed = 0;
+  bool locked_direct = false;
 };
 
 struct CoarsenOutput {

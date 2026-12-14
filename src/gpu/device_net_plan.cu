@@ -560,7 +560,7 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
 
   // Coarsen frames store the pin count and skip the incidence exchange.
   // inc_byte_shadow is the byte size of the CSR this skip does not build.
-  if (defer_incidence && loc > 0) {
+  if (defer_incidence) {
     std::vector<int64_t> recv_counts((size_t)dc.nranks, 0);
     if (dc.nranks > 1) {
       ScopedMpiCtrlProf _mp(dc);
@@ -572,7 +572,15 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
     int64_t rem_elems = 0;
     for (int r = 0; r < dc.nranks; ++r) rem_elems += recv_counts[(size_t)r];
     int64_t n_pairs = loc_cnt + rem_elems / 2;
-    if (n_pairs > 0) {
+    int64_t glob_pairs = n_pairs;
+    if (dc.nranks > 1) {
+      ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allreduce(&n_pairs, &glob_pairs, 1, MPI_LONG_LONG, MPI_SUM, dc.comm) !=
+          MPI_SUCCESS) {
+        return false;
+      }
+    }
+    if (glob_pairs > 0) {
       g->inc_data.reset();
       g->inc_loc_net.reset();
       g->inc_ptr.reset();
@@ -628,75 +636,91 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
   if (!device_alltoallv(dc, d_send_buf, send_counts, d_recv_buf, recv_counts)) return false;
   d_send_buf.reset();
 
+  bool need_ensure_plan = false;
   auto finish_empty_inc = [&]() -> bool {
     std::vector<int64_t> zeros((size_t)loc + 1, 0);
     g->inc_data.reset();
+    g->inc_loc_net.reset();
     if (!g->inc_ptr.upload(zeros)) return false;
-    g->has_net_plan = false;
-    g->has_hub_plan = false;
-    g->net_fwd_2t_plan.reset();
-    g->hub_fwd_2t_plan.reset();
-    g->hub_rev_2t_plan.reset();
-    g->vtx_halo.ready = false;
-    return device_ensure_net_plans(dc, g);
+    g->inc_deferred = false;
+    g->inc_byte_shadow = 0;
+    g->inc_accounted_len = 0;
+    need_ensure_plan = true;
+    return true;
   };
 
   int64_t rem_pairs = (int64_t)(d_recv_buf.len / 2);
   int64_t tot_pairs = (int64_t)loc_cnt + rem_pairs;
-  if (tot_pairs == 0 || loc == 0) return finish_empty_inc();
-
-  ScratchBuf<uint64_t> d_all_pairs, d_uniq;
-  if (!d_all_pairs.ensure((size_t)tot_pairs, st)) return false;
-  if (loc_cnt > 0 &&
-      cudaMemcpyAsync(d_all_pairs.ptr, d_loc_pairs.ptr, (size_t)loc_cnt * sizeof(uint64_t),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
-    return false;
-  }
-  d_loc_pairs.reset();
-  if (rem_pairs > 0) {
-    k_unpack_ve_pairs<<<grid_for(rem_pairs), kBlockSize, 0, st>>>(
-        rem_pairs, v_lo, v_hi, d_recv_buf.ptr, d_all_pairs.ptr + loc_cnt);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  d_recv_buf.reset();
-
   int64_t n_uniq = 0;
-  if (!detail::cub_sort_unique_u64_endbit(st, &d_all_pairs, &d_uniq, &n_uniq,
-                                        /*trim_invalid=*/true,
-                                        detail::sort_end_bit_hi32(loc))) {
-    return false;
-  }
-  d_all_pairs.reset();
-  if (n_uniq <= 0) return finish_empty_inc();
-
-  ScratchBuf<int> d_deg;
-  DevBuf<int> d_inc_data;
-  if (!d_deg.ensure((size_t)loc, st) || !d_inc_data.ensure((size_t)n_uniq) ||
-      cudaMemsetAsync(d_deg.ptr, 0, (size_t)loc * sizeof(int), st) != cudaSuccess) {
-    return false;
-  }
-  k_extract_inc<<<grid_for(n_uniq), kBlockSize, 0, st>>>(n_uniq, loc, d_uniq.ptr, d_deg.ptr,
-                                                         d_inc_data.ptr);
-  if (cudaGetLastError() != cudaSuccess) return false;
-  d_uniq.reset();
-
-  if (!build_csr_ptr_from_i32(st, d_deg.ptr, loc, &g->inc_ptr, nullptr)) return false;
-  g->inc_data = std::move(d_inc_data);
-  g->inc_deferred = false;
-  g->inc_byte_shadow = 0;
-  g->inc_accounted_len = 0;
-  // Reuse the net plans already built for this frame and fill the CSR.
-  if (g->has_net_plan && g->has_hub_plan && g->vtx_halo.ready && g->n_loc_nets > 0 &&
-      g->loc_net_gid.len == (size_t)g->n_loc_nets) {
-    if (!g->inc_loc_net.ensure((size_t)n_uniq) ||
-        !lookup_sorted_i32(st, n_uniq, g->n_loc_nets, g->loc_net_gid.ptr, g->inc_data.ptr,
-                           g->inc_loc_net.ptr) ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
+  ScratchBuf<uint64_t> d_uniq;
+  if (tot_pairs == 0 || loc == 0) {
+    if (!finish_empty_inc()) return false;
+  } else {
+    ScratchBuf<uint64_t> d_all_pairs;
+    if (!d_all_pairs.ensure((size_t)tot_pairs, st)) return false;
+    if (loc_cnt > 0 &&
+        cudaMemcpyAsync(d_all_pairs.ptr, d_loc_pairs.ptr, (size_t)loc_cnt * sizeof(uint64_t),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
       return false;
     }
-    g->inc_data.reset();
-    return true;
+    d_loc_pairs.reset();
+    if (rem_pairs > 0) {
+      k_unpack_ve_pairs<<<grid_for(rem_pairs), kBlockSize, 0, st>>>(
+          rem_pairs, v_lo, v_hi, d_recv_buf.ptr, d_all_pairs.ptr + loc_cnt);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    d_recv_buf.reset();
+
+    if (!detail::cub_sort_unique_u64_endbit(st, &d_all_pairs, &d_uniq, &n_uniq,
+                                          /*trim_invalid=*/true,
+                                          detail::sort_end_bit_hi32(loc))) {
+      return false;
+    }
+    d_all_pairs.reset();
+    if (n_uniq <= 0) {
+      if (!finish_empty_inc()) return false;
+    } else {
+      ScratchBuf<int> d_deg;
+      DevBuf<int> d_inc_data;
+      if (!d_deg.ensure((size_t)loc, st) || !d_inc_data.ensure((size_t)n_uniq) ||
+          cudaMemsetAsync(d_deg.ptr, 0, (size_t)loc * sizeof(int), st) != cudaSuccess) {
+        return false;
+      }
+      k_extract_inc<<<grid_for(n_uniq), kBlockSize, 0, st>>>(n_uniq, loc, d_uniq.ptr, d_deg.ptr,
+                                                             d_inc_data.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      d_uniq.reset();
+
+      if (!build_csr_ptr_from_i32(st, d_deg.ptr, loc, &g->inc_ptr, nullptr)) return false;
+      g->inc_data = std::move(d_inc_data);
+      g->inc_deferred = false;
+      g->inc_byte_shadow = 0;
+      g->inc_accounted_len = 0;
+      if (g->has_net_plan && g->has_hub_plan && g->vtx_halo.ready && g->n_loc_nets > 0 &&
+          g->loc_net_gid.len == (size_t)g->n_loc_nets) {
+        if (!g->inc_loc_net.ensure((size_t)n_uniq) ||
+            !lookup_sorted_i32(st, n_uniq, g->n_loc_nets, g->loc_net_gid.ptr, g->inc_data.ptr,
+                               g->inc_loc_net.ptr) ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+          return false;
+        }
+        g->inc_data.reset();
+      } else {
+        need_ensure_plan = true;
+      }
+    }
   }
+
+  int loc_need = need_ensure_plan ? 1 : 0;
+  int glob_need = loc_need;
+  if (dc.nranks > 1) {
+    ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_need, &glob_need, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+  }
+  if (!glob_need) return true;
+
   g->has_net_plan = false;
   g->has_hub_plan = false;
   g->net_fwd_2t_plan.reset();
@@ -708,7 +732,16 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
 }
 
 bool device_materialize_incidence(const DeviceComm& dc, DeviceDistGraph* g) {
-  if (!g || !g->inc_deferred) return true;
+  int loc_def = (g && g->inc_deferred) ? 1 : 0;
+  int glob_def = loc_def;
+  if (dc.nranks > 1) {
+    ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(&loc_def, &glob_def, 1, MPI_INT, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+  }
+  if (!glob_def) return true;
+  if (!g) return false;
   return device_build_incidence(dc, g, false);
 }
 

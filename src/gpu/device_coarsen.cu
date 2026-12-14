@@ -2169,7 +2169,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   d_loc_rid.reset();
 
   if (!device_remap_graph(dc, g, res.coarse_of, ncoarse, d_v0_new, d_loc_vw_new, /*fanout=*/true,
-                          /*build_inc=*/false, &res.coarse)) {
+                          /*build_inc=*/false, &res.coarse, params.locked_direct)) {
     return false;
   }
   d_loc_vw_new.reset();

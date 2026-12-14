@@ -1283,7 +1283,13 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, *g, dc.rank, &v_lo, &v_hi, &loc)) return false;
-  if (g->inc_ptr.len < (size_t)loc + 1 || g->n_loc_nets <= 0) return true;
+  int loc_has_work = (g->inc_ptr.len >= (size_t)loc + 1 && g->n_loc_nets > 0) ? 1 : 0;
+  int glob_has_work = loc_has_work;
+  if (dc.nranks > 1) {
+    ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_has_work, &glob_has_work, 1, MPI_INT, MPI_MAX, dc.comm);
+  }
+  if (!glob_has_work) return true;
 
   ScratchBuf<int> d_owned_ext;
   if (!build_owned_ext_scratch(dc, *g, &d_owned_ext)) return false;
@@ -1303,9 +1309,10 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
   }
 
   int n_loc_nets = g->n_loc_nets;
-  if (!d_best_sig_pk.ensure((size_t)n_loc_nets, st) ||
-      cudaMemcpyAsync(d_best_sig_pk.ptr, d_loc_sig_pk.ptr, (size_t)n_loc_nets * sizeof(uint32_t),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+  if (n_loc_nets > 0 &&
+      (!d_best_sig_pk.ensure((size_t)n_loc_nets, st) ||
+       cudaMemcpyAsync(d_best_sig_pk.ptr, d_loc_sig_pk.ptr, (size_t)n_loc_nets * sizeof(uint32_t),
+                       cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
     return false;
   }
 
@@ -1546,7 +1553,8 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
         best_cut = cur_cut;
         best_w0 = cur_w0;
         best_w1 = cur_w1;
-        if (cudaMemcpyAsync(d_best_sig_pk.ptr, d_loc_sig_pk.ptr,
+        if (n_loc_nets > 0 &&
+            cudaMemcpyAsync(d_best_sig_pk.ptr, d_loc_sig_pk.ptr,
                             (size_t)n_loc_nets * sizeof(uint32_t), cudaMemcpyDeviceToDevice,
                             st) != cudaSuccess) {
           return false;
@@ -1557,7 +1565,8 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
           return false;
         }
-        if (cudaMemcpyAsync(d_loc_sig_pk.ptr, d_best_sig_pk.ptr,
+        if (n_loc_nets > 0 &&
+            cudaMemcpyAsync(d_loc_sig_pk.ptr, d_best_sig_pk.ptr,
                             (size_t)n_loc_nets * sizeof(uint32_t), cudaMemcpyDeviceToDevice,
                             st) != cudaSuccess) {
           return false;
@@ -2072,7 +2081,13 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, *g, dc.rank, &v_lo, &v_hi, &loc)) return false;
-  if (g->inc_ptr.len < (size_t)loc + 1 || g->n_loc_nets <= 0) return true;
+  int loc_has_work = (g->inc_ptr.len >= (size_t)loc + 1 && g->n_loc_nets > 0) ? 1 : 0;
+  int glob_has_work = loc_has_work;
+  if (dc.nranks > 1) {
+    ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(&loc_has_work, &glob_has_work, 1, MPI_INT, MPI_MAX, dc.comm);
+  }
+  if (!glob_has_work) return true;
 
   ScratchBuf<int> d_owned_ext;
   if (!build_owned_ext_scratch(dc, *g, &d_owned_ext)) return false;
@@ -2098,11 +2113,12 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
   int n_loc_nets = g->n_loc_nets;
   ScratchBuf<int64_t> d_best_has, d_best_two;
-  if (!d_best_has.ensure((size_t)n_loc_nets, st) || !d_best_two.ensure((size_t)n_loc_nets, st) ||
-      cudaMemcpyAsync(d_best_has.ptr, d_net_has.ptr, (size_t)n_loc_nets * sizeof(int64_t),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-      cudaMemcpyAsync(d_best_two.ptr, d_net_two.ptr, (size_t)n_loc_nets * sizeof(int64_t),
-                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+  if (n_loc_nets > 0 &&
+      (!d_best_has.ensure((size_t)n_loc_nets, st) || !d_best_two.ensure((size_t)n_loc_nets, st) ||
+       cudaMemcpyAsync(d_best_has.ptr, d_net_has.ptr, (size_t)n_loc_nets * sizeof(int64_t),
+                       cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+       cudaMemcpyAsync(d_best_two.ptr, d_net_two.ptr, (size_t)n_loc_nets * sizeof(int64_t),
+                       cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
     return false;
   }
 
@@ -2357,10 +2373,11 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
         best_bal = cur_bal;
         best_km1 = cur_km1;
         best_pw = cur_pw;
-        if (cudaMemcpyAsync(d_best_has.ptr, d_net_has.ptr, (size_t)n_loc_nets * sizeof(int64_t),
-                            cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_best_two.ptr, d_net_two.ptr, (size_t)n_loc_nets * sizeof(int64_t),
-                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        if (n_loc_nets > 0 &&
+            (cudaMemcpyAsync(d_best_has.ptr, d_net_has.ptr, (size_t)n_loc_nets * sizeof(int64_t),
+                             cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+             cudaMemcpyAsync(d_best_two.ptr, d_net_two.ptr, (size_t)n_loc_nets * sizeof(int64_t),
+                             cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
           return false;
         }
         // Adaptive probe stop on fine levels: stop extra waves if gain tapers off
@@ -2370,10 +2387,11 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
           return false;
         }
-        if (cudaMemcpyAsync(d_net_has.ptr, d_best_has.ptr, (size_t)n_loc_nets * sizeof(int64_t),
-                            cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(d_net_two.ptr, d_best_two.ptr, (size_t)n_loc_nets * sizeof(int64_t),
-                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        if (n_loc_nets > 0 &&
+            (cudaMemcpyAsync(d_net_has.ptr, d_best_has.ptr, (size_t)n_loc_nets * sizeof(int64_t),
+                             cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+             cudaMemcpyAsync(d_net_two.ptr, d_best_two.ptr, (size_t)n_loc_nets * sizeof(int64_t),
+                             cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
           return false;
         }
         if (g->n > 2000000 && cw >= 1) break;
@@ -2411,12 +2429,12 @@ bool device_localized_fm_bisect(const DeviceComm& dc, DeviceDistGraph* g,
 
     RefineParams rp_r = params;
     rp_r.seed = params.seed ^ ((uint64_t)(dc.rank + 1) * 0x9e3779b97f4a7c15ULL);
-    if (!run_localized_fm_bisect_core(*sdc, &rep, rp_r)) return false;
-
+    bool fm_ok = run_localized_fm_bisect_core(*sdc, &rep, rp_r);
     int64_t w0 = 0, w1 = 0, cut = 0;
-    if (!device_part_weights(*sdc, rep, &w0, &w1) || !device_cut_connectivity(*sdc, rep, &cut)) {
-      return false;
+    if (fm_ok && (!device_part_weights(*sdc, rep, &w0, &w1) || !device_cut_connectivity(*sdc, rep, &cut))) {
+      fm_ok = false;
     }
+    if (!all_ranks_ok(dc, fm_ok)) return false;
     double cap = (1.0 + params.eps) * (double)(w0 + w1) / 2.0;
     int64_t bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6) ? 1LL : 0LL;
     int64_t imb = std::abs(w0 - w1);
@@ -2444,13 +2462,15 @@ bool device_localized_fm_bisect(const DeviceComm& dc, DeviceDistGraph* g,
     }
 
     std::vector<int> h_part((size_t)g->n, 0);
+    bool copy_ok = true;
     if (dc.rank == win_rank) {
       if (cudaMemcpyAsync(h_part.data(), rep.part.ptr, (size_t)g->n * sizeof(int),
                           cudaMemcpyDeviceToHost, sdc->stream) != cudaSuccess ||
           cudaStreamSynchronize(sdc->stream) != cudaSuccess) {
-        return false;
+        copy_ok = false;
       }
     }
+    if (!all_ranks_ok(dc, copy_ok)) return false;
     {
       gpu::ScopedMpiCtrlProf _mp(dc);
       if (MPI_Bcast(h_part.data(), g->n, MPI_INT, win_rank, dc.comm) != MPI_SUCCESS) return false;
@@ -2492,16 +2512,17 @@ bool device_localized_fm_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
     RefineParams rp_r = params;
     rp_r.seed = params.seed ^ ((uint64_t)(dc.rank + 1) * 0x9e3779b97f4a7c15ULL);
-    if (!run_localized_fm_kway_core(*sdc, &rep, k, rp_r)) return false;
+    bool fm_ok = run_localized_fm_kway_core(*sdc, &rep, k, rp_r);
 
     DevBuf<int64_t> d_nh(*sdc), d_nt(*sdc), d_pw(*sdc);
     std::vector<int64_t> h_pw;
     int64_t km1 = 0;
-    if (!device_ensure_net_plans(*sdc, &rep) ||
-        !sync_kway_net_masks(*sdc, rep, k, &d_nh, &d_nt, &km1, nullptr) ||
-        !sync_kway_pw(*sdc, rep, k, &d_pw, &h_pw)) {
-      return false;
+    if (fm_ok && (!device_ensure_net_plans(*sdc, &rep) ||
+                  !sync_kway_net_masks(*sdc, rep, k, &d_nh, &d_nt, &km1, nullptr) ||
+                  !sync_kway_pw(*sdc, rep, k, &d_pw, &h_pw))) {
+      fm_ok = false;
     }
+    if (!all_ranks_ok(dc, fm_ok)) return false;
     int64_t tot_w = 0, max_pw = 0;
     for (int p = 0; p < k; ++p) {
       tot_w += h_pw[(size_t)p];
@@ -2533,13 +2554,15 @@ bool device_localized_fm_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
     }
 
     std::vector<int> h_part((size_t)g->n, 0);
+    bool copy_ok = true;
     if (dc.rank == win_rank) {
       if (cudaMemcpyAsync(h_part.data(), rep.part.ptr, (size_t)g->n * sizeof(int),
                           cudaMemcpyDeviceToHost, sdc->stream) != cudaSuccess ||
           cudaStreamSynchronize(sdc->stream) != cudaSuccess) {
-        return false;
+        copy_ok = false;
       }
     }
+    if (!all_ranks_ok(dc, copy_ok)) return false;
     {
       gpu::ScopedMpiCtrlProf _mp(dc);
       if (MPI_Bcast(h_part.data(), g->n, MPI_INT, win_rank, dc.comm) != MPI_SUCCESS) return false;

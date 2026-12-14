@@ -278,12 +278,17 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
   // A. Flat communicator with forced RMA count window
   {
     gpu::DeviceComm dc_rma;
-    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_rma, /*forced_node_size=*/0,
-                               /*rma_counts_mode=*/1, /*two_tier_mode=*/0)) {
+    bool init_ok = gpu::init_device_comm(MPI_COMM_WORLD, &dc_rma, /*forced_node_size=*/0,
+                                         /*rma_counts_mode=*/1, /*two_tier_mode=*/0);
+    if (!gpu::all_ranks_ok(flat_dc, init_ok)) {
       local_ok = 0;
     } else {
-      for (int pat = 0; pat < 5 && local_ok; ++pat) {
+      for (int pat = 0; pat < 5; ++pat) {
         if (!verify_pattern(dc_rma, pat)) local_ok = 0;
+        if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+          local_ok = 0;
+          break;
+        }
       }
     }
   }
@@ -320,20 +325,26 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
       }
     }
 
-    for (int rma_m = 0; rma_m <= 1 && local_ok; ++rma_m) {
+    for (int rma_m = 0; rma_m <= 1; ++rma_m) {
+      if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+        local_ok = 0;
+        break;
+      }
       gpu::DeviceComm dc_2t;
-      if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_2t, /*forced_node_size=*/2,
-                                 /*rma_counts_mode=*/rma_m, /*two_tier_mode=*/1)) {
+      bool d2t_init = gpu::init_device_comm(MPI_COMM_WORLD, &dc_2t, /*forced_node_size=*/2,
+                                            /*rma_counts_mode=*/rma_m, /*two_tier_mode=*/1) &&
+                      dc_2t.homogeneous_nodes && dc_2t.node_size == 2 &&
+                      dc_2t.num_nodes == nranks / 2 && dc_2t.node_nccl && dc_2t.bridge_nccl;
+      if (!gpu::all_ranks_ok(flat_dc, d2t_init)) {
         local_ok = 0;
         break;
       }
-      if (!dc_2t.homogeneous_nodes || dc_2t.node_size != 2 || dc_2t.num_nodes != nranks / 2 ||
-          !dc_2t.node_nccl || !dc_2t.bridge_nccl) {
-        local_ok = 0;
-        break;
-      }
-      for (int pat = 0; pat < 5 && local_ok; ++pat) {
+      for (int pat = 0; pat < 5; ++pat) {
         if (!verify_pattern(dc_2t, pat)) local_ok = 0;
+        if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+          local_ok = 0;
+          break;
+        }
       }
 
       // C1. Exact bit-for-bit remap + dedup graph parity using dc_2t
@@ -353,7 +364,7 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
       }
 
       // C2. End-to-end k=4 V-cycle balance & exact connectivity under dc_2t + RMA
-      if (local_ok && rma_m == 1) {
+      if (gpu::all_ranks_ok(flat_dc, local_ok != 0) && rma_m == 1) {
         gpu::DeviceDistGraph dg_2t;
         DistGraph g_out;
         gpu::VCycleParams vp;
@@ -374,13 +385,18 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
   int host_ok = 1;
   if (nranks > 1) {
     gpu::DeviceComm dc_host;
-    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_host, /*forced_node_size=*/0,
-                               /*rma_counts_mode=*/-1, /*two_tier_mode=*/0,
-                               /*host_comm=*/true)) {
+    bool h_init = gpu::init_device_comm(MPI_COMM_WORLD, &dc_host, /*forced_node_size=*/0,
+                                        /*rma_counts_mode=*/-1, /*two_tier_mode=*/0,
+                                        /*host_comm=*/true);
+    if (!gpu::all_ranks_ok(flat_dc, h_init)) {
       host_ok = 0;
     } else {
-      for (int pat = 0; pat < 5 && host_ok; ++pat) {
+      for (int pat = 0; pat < 5; ++pat) {
         if (!verify_pattern(dc_host, pat)) host_ok = 0;
+        if (!gpu::all_ranks_ok(flat_dc, host_ok != 0)) {
+          host_ok = 0;
+          break;
+        }
       }
       if (host_ok) {
         std::vector<int> h_red((size_t)8, rank + 1);
@@ -403,16 +419,21 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
       }
     }
   }
-  if (host_ok && nranks >= 4 && (nranks % 2 == 0)) {
+  if (gpu::all_ranks_ok(flat_dc, host_ok != 0) && nranks >= 4 && (nranks % 2 == 0)) {
     gpu::DeviceComm dc_host_2t;
-    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc_host_2t, /*forced_node_size=*/2,
-                               /*rma_counts_mode=*/-1, /*two_tier_mode=*/1,
-                               /*host_comm=*/true) ||
-        !dc_host_2t.homogeneous_nodes || dc_host_2t.node_comm == MPI_COMM_NULL) {
+    bool h2t_init = gpu::init_device_comm(MPI_COMM_WORLD, &dc_host_2t, /*forced_node_size=*/2,
+                                          /*rma_counts_mode=*/-1, /*two_tier_mode=*/1,
+                                          /*host_comm=*/true) &&
+                    dc_host_2t.homogeneous_nodes && dc_host_2t.node_comm != MPI_COMM_NULL;
+    if (!gpu::all_ranks_ok(flat_dc, h2t_init)) {
       host_ok = 0;
     } else {
-      for (int pat = 0; pat < 5 && host_ok; ++pat) {
+      for (int pat = 0; pat < 5; ++pat) {
         if (!verify_pattern(dc_host_2t, pat)) host_ok = 0;
+        if (!gpu::all_ranks_ok(flat_dc, host_ok != 0)) {
+          host_ok = 0;
+          break;
+        }
       }
     }
   }
@@ -1576,7 +1597,7 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
   }
 
   // Test hub-aware multi-pocket localized FM monotonicity, parity, and determinism
-  int fm_ok = ref_ok;
+  int fm_ok = gpu::all_ranks_ok(dc, ref_ok != 0) ? 1 : 0;
   int64_t fw0 = 0, fw1 = 0, fcut = 0;
   if (fm_ok) {
     gpu::DeviceDistGraph drg2;
@@ -1598,7 +1619,7 @@ bool test_coarsen_and_refine(const gpu::DeviceComm& dc, const DistGraph& g, cons
     }
   }
   // Test direct k-way (k=4) localized FM monotonicity, balance, and determinism
-  int fm4_ok = fm_ok;
+  int fm4_ok = gpu::all_ranks_ok(dc, fm_ok != 0) ? 1 : 0;
   int64_t km1_before = 0, km1_after = 0;
   if (fm4_ok) {
     DistGraph rg4 = g;
@@ -1928,7 +1949,7 @@ bool test_local_net_plans(const gpu::DeviceComm& dc, const DistGraph& g, const c
   int loc_nets = 0;
   for (int k : {4, 16, 128}) {
     for (int v = 0; v < gp.n; ++v) gp.part[(size_t)v] = (v * 17 + 3) % k;
-    int cpu_km1 = distributed_connectivity(gp, k);
+    int64_t cpu_km1 = distributed_connectivity(gp, k);
     gpu::DeviceDistGraph dg;
     int64_t c0 = 0, km1_unplanned = 0, c1 = 0, km1_planned = 0;
     double imb0 = 0, imb1 = 0;
@@ -1938,11 +1959,14 @@ bool test_local_net_plans(const gpu::DeviceComm& dc, const DistGraph& g, const c
         !gpu::device_ensure_net_plans(dc, &dg) ||
         !gpu::device_kway_metrics(dc, dg, k, &c1, &km1_planned, &imb1, &bal1, 0.05)) {
       local_ok = 0;
-      break;
+    } else {
+      loc_nets = dg.n_loc_nets;
+      if (!dg.has_net_plan || !dg.has_hub_plan || dg.n_loc_nets > dg.nnets ||
+          km1_unplanned != cpu_km1 || km1_planned != cpu_km1 || c0 != c1) {
+        local_ok = 0;
+      }
     }
-    loc_nets = dg.n_loc_nets;
-    if (!dg.has_net_plan || !dg.has_hub_plan || dg.n_loc_nets > dg.nnets ||
-        km1_unplanned != cpu_km1 || km1_planned != cpu_km1 || c0 != c1) {
+    if (!gpu::all_ranks_ok(dc, local_ok != 0)) {
       local_ok = 0;
       break;
     }
@@ -1974,13 +1998,13 @@ bool test_prof_telemetry(const gpu::DeviceComm& dc, const DistGraph& g, int nran
   }
 
   gpu::KWayStats ks4{}, ks8{};
-  if (ok) {
+  if (gpu::all_ranks_ok(dc, ok != 0)) {
     if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, 4, vp, &ks4) ||
         ks4.level_stats.empty() || ks4.input_skew.loc_sum != g.n) {
       ok = 0;
     }
   }
-  if (ok && nranks >= 2) {
+  if (gpu::all_ranks_ok(dc, ok != 0) && nranks >= 2) {
     vp.force_recursive = true;
     vp.deep_mgp = true;
     if (!gpu::upload_from_host(g, &dg) || !gpu::device_partition_kway(dc, &dg, 8, vp, &ks8) ||
@@ -2115,6 +2139,74 @@ bool test_phase1_safety(const gpu::DeviceComm& dc, const DistGraph& rmat, int ra
   return all_ok != 0;
 }
 
+bool test_phase2_deadlock_safety(const gpu::DeviceComm& dc, int rank, int nranks) {
+  // Skewed vertex ownership: rank 0 owns all vertices, ranks 1..P-1 have loc == 0, n_loc_nets == 0.
+  // Exercises deferred incidence, materialize, locked_direct=true coarsen, and localized FM k=2/4.
+  int local_ok = 1;
+  Hypergraph h;
+  h.nverts = 16;
+  h.nnets = 6;
+  h.v_w.assign(16, 1);
+  h.e_w.assign(6, 1);
+  h.e_ptr = {0, 4, 8, 12, 16, 18, 20};
+  h.e_pins = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 3, 4, 11, 12};
+  h.v_ptr.assign(17, 0);
+  for (int v : h.e_pins) h.v_ptr[(size_t)v + 1]++;
+  for (int v = 0; v < 16; ++v) h.v_ptr[(size_t)v + 1] += h.v_ptr[(size_t)v];
+  h.v_nets.assign(h.e_pins.size(), 0);
+  std::vector<int> fill = h.v_ptr;
+  for (int e = 0; e < 6; ++e) {
+    for (int t = h.e_ptr[(size_t)e]; t < h.e_ptr[(size_t)e + 1]; ++t) {
+      h.v_nets[(size_t)fill[(size_t)h.e_pins[(size_t)t]]++] = e;
+    }
+  }
+  DistGraph g = slice_hypergraph(h, rank, nranks, true, 64);
+  // Move all vertices onto rank 0 so peers have loc == 0 & n_loc_nets == 0.
+  g.v0.assign((size_t)nranks + 1, 16);
+  g.v0[0] = 0;
+  if (rank != 0) {
+    g.clear_owned_nets();
+    g.hub_ids.clear();
+    g.hub_pins.clear();
+    g.clear_inc_and_ghosts();
+  } else {
+    g.owned_ids.clear();
+    g.owned_ptr = {0};
+    g.owned_data.clear();
+    for (int e = 0; e < 6; ++e) {
+      g.append_owned_net(e, h.e_pins.data() + h.e_ptr[(size_t)e],
+                         (size_t)(h.e_ptr[(size_t)e + 1] - h.e_ptr[(size_t)e]));
+    }
+  }
+  rebuild_incidence_from_nets(g);
+  for (int e = 0; e < 6; ++e) g.set_net_own(e, 0);
+  g.part.resize(16);
+  for (int v = 0; v < 16; ++v) g.part[(size_t)v] = v % 4;
+
+  gpu::DeviceDistGraph dg;
+  gpu::CoarsenParams cp;
+  cp.c_max = 4;
+  cp.seed = 9;
+  cp.locked_direct = true;
+  gpu::CoarsenOutput cout;
+  gpu::RefineParams rp;
+  rp.eps = 0.05;
+  rp.rounds = 4;
+  rp.seed = 9;
+
+  if (!gpu::upload_from_host(g, &dg) || !gpu::device_coarsen_once(dc, dg, cp, &cout) ||
+      !gpu::device_materialize_incidence(dc, &cout.coarse) ||
+      !gpu::device_localized_fm_kway(dc, &dg, 4, rp) ||
+      !gpu::device_localized_fm_bisect(dc, &dg, rp)) {
+    local_ok = 0;
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s phase2_deadlock_safety\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
   ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
@@ -2139,6 +2231,7 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_vertex_halo(dc, rmat, "rmat14") && ok;
   ok = test_vertex_halo(dc, hub, "hub512_weighted") && ok;
   ok = test_phase1_safety(dc, rmat, rank) && ok;
+  ok = test_phase2_deadlock_safety(dc, rank, nranks) && ok;
 
   ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
   ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

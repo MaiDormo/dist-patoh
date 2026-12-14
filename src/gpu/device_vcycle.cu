@@ -19,10 +19,6 @@
 #include "gpu/device_util.cuh"
 #include "gpu/device_vcycle.hpp"
 
-namespace gpu {
-void device_set_locked_direct(bool on);
-}
-
 namespace {
 
 using namespace gpu::detail;
@@ -1160,13 +1156,14 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
     int sub_r = dc.rank - r_start;
     std::vector<int> v0_sub((size_t)sub_nr + 1, 0);
     for (int i = 0; i <= sub_nr; ++i) v0_sub[(size_t)i] = v0_full[(size_t)(r_start + i)];
-    if (!tmp.v0.upload(v0_sub)) return false;
+    bool sub_ok = tmp.v0.upload(v0_sub);
     int nh = (int)tmp.hub_ids.len;
-    if (nh > 0) {
+    if (sub_ok && nh > 0) {
       k_remap_subcomm_hub_owners<<<grid_for(nh), kBlockSize, 0, st>>>(nh, sub_nr, tmp.hub_ids.ptr,
                                                                       tmp.hub_owner.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (cudaGetLastError() != cudaSuccess) sub_ok = false;
     }
+    if (!gpu::all_ranks_ok(dc, sub_ok)) return false;
     tmp.rank = sub_r;
     tmp.nranks = sub_nr;
     tmp.v_lo = v0_sub[(size_t)sub_r];
@@ -1180,6 +1177,8 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
     tmp.hub_rev_2t_plan.reset();
     tmp.vtx_halo.reset();
     *out_sub = std::move(tmp);
+  } else {
+    if (!gpu::all_ranks_ok(dc, true)) return false;
   }
   return cudaStreamSynchronize(st) == cudaSuccess;
 }
@@ -1369,20 +1368,22 @@ bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
   gpu::RefineParams rp_r = rp;
   rp_r.seed = rp.seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL);
 
+  bool solve_ok = true;
   if (!locked_part) {
     if (!coarsest_kway_init_rec(*sdc, sdc, target_g, k, 0, rp_r, init_seeds, max_leaf_w)) {
-      return false;
+      solve_ok = false;
     }
   }
   gpu::RefineParams crp = rp_r;
   crp.rounds = std::max(crp.rounds, 12);
   crp.patience = std::max(crp.patience, 4);
-  if (!gpu::device_kway_jet_refine(*sdc, target_g, k, crp) ||
-      !gpu::device_kway_rebalance(*sdc, target_g, k, crp)) {
-    return false;
+  if (solve_ok && (!gpu::device_kway_jet_refine(*sdc, target_g, k, crp) ||
+                   !gpu::device_kway_rebalance(*sdc, target_g, k, crp))) {
+    solve_ok = false;
   }
 
   if (dc.nranks <= 1) {
+    if (!solve_ok) return false;
     if (replicated_copy) {
       if (cudaStreamSynchronize(sdc->stream) != cudaSuccess || !g->part.ensure((size_t)g->n) ||
           cudaMemcpyAsync(g->part.ptr, target_g->part.ptr, (size_t)g->n * sizeof(int),
@@ -1398,7 +1399,11 @@ bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
   int64_t cut = 0, km1 = 0;
   double imb = 0.0;
   bool bal = false;
-  if (!gpu::device_kway_metrics(*sdc, *target_g, k, &cut, &km1, &imb, &bal, rp.eps)) return false;
+  if (solve_ok &&
+      !gpu::device_kway_metrics(*sdc, *target_g, k, &cut, &km1, &imb, &bal, rp.eps)) {
+    solve_ok = false;
+  }
+  if (!gpu::all_ranks_ok(dc, solve_ok)) return false;
 
   int64_t loc_key[3] = {bal ? 0LL : 1LL, km1, (int64_t)(imb * 1e9)};
   std::vector<int64_t> all_keys((size_t)dc.nranks * 3, 0);
@@ -1419,16 +1424,17 @@ bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
   }
 
   int v_lo = 0, loc = 0;
-  if (!graph_v_range(dc.stream, *g, dc.rank, &v_lo, nullptr, &loc)) return false;
+  bool prep_ok = graph_v_range(dc.stream, *g, dc.rank, &v_lo, nullptr, &loc);
   gpu::DevBuf<int> d_bcast_part(dc);
-  if (!d_bcast_part.ensure((size_t)g->n)) return false;
-  if (dc.rank == best_rank && replicated_copy) {
+  if (prep_ok && !d_bcast_part.ensure((size_t)g->n)) prep_ok = false;
+  if (prep_ok && dc.rank == best_rank && replicated_copy) {
     if (cudaStreamSynchronize(sdc->stream) != cudaSuccess ||
         cudaMemcpyAsync(d_bcast_part.ptr, target_g->part.ptr, (size_t)g->n * sizeof(int),
                         cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess) {
-      return false;
+      prep_ok = false;
     }
   }
+  if (!gpu::all_ranks_ok(dc, prep_ok)) return false;
   if (!gpu::device_broadcast(dc, d_bcast_part, best_rank)) return false;
   if (!g->part.ensure((size_t)loc)) return false;
   if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_bcast_part.ptr + v_lo, (size_t)loc * sizeof(int),
@@ -2006,8 +2012,12 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     size_t f_b = 0, t_b = 0;
     if (cudaMemGetInfo(&f_b, &t_b) == cudaSuccess) dev_total_bytes = (int64_t)t_b;
   }
-  const int64_t stack_budget_bytes =
+  int64_t stack_budget_bytes =
       (dev_total_bytes > 0) ? (int64_t)(0.38 * (double)dev_total_bytes) : (16LL << 30);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(MPI_IN_PLACE, &stack_budget_bytes, 1, MPI_LONG_LONG, MPI_MIN, dc.comm);
+  }
   double ms_coarsen = 0.0, ms_init = 0.0, ms_refine = 0.0;
   double ms_comm_det = 0.0, ms_refine_finest = 0.0;
   std::vector<gpu::LevelStat> lstats;
@@ -2028,14 +2038,6 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   int stall_levels = 0;
   int pin_stall_levels = 0;
   int64_t prev_pins = locked_part ? compute_global_inc_pins(dc, stack.back().g) : 0;
-  {
-  // Direct hub reshard for this coarsen loop. Cleared before materialize and refinement.
-  struct LockedDirectGuard {
-    LockedDirectGuard() { gpu::device_set_locked_direct(true); }
-    ~LockedDirectGuard() { gpu::device_set_locked_direct(false); }
-    LockedDirectGuard(const LockedDirectGuard&) = delete;
-    LockedDirectGuard& operator=(const LockedDirectGuard&) = delete;
-  } lock_direct;
   while (stack.back().g.n > fold_target && levels < params.max_levels) {
     int prev_n = stack.back().g.n;
     int prev_nnets = stack.back().g.nnets;
@@ -2046,6 +2048,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     cp.c_max = std::max(2, lvl_cap);
     cp.seed = vc_seed;
     cp.pass_seed = levels;
+    cp.locked_direct = true;
 
     auto tc0 = std::chrono::steady_clock::now();
     gpu::CoarsenOutput cout;
@@ -2146,6 +2149,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       ls.owned_pins_max = own_max;
       ls.hub_pins_max = hub_max;
       ScratchBuf<int> d_hist7;
+      int h7[7] = {};
       if (d_hist7.ensure(7, st) && cudaMemsetAsync(d_hist7.ptr, 0, 7 * sizeof(int), st) == cudaSuccess) {
         if (cg.owned_ids.len > 0) {
           k_prof_owned_hist<<<grid_for((int64_t)cg.owned_ids.len), kBlockSize, 0, st>>>(
@@ -2159,25 +2163,25 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
           k_prof_deg_max<<<grid_for(loc_cg), kBlockSize, 0, st>>>(loc_cg, cg.inc_ptr.ptr,
                                                                   d_hist7.ptr + 6);
         }
-        int h7[7] = {};
-        if (cudaMemcpyAsync(h7, d_hist7.ptr, 7 * sizeof(int), cudaMemcpyDeviceToHost, st) ==
-                cudaSuccess &&
-            cudaStreamSynchronize(st) == cudaSuccess) {
-          int gh6[6] = {h7[0], h7[1], h7[2], h7[3], h7[4], h7[5]};
-          int glob_max = h7[6];
-          if (dc.nranks > 1) {
-            MPI_Allreduce(MPI_IN_PLACE, gh6, 6, MPI_INT, MPI_SUM, dc.comm);
-            MPI_Allreduce(&h7[6], &glob_max, 1, MPI_INT, MPI_MAX, dc.comm);
-          }
-          ls.net_le1 = gh6[0];
-          ls.net_sz2 = gh6[1];
-          ls.net_3_8 = gh6[2];
-          ls.net_9_64 = gh6[3];
-          ls.net_gt64 = gh6[4];
-          ls.net_sharded = gh6[5];
-          ls.max_deg = glob_max;
+        if (cudaMemcpyAsync(h7, d_hist7.ptr, 7 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+          std::fill(std::begin(h7), std::end(h7), 0);
         }
       }
+      int gh6[6] = {h7[0], h7[1], h7[2], h7[3], h7[4], h7[5]};
+      int glob_max = h7[6];
+      if (dc.nranks > 1) {
+        MPI_Allreduce(MPI_IN_PLACE, gh6, 6, MPI_INT, MPI_SUM, dc.comm);
+        MPI_Allreduce(&h7[6], &glob_max, 1, MPI_INT, MPI_MAX, dc.comm);
+      }
+      ls.net_le1 = gh6[0];
+      ls.net_sz2 = gh6[1];
+      ls.net_3_8 = gh6[2];
+      ls.net_9_64 = gh6[3];
+      ls.net_gt64 = gh6[4];
+      ls.net_sharded = gh6[5];
+      ls.max_deg = glob_max;
     }
     int ls_idx = (int)lstats.size();
     lstats.push_back(ls);
@@ -2222,7 +2226,6 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       stall_levels = 0;
       pin_stall_levels = 0;
     }
-  }
   }
 
   int coarse_n = stack.back().g.n;

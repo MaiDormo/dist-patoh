@@ -606,25 +606,28 @@ bool extract_unique_remote_gids(cudaStream_t st, int n, int v_lo, int v_hi, cons
 bool compress_net_weights_gpu(const DeviceComm& dc, DeviceDistGraph* g) {
   cudaStream_t st = dc.stream;
   if (g->unit_net_w) return true;
+  bool loc_ok = true;
   ScratchBuf<int> d_flag;
   if (!d_flag.ensure(1, st) || cudaMemsetAsync(d_flag.ptr, 0, sizeof(int), st) != cudaSuccess) {
-    return false;
+    loc_ok = false;
   }
-  if (g->owned_w.len > 0) {
+  if (loc_ok && g->owned_w.len > 0) {
     k_check_non_unit_w_util<<<grid_for((int64_t)g->owned_w.len), kBlockSize, 0, st>>>(
         (int)g->owned_w.len, g->owned_w.ptr, d_flag.ptr);
   }
-  if (g->hub_w.len > 0) {
+  if (loc_ok && g->hub_w.len > 0) {
     k_check_non_unit_w_util<<<grid_for((int64_t)g->hub_w.len), kBlockSize, 0, st>>>(
         (int)g->hub_w.len, g->hub_w.ptr, d_flag.ptr);
   }
   int non_unit = 0;
-  if (cudaGetLastError() != cudaSuccess ||
-      cudaMemcpyAsync(&non_unit, d_flag.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
+  if (loc_ok &&
+      (cudaGetLastError() != cudaSuccess ||
+       cudaMemcpyAsync(&non_unit, d_flag.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+           cudaSuccess ||
+       cudaStreamSynchronize(st) != cudaSuccess)) {
+    loc_ok = false;
   }
+  if (!all_ranks_ok(dc, loc_ok)) return false;
   int glob_non_unit = non_unit;
   if (dc.nranks > 1) {
     gpu::ScopedMpiCtrlProf _mp(dc);

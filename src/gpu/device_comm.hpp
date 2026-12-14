@@ -225,6 +225,18 @@ bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf
 
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root);
 
+// Collective all-rank error vote across dc.comm so single-rank OOM/CUDA errors fail cleanly
+// instead of deadlocking peer ranks in the next collective.
+inline bool all_ranks_ok(const DeviceComm& dc, bool local_ok) {
+  int v = local_ok ? 1 : 0;
+  if (dc.nranks > 1) {
+    int all = v;
+    if (MPI_Allreduce(&v, &all, 1, MPI_INT, MPI_MIN, dc.comm) != MPI_SUCCESS) return false;
+    return all != 0;
+  }
+  return v != 0;
+}
+
 // Zero-overhead RAII timer when dc.prof_enabled is false; measures host MPI control/barrier wait.
 struct ScopedMpiCtrlProf {
   const DeviceComm& dc;
