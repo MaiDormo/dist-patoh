@@ -9,42 +9,42 @@
 ## Core Architecture
 
 - **Zero-`[n]` / Zero-`[nnets]` GPU Data Model (`src/gpu/`):** Vertices are distributed in 1D contiguous blocks, small hyperedges ($\le 64$ pins) are owned by a single rank, and hub hyperedges ($> 64$ pins) are sharded across incident ranks with sparse peer-to-peer vertex halos — bounding base per-GPU memory to $O((n + m + \text{pins})/P)$.
-- **Bitwise-Deterministic Distributed Coarsening (`device_coarsen.cu`, `device_community.cu`):** Weight-normalized heavy-edge affinity ($\text{score} / (w_r + w_c)$), pair-symmetric tie-breaking, deterministic 64-bit `atomicMax` hub anchors, 2-pass stable arbitration, Top-2 sink candidate retry, `4096`-slot dynamic shared-memory CTA hashing, and exact warp-parallel global sort-and-reduce overflow (`k_ovf2`).
-- **GPU Coarsest Solver & Hub-Aware Multi-Pocket Localized FM (`device_coarsest_gpu.cu`, `device_refine_fm.cu`):** Batched GPU spectral + `FRESHPart-lite` bipartite-Laplacian embedding with geometry/search feedback at the coarsest level, followed by Jet refinement and strictly monotonic, conflict-free multi-pocket localized FM passes scaling to $k = 64$.
+- **Bitwise-Deterministic Distributed Coarsening (`device_coarsen.cu`, `device_community.cu`):** Weight-normalized heavy-edge affinity ($\text{score} / (w_r + w_c)$), mutual heavy-edge pair acceptance, pair-symmetric tie-breaking, deterministic 64-bit `atomicMax` hub anchors, 2-pass stable arbitration, Top-2 sink candidate retry, `4096`-slot dynamic shared-memory CTA hashing, and exact warp-parallel global sort-and-reduce overflow (`k_ovf2`).
+- **GPU Coarsest Solver & Hub-Aware Multi-Pocket Localized FM (`device_coarsest_gpu.cu`, `device_refine_kway.cu`, `device_refine_fm.cu`):** Batched GPU spectral + `FRESHPart-lite` bipartite-Laplacian embedding with geometry/search feedback and Hamming-diverse top-$K$ selection at the coarsest level, followed by degree-bucketed Jet refinement, gain-per-weight rebalancing, and incremental shared-memory multi-pocket localized FM passes scaling to $k = 64$.
 - **Scalable Multi-GPU Transport (`device_comm.cu`):** Grow-only device memory pool, direct GPU-to-GPU NCCL `alltoallv`, one-sided MPI-3 RMA count exchange (`P >= 32`), and factorized two-tier intra-node/inter-node rail collectives (`node_comm` + `bridge_comm`).
 
 ---
 
 ## Benchmarks & Scaling (`4× NVIDIA H200 NVL`, $\varepsilon = 0.05$)
 
-*Cut quality, the runtime comparison, and the billion-pin bars were remeasured on 2026-12-13 with the adaptive V-cycle loop: a balanced cycle continues while the cut falls by at least 1%, and 12 is only the hard cap. Strong scaling is still the 2026-12-12 two-cycle measurement (`--vcycles 2`). Partitioning runtimes exclude file I/O. Multi-node InfiniBand and physical 8-GPU runs are not yet executed; two-tier multi-node collectives are verified in single-node emulated lanes (`test_device_comm_scalable`).*
+*All GPU benchmarks (cut quality, strong scaling, runtime comparison, speed/quality quadrants, and billion-pin bars) were remeasured on 2026-12-15 on `4× NVIDIA H200 NVL`. Quality, runtime, and billion-pin runs use the adaptive V-cycle loop (a balanced cycle continues while the cut falls by at least 1%, with 12 as the hard cap); strong scaling uses controlled two-cycle runs (`--vcycles 2`). Partitioning runtimes exclude file I/O. Multi-node InfiniBand and physical 8-GPU runs are not yet executed; two-tier multi-node collectives are verified in single-node emulated lanes (`test_device_comm_scalable`).*
 
 ### Cut Quality vs. SOTA (5-Seed Mean, `np=4`)
 
 ![Cut Quality vs. SOTA Baselines](docs/figures/sota_quality.png)
 
-- **vs. Zoltan PHG (`np=4`):** **`0.831×` geomean (−16.9%, mean cut better on 5/6 graphs)**. `nlpkkt120` is the one mean that sits above Zoltan, by 0.2%.
-- **vs. Mt-KaHyPar Default (8t CPU):** **`0.991×` geomean (−0.9%)**, and **`0.950×` (−5.0%)** excluding 3D FEM `nlpkkt120`. Seed CV is 1.2%–2.4% on five graphs. `web-Google k=2` is 6.0% because seed 5 lands at `4,663`. That best seed beats 8-thread Quality (`4,884`), as do `delaunay_n23` (`5,517` vs. `5,532`) and `soc-LiveJournal1` (`668,421` vs. `688,002`).
+- **vs. Zoltan PHG (`np=4`):** **`0.823×` geomean (−17.7%, mean cut better on all 6/6 graphs)**, including 3D FEM `nlpkkt120` (`73,263` vs. `73,939`).
+- **vs. Mt-KaHyPar Default (8t CPU):** **`0.981×` geomean (−1.9%)**, and **`0.941×` (−5.9%)** excluding `nlpkkt120`. Seed CV is `0.3%–3.3%` across all six graphs. On `delaunay_n23` (`5,528` vs. `5,532`) and `soc-LiveJournal1` (`650,340` vs. `688,002`, −5.5%), the 5-seed GPU mean beats 8-thread Mt-KaHyPar Quality.
 
 ### Controlled Strong Scaling & Per-GPU HBM Capacity (`np = 1 → 4`)
 
 ![Multi-GPU Strong Scaling and HBM Capacity](docs/figures/scaling_4gpu.png)
 
-- Above `~50M` pins, `np=1 → 4` achieves **`1.43×–2.52×`** end-to-end speedup (**`1.34×–3.03×`** coarsening, **`3.33×`** refinement on `1.94B`-pin `sk-2005`) and **`2.35×–3.57×`** lower peak HBM per GPU (`45.6 GB → 12.8 GB` on `sk-2005`).
+- Above `~50M` pins (`--vcycles 2`), `np=1 → 4` achieves **`1.60×–2.59×`** end-to-end speedup (**`1.56×–2.48×`** coarsening, **`3.58×`** refinement on `1.94B`-pin `sk-2005`) and **`2.63×–3.87×`** lower peak HBM per GPU (`40.5 GB → 12.3 GB` on `sk-2005`, `1.9 GB → 0.5 GB` on `delaunay_n23`).
 
 ### Runtime vs. 32-core CPU (`seed 1`)
 
 ![Runtime vs. 32-core CPU baselines](docs/figures/runtime_vs_cpu.png)
 
-Each CPU dot is labeled with its partition time and how many times faster 4× H200 was. A faint line runs from the dist-patoh time to that dot. Times exclude matrix load. The cut-quality figure above is a different configuration: Zoltan `np=4` and Mt-KaHyPar at 8 threads, five GPU seeds. The finished 32-core rows, including the sk-2005 out-of-memory result, are archived in `docs/data/cpu32_vs_gpu_2026-12-12.md` so they do not have to be rerun.
+Each CPU dot is labeled with its partition time and how many times faster 4× H200 was. A faint line runs from the dist-patoh time to that dot. Times exclude matrix load. The cut-quality figure above is a different configuration: Zoltan `np=4` and Mt-KaHyPar at 8 threads, five GPU seeds. The finished 32-core CPU rows, including the sk-2005 out-of-memory result, are archived in `docs/data/cpu32_vs_gpu_2026-12-12.md` so they do not have to be rerun.
 
-On the smaller graphs the GPU is about **3.7×–14×** faster than Quality. web-Google is where Default is faster: **1.58 s** against **2.29 s** at `k=2`, and **1.71 s** against **5.06 s** at `k=16`. sk-2005 Quality took **1.09 h** against **123.9 s** (**32×**). The GPU cut **24,018** is below Quality’s **27,295** and Default’s **45,245**; Default took **2.11 h** (**61×**). GAP-twitter Quality took **48.9 min** against **186.3 s** (**16×**), and Default took **41.0 min** (**13×**). The GPU cut **565,203** is below both **637,726** and **660,425**. Zoltan at 32 ranks ran out of memory on sk-2005 and was skipped on GAP-twitter.
+On the smaller graphs the GPU is **`5.1×–23.6×`** faster than Quality. `web-Google` is where Default is faster: **1.58 s** against **2.09 s** at `k=2`, and **1.71 s** against **2.94 s** at `k=16`. `sk-2005` Quality took **1.09 h** against **104.8 s** (**37.5×**); the GPU cut **23,122** is below Quality’s **27,295** (−15.3%) and Default’s **45,245** (−48.9%), and Default took **2.11 h** (**72.4×**). `GAP-twitter` Quality took **48.9 min** against **159.6 s** (**18.4×**), and Default took **41.0 min** (**15.4×**); the GPU cut **439,426** is **31.1%** below Default’s **637,726** and **33.5%** below Quality’s **660,425**. Zoltan at 32 ranks ran out of memory on `sk-2005` and was skipped on `GAP-twitter`.
 
 ### Speed and cut quality (`seed 1`, 32 cores)
 
 ![Speed and cut quality quadrants](docs/figures/speed_quality_quadrants.png)
 
-Each point is one solver. Both axes are relative to the best solver on each graph, then averaged with a geometric mean. The lower left is best: time 1 and cut 1. Panel A is the five `k=2` graphs where Zoltan and both Mt-KaHyPar presets finished. Panel B adds web-Google `k=16`, `kmer_V2a`, sk-2005, and GAP-twitter, and drops Zoltan because that binary does not report km1. Zoltan did not finish sk-2005 or GAP-twitter, so those graphs are only in panel B.
+Each point is one solver. Both axes are relative to the best solver on each graph, then averaged with a geometric mean. The lower left is best: time 1 and cut 1. Panel A is the five `k=2` graphs where Zoltan and both Mt-KaHyPar presets finished. Panel B adds `web-Google k=16`, `kmer_V2a`, `sk-2005`, and `GAP-twitter`, and drops Zoltan because that binary does not report km1 (and did not finish `sk-2005` or `GAP-twitter`); across all nine graphs, `dist-patoh` sits at **`1.10×` time / `1.06×` quality**, ahead of both `Mt-KaHyPar-D` (`3.61×` / `1.19×`) and `Mt-KaHyPar-Q` (`11.65×` / `1.07×`).
 
 ### Billion-Pin & High-$k$ Footprint (`np=4`)
 
@@ -52,10 +52,10 @@ Each point is one solver. Both axes are relative to the best solver on each grap
 
 | Hypergraph ($k$) | Vertices | Pins | Cut / $\text{km1}$ | Runtime (4× H200) | Peak HBM / GPU |
 |---|---:|---:|---:|---:|---:|
-| `kmer_V2a` ($k=64$) | `55.0M` | `116.9M` | **`680,502`** (`km1`) | `26.0 s` | `2.5 GB` |
-| `sk-2005` ($k=2$) | `50.6M` | `1.94B` | **`24,018`** | `123.9 s` | `12.6 GB` |
-| `GAP-twitter` ($k=2$) | `61.6M` | `1.46B` | **`565,203`** | `186.3 s` | `43.2 GB` |
-| `com-Friendster` ($k=2$, seed 42) | `65.6M` | `3.60B` | **`12,438,987`** | `183.1 s` | `61.8 GB` |
+| `kmer_V2a` ($k=64$) | `55.0M` | `116.9M` | **`654,477`** (`km1`) | `19.0 s` | `2.0 GB` |
+| `sk-2005` ($k=2$) | `50.6M` | `1.94B` | **`23,122`** | `104.8 s` | `12.3 GB` |
+| `GAP-twitter` ($k=2$) | `61.6M` | `1.46B` | **`439,426`** | `159.6 s` | `34.7 GB` |
+| `com-Friendster` ($k=2$, seed 42) | `65.6M` | `3.60B` | **`11,892,417`** | `245.4 s` | `60.7 GB` |
 
 *Regenerate all figures from verified logs via `python3 scripts/analysis/plot_readme_figures.py`.*
 
