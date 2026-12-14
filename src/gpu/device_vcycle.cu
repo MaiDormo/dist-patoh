@@ -2518,6 +2518,10 @@ bool try_partition_with_deg0_peel(const gpu::DeviceComm& dc, const gpu::DeviceCo
   int64_t glob_w_iso = (int64_t)g4[3];
   int64_t glob_w_act = glob_w_tot - glob_w_iso;
   if (glob_iso <= 0 || glob_w_iso <= 0) return true;
+  if (glob_act > 0 && glob_iso < std::min<int64_t>(64, (int64_t)g->n / 100) &&
+      glob_w_iso * 100 < glob_w_tot) {
+    return true;
+  }
 
   int64_t max_part_w =
       (int64_t)std::floor((1.0 + params.eps) * (double)glob_w_tot / (double)k + 1e-6);

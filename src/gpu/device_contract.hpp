@@ -67,7 +67,8 @@ bool device_materialize_incidence(const DeviceComm& dc, DeviceDistGraph* g);
 bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
                         const DevBuf<int>& d_map_loc, int n_new, const DevBuf<int>& d_v0_new,
                         const DevBuf<int>& d_vw_new_loc, bool fanout, bool build_inc,
-                        DeviceDistGraph* out, bool locked_direct = false);
+                        DeviceDistGraph* out, bool locked_direct = false,
+                        const DeviceVertexHalo* opt_halo = nullptr);
 
 // Deduplicate parallel owned nets on GPU (summing weights capped at 1e9),
 // compact global net IDs across owned + surviving sharded hubs, update

@@ -557,9 +557,8 @@ bool order_by_owner_i32(cudaStream_t st, int n, int nranks, const int* d_owner,
   ScratchBuf<uint64_t> d_okeys, d_osort;
   if (!d_okeys.ensure((size_t)n, st)) return false;
   k_emit_owner_idx_keys_util<<<grid_for((int64_t)n), kBlockSize, 0, st>>>(n, d_owner, d_okeys.ptr);
-  int64_t nu = 0;
   if (cudaGetLastError() != cudaSuccess ||
-      !cub_sort_unique_u64(st, (int64_t)n, d_okeys.ptr, &d_osort, &nu) ||
+      !cub_sort_u64_endbit(st, (int64_t)n, d_okeys.ptr, &d_osort, sort_end_bit_hi32(nranks)) ||
       !d_order->ensure((size_t)n, st)) {
     return false;
   }

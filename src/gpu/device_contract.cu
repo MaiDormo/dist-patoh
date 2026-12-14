@@ -29,6 +29,7 @@ using detail::ensure_dyn_smem;
 using detail::extract_hub_runs_from_keys;
 using detail::fetch_v_range;
 using detail::gather_i32;
+using detail::scatter_i32;
 using detail::graph_v_range;
 using detail::grid_for;
 using detail::kBlockSize;
@@ -545,6 +546,115 @@ __global__ void k_compact_u64(int n, const int* __restrict__ is_start,
   dst[slot[i]] = src[i];
 }
 
+__global__ void k_u64_hi32_mod_p(int n, int nranks, const uint64_t* __restrict__ in,
+                                 int* __restrict__ out_coord) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out_coord[i] = (int)((uint32_t)(in[i] >> 32) % (uint32_t)nranks);
+}
+
+__global__ void k_i32_mod_p(int n, int nranks, const int* __restrict__ in,
+                            int* __restrict__ out_coord) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out_coord[i] = (int)((uint32_t)in[i] % (uint32_t)nranks);
+}
+
+__global__ void k_gather_u64_to_i64(int n, const int* __restrict__ ord,
+                                    const uint64_t* __restrict__ src, int64_t* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  dst[i] = (int64_t)src[ord[i]];
+}
+
+__global__ void k_pack_ordered_run_len(int n, const int* __restrict__ ord,
+                                       const int* __restrict__ ids, const int64_t* __restrict__ ptr,
+                                       int64_t* __restrict__ out) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int idx = ord[i];
+  int64_t len = ptr[idx + 1] - ptr[idx];
+  if (len < 0) len = 0;
+  if (len > 0x7fffffffLL) len = 0x7fffffffLL;
+  out[i] = (int64_t)(((uint64_t)(uint32_t)ids[idx] << 32) | (uint32_t)len);
+}
+
+__global__ void k_coord_answer_hub_queries(int n, const int64_t* __restrict__ q_recv,
+                                           const uint64_t* __restrict__ sz_pairs, int n_sz,
+                                           const uint64_t* __restrict__ own_pairs, int n_own,
+                                           bool unit, const uint64_t* __restrict__ w_pairs, int n_w,
+                                           int64_t* __restrict__ rep_send,
+                                           int* __restrict__ w_rep_send) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  uint32_t e = (uint32_t)((uint64_t)q_recv[i] >> 32);
+  int sz = dev_lookup_u64_hi32(sz_pairs, n_sz, e, 0);
+  int ow = dev_lookup_u64_hi32(own_pairs, n_own, e, -1);
+  rep_send[i] = (int64_t)(((uint64_t)(uint32_t)sz << 32) | (uint32_t)ow);
+  if (!unit && w_rep_send) {
+    w_rep_send[i] = dev_lookup_u64_hi32(w_pairs, n_w, e, 1);
+  }
+}
+
+__global__ void k_unpack_hub_query_reply(int n, const int* __restrict__ ord,
+                                         const int64_t* __restrict__ rep_recv,
+                                         const int* __restrict__ w_rep_recv, bool unit,
+                                         int* __restrict__ gsz, int* __restrict__ owner,
+                                         int* __restrict__ loc_w) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int idx = ord[i];
+  uint64_t v = (uint64_t)rep_recv[i];
+  gsz[idx] = (int)(uint32_t)(v >> 32);
+  owner[idx] = (int)(uint32_t)(v & 0xffffffffULL);
+  if (!unit && loc_w && w_rep_recv) loc_w[idx] = w_rep_recv[i];
+}
+
+__global__ void k_coord_lookup_i32(int n, const int* __restrict__ q_ids,
+                                   const uint64_t* __restrict__ pairs, int n_pairs, int fallback,
+                                   int* __restrict__ out_vals) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out_vals[i] = dev_lookup_u64_hi32(pairs, n_pairs, (uint32_t)q_ids[i], fallback);
+}
+
+__global__ void k_direct_classify_resolved(int n, int hub_cap, int nranks,
+                                           const int64_t* __restrict__ ptr,
+                                           const int* __restrict__ gsz,
+                                           const int* __restrict__ owner, int* __restrict__ keep,
+                                           int* __restrict__ unsh) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int sz = gsz[i];
+  int ow = owner[i];
+  int local = (int)(ptr[i + 1] - ptr[i]);
+  bool alive = (sz > 1 && local > 0 && ow >= 0 && ow < nranks);
+  bool shard = sz > hub_cap;
+  keep[i] = (shard && alive) ? 1 : 0;
+  unsh[i] = (!shard && alive) ? 1 : 0;
+}
+
+__global__ void k_emit_kept_hubs_resolved(int n, const int* __restrict__ keep,
+                                          const int64_t* __restrict__ slot,
+                                          const int* __restrict__ ids,
+                                          const int64_t* __restrict__ ptr,
+                                          const int* __restrict__ gsz,
+                                          const int* __restrict__ owner, bool unit,
+                                          const int* __restrict__ loc_w, int* __restrict__ out_ids,
+                                          int* __restrict__ out_sz, int* __restrict__ out_owner,
+                                          int* __restrict__ out_len, int64_t* __restrict__ out_src,
+                                          int* __restrict__ out_w) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || !keep[i]) return;
+  int s = (int)slot[i];
+  out_ids[s] = ids[i];
+  out_sz[s] = gsz[i];
+  out_owner[s] = owner[i];
+  out_len[s] = (int)(ptr[i + 1] - ptr[i]);
+  out_src[s] = ptr[i];
+  if (!unit && out_w && loc_w) out_w[s] = loc_w[i];
+}
+
 __global__ void k_direct_classify(int n, int hub_cap, int nranks, const int* __restrict__ ids,
                                   const int64_t* __restrict__ ptr,
                                   const uint64_t* __restrict__ sz_pairs, int n_sz,
@@ -563,26 +673,6 @@ __global__ void k_direct_classify(int n, int hub_cap, int nranks, const int* __r
   bool shard = sz > hub_cap;
   keep[i] = (shard && alive) ? 1 : 0;
   unsh[i] = (!shard && alive) ? 1 : 0;
-}
-
-__global__ void k_emit_kept_hubs(int n, const int* __restrict__ keep,
-                                 const int64_t* __restrict__ slot, const int* __restrict__ ids,
-                                 const int64_t* __restrict__ ptr, const int* __restrict__ gsz,
-                                 const int* __restrict__ owner, bool unit, int n_w,
-                                 const uint64_t* __restrict__ w_pairs, int* __restrict__ out_ids,
-                                 int* __restrict__ out_sz, int* __restrict__ out_owner,
-                                 int* __restrict__ out_len, int64_t* __restrict__ out_src,
-                                 int* __restrict__ out_w) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n || !keep[i]) return;
-  int s = (int)slot[i];
-  int e = ids[i];
-  out_ids[s] = e;
-  out_sz[s] = gsz[i];
-  out_owner[s] = owner[i];
-  out_len[s] = (int)(ptr[i + 1] - ptr[i]);
-  out_src[s] = ptr[i];
-  if (!unit && out_w) out_w[s] = dev_lookup_u64_hi32(w_pairs, n_w, (uint32_t)e, 1);
 }
 
 __global__ void k_copy_span_pins(int64_t tot, int n, const int64_t* __restrict__ dst_ptr,
@@ -655,29 +745,6 @@ __global__ void k_unsh_pack_owner(int64_t tot_pins, int n_hubs, int nranks,
   }
 }
 
-bool allgather_u64(const DeviceComm& dc, ScratchBuf<uint64_t>* src, ScratchBuf<uint64_t>* dst) {
-  cudaStream_t st = dc.stream;
-  DevBuf<int64_t> send(dc), recv(dc);
-  size_t n = src ? src->len : 0;
-  if (n > 0) {
-    if (!src->ptr || !send.ensure(n)) return false;
-    if (cudaMemcpyAsync(send.ptr, src->ptr, n * sizeof(uint64_t), cudaMemcpyDeviceToDevice, st) !=
-        cudaSuccess) {
-      return false;
-    }
-    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-  }
-  if (src) src->reset();
-  if (!device_allgatherv(dc, send, recv)) return false;
-  if (!dst->ensure(recv.len, st)) return false;
-  if (recv.len > 0 &&
-      cudaMemcpyAsync(dst->ptr, recv.ptr, recv.len * sizeof(uint64_t), cudaMemcpyDeviceToDevice,
-                      st) != cudaSuccess) {
-    return false;
-  }
-  return cudaGetLastError() == cudaSuccess;
-}
-
 bool sum_gathered_id_lens(cudaStream_t st, ScratchBuf<uint64_t>* packed, ScratchBuf<uint64_t>* out,
                           int* out_n) {
   *out_n = 0;
@@ -722,6 +789,109 @@ bool sum_gathered_id_lens(cudaStream_t st, ScratchBuf<uint64_t>* packed, Scratch
   return true;
 }
 
+bool route_u64_by_hi32_mod_p(const DeviceComm& dc, ScratchBuf<uint64_t>* src,
+                             ScratchBuf<uint64_t>* dst_uniq, int* out_n) {
+  *out_n = 0;
+  cudaStream_t st = dc.stream;
+  const int nranks = dc.nranks;
+  int64_t n_in64 = src ? (int64_t)src->len : 0;
+  if (n_in64 > std::numeric_limits<int>::max()) return false;
+  int n_in = (int)n_in64;
+
+  if (nranks <= 1) {
+    if (n_in <= 0) {
+      dst_uniq->reset();
+      if (src) src->reset();
+      return true;
+    }
+    int64_t nu = 0;
+    if (!cub_sort_unique_u64(st, n_in64, src->ptr, dst_uniq, &nu, false)) return false;
+    src->reset();
+    if (nu > std::numeric_limits<int>::max()) return false;
+    *out_n = (int)nu;
+    return true;
+  }
+
+  std::vector<int64_t> sc((size_t)nranks, 0), rc;
+  DevBuf<int64_t> send_b(dc), recv_b(dc);
+  if (n_in > 0) {
+    ScratchBuf<int> d_coord, d_ord;
+    if (!d_coord.ensure((size_t)n_in, st)) return false;
+    k_u64_hi32_mod_p<<<grid_for(n_in), kBlockSize, 0, st>>>(n_in, nranks, src->ptr, d_coord.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !order_by_owner_i32(st, n_in, nranks, d_coord.ptr, &d_ord, &sc) ||
+        !send_b.ensure((size_t)n_in)) {
+      return false;
+    }
+    k_gather_u64_to_i64<<<grid_for(n_in), kBlockSize, 0, st>>>(n_in, d_ord.ptr, src->ptr,
+                                                               send_b.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (src) src->reset();
+  if (!device_alltoallv(dc, send_b, sc, recv_b, rc)) return false;
+  send_b.reset();
+
+  if (recv_b.len == 0) {
+    dst_uniq->reset();
+    return true;
+  }
+  int64_t nu = 0;
+  if (!cub_sort_unique_u64(st, (int64_t)recv_b.len, reinterpret_cast<const uint64_t*>(recv_b.ptr),
+                           dst_uniq, &nu, false)) {
+    return false;
+  }
+  if (nu > std::numeric_limits<int>::max()) return false;
+  *out_n = (int)nu;
+  return true;
+}
+
+bool query_coord_u64_table(const DeviceComm& dc, const int* d_qids, int n_q,
+                           const uint64_t* d_table, int n_table, int fallback, int* d_out_vals) {
+  cudaStream_t st = dc.stream;
+  const int nranks = dc.nranks;
+  if (nranks <= 1) {
+    if (n_q > 0) {
+      k_coord_lookup_i32<<<grid_for(n_q), kBlockSize, 0, st>>>(n_q, d_qids, d_table, n_table,
+                                                               fallback, d_out_vals);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+  }
+
+  std::vector<int64_t> sc((size_t)nranks, 0), rc;
+  ScratchBuf<int> d_ord;
+  DevBuf<int> q_send(dc), q_recv(dc);
+  if (n_q > 0) {
+    ScratchBuf<int> d_coord;
+    if (!d_coord.ensure((size_t)n_q, st)) return false;
+    k_i32_mod_p<<<grid_for(n_q), kBlockSize, 0, st>>>(n_q, nranks, d_qids, d_coord.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !order_by_owner_i32(st, n_q, nranks, d_coord.ptr, &d_ord, &sc) ||
+        !q_send.ensure((size_t)n_q) || !gather_i32(st, n_q, d_ord.ptr, d_qids, q_send.ptr)) {
+      return false;
+    }
+  }
+  if (!device_alltoallv(dc, q_send, sc, q_recv, rc)) return false;
+  q_send.reset();
+
+  DevBuf<int> rep_send(dc), rep_recv(dc);
+  int n_qr = (int)q_recv.len;
+  if (n_qr > 0) {
+    if (!rep_send.ensure((size_t)n_qr)) return false;
+    k_coord_lookup_i32<<<grid_for(n_qr), kBlockSize, 0, st>>>(n_qr, q_recv.ptr, d_table, n_table,
+                                                              fallback, rep_send.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  q_recv.reset();
+  if (!device_alltoallv_known(dc, rep_send, rc, sc, rep_recv)) return false;
+  rep_send.reset();
+
+  if (n_q > 0) {
+    if (!scatter_i32(st, n_q, d_ord.ptr, rep_recv.ptr, d_out_vals)) return false;
+  }
+  return true;
+}
+
 // Send each hub pin to the coarse vertex owner. |e| is the sum of the fragment lengths.
 // Hubs with |e| <= hub_cap are gathered to the original hub owner.
 bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
@@ -742,6 +912,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
 
   const int64_t body_pins = (n_src_hubs > 0) ? (int64_t)rem_data.len : 0;
 
+  // Step A: Route active source-hub metadata (owner, weight) to coordinator coord(e) = e % P.
+  // Memory & comm scale O(H_loc) per rank instead of O(H * P).
   ScratchBuf<uint64_t> own_pairs, w_pairs;
   int n_own = 0, n_w = 0;
   {
@@ -751,8 +923,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       if (!loc_own.ensure((size_t)n_src_hubs, st)) return false;
       if (!unit && !loc_w.ensure((size_t)n_src_hubs, st)) return false;
       k_pack_src_meta<<<grid_for(n_src_hubs), kBlockSize, 0, st>>>(
-          n_src_hubs, rem_ptr.ptr, rem_ids.ptr, g.hub_owner.ptr, unit ? nullptr : g.hub_w.ptr, unit ? 0 : 1,
-          loc_own.ptr, unit ? nullptr : loc_w.ptr);
+          n_src_hubs, rem_ptr.ptr, rem_ids.ptr, g.hub_owner.ptr, unit ? nullptr : g.hub_w.ptr,
+          unit ? 0 : 1, loc_own.ptr, unit ? nullptr : loc_w.ptr);
       if (cudaGetLastError() != cudaSuccess ||
           !cub_sort_unique_u64(st, (int64_t)n_src_hubs, loc_own.ptr, &uniq_own, &n_uo, true)) {
         return false;
@@ -765,26 +937,11 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
         loc_w.reset();
       }
     }
-    ScratchBuf<uint64_t> all_own;
-    if (!allgather_u64(dc, &uniq_own, &all_own)) return false;
-    int64_t n_go = 0;
-    if (!cub_sort_unique_u64(st, (int64_t)all_own.len, all_own.ptr, &own_pairs, &n_go, false)) {
-      return false;
-    }
-    if (n_go > std::numeric_limits<int>::max()) return false;
-    n_own = (int)n_go;
-    if (!unit) {
-      ScratchBuf<uint64_t> all_w;
-      if (!allgather_u64(dc, &uniq_w, &all_w)) return false;
-      int64_t n_gw = 0;
-      if (!cub_sort_unique_u64(st, (int64_t)all_w.len, all_w.ptr, &w_pairs, &n_gw, false)) {
-        return false;
-      }
-      if (n_gw > std::numeric_limits<int>::max()) return false;
-      n_w = (int)n_gw;
-    }
+    if (!route_u64_by_hi32_mod_p(dc, &uniq_own, &own_pairs, &n_own)) return false;
+    if (!unit && !route_u64_by_hi32_mod_p(dc, &uniq_w, &w_pairs, &n_w)) return false;
   }
 
+  // Step B: Route hub pins to coarse vertex owners and deduplicate local hub fragments.
   DevBuf<int> loc_ids(dc), loc_data(dc);
   DevBuf<int64_t> loc_ptr(dc);
   {
@@ -817,8 +974,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       ScratchBuf<int64_t> d_pcur;
       if (!d_pcur.upload(pdisp, st) || !send_pins.ensure((size_t)tot_send)) return false;
       k_frag_pack_owner<<<grid_for(tot_pins), kBlockSize, sm2, st>>>(
-          tot_pins, n_src_hubs, n_new, nranks, o->v0.ptr, rem_ids.ptr, rem_ptr.ptr, rem_data.ptr, d_pcur.ptr,
-          send_pins.ptr);
+          tot_pins, n_src_hubs, n_new, nranks, o->v0.ptr, rem_ids.ptr, rem_ptr.ptr, rem_data.ptr,
+          d_pcur.ptr, send_pins.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     if (!device_alltoallv(dc, send_pins, pin_sc, recv_pins, pin_rc)) return false;
@@ -841,38 +998,101 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
     }
   }
 
+  // Step C: Resolve global fragment sizes, owners, and weights for each local hub via coordinator.
   int n_loc = (int)loc_ids.len;
-  ScratchBuf<uint64_t> sz_pairs;
-  int n_sz = 0;
-  {
-    ScratchBuf<uint64_t> packed, all_sz;
-    if (n_loc > 0) {
-      if (loc_ptr.len != (size_t)n_loc + 1) return false;
-      if (!packed.ensure((size_t)n_loc, st)) return false;
-      k_pack_run_len<<<grid_for(n_loc), kBlockSize, 0, st>>>(n_loc, loc_ids.ptr, loc_ptr.ptr,
-                                                            packed.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-    }
-    if (!allgather_u64(dc, &packed, &all_sz)) return false;
-    if (!sum_gathered_id_lens(st, &all_sz, &sz_pairs, &n_sz)) return false;
-  }
-
-  ScratchBuf<int> keep, unsh, gsz, owner;
-  int n_kept = 0;
+  ScratchBuf<int> keep, unsh, gsz, owner, loc_w;
   if (n_loc > 0) {
+    if (loc_ptr.len != (size_t)n_loc + 1) return false;
     if (!keep.ensure((size_t)n_loc, st) || !unsh.ensure((size_t)n_loc, st) ||
         !gsz.ensure((size_t)n_loc, st) || !owner.ensure((size_t)n_loc, st)) {
       return false;
     }
-    k_direct_classify<<<grid_for(n_loc), kBlockSize, 0, st>>>(
-        n_loc, hub_cap, nranks, loc_ids.ptr, loc_ptr.ptr, sz_pairs.ptr, n_sz, own_pairs.ptr, n_own,
-        keep.ptr, unsh.ptr, gsz.ptr, owner.ptr);
+    if (!unit && !loc_w.ensure((size_t)n_loc, st)) return false;
+  }
+
+  if (nranks <= 1) {
+    if (n_loc > 0) {
+      ScratchBuf<uint64_t> packed, sz_pairs;
+      int n_sz = 0;
+      if (!packed.ensure((size_t)n_loc, st)) return false;
+      k_pack_run_len<<<grid_for(n_loc), kBlockSize, 0, st>>>(n_loc, loc_ids.ptr, loc_ptr.ptr,
+                                                            packed.ptr);
+      if (cudaGetLastError() != cudaSuccess ||
+          !sum_gathered_id_lens(st, &packed, &sz_pairs, &n_sz)) {
+        return false;
+      }
+      k_direct_classify<<<grid_for(n_loc), kBlockSize, 0, st>>>(
+          n_loc, hub_cap, nranks, loc_ids.ptr, loc_ptr.ptr, sz_pairs.ptr, n_sz, own_pairs.ptr,
+          n_own, keep.ptr, unsh.ptr, gsz.ptr, owner.ptr);
+      if (!unit) {
+        k_coord_lookup_i32<<<grid_for(n_loc), kBlockSize, 0, st>>>(n_loc, loc_ids.ptr, w_pairs.ptr,
+                                                                   n_w, 1, loc_w.ptr);
+      }
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+  } else {
+    std::vector<int64_t> q_sc((size_t)nranks, 0), q_rc;
+    ScratchBuf<int> q_ord;
+    DevBuf<int64_t> q_send(dc), q_recv(dc);
+    if (n_loc > 0) {
+      ScratchBuf<int> q_coord;
+      if (!q_coord.ensure((size_t)n_loc, st)) return false;
+      k_i32_mod_p<<<grid_for(n_loc), kBlockSize, 0, st>>>(n_loc, nranks, loc_ids.ptr, q_coord.ptr);
+      if (cudaGetLastError() != cudaSuccess ||
+          !order_by_owner_i32(st, n_loc, nranks, q_coord.ptr, &q_ord, &q_sc) ||
+          !q_send.ensure((size_t)n_loc)) {
+        return false;
+      }
+      k_pack_ordered_run_len<<<grid_for(n_loc), kBlockSize, 0, st>>>(
+          n_loc, q_ord.ptr, loc_ids.ptr, loc_ptr.ptr, q_send.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (!device_alltoallv(dc, q_send, q_sc, q_recv, q_rc)) return false;
+    q_send.reset();
+
+    DevBuf<int64_t> rep_send(dc), rep_recv(dc);
+    DevBuf<int> w_rep_send(dc), w_rep_recv(dc);
+    int64_t n_qr64 = (int64_t)q_recv.len;
+    if (n_qr64 > std::numeric_limits<int>::max()) return false;
+    int n_qr = (int)n_qr64;
+    if (n_qr > 0) {
+      ScratchBuf<uint64_t> q_copy, sz_pairs;
+      int n_sz = 0;
+      if (!q_copy.ensure((size_t)n_qr, st) ||
+          cudaMemcpyAsync(q_copy.ptr, q_recv.ptr, (size_t)n_qr * sizeof(uint64_t),
+                          cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+          !sum_gathered_id_lens(st, &q_copy, &sz_pairs, &n_sz) ||
+          !rep_send.ensure((size_t)n_qr) || (!unit && !w_rep_send.ensure((size_t)n_qr))) {
+        return false;
+      }
+      k_coord_answer_hub_queries<<<grid_for(n_qr), kBlockSize, 0, st>>>(
+          n_qr, q_recv.ptr, sz_pairs.ptr, n_sz, own_pairs.ptr, n_own, unit, w_pairs.ptr, n_w,
+          rep_send.ptr, unit ? nullptr : w_rep_send.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    q_recv.reset();
+    if (!device_alltoallv_known(dc, rep_send, q_rc, q_sc, rep_recv)) return false;
+    rep_send.reset();
+    if (!unit) {
+      if (!device_alltoallv_known(dc, w_rep_send, q_rc, q_sc, w_rep_recv)) return false;
+      w_rep_send.reset();
+    }
+    if (n_loc > 0) {
+      k_unpack_hub_query_reply<<<grid_for(n_loc), kBlockSize, 0, st>>>(
+          n_loc, q_ord.ptr, rep_recv.ptr, unit ? nullptr : w_rep_recv.ptr, unit, gsz.ptr,
+          owner.ptr, unit ? nullptr : loc_w.ptr);
+      k_direct_classify_resolved<<<grid_for(n_loc), kBlockSize, 0, st>>>(
+          n_loc, hub_cap, nranks, loc_ptr.ptr, gsz.ptr, owner.ptr, keep.ptr, unsh.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+  }
+  own_pairs.reset();
+
+  int n_kept = 0;
+  if (n_loc > 0) {
     ScratchBuf<int64_t> slot;
     int64_t n_kept64 = 0;
-    if (cudaGetLastError() != cudaSuccess ||
-        !build_csr_ptr_from_i32(st, keep.ptr, n_loc, &slot, &n_kept64)) {
-      return false;
-    }
+    if (!build_csr_ptr_from_i32(st, keep.ptr, n_loc, &slot, &n_kept64)) return false;
     if (n_kept64 > std::numeric_limits<int>::max()) return false;
     n_kept = (int)n_kept64;
     if (n_kept > 0) {
@@ -884,10 +1104,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
         return false;
       }
       if (!unit && !o->hub_w.ensure((size_t)n_kept)) return false;
-      k_emit_kept_hubs<<<grid_for(n_loc), kBlockSize, 0, st>>>(
-          n_loc, keep.ptr, slot.ptr, loc_ids.ptr, loc_ptr.ptr, gsz.ptr, owner.ptr, unit, n_w,
-          w_pairs.ptr, o->hub_ids.ptr, o->hub_size.ptr, o->hub_owner.ptr, out_len.ptr,
-          src_begin.ptr, unit ? nullptr : o->hub_w.ptr);
+      k_emit_kept_hubs_resolved<<<grid_for(n_loc), kBlockSize, 0, st>>>(
+          n_loc, keep.ptr, slot.ptr, loc_ids.ptr, loc_ptr.ptr, gsz.ptr, owner.ptr, unit,
+          unit ? nullptr : loc_w.ptr, o->hub_ids.ptr, o->hub_size.ptr, o->hub_owner.ptr,
+          out_len.ptr, src_begin.ptr, unit ? nullptr : o->hub_w.ptr);
       int64_t tot_kept = 0;
       if (cudaGetLastError() != cudaSuccess ||
           !build_csr_ptr_from_i32(st, out_len.ptr, n_kept, &o->hub_ptr, &tot_kept)) {
@@ -901,6 +1121,7 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       }
     }
   }
+  loc_w.reset();
 
   std::vector<int64_t> usc((size_t)nranks, 0), urc;
   DevBuf<int> usend(dc), urecv(dc);
@@ -977,8 +1198,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
         }
         if (!unit && !unsh_w->ensure((size_t)n_unsh)) return false;
         k_emit_unsharded_meta<<<grid_for(n_u), kBlockSize, 0, st>>>(
-            n_u, unsh_flag.ptr, unsh_slot.ptr, uniq.ptr, run_sz.ptr, unit, n_w, w_pairs.ptr,
-            unsh_ids->ptr, unsh_len.ptr, unsh_src.ptr, unit ? nullptr : unsh_w->ptr);
+            n_u, unsh_flag.ptr, unsh_slot.ptr, uniq.ptr, run_sz.ptr, /*unit=*/true, 0, nullptr,
+            unsh_ids->ptr, unsh_len.ptr, unsh_src.ptr, nullptr);
         int64_t tot_unsh = 0;
         if (cudaGetLastError() != cudaSuccess ||
             !build_csr_ptr_from_i32(st, unsh_len.ptr, n_unsh, unsh_ptr, &tot_unsh)) {
@@ -993,6 +1214,12 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       }
     }
   }
+  if (!unit) {
+    if (!query_coord_u64_table(dc, unsh_ids->ptr, (int)unsh_ids->len, w_pairs.ptr, n_w, 1,
+                               unsh_w->ptr)) {
+      return false;
+    }
+  }
 
   return cudaStreamSynchronize(st) == cudaSuccess;
 }
@@ -1002,7 +1229,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
 bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
                         const DevBuf<int>& d_map_loc, int n_new, const DevBuf<int>& d_v0_new,
                         const DevBuf<int>& d_vw_new_loc, bool fanout, bool build_inc,
-                        DeviceDistGraph* out, bool locked_direct) {
+                        DeviceDistGraph* out, bool locked_direct,
+                        const DeviceVertexHalo* opt_halo) {
   if (!out || n_new < 0 || d_v0_new.len != (size_t)dc.nranks + 1) return false;
   cudaStream_t st = dc.stream;
 
@@ -1014,7 +1242,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
 
   // Pull ghost map entries for remote pins in g.owned_data.
   DeviceVertexHalo tmp_halo;
-  const DeviceVertexHalo* halo = &g.vtx_halo;
+  const DeviceVertexHalo* halo = (opt_halo && opt_halo->ready) ? opt_halo : &g.vtx_halo;
   DevBuf<int> d_map_ext(dc);
   const int* map_ext_ptr = d_map_loc.ptr;
   const int* ghost_gid_ptr = nullptr;

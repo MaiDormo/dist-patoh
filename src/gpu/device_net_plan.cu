@@ -598,7 +598,7 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
       g->hub_fwd_2t_plan.reset();
       g->hub_rev_2t_plan.reset();
       g->vtx_halo.ready = false;
-      return device_ensure_net_plans(dc, g);
+      return true;
     }
   }
   g->inc_deferred = false;

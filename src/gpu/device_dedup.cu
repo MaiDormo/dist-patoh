@@ -92,6 +92,20 @@ __global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool 
   atomicAdd(&rank_net_cnt[dest], 1);
 }
 
+__global__ void k_dedup_reclassify_hash(int n_owned, int nranks, const uint64_t* __restrict__ hash,
+                                        const int* __restrict__ len, int* __restrict__ out_dest,
+                                        int* __restrict__ rank_net_cnt) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_owned) return;
+  if (len[i] <= 1) {
+    out_dest[i] = -1;
+    return;
+  }
+  int dest = (int)(hash[i] % (uint64_t)nranks);
+  out_dest[i] = dest;
+  atomicAdd(&rank_net_cnt[dest], 1);
+}
+
 __global__ void k_dedup_fill_headers(
     int n_owned, int rank, bool unit_net_w, const int* __restrict__ owned_w,
     const uint64_t* __restrict__ hash, const int* __restrict__ dest, const int* __restrict__ len,
@@ -320,9 +334,8 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
         return false;
       }
       if (n_owned > 0) {
-        k_dedup_classify_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-            n_owned, g->nnets, dc.nranks, /*majority_owner=*/false, g->v0.ptr, g->owned_ids.ptr,
-            g->owned_ptr.ptr, g->owned_data.ptr, d_hash.ptr, d_dest.ptr, d_len.ptr, d_rank_cnt.ptr);
+        k_dedup_reclassify_hash<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+            n_owned, dc.nranks, d_hash.ptr, d_len.ptr, d_dest.ptr, d_rank_cnt.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
       if (!d_rank_cnt.download(rank_net_cnt)) return false;

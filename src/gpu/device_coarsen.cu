@@ -562,6 +562,10 @@ __global__ void k_propose_root_cta(
   int wr = loc_weight[li];
   int r_comm = loc_comm_id ? loc_comm_id[li] : 0;
 
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int nwarps = blockDim.x >> 5;
+
   int64_t mb = root_ptr[li], me = root_ptr[li + 1];
   int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
   for (int64_t mi = mb; mi < me; ++mi) {
@@ -575,12 +579,12 @@ __global__ void k_propose_root_cta(
       int64_t lo = (phase == 0) ? nb : tail_beg;
       int64_t hi = (phase == 0) ? head_end : ne;
       int64_t stp = (phase == 0) ? 1 : tail_step;
-      for (int64_t ti = lo; ti < hi; ti += stp) {
+      for (int64_t ti = lo + (int64_t)wid * stp; ti < hi; ti += (int64_t)nwarps * stp) {
         int e = v_nets[ti];
         int64_t add = e_add[e];
         if (add <= 0) continue;
         int64_t pb = e_ptr[e], pe = e_ptr[e + 1];
-        for (int64_t p = pb + threadIdx.x; p < pe; p += blockDim.x) {
+        for (int64_t p = pb + lane; p < pe; p += 32) {
           int eu = e_pins[p];
           if (eu == m_li || eu < 0 || eu >= ext_len) continue;
           int c = parent_ext[eu];
@@ -2178,7 +2182,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   d_loc_rid.reset();
 
   if (!device_remap_graph(dc, g, res.coarse_of, ncoarse, d_v0_new, d_loc_vw_new, /*fanout=*/true,
-                          /*build_inc=*/false, &res.coarse, params.locked_direct)) {
+                          /*build_inc=*/false, &res.coarse, params.locked_direct, &coarsen_halo)) {
     return false;
   }
   d_loc_vw_new.reset();
