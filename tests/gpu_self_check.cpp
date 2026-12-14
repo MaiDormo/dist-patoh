@@ -2093,6 +2093,28 @@ bool test_mtx_and_mpi_fixes(int rank, int nranks) {
   return all_ok != 0;
 }
 
+bool test_phase1_safety(const gpu::DeviceComm& dc, const DistGraph& rmat, int rank) {
+  int local_ok = 1;
+  // Undersized halo_pull / halo_push_or inputs must fail cleanly (not OOB/null crash).
+  gpu::DeviceDistGraph dg;
+  if (!gpu::upload_from_host(rmat, &dg) || !gpu::device_ensure_net_plans(dc, &dg)) {
+    local_ok = 0;
+  } else if (dg.loc > 1) {
+    gpu::DevBuf<int> bad_loc(dc), ext_out(dc);
+    if (!bad_loc.ensure((size_t)(dg.loc - 1))) local_ok = 0;
+    else if (gpu::device_halo_pull(dc, dg.vtx_halo, bad_loc, &ext_out)) local_ok = 0;
+    if (dc.nranks > 1 && dg.vtx_halo.n_ghost > 0) {
+      gpu::DevBuf<uint32_t> bad_ext(dc), loc_out(dc);
+      if (!bad_ext.ensure((size_t)dg.loc)) local_ok = 0;
+      else if (gpu::device_halo_push_or(dc, dg.vtx_halo, bad_ext, &loc_out)) local_ok = 0;
+    }
+  }
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s phase1_safety\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
   ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
@@ -2116,6 +2138,7 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_local_net_plans(dc, hub, "hub512_weighted") && ok;
   ok = test_vertex_halo(dc, rmat, "rmat14") && ok;
   ok = test_vertex_halo(dc, hub, "hub512_weighted") && ok;
+  ok = test_phase1_safety(dc, rmat, rank) && ok;
 
   ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
   ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

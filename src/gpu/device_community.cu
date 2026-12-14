@@ -609,6 +609,22 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
       !d_ship_src.ensure((size_t)n_ship, st)) {
     return false;
   }
+  if (n_ship > 0) {
+    std::vector<int64_t> dedup_rc64;
+    if (!count_hi32_and_extract_lo32(st, (int64_t)n_ship, dc.nranks, d_ship_keys.ptr, &dedup_rc64,
+                                     d_ship_src.ptr)) {
+      return false;
+    }
+    int cur_disp = 0;
+    for (int r = 0; r < dc.nranks; ++r) {
+      ship_disp[(size_t)r] = cur_disp;
+      rank_cnt[(size_t)r] = (int)dedup_rc64[(size_t)r];
+      if (r != dc.rank) cur_disp += rank_cnt[(size_t)r];
+    }
+  } else {
+    std::fill(rank_cnt.begin(), rank_cnt.end(), 0);
+    std::fill(ship_disp.begin(), ship_disp.end(), 0);
+  }
   if (loc_cnt > 0) {
     k_fill_loc_small_meta<<<grid_for(loc_cnt), kBlockSize, 0, st>>>(
         loc_cnt, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, d_loc_src.ptr, d_loc_meta.ptr,

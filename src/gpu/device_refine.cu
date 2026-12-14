@@ -525,7 +525,9 @@ __global__ void k_jet_suppress_owned(int n_owned, int tau_net, int crit_lim, int
     int eu = owned_ext ? owned_ext[p]
                        : dev_vtx_to_ext(owned_data[p], v_lo, v_hi, loc, ghost_gid, n_ghost);
     if (eu < 0 || eu == best_eu) continue;
-    if ((int)(uint32_t)((uint64_t)cand_gp_ext[eu] >> 32) != INT_MIN) suppressed_ext[eu] = 1u;
+    if ((int)(uint32_t)((uint64_t)cand_gp_ext[eu] >> 32) != INT_MIN) {
+      atomicExch(&suppressed_ext[eu], 1u);
+    }
   }
 }
 

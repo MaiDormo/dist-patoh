@@ -62,7 +62,9 @@ __device__ float lse_block_max(float v) {
     if (lane == 0) sm[0] = v;
   }
   __syncthreads();
-  return sm[0];
+  float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ float lse_block_sum(float v) {
@@ -78,7 +80,9 @@ __device__ float lse_block_sum(float v) {
     if (lane == 0) sm[0] = v;
   }
   __syncthreads();
-  return sm[0];
+  float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ double lse_block_sum_d(double v) {
@@ -94,7 +98,9 @@ __device__ double lse_block_sum_d(double v) {
     if (lane == 0) sm[0] = v;
   }
   __syncthreads();
-  return sm[0];
+  double res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ int lse_pin_li(int gid, int v_lo, int loc) {

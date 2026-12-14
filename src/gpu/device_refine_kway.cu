@@ -403,7 +403,9 @@ __global__ void k_kway_jet_suppress_owned(
     int ev = owned_ext ? owned_ext[p]
                        : dev_vtx_to_ext(owned_data[p], v_lo, v_hi, loc, ghost_gid, n_ghost);
     if (ev < 0 || ev == best_ev) continue;
-    if ((int)(uint32_t)((uint64_t)cand_gp_ext[ev] >> 32) != INT_MIN) suppressed_ext[ev] = 1u;
+    if ((int)(uint32_t)((uint64_t)cand_gp_ext[ev] >> 32) != INT_MIN) {
+      atomicExch(&suppressed_ext[ev], 1u);
+    }
   }
 }
 

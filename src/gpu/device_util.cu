@@ -307,8 +307,10 @@ bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
       size_t skip = 0;
       while (skip < h_u.size() && h_u[skip] < 0) ++skip;
       n_uniq = (int)(h_u.size() - skip);
-      if (n_uniq > 0 && cudaMemcpyAsync(d_uniq->ptr, h_u.data() + skip, (size_t)n_uniq * sizeof(int),
-                                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+      if (n_uniq > 0 &&
+          (cudaMemcpyAsync(d_uniq->ptr, h_u.data() + skip, (size_t)n_uniq * sizeof(int),
+                           cudaMemcpyHostToDevice, st) != cudaSuccess ||
+           cudaStreamSynchronize(st) != cudaSuccess)) {
         return false;
       }
     }
@@ -352,20 +354,27 @@ static bool cub_sort_unique_u64_impl(cudaStream_t st, int64_t count, const uint6
 
   size_t b_sort = 0, b_uniq = 0;
   if (cub::DeviceRadixSort::SortKeys(nullptr, b_sort, d_keys, d_sorted.ptr, count, 0, end_bit,
-                                     st) != cudaSuccess ||
-      cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_sorted.ptr, d_nuniq.ptr, count,
-                                st) != cudaSuccess) {
+                                     st) != cudaSuccess) {
     return false;
   }
   ScratchBuf<uint8_t> d_tmp;
-  if (!d_tmp.ensure(std::max<size_t>(1, std::max(b_sort, b_uniq)), st)) return false;
+  if (!d_tmp.ensure(std::max<size_t>(1, b_sort), st)) return false;
   if (cub::DeviceRadixSort::SortKeys(d_tmp.ptr, b_sort, d_keys, d_sorted.ptr, count, 0, end_bit,
                                      st) != cudaSuccess) {
     return false;
   }
   // Drop the unsorted keys before allocating the unique output.
-  if (d_keys_io) d_keys_io->reset();
+  if (d_keys_io) {
+    if (d_keys_io->stream && d_keys_io->stream != st &&
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    d_keys_io->reset();
+  }
   if (!d_uniq->ensure((size_t)count, st) ||
+      cub::DeviceSelect::Unique(nullptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, count,
+                                st) != cudaSuccess ||
+      !d_tmp.ensure(std::max<size_t>(1, b_uniq), st) ||
       cub::DeviceSelect::Unique(d_tmp.ptr, b_uniq, d_sorted.ptr, d_uniq->ptr, d_nuniq.ptr, count,
                                 st) != cudaSuccess) {
     return false;

@@ -232,7 +232,8 @@ bool halo_pull_typed(const gpu::DeviceComm& dc, const gpu::DeviceVertexHalo& hal
   int loc = halo.loc;
   int ng = halo.n_ghost;
   if (!d_ext_out->ensure((size_t)(loc + ng))) return false;
-  if (loc > 0 && d_loc_in.len >= (size_t)loc) {
+  if (loc > 0) {
+    if (d_loc_in.len < (size_t)loc || !d_loc_in.ptr) return false;
     if (cudaMemcpyAsync(d_ext_out->ptr, d_loc_in.ptr, (size_t)loc * sizeof(T),
                         cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
       return false;
@@ -355,7 +356,8 @@ bool device_halo_push_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
   if (dc.nranks <= 1) return true;
 
   DevBuf<int> d_send(dc), d_recv(dc);
-  if (ng > 0 && d_ext_flags.len >= (size_t)(loc + ng)) {
+  if (ng > 0) {
+    if (d_ext_flags.len < (size_t)(loc + ng) || !d_ext_flags.ptr) return false;
     if (!d_send.ensure((size_t)ng) ||
         cudaMemcpyAsync(d_send.ptr, d_ext_flags.ptr + loc, (size_t)ng * sizeof(uint32_t),
                         cudaMemcpyDeviceToDevice, st) != cudaSuccess) {

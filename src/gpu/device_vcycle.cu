@@ -1534,7 +1534,7 @@ bool run_multi_vcycle_loop(const gpu::DeviceComm& dc, const gpu::DeviceComm* sel
       // Restore monotonic best partition and stop extra V-cycles if stalled
       if ((loc > 0 && cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)loc * sizeof(int),
                                       cudaMemcpyDeviceToDevice, st) != cudaSuccess) ||
-          !restore_fn()) {
+          cudaStreamSynchronize(st) != cudaSuccess || !restore_fn()) {
         return false;
       }
       break;
@@ -1962,8 +1962,9 @@ bool k2_refine_maybe_lse(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_
   if (!gpu::device_lse_range_refine(dc, &fine, lrp, &lr)) return false;
   bool keep = lse_beats_jet(lr, bal_jet, cut_jet);
   if (!keep) {
-    if (loc > 0 && cudaMemcpyAsync(fine.part.ptr, jet_part.ptr, (size_t)loc * sizeof(int),
-                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+    if ((loc > 0 && cudaMemcpyAsync(fine.part.ptr, jet_part.ptr, (size_t)loc * sizeof(int),
+                                    cudaMemcpyDeviceToDevice, st) != cudaSuccess) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
       return false;
     }
     fine.has_ghosts = false;
@@ -2246,7 +2247,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     if (!coarse_g.part.ensure((size_t)c_loc) ||
         (c_loc > 0 && cudaMemcpyAsync(coarse_g.part.ptr, coarse_g.comm_id.ptr,
                                       (size_t)c_loc * sizeof(int), cudaMemcpyDeviceToDevice,
-                                      st) != cudaSuccess)) {
+                                      st) != cudaSuccess) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
       return false;
     }
   }

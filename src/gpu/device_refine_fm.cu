@@ -179,7 +179,7 @@ __global__ void k_suppress_adj_centers(int n_owned, int v_lo, int v_hi, int hub_
                                        const int64_t* __restrict__ owned_ptr,
                                        const int* __restrict__ owned_data,
                                        const int* __restrict__ cand_rank,
-                                       uint8_t* __restrict__ suppressed) {
+                                       uint32_t* __restrict__ suppressed) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t eb = owned_ptr[i], ee = owned_ptr[i + 1];
@@ -203,7 +203,7 @@ __global__ void k_suppress_adj_centers(int n_owned, int v_lo, int v_hi, int hub_
     int v = owned_data[p];
     if (v >= v_lo && v < v_hi) {
       int r = cand_rank[v - v_lo];
-      if (r < INT_MAX && r > min_r) suppressed[r] = 1u;
+      if (r < INT_MAX && r > min_r) atomicExch(&suppressed[r], 1u);
     }
   }
 }
@@ -957,11 +957,11 @@ static bool build_fm_pockets_and_waves(cudaStream_t st, const DeviceDistGraph& g
     int b_target = std::min(max_pockets, std::max(1, (n_seeds + 95) / 96));
     int m_cand = std::min(n_seeds, b_target * 4);
     ScratchBuf<int> d_cand_rank;
-    ScratchBuf<uint8_t> d_suppressed;
+    ScratchBuf<uint32_t> d_suppressed;
     if (!d_cand_rank.ensure((size_t)loc, st) ||
         !fill_const_i32(st, loc, INT_MAX, d_cand_rank.ptr) ||
         !d_suppressed.ensure((size_t)m_cand, st) ||
-        cudaMemsetAsync(d_suppressed.ptr, 0, (size_t)m_cand * sizeof(uint8_t), st) != cudaSuccess) {
+        cudaMemsetAsync(d_suppressed.ptr, 0, (size_t)m_cand * sizeof(uint32_t), st) != cudaSuccess) {
       return false;
     }
     k_init_cand_rank<<<grid_for(m_cand), kBlockSize, 0, st>>>(m_cand, d_sv_sorted.ptr,
@@ -974,10 +974,10 @@ static bool build_fm_pockets_and_waves(cudaStream_t st, const DeviceDistGraph& g
     if (cudaGetLastError() != cudaSuccess) return false;
 
     std::vector<int> h_cand_v((size_t)m_cand);
-    std::vector<uint8_t> h_sup((size_t)m_cand);
+    std::vector<uint32_t> h_sup((size_t)m_cand);
     if (cudaMemcpyAsync(h_cand_v.data(), d_sv_sorted.ptr, (size_t)m_cand * sizeof(int),
                         cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaMemcpyAsync(h_sup.data(), d_suppressed.ptr, (size_t)m_cand * sizeof(uint8_t),
+        cudaMemcpyAsync(h_sup.data(), d_suppressed.ptr, (size_t)m_cand * sizeof(uint32_t),
                         cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess) {
       return false;
@@ -1774,7 +1774,7 @@ __global__ void k_pocket_fm_kway(
     int* __restrict__ part_out, int* __restrict__ out_moves, int64_t* __restrict__ out_gain) {
   __shared__ uint8_t sm_part[kFmBlockSize];
   __shared__ uint8_t sm_locked[kFmBlockSize];
-  __shared__ uint8_t sm_dirty[kFmBlockSize];
+  __shared__ uint32_t sm_dirty[kFmBlockSize];
   __shared__ uint8_t sm_dirty_list[kFmBlockSize];
   __shared__ uint8_t sm_hist_v[kFmBlockSize];
   __shared__ uint8_t sm_hist_to[kFmBlockSize];
@@ -2040,7 +2040,7 @@ __global__ void k_pocket_fm_kway(
         int64_t pb = pnet_pin_ptr[me], pe = pnet_pin_ptr[me + 1];
         for (int64_t pi = pb; pi < pe; ++pi) {
           int pv = (int)pnet_pins[pi];
-          if (pv != u && !sm_locked[pv]) sm_dirty[pv] = 1u;
+          if (pv != u && !sm_locked[pv]) atomicExch(&sm_dirty[pv], 1u);
         }
       }
     }

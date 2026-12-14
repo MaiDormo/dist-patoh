@@ -763,6 +763,7 @@ __device__ __forceinline__ void dev_cta_spectral_normalize(
     __syncthreads();
   }
   float mean = (sm_r0[0] > 0.0f) ? (sm_r1[0] / sm_r0[0]) : 0.0f;
+  __syncthreads();
   float lssq = 0.0f;
   for (int v = tid; v < n; v += kCtaThreads) {
     float xv = sm_x[v] - mean;
@@ -1148,6 +1149,7 @@ __global__ void k_fresh_ortho_step(int n, bool do_mix, const float* __restrict__
     __syncthreads();
   }
   double inv_norm0 = (sm_r0[0] > 1e-20) ? (1.0 / sm_r0[0]) : 0.0;
+  __syncthreads();
 
   for (int c = 0; c < kFreshDim; ++c) {
     float* yc = Y + (size_t)c * (size_t)n;
@@ -1318,7 +1320,8 @@ __global__ void k_fresh_spherical_kmeans(int n, uint64_t seed, const float* __re
           if (tid < s) sm_sum[tid] += sm_sum[tid + s];
           __syncthreads();
         }
-        cvec[c] = sm_sum[0];
+        if (tid == 0) cvec[c] = sm_sum[0];
+        __syncthreads();
       }
       if (tid == 0) {
         double sq = 0.0;

@@ -238,6 +238,7 @@ __global__ void k_diff_orth_norm_block(int n, const int* __restrict__ vw, double
     __syncthreads();
   }
   double mean = (sm_a[0] > 0.0) ? (sm_b[0] / sm_a[0]) : 0.0;
+  __syncthreads();
   double ssq = 0.0;
   for (int v = tid; v < n; v += blockDim.x) {
     double d = x[v] - mean;
@@ -464,7 +465,18 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
       !cub_sort_pairs_u64_i32(st, n, d_keys.ptr, &d_skeys, d_vals.ptr, &d_svals)) {
     return false;
   }
-  k_gather_sorted_vw<<<grid_for(n), kBlockSize, 0, st>>>(n, d_svals.ptr, d_vw_glob.ptr, d_sw.ptr);
+  const int* svals_ptr = d_svals.ptr;
+  DevBuf<int> d_svals_b(dc);
+  if (dc.nranks > 1) {
+    if (!d_svals_b.ensure((size_t)n) ||
+        (n > 0 && cudaMemcpyAsync(d_svals_b.ptr, d_svals.ptr, (size_t)n * sizeof(int),
+                                  cudaMemcpyDeviceToDevice, st) != cudaSuccess) ||
+        !device_broadcast(dc, d_svals_b, 0)) {
+      return false;
+    }
+    svals_ptr = d_svals_b.ptr;
+  }
+  k_gather_sorted_vw<<<grid_for(n), kBlockSize, 0, st>>>(n, svals_ptr, d_vw_glob.ptr, d_sw.ptr);
   int64_t tot_w = 0;
   if (cudaGetLastError() != cudaSuccess ||
       !build_csr_ptr_from_i32(st, d_sw.ptr, n, &d_w_pref, &tot_w)) {
@@ -490,7 +502,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
   int64_t best_imb = std::numeric_limits<int64_t>::max();
   for (int ti = 0; ti < n_fracs; ++ti) {
     int64_t th = std::max<int64_t>(1, (int64_t)std::llround(fracs[ti] * (double)tot_w));
-    k_assign_prefix_part<<<grid_for(n), kBlockSize, 0, st>>>(n, v_lo, v_hi, th, d_svals.ptr,
+    k_assign_prefix_part<<<grid_for(n), kBlockSize, 0, st>>>(n, v_lo, v_hi, th, svals_ptr,
                                                              d_w_pref.ptr, g->part.ptr);
     int64_t cut = 0;
     if (cudaGetLastError() != cudaSuccess || !device_cut_connectivity(dc, *g, &cut)) {
@@ -503,7 +515,7 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
       best_thresh = th;
     }
   }
-  k_assign_prefix_part<<<grid_for(n), kBlockSize, 0, st>>>(n, v_lo, v_hi, best_thresh, d_svals.ptr,
+  k_assign_prefix_part<<<grid_for(n), kBlockSize, 0, st>>>(n, v_lo, v_hi, best_thresh, svals_ptr,
                                                            d_w_pref.ptr, g->part.ptr);
   g->has_ghosts = false;
   g->ghost_bins = 0;
