@@ -2023,35 +2023,89 @@ __global__ void k_batched_coarsest_solve(
 
 // ---------- Kernel 3: Select Top-K Blocks + GPU Deep Polish (2-Opt Pair-Swap + Escape) ----------
 
-__global__ void k_select_topk_blocks(int B, int K_top, int64_t tot_w, double eps,
+__global__ void k_select_topk_blocks(int n, int B, int K_top, int64_t tot_w, double eps,
+                                     const uint8_t* __restrict__ parts,
                                      const int64_t* __restrict__ block_cut,
                                      const int64_t* __restrict__ block_w0,
                                      const int64_t* __restrict__ block_w1,
                                      int* __restrict__ top_idx) {
-  if (threadIdx.x != 0) return;
-  double cap = (1.0 + eps) * (double)tot_w / 2.0;
-  bool used[256];
-  for (int b = 0; b < B && b < 256; ++b) used[b] = false;
-  for (int t = 0; t < K_top; ++t) {
-    int best_b = -1;
-    bool best_bal = false;
-    int64_t best_cut = INT64_MAX;
-    int64_t best_imb = INT64_MAX;
-    for (int b = 0; b < B && b < 256; ++b) {
-      if (used[b]) continue;
-      int64_t w0 = block_w0[b], w1 = block_w1[b], c = block_cut[b];
-      bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
-      int64_t imb = dev_abs64(w0 - w1);
-      if (best_b < 0 || is_better_part(bal, c, imb, best_bal, best_cut, best_imb)) {
-        best_b = b;
-        best_bal = bal;
-        best_cut = c;
-        best_imb = imb;
+  __shared__ int sm_order[256];
+  __shared__ int sm_sel[32];
+  __shared__ uint8_t sm_used[256];
+  __shared__ int64_t sm_red[kCtaThreads / 32];
+  __shared__ int sm_sel_cnt;
+
+  int tid = threadIdx.x;
+  int Bc = (B < 256) ? B : 256;
+  int lim = (K_top < 32) ? K_top : 32;
+  if (tid == 0) {
+    double cap = (1.0 + eps) * (double)tot_w / 2.0;
+    for (int i = 0; i < Bc; ++i) {
+      sm_order[i] = i;
+      sm_used[i] = 0u;
+    }
+    for (int i = 1; i < Bc; ++i) {
+      int key = sm_order[i];
+      bool kb = ((double)block_w0[key] <= cap + 1e-6 && (double)block_w1[key] <= cap + 1e-6);
+      int64_t kc = block_cut[key], ki = dev_abs64(block_w0[key] - block_w1[key]);
+      int j = i - 1;
+      while (j >= 0) {
+        int cur = sm_order[j];
+        bool cb = ((double)block_w0[cur] <= cap + 1e-6 && (double)block_w1[cur] <= cap + 1e-6);
+        int64_t cc = block_cut[cur], ci = dev_abs64(block_w0[cur] - block_w1[cur]);
+        if (is_better_part(kb, kc, ki, cb, cc, ci)) {
+          sm_order[j + 1] = cur;
+          --j;
+        } else {
+          break;
+        }
+      }
+      sm_order[j + 1] = key;
+    }
+    sm_sel_cnt = 0;
+  }
+  __syncthreads();
+
+  int min_ham = n / 50;
+  if (min_ham < 1) min_ham = 1;
+  if (parts != nullptr && n > 0) {
+    for (int i = 0; i < Bc; ++i) {
+      int cur_sel = sm_sel_cnt;
+      if (cur_sel >= lim) break;
+      int b = sm_order[i];
+      const uint8_t* pb = parts + (size_t)b * (size_t)n;
+      bool ok = true;
+      for (int s = 0; s < cur_sel; ++s) {
+        const uint8_t* ps = parts + (size_t)sm_sel[s] * (size_t)n;
+        int64_t ldiff = 0;
+        for (int v = tid; v < n; v += kCtaThreads) ldiff += (pb[v] != ps[v]) ? 1 : 0;
+        int diff = (int)dev_block_sum_i64(ldiff, sm_red);
+        int hdist = (diff < n - diff) ? diff : (n - diff);
+        if (hdist < min_ham) {
+          ok = false;
+          break;
+        }
+      }
+      if (tid == 0 && ok) {
+        sm_sel[cur_sel] = b;
+        sm_used[i] = 1u;
+        sm_sel_cnt = cur_sel + 1;
+      }
+      __syncthreads();
+    }
+  }
+
+  if (tid == 0) {
+    int sel = sm_sel_cnt;
+    for (int i = 0; i < Bc && sel < lim; ++i) {
+      if (!sm_used[i]) {
+        sm_sel[sel++] = sm_order[i];
+        sm_used[i] = 1u;
       }
     }
-    if (best_b < 0) best_b = 0;
-    used[best_b] = true;
-    top_idx[t] = best_b;
+    for (int t = 0; t < K_top; ++t) {
+      top_idx[t] = (t < sel) ? sm_sel[t] : ((Bc > 0) ? sm_order[0] : 0);
+    }
   }
 }
 
@@ -2644,8 +2698,9 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       k_batched_spectral_finish<<<kFreshProjs, kCtaThreads, 0, st>>>(
           n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_proj_x.ptr,
           eps, d_proj_parts.ptr, d_proj_cut.ptr, d_proj_w0.ptr, d_proj_w1.ptr);
-      k_select_topk_blocks<<<1, 1, 0, st>>>(kFreshProjs, K_fresh, tot_w, eps, d_proj_cut.ptr,
-                                            d_proj_w0.ptr, d_proj_w1.ptr, d_proj_sel.ptr);
+      k_select_topk_blocks<<<1, kCtaThreads, 0, st>>>(n, kFreshProjs, K_fresh, tot_w, eps,
+                                                      d_proj_parts.ptr, d_proj_cut.ptr,
+                                                      d_proj_w0.ptr, d_proj_w1.ptr, d_proj_sel.ptr);
       k_copy_selected_parts<<<K_fresh, kCtaThreads, 0, st>>>(n, K_fresh, B, d_proj_sel.ptr,
                                                              d_proj_parts.ptr, d_block_parts.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
@@ -2711,8 +2766,10 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
           n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr,
           d_sf_proj_x.ptr, eps, d_sf_proj_parts.ptr, d_sf_proj_cut.ptr, d_sf_proj_w0.ptr,
           d_sf_proj_w1.ptr);
-      k_select_topk_blocks<<<1, 1, 0, st>>>(kFreshProjs, K_sf, tot_w, eps, d_sf_proj_cut.ptr,
-                                            d_sf_proj_w0.ptr, d_sf_proj_w1.ptr, d_sf_sel.ptr);
+      k_select_topk_blocks<<<1, kCtaThreads, 0, st>>>(n, kFreshProjs, K_sf, tot_w, eps,
+                                                      d_sf_proj_parts.ptr, d_sf_proj_cut.ptr,
+                                                      d_sf_proj_w0.ptr, d_sf_proj_w1.ptr,
+                                                      d_sf_sel.ptr);
       k_copy_selected_parts<<<K_sf, kCtaThreads, 0, st>>>(n, K_sf, B_r1, d_sf_sel.ptr,
                                                           d_sf_proj_parts.ptr, d_block_parts.ptr);
       stage.mark();
@@ -2731,8 +2788,9 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
       stage.mark();
     }
 
-    k_select_topk_blocks<<<1, 1, 0, st>>>(B_tot, K_top, tot_w, eps, d_block_cut.ptr, d_block_w0.ptr,
-                                          d_block_w1.ptr, d_top_idx.ptr);
+    k_select_topk_blocks<<<1, kCtaThreads, 0, st>>>(n, B_tot, K_top, tot_w, eps, d_block_parts.ptr,
+                                                    d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr,
+                                                    d_top_idx.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   } else {
     for (int i = 0; i < 9; ++i) stage.mark();

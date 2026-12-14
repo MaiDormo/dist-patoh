@@ -284,6 +284,11 @@ __global__ void k_add_shift_part(int loc, int shift, int* __restrict__ part_loc)
   if (li < loc) part_loc[li] += shift;
 }
 
+__global__ void k_flip_binary_part(int loc, int* __restrict__ part_loc) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li < loc) part_loc[li] = 1 - part_loc[li];
+}
+
 __global__ void k_fill_mod_part(int loc, int v_lo, int k, int shift, int* __restrict__ part_loc) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li < loc) part_loc[li] = shift + ((k > 1) ? ((v_lo + li) % k) : 0);
@@ -1255,15 +1260,25 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, const gpu::DeviceComm* s
                    : gpu::device_init_bisect(sdc, g, bp, init_seeds);
   if (!bi_ok) return false;
 
+  int kl = k / 2;
+  int kr = k - kl;
+  if (kl < kr) {
+    int64_t bw0 = 0, bw1 = 0;
+    if (!gpu::device_part_weights(sdc, *g, &bw0, &bw1)) return false;
+    if (bw0 > bw1 && loc > 0) {
+      k_flip_binary_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, g->part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      g->has_ghosts = false;
+      g->ghost_bins = 0;
+    }
+  }
+
   gpu::DevBuf<int> d_bi_part(sdc), d_out_part;
   if (!d_bi_part.ensure((size_t)loc) || !d_out_part.ensure((size_t)loc) ||
       (loc > 0 && cudaMemcpyAsync(d_bi_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
     return false;
   }
-
-  int kl = k / 2;
-  int kr = k - kl;
 
   if (kl == 1) {
     if (loc > 0) {
@@ -1637,6 +1652,10 @@ bool bisect_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   return true;
 }
 
+bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
+                             gpu::DeviceDistGraph* g, int k, const gpu::VCycleParams& params,
+                             gpu::KWayStats* ks);
+
 bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                         gpu::DeviceDistGraph* g, int k, int shift, const gpu::VCycleParams& params,
                         double max_leaf_w, gpu::KWayStats* acc_stats, int depth = 0) {
@@ -1664,6 +1683,34 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
     return true;
   }
 
+  // Once recursive splitting brings k <= 64, hand off to direct k-way V-cycle so odd k
+  // (e.g. k=33 from k=65) gets exact direct k-way balance instead of 50/50 splits on k=3.
+  if (k <= 64 && !params.force_recursive) {
+    gpu::VCycleParams kp = params;
+    kp.eps = std::max(0.0, rem_slack - 0.0005);
+    if (g->n < 65536) kp.vcycles = 1;
+    gpu::KWayStats sub_ks{};
+    if (!kway_direct_vcycle_impl(dc, self_dc, g, k, kp, &sub_ks)) return false;
+    if (acc_stats) {
+      acc_stats->ms_coarsen += sub_ks.ms_coarsen;
+      acc_stats->ms_init += sub_ks.ms_init;
+      acc_stats->ms_refine += sub_ks.ms_refine;
+      acc_stats->ms_comm_det += sub_ks.ms_comm_det;
+      acc_stats->ms_refine_finest += sub_ks.ms_refine_finest;
+      acc_stats->ms_final_rebal += sub_ks.ms_final_rebal;
+      acc_stats->peak_device_bytes =
+          std::max(acc_stats->peak_device_bytes, sub_ks.peak_device_bytes);
+    }
+    if (shift != 0 && loc > 0) {
+      k_add_shift_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, shift, g->part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+  }
+
+  int kl = k / 2;
+  int kr = k - kl;
+
   // Adaptive per-split tolerance preserving global leaf max weight <= max_leaf_w
   double d_rem = std::max(1.0, std::ceil(std::log2((double)k)));
   double split_eps = std::max(0.0005, (std::pow(1.0 + rem_slack, 1.0 / d_rem) - 1.0) * 0.85);
@@ -1674,15 +1721,24 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   if (!bisect_vcycle_impl(dc, self_dc, g, bp, &bst, depth == 0)) return false;
   if (acc_stats) accum_vcycle_phase_stats(bst, depth == 0 && params.prof, acc_stats);
 
+  // For odd k (kl < kr), ensure the heavier side always goes to kr (more parts).
+  if (kl < kr) {
+    int64_t bw0 = 0, bw1 = 0;
+    if (!gpu::device_part_weights(dc, *g, &bw0, &bw1)) return false;
+    if (bw0 > bw1 && loc > 0) {
+      k_flip_binary_part<<<grid_for(loc), kBlockSize, 0, st>>>(loc, g->part.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      g->has_ghosts = false;
+      g->ghost_bins = 0;
+    }
+  }
+
   gpu::DevBuf<int> d_bi_part(dc), d_out_part;
   if (!d_bi_part.ensure((size_t)loc) || !d_out_part.ensure((size_t)loc) ||
       (loc > 0 && cudaMemcpyAsync(d_bi_part.ptr, g->part.ptr, (size_t)loc * sizeof(int),
                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
     return false;
   }
-
-  int kl = k / 2;
-  int kr = k - kl;
 
   // Split ranks into a left communicator [0, nr_l) and a right communicator [nr_l, nranks).
   // The two sides coarsen, solve, and refine at the same time.

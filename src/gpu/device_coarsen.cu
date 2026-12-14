@@ -1231,9 +1231,29 @@ __global__ void k_arb_accept_count(int n_in, int v_lo, int v_hi, int nranks, int
 
   if (d < v_lo || d >= v_hi) return;
   int d_li = d - v_lo;
-  if (loc_parent[d_li] != d || target[d_li] >= 0) return;
+  if (loc_parent[d_li] != d) return;
 
+  int d_tgt = target[d_li];
   int64_t cap_w = loc_weight[d_li];
+  if (d_tgt >= 0) {
+    // Allow exact mutual heavy-edge pair (s -> d and d -> s) with deterministic d < s tie-break.
+    for (int k = pos; k < end; ++k) {
+      int ri = sorted_idx[k];
+      int64_t base = (int64_t)ri * 5;
+      int s = recv_buf[base + 0];
+      if (s == d_tgt && d < s) {
+        int ws = recv_buf[base + 4];
+        if (cap_w + (int64_t)ws <= (int64_t)c_max) {
+          acc_flag[ri] = 1;
+          int dest = dev_block_owner(s, nranks, v0);
+          atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]), 2ULL);
+        }
+        break;
+      }
+    }
+    return;
+  }
+
   for (int k = pos; k < end; ++k) {
     int ri = sorted_idx[k];
     int64_t base = (int64_t)ri * 5;
