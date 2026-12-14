@@ -30,6 +30,45 @@ __device__ __forceinline__ int dev_bucket_for_loss(int loss) {
   return b;
 }
 
+// Rebalancing bucket in [0..63]:
+//   0..15  : gain > 0, descending by gain/weight (best improving heavy moves first)
+//   16     : gain == 0
+//   17..63 : gain < 0, ascending by (-gain)/weight (cheapest loss per unit weight first)
+__device__ __forceinline__ int dev_rebal_bucket(int gain, int vw) {
+  uint64_t w = (vw > 1) ? (uint64_t)vw : 1ULL;
+  if (gain > 0) {
+    uint64_t r = ((uint64_t)(uint32_t)gain << 8) / w;
+    if (r == 0ULL) r = 1ULL;
+    int lg = 63 - __clzll(r);
+    int b = 15 - (lg >> 1);
+    return (b < 0) ? 0 : b;
+  }
+  if (gain == 0) return 16;
+  uint64_t loss = (uint64_t)(-(int64_t)gain);
+  uint64_t r = (loss << 8) / w;
+  if (r == 0ULL) r = 1ULL;
+  int lg = 63 - __clzll(r);
+  int b = 17 + lg;
+  return (b > 63) ? 63 : b;
+}
+
+// Ascending sort key for critical-bucket selection (smaller = better gain/weight).
+__device__ __forceinline__ uint32_t dev_rebal_sort_key(int gain, int vw) {
+  int64_t w = (vw > 1) ? (int64_t)vw : 1LL;
+  int64_t q = 0;
+  if (gain > 0) {
+    int64_t r = ((int64_t)gain * 256LL) / w;
+    q = -(r > 0 ? r : 1LL);
+  } else if (gain < 0) {
+    int64_t loss = -(int64_t)gain;
+    int64_t r = (loss * 256LL + w - 1) / w;
+    q = (r > 0) ? r : 1LL;
+  }
+  if (q < -2000000000LL) q = -2000000000LL;
+  if (q > 2000000000LL) q = 2000000000LL;
+  return (uint32_t)(q + 2000000000LL);
+}
+
 __device__ __forceinline__ int clamp_gain_i32(int64_t g) {
   if (g > 2000000000LL) return 2000000000;
   if (g < -2000000000LL) return -2000000000;
@@ -68,7 +107,7 @@ bool scatter_loc_cand_gp(cudaStream_t st, int loc, int v_lo, uint64_t round_seed
 bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_lo, int loc,
                                int64_t excess_w, const unsigned long long* d_loc_bw,
                                const int* d_bucket, const int* d_gains, const int* d_targets_opt,
-                               int* moved_out);
+                               int* moved_out, bool use_ratio_key = true);
 
 bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int over_p,
                                int64_t excess_w, bool gggp_mode, bool fallback_all,

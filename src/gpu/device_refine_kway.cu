@@ -21,6 +21,8 @@ using detail::build_owned_ext_scratch;
 using detail::clamp_gain_i32;
 using detail::dev_block_find_seg;
 using detail::dev_bucket_for_loss;
+using detail::dev_rebal_bucket;
+using detail::dev_rebal_sort_key;
 using detail::dev_mix64;
 using detail::dev_mix64_u64;
 using detail::dev_vtx_to_ext;
@@ -774,7 +776,7 @@ __global__ void k_kway_rebal_eval_small16(
 
   if (single_target >= 0) {
     int gi = clamp_gain_i32(base_g + conn[single_target]);
-    int b = dev_bucket_for_loss(-gi);
+    int b = dev_rebal_bucket(gi, (int)wv);
     out_gains[li] = gi;
     out_targets[li] = single_target;
     out_bucket[li] = b;
@@ -810,7 +812,7 @@ __global__ void k_kway_rebal_eval_small16(
     best_g = base_g + conn[min_p];
   }
   int gi = clamp_gain_i32(best_g);
-  int b = dev_bucket_for_loss(-gi);
+  int b = dev_rebal_bucket(gi, (int)wv);
   out_gains[li] = gi;
   out_targets[li] = best_p;
   out_bucket[li] = b;
@@ -875,7 +877,7 @@ __global__ void k_kway_rebal_eval_warp(
   if (single_target >= 0) {
     if (lane == 0) {
       int gi = clamp_gain_i32(base_g + sm_conn[wid][single_target]);
-      int b = dev_bucket_for_loss(-gi);
+      int b = dev_rebal_bucket(gi, (int)wv);
       out_gains[li] = gi;
       out_targets[li] = single_target;
       out_bucket[li] = b;
@@ -933,7 +935,7 @@ __global__ void k_kway_rebal_eval_warp(
       best_g = base_g + sm_conn[wid][min_p];
     }
     int gi = clamp_gain_i32(best_g);
-    int b = dev_bucket_for_loss(-gi);
+    int b = dev_rebal_bucket(gi, (int)wv);
     out_gains[li] = gi;
     out_targets[li] = best_p;
     out_bucket[li] = b;
@@ -1024,7 +1026,7 @@ __global__ void k_kway_rebal_eval_block(
   if (single_target >= 0) {
     if (lane == 0) {
       int gi = clamp_gain_i32(base_g + sm_conn[0][single_target]);
-      int b = dev_bucket_for_loss(-gi);
+      int b = dev_rebal_bucket(gi, (int)wv);
       out_gains[li] = gi;
       out_targets[li] = single_target;
       out_bucket[li] = b;
@@ -1080,7 +1082,7 @@ __global__ void k_kway_rebal_eval_block(
       best_g = base_g + sm_conn[0][min_p];
     }
     int gi = clamp_gain_i32(best_g);
-    int b = dev_bucket_for_loss(-gi);
+    int b = dev_rebal_bucket(gi, (int)wv);
     out_gains[li] = gi;
     out_targets[li] = best_p;
     out_bucket[li] = b;
@@ -1161,14 +1163,13 @@ __global__ void k_rebal_split_tcap_buckets(
 }
 
 __global__ void k_rebal_pack_masked_gains(int loc, int v_lo, const uint8_t* __restrict__ mask,
-                                          const int* __restrict__ gains, int* __restrict__ cur,
+                                          const int* __restrict__ gains,
+                                          const int* __restrict__ vw_loc, int* __restrict__ cur,
                                           uint64_t* __restrict__ keys, int* __restrict__ vals) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li >= loc || !mask[li]) return;
   int pos = atomicAdd(cur, 1);
-  int64_t loss = -(int64_t)gains[li];
-  int64_t clamped = loss + 1000000000LL;
-  uint32_t lkey = (clamped < 0) ? 0u : (clamped > 2000000000LL ? 2000000000u : (uint32_t)clamped);
+  uint32_t lkey = dev_rebal_sort_key(gains[li], vw_loc[li]);
   keys[pos] = ((uint64_t)lkey << 32) | (uint32_t)(v_lo + li);
   vals[pos] = li;
 }
@@ -1242,7 +1243,7 @@ bool select_segmented_prefix_by_group(cudaStream_t st, int loc, int v_lo, int k,
     return false;
   }
   k_rebal_pack_masked_gains<<<grid_for(loc), kBlockSize, 0, st>>>(
-      loc, v_lo, d_sel_mask, d_gains, d_cur.ptr, d_k1.ptr, d_v1.ptr);
+      loc, v_lo, d_sel_mask, d_gains, d_vw, d_cur.ptr, d_k1.ptr, d_v1.ptr);
   if (cudaGetLastError() != cudaSuccess ||
       !cub_sort_pairs_u64_i32(st, n_sel, d_k1.ptr, &d_sk1, d_v1.ptr, &d_sv1)) {
     return false;

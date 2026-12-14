@@ -567,10 +567,10 @@ __global__ void k_rebal_hist_and_tag(int loc, int over_p, const int* __restrict_
     out_bucket[li] = -1;
     return;
   }
-  int b = dev_bucket_for_loss(-gains[li]);
-  out_bucket[li] = b;
   int w = vw_loc[li];
   if (w < 1) w = 1;
+  int b = dev_rebal_bucket(gains[li], w);
+  out_bucket[li] = b;
   atomicAdd(&loc_bw[b], (unsigned long long)(uint32_t)w);
 }
 
@@ -590,14 +590,20 @@ __global__ void k_rebal_flip_strict(int loc, int cutoff_b, const int* __restrict
 }
 
 __global__ void k_rebal_pack_crit(int loc, int v_lo, int cutoff_b, const int* __restrict__ bucket,
-                                  const int* __restrict__ gains, int* __restrict__ cur,
-                                  uint64_t* __restrict__ keys, int* __restrict__ vals) {
+                                  const int* __restrict__ gains, const int* __restrict__ vw_opt,
+                                  int* __restrict__ cur, uint64_t* __restrict__ keys,
+                                  int* __restrict__ vals) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
   if (li >= loc || bucket[li] != cutoff_b) return;
   int pos = atomicAdd(cur, 1);
-  int64_t loss = -(int64_t)gains[li];
-  int64_t clamped = loss + 1000000000LL;
-  uint32_t lkey = (clamped < 0) ? 0u : (clamped > 2000000000LL ? 2000000000u : (uint32_t)clamped);
+  uint32_t lkey = 0u;
+  if (vw_opt) {
+    lkey = dev_rebal_sort_key(gains[li], vw_opt[li]);
+  } else {
+    int64_t loss = -(int64_t)gains[li];
+    int64_t clamped = loss + 1000000000LL;
+    lkey = (clamped < 0) ? 0u : (clamped > 2000000000LL ? 2000000000u : (uint32_t)clamped);
+  }
   keys[pos] = ((uint64_t)lkey << 32) | (uint32_t)(v_lo + li);
   vals[pos] = li;
 }
@@ -1308,7 +1314,7 @@ bool scatter_loc_cand_gp(cudaStream_t st, int loc, int v_lo, uint64_t round_seed
 bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_lo, int loc,
                                int64_t excess_w, const unsigned long long* d_loc_bw,
                                const int* d_bucket, const int* d_gains, const int* d_targets_opt,
-                               int* moved_out) {
+                               int* moved_out, bool use_ratio_key) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
 
@@ -1380,8 +1386,9 @@ bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_l
         !d_crit_w.ensure((size_t)n_crit, st)) {
       return false;
     }
-    k_rebal_pack_crit<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, cutoff_b, d_bucket, d_gains,
-                                                            d_cur.ptr, d_keys.ptr, d_vals.ptr);
+    k_rebal_pack_crit<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, v_lo, cutoff_b, d_bucket, d_gains, use_ratio_key ? g->vw.ptr : nullptr, d_cur.ptr,
+        d_keys.ptr, d_vals.ptr);
     if (cudaGetLastError() != cudaSuccess ||
         !cub_sort_pairs_u64_i32(st, n_crit, d_keys.ptr, &d_skeys, d_vals.ptr, &d_svals)) {
       return false;
@@ -1445,7 +1452,7 @@ bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int ove
   }
 
   return apply_bucket_prefix_rebal(dc, g, v_lo, loc, excess_w, d_loc_bw.ptr, d_bucket.ptr,
-                                   d_gains.ptr, nullptr, moved_out);
+                                   d_gains.ptr, nullptr, moved_out, !gggp_mode);
 }
 
 }  // namespace detail
