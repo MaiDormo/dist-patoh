@@ -16,6 +16,7 @@ struct DeviceComm;
 namespace detail {
 void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_bytes);
 void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes);
+void trim_all_gpu_pools();
 }  // namespace detail
 
 // Select this rank's GPU.

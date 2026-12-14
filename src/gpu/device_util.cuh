@@ -71,12 +71,7 @@ struct ScratchBuf {
     size_t req_bytes = n * sizeof(T);
     if (cudaMallocAsync(&ptr, req_bytes, st) != cudaSuccess) {
       (void)cudaGetLastError();
-      int dev = 0;
-      cudaMemPool_t pool = nullptr;
-      if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess &&
-          pool != nullptr) {
-        cudaMemPoolTrimTo(pool, 0);
-      }
+      trim_all_gpu_pools();
       if (cudaMallocAsync(&ptr, req_bytes, st) != cudaSuccess) {
         size_t f_b = 0, t_b = 0;
         (void)cudaGetLastError();

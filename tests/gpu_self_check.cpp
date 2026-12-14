@@ -2497,6 +2497,71 @@ bool test_phase6_coverage(const gpu::DeviceComm& dc, const DistGraph& rmat14, in
   return all_ok != 0;
 }
 
+bool test_mempool_safety(const gpu::DeviceComm& dc, int rank) {
+  int local_ok = 1;
+  auto fail = [&](const char* msg) {
+    std::fprintf(stderr, "[mempool_safety r%d] fail: %s\n", rank, msg);
+    local_ok = 0;
+  };
+
+  // 1. Bounded best-fit slab reuse: a tiny DevBuf must not pin a 16 MiB cached slab,
+  // while a matching-size (12 MiB <= 16 MiB <= 24 MiB) DevBuf should still reuse it.
+  gpu::detail::trim_all_gpu_pools();
+  {
+    gpu::DevBuf<int> big(dc);
+    if (!big.ensure(4ULL << 20)) {
+      fail("big_ensure");
+    } else {
+      void* big_ptr = big.ptr;
+      big.reset();  // returns 16 MiB slab to dc.free_pool
+
+      gpu::DevBuf<int> tiny(dc);
+      if (!tiny.ensure(1)) {
+        fail("tiny_ensure");
+      } else if (tiny.bytes() > (64LL << 10) || tiny.ptr == big_ptr) {
+        fail("tiny_pinned_oversized_slab");
+      }
+
+      gpu::DevBuf<int> big2(dc);
+      if (!big2.ensure(3ULL << 20)) {
+        fail("big2_ensure");
+      } else if (big2.ptr != big_ptr) {
+        fail("big2_missed_slab_reuse");
+      }
+      big2.reset();
+      tiny.reset();
+    }
+  }
+
+  // 2. Cross-pool OOM trim drains registered DeviceComm free_pool (used by ScratchBuf OOM path).
+  if (dc.free_pool.empty()) fail("expected_nonempty_free_pool");
+  gpu::detail::trim_all_gpu_pools();
+  if (!dc.free_pool.empty()) fail("trim_failed_to_drain_free_pool");
+
+  // 3. Outliving DeviceComm safety: DevBuf destroyed/reused after DeviceComm::reset must not UAF.
+  {
+    gpu::DeviceComm tmp_dc;
+    if (!gpu::init_device_comm(MPI_COMM_SELF, &tmp_dc)) {
+      fail("tmp_dc_init");
+    } else {
+      gpu::DevBuf<int> orphan(tmp_dc);
+      if (!orphan.ensure(1024)) {
+        fail("orphan_ensure");
+      } else {
+        tmp_dc.reset();
+        orphan.reset();  // must safely cudaFree instead of dereferencing destroyed tmp_dc
+        if (!orphan.ensure(512)) fail("orphan_fallback_ensure");
+        orphan.reset();
+      }
+    }
+  }
+
+  int all_ok = 0;
+  MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (rank == 0) std::printf("%s mempool_safety\n", all_ok ? "[PASS]" : "[FAIL]");
+  return all_ok != 0;
+}
+
 bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   bool ok = true;
   ok = test_mtx_and_mpi_fixes(rank, nranks) && ok;
@@ -2525,6 +2590,7 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_phase3_overflows(dc, rank, nranks) && ok;
   ok = test_phase4_fixes(dc, rank, nranks) && ok;
   ok = test_phase6_coverage(dc, rmat, rank, nranks) && ok;
+  ok = test_mempool_safety(dc, rank) && ok;
 
   ok = test_build_incidence_parity(dc, rmat, "rmat14") && ok;
   ok = test_build_incidence_parity(dc, hub, "hub512") && ok;

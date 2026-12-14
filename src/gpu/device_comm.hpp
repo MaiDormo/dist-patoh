@@ -16,6 +16,9 @@ namespace gpu {
 
 struct DeviceComm;
 void device_comm_destroy(DeviceComm* dc);
+namespace detail {
+void device_comm_moved(const DeviceComm* old_dc, const DeviceComm* new_dc) noexcept;
+}  // namespace detail
 
 // Optional per-rank communication and synchronization breakdown (populated when prof_enabled=true).
 struct CommProf {
@@ -145,7 +148,9 @@ struct DeviceComm {
         rma_bridge_buf(std::exchange(other.rma_bridge_buf, nullptr)),
         free_pool(std::move(other.free_pool)),
         prof_enabled(std::exchange(other.prof_enabled, false)),
-        prof(std::exchange(other.prof, CommProf{})) {}
+        prof(std::exchange(other.prof, CommProf{})) {
+    detail::device_comm_moved(&other, this);
+  }
 
   DeviceComm& operator=(DeviceComm&& other) noexcept {
     if (this != &other) {
@@ -178,6 +183,7 @@ struct DeviceComm {
       free_pool = std::move(other.free_pool);
       prof_enabled = std::exchange(other.prof_enabled, false);
       prof = std::exchange(other.prof, CommProf{});
+      detail::device_comm_moved(&other, this);
     }
     return *this;
   }
