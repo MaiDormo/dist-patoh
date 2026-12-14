@@ -135,11 +135,22 @@ __global__ void k_sum_cut_owned(int n_owned, bool unit_net_w, const int* __restr
                                 const int* __restrict__ sig0, const int* __restrict__ sig1,
                                 unsigned long long* __restrict__ cut_out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_owned) return;
-  if (sig0[i] > 0 && sig1[i] > 0) {
+  unsigned long long v = 0ULL;
+  if (i < n_owned && sig0[i] > 0 && sig1[i] > 0) {
     int w = (unit_net_w || !owned_w) ? 1 : owned_w[i];
     if (w < 1) w = 1;
-    atomicAdd(cut_out, (unsigned long long)(uint32_t)w);
+    v = (unsigned long long)(uint32_t)w;
+  }
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+  __shared__ unsigned long long sm[kBlockSize / 32];
+  int tid = threadIdx.x;
+  if ((tid & 31) == 0) sm[tid >> 5] = v;
+  __syncthreads();
+  if (tid < 32) {
+    int nw = blockDim.x >> 5;
+    unsigned long long s = (tid < nw) ? sm[tid] : 0ULL;
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (tid == 0 && s > 0ULL) atomicAdd(cut_out, s);
   }
 }
 
@@ -464,10 +475,13 @@ __global__ void k_mark_local_cands(int loc, int min_gain, const int* __restrict_
                                    const uint8_t* __restrict__ bnd, int* __restrict__ loc_active,
                                    int* __restrict__ active_cnt) {
   int li = blockIdx.x * blockDim.x + threadIdx.x;
-  if (li >= loc) return;
-  bool ok = (bnd[li] != 0) && (gains[li] >= min_gain);
-  loc_active[li] = ok ? 1 : 0;
-  if (ok) atomicAdd(active_cnt, 1);
+  bool ok = false;
+  if (li < loc) {
+    ok = (bnd[li] != 0) && (gains[li] >= min_gain);
+    loc_active[li] = ok ? 1 : 0;
+  }
+  uint32_t m = __ballot_sync(0xffffffffu, ok);
+  if ((threadIdx.x & 31) == 0 && m) atomicAdd(active_cnt, __popc(m));
 }
 
 __global__ void k_scatter_loc_cand_gp(int loc, int v_lo, uint64_t round_seed,
@@ -634,7 +648,8 @@ constexpr int kJetMonsterDeg = 8192;
 constexpr int kJetGainChunk = 4096;
 constexpr int kJetMaxChunks = 262144;
 
-bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, JetDegBuckets* out) {
+bool build_jet_deg_buckets_impl(cudaStream_t st, int loc, const int64_t* inc_ptr,
+                                JetDegBuckets* out) {
   out->n_small = out->n_med = out->n_huge = 0;
   out->identity = true;
   out->ready = true;
@@ -1222,6 +1237,10 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
 }  // namespace
 
 namespace detail {
+
+bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, JetDegBuckets* out) {
+  return build_jet_deg_buckets_impl(st, loc, inc_ptr, out);
+}
 
 bool sync_2way_loc_sigs(const DeviceComm& dc, DeviceDistGraph* g, int cap,
                         ScratchBuf<uint32_t>* out_loc_sig_pk, int64_t* opt_cut_out,

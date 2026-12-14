@@ -50,6 +50,8 @@ struct JetDegBuckets {
   const int* huge_ptr() const { return identity ? nullptr : (d_ids.ptr + n_small + n_med); }
 };
 
+bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, JetDegBuckets* out);
+
 bool build_owned_ext_scratch(const DeviceComm& dc, const DeviceDistGraph& g,
                              ScratchBuf<int>* d_owned_ext);
 
