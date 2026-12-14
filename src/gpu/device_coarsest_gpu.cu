@@ -861,7 +861,7 @@ __global__ void k_batched_spectral_accum(int n, int n_small, const int* __restri
                                          const int* __restrict__ e_pins,
                                          const float* __restrict__ inv_sz_m1,
                                          const float* __restrict__ spec_x,
-                                         float* __restrict__ spec_part_num) {
+                                         int64_t* __restrict__ spec_part_num) {
   __shared__ float sm_x[kMaxCoarseN];
   __shared__ int64_t sm_num[kMaxCoarseN];
 
@@ -880,14 +880,14 @@ __global__ void k_batched_spectral_accum(int n, int n_small, const int* __restri
                                e_pins, inv_sz_m1, sm_x, sm_num);
   __syncthreads();
 
-  float* out_part = spec_part_num + ((size_t)b * (size_t)G + (size_t)g) * (size_t)n;
-  for (int v = tid; v < n; v += kCtaThreads) out_part[v] = (float)sm_num[v] * kInvSpecQ;
+  int64_t* out_part = spec_part_num + ((size_t)b * (size_t)G + (size_t)g) * (size_t)n;
+  for (int v = tid; v < n; v += kCtaThreads) out_part[v] = sm_num[v];
 }
 
 __global__ void k_batched_spectral_step(int n, int G, const int* __restrict__ vw,
                                         const int64_t* __restrict__ spec_den,
                                         const int* __restrict__ spec_pins,
-                                        const float* __restrict__ spec_part_num,
+                                        const int64_t* __restrict__ spec_part_num,
                                         float* __restrict__ spec_x) {
   __shared__ float sm_x[kMaxCoarseN];
   __shared__ float sm_r0[kCtaThreads];
@@ -899,7 +899,7 @@ __global__ void k_batched_spectral_step(int n, int G, const int* __restrict__ vw
   int pin0 = spec_pins[b * 2];
   int pin1 = spec_pins[b * 2 + 1];
   float* x_buf = spec_x + (size_t)b * (size_t)n;
-  const float* p_base = spec_part_num + (size_t)b * (size_t)G * (size_t)n;
+  const int64_t* p_base = spec_part_num + (size_t)b * (size_t)G * (size_t)n;
 
   for (int v = tid; v < n; v += kCtaThreads) {
     float xv = x_buf[v];
@@ -908,10 +908,10 @@ __global__ void k_batched_spectral_step(int n, int G, const int* __restrict__ vw
     } else if (dipole && v == pin1) {
       xv = 1.0f;
     } else {
-      float num = 0.0f;
-      for (int g = 0; g < G; ++g) num += p_base[(size_t)g * (size_t)n + (size_t)v];
+      int64_t num_q = 0;
+      for (int g = 0; g < G; ++g) num_q += p_base[(size_t)g * (size_t)n + (size_t)v];
       float d = (float)spec_den[v];
-      if (d > 0.0f) xv = 0.5f * xv + 0.5f * (num / d);
+      if (d > 0.0f) xv = 0.5f * xv + 0.5f * (((float)num_q * kInvSpecQ) / d);
     }
     sm_x[v] = xv;
   }
@@ -2578,8 +2578,8 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     prof_ksf = K_sf;
     int B_tot = B + K_fresh + K_sf;
 
-    ScratchBuf<int64_t> d_conn_w, d_block_cut, d_block_w0, d_block_w1;
-    ScratchBuf<float> d_spec_x, d_spec_part_num;
+    ScratchBuf<int64_t> d_conn_w, d_block_cut, d_block_w0, d_block_w1, d_spec_part_num;
+    ScratchBuf<float> d_spec_x;
     ScratchBuf<int> d_spec_pins;
     if (!d_conn_w.ensure((size_t)B * (size_t)n, st) ||
         !d_block_parts.ensure((size_t)B_tot * (size_t)n, st) ||
