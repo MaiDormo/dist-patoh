@@ -634,7 +634,7 @@ void adopt_root_csc_local(DistGraph& g, const std::vector<int64_t>& e_ptr,
   }
 }
 
-void unpack_rank_slice(DistGraph& g, const std::vector<int>& recv_buf) {
+void unpack_rank_slice(DistGraph& g, const std::vector<int>& recv_buf, bool compact_hub_meta = false) {
   size_t i = 0;
   while (i + 1 < recv_buf.size()) {
     int tag = recv_buf[i++];
@@ -643,6 +643,12 @@ void unpack_rank_slice(DistGraph& g, const std::vector<int>& recv_buf) {
       g.append_owned_net(tag, recv_buf.data() + i, len);
     } else {
       g.hub_ids.push_back(~tag);
+      if (compact_hub_meta && i + 1 < recv_buf.size()) {
+        int tot_esz = recv_buf[i++];
+        int own = recv_buf[i++];
+        g.hub_size_loc.push_back(tot_esz);
+        g.hub_owner_loc.push_back(own);
+      }
       g.hub_pins.emplace_back(recv_buf.begin() + (std::ptrdiff_t)i,
                               recv_buf.begin() + (std::ptrdiff_t)(i + (size_t)len));
     }
@@ -653,9 +659,9 @@ void unpack_rank_slice(DistGraph& g, const std::vector<int>& recv_buf) {
 }  // namespace
 
 DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
-                             int hub_cap, MPI_Comm comm) {
+                             int hub_cap, MPI_Comm comm, bool compact_gpu_meta) {
   if (nranks > 1) {
-    return load_and_slice_mtx_parallel(path, rank, nranks, fanout, hub_cap, comm);
+    return load_and_slice_mtx_parallel(path, rank, nranks, fanout, hub_cap, comm, compact_gpu_meta);
   }
   MPI_Comm c = comm == MPI_COMM_NULL ? MPI_COMM_WORLD : comm;
   std::vector<int64_t> e_ptr;
@@ -679,6 +685,27 @@ DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool
   g.hub_cap = hub_cap;
   g.fanout = fanout;
   g.v0 = block_starts(g.n, nranks);
+  if (compact_gpu_meta && nranks <= 1) {
+    g.unit_net_w = true;
+    g.vw.assign((size_t)std::max(0, g.n), 1);
+    int64_t tot_p = 0;
+    for (int e = 0; e < g.nnets; ++e) {
+      int64_t beg = e_ptr[e], end = e_ptr[e + 1];
+      int64_t esz = end - beg;
+      if (esz <= 1) continue;
+      tot_p += esz;
+      if (fanout && esz > hub_cap) {
+        g.hub_ids.push_back(e);
+        g.hub_size_loc.push_back((int)std::min<int64_t>(esz, INT_MAX));
+        g.hub_owner_loc.push_back(0);
+        g.hub_pins.emplace_back(e_pins.begin() + (ptrdiff_t)beg, e_pins.begin() + (ptrdiff_t)end);
+      } else {
+        g.append_owned_net(e, e_pins.data() + (ptrdiff_t)beg, (size_t)esz);
+      }
+    }
+    g.total_pins_cached = tot_p;
+    return g;
+  }
   g.vw.assign(g.n, 1);
   g.alloc_net_meta(g.nnets, nranks, true);
 
@@ -757,7 +784,8 @@ int owner_in_blocks(const std::vector<int>& b0, int nranks, int idx) {
 /// where rank `r` owns net range `[c0[r], c0[r+1])`. Preserves exact net-ID ordering and tie-breaks.
 void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<int>& c0,
                                                 std::vector<int64_t>& loc_e_ptr,
-                                                std::vector<int>& loc_e_pins) {
+                                                std::vector<int>& loc_e_pins,
+                                                bool compact_gpu_meta = false) {
   const int rank = g.rank;
   const int nranks = g.nranks;
   MPI_Comm c = g.comm == MPI_COMM_NULL ? MPI_COMM_WORLD : g.comm;
@@ -781,12 +809,13 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
     g.v0 = pin_balanced_v0_from_bins(g.n, nranks, bin_pins);
   }
 
-  g.alloc_net_meta(g.nnets, nranks, true);
   std::vector<int> loc_packed((size_t)loc_c, 0), loc_own((size_t)loc_c, 0);
   std::vector<int> cnt(nranks, 0);
+  int64_t loc_pins_sum = 0;
   for (int le = 0; le < loc_c; ++le) {
     int64_t beg = loc_e_ptr[le], end = loc_e_ptr[le + 1];
     int64_t esz = end - beg;
+    if (esz > 1) loc_pins_sum += esz;
     std::fill(cnt.begin(), cnt.end(), 0);
     for (int64_t t = beg; t < end; ++t) {
       int v = loc_e_pins[(size_t)t];
@@ -799,21 +828,33 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
     loc_own[(size_t)le] = best;
   }
 
-  std::vector<int> all_packed;
-  allgatherv_ints_comm(c, loc_packed, all_packed);
-  std::vector<int>().swap(loc_packed);
-  for (int e = 0; e < g.nnets && e < (int)all_packed.size(); ++e) {
-    g.net_size_sharded[(size_t)e] = (uint32_t)all_packed[(size_t)e];
-  }
-  std::vector<int>().swap(all_packed);
+  if (compact_gpu_meta) {
+    g.unit_net_w = true;
+    int64_t glob_pins_sum = loc_pins_sum;
+    if (nranks > 1) {
+      MPI_Allreduce(&loc_pins_sum, &glob_pins_sum, 1, MPI_INT64_T, MPI_SUM, c);
+    }
+    g.total_pins_cached = glob_pins_sum;
+    int loc_v = (rank >= 0 && rank + 1 < (int)g.v0.size())
+                    ? std::max(0, g.v0[(size_t)rank + 1] - g.v0[(size_t)rank])
+                    : 0;
+    g.vw.assign((size_t)loc_v, 1);
+  } else {
+    g.alloc_net_meta(g.nnets, nranks, true);
+    std::vector<int> all_packed;
+    allgatherv_ints_comm(c, loc_packed, all_packed);
+    for (int e = 0; e < g.nnets && e < (int)all_packed.size(); ++e) {
+      g.net_size_sharded[(size_t)e] = (uint32_t)all_packed[(size_t)e];
+    }
+    std::vector<int>().swap(all_packed);
 
-  std::vector<int> all_own;
-  allgatherv_ints_comm(c, loc_own, all_own);
-  std::vector<int>().swap(loc_own);
-  for (int e = 0; e < g.nnets && e < (int)all_own.size(); ++e) {
-    g.set_net_own(e, all_own[(size_t)e]);
+    std::vector<int> all_own;
+    allgatherv_ints_comm(c, loc_own, all_own);
+    for (int e = 0; e < g.nnets && e < (int)all_own.size(); ++e) {
+      g.set_net_own(e, all_own[(size_t)e]);
+    }
+    std::vector<int>().swap(all_own);
   }
-  std::vector<int>().swap(all_own);
 
   // Route owned nets and sharded hub fragments to their target ranks.
   std::vector<std::vector<int>> ship(nranks);
@@ -822,9 +863,10 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
     int64_t beg = loc_e_ptr[le], end = loc_e_ptr[le + 1];
     int64_t esz = end - beg;
     if (esz <= 1) continue;
-    if (!g.is_sharded(e)) {
-      int dest = g.net_own(e);
-      auto& out = ship[dest];
+    bool sharded = (((uint32_t)loc_packed[(size_t)le] & 0x80000000u) != 0u);
+    int owner = loc_own[(size_t)le];
+    if (!sharded) {
+      auto& out = ship[owner];
       out.push_back(e);
       out.push_back((int)esz);
       out.insert(out.end(), loc_e_pins.begin() + (ptrdiff_t)beg,
@@ -839,11 +881,17 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
       auto& out = ship[r];
       out.push_back(~e);
       out.push_back((int)(t_end - t));
+      if (compact_gpu_meta) {
+        out.push_back((int)std::min<int64_t>(esz, INT_MAX));
+        out.push_back(owner);
+      }
       out.insert(out.end(), loc_e_pins.begin() + (ptrdiff_t)t,
                  loc_e_pins.begin() + (ptrdiff_t)t_end);
       t = t_end;
     }
   }
+  std::vector<int>().swap(loc_packed);
+  std::vector<int>().swap(loc_own);
   std::vector<int64_t>().swap(loc_e_ptr);
   std::vector<int>().swap(loc_e_pins);
 
@@ -859,18 +907,20 @@ void assemble_distributed_columns_to_dist_graph(DistGraph& g, const std::vector<
   // Since sender rank `q` owns contiguous net IDs `[c0[q], c0[q+1])` in ascending order,
   // unpacking `q = 0 .. nranks - 1` produces owned_ids and hub_ids in strictly ascending net order.
   for (int q = 0; q < nranks; ++q) {
-    unpack_rank_slice(g, recv[q]);
+    unpack_rank_slice(g, recv[q], compact_gpu_meta);
     std::vector<int>().swap(recv[q]);
   }
   std::vector<std::vector<int>>().swap(recv);
-  finish_slice(g);
+  if (!compact_gpu_meta) finish_slice(g);
 }
 
 }  // namespace
 
 DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nranks, bool fanout,
-                                      int hub_cap, MPI_Comm comm) {
-  if (nranks <= 1) return load_and_slice_mtx(path, rank, nranks, fanout, hub_cap, comm);
+                                      int hub_cap, MPI_Comm comm, bool compact_gpu_meta) {
+  if (nranks <= 1) {
+    return load_and_slice_mtx(path, rank, nranks, fanout, hub_cap, comm, compact_gpu_meta);
+  }
   MPI_Comm c = comm == MPI_COMM_NULL ? MPI_COMM_WORLD : comm;
 
   int64_t hdr[6] = {1, 0, 0, 0, 0, 0};  // ok, nrows, ncols, symmetric, data_off, file_sz
@@ -925,8 +975,12 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
   g.hub_cap = hub_cap;
   g.fanout = fanout;
   g.v0 = block_starts(g.n, nranks);
-  g.vw.assign(g.n, 1);
-  g.alloc_net_meta(g.nnets, nranks, true);
+  if (!compact_gpu_meta) {
+    g.vw.assign(g.n, 1);
+    g.alloc_net_meta(g.nnets, nranks, true);
+  } else {
+    g.unit_net_w = true;
+  }
 
   const std::vector<int> c0 = block_starts(ncols, nranks);
   const int c_beg = c0[rank], c_end = c0[rank + 1];
@@ -1059,7 +1113,7 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
   g.ints_sent = 0;
   g.alltoall_rounds = 0;
 
-  assemble_distributed_columns_to_dist_graph(g, c0, loc_e_ptr, loc_e_pins);
+  assemble_distributed_columns_to_dist_graph(g, c0, loc_e_ptr, loc_e_pins, compact_gpu_meta);
   return g;
 }
 
@@ -1096,7 +1150,7 @@ int64_t per_rank_ram_budget_bytes(int local_ranks) {
 }  // namespace
 
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, bool fanout,
-                    int hub_cap, int* fit, MPI_Comm comm) {
+                    int hub_cap, int* fit, MPI_Comm comm, bool compact_gpu_meta) {
   DistGraph g;
   g.comm = comm;
   g.rank = rank;
@@ -1135,8 +1189,12 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   g.n = n;
   g.nnets = n;
   g.v0 = block_starts(n, nranks);
-  g.vw.assign(n, 1);
-  g.alloc_net_meta(n, nranks, true);
+  if (!compact_gpu_meta) {
+    g.vw.assign(n, 1);
+    g.alloc_net_meta(n, nranks, true);
+  } else {
+    g.unit_net_w = true;
+  }
 
   const std::vector<int>& c0 = g.v0;
   const int c_beg = c0[rank], c_end = c0[rank + 1];
@@ -1182,7 +1240,7 @@ DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks, boo
   }
   std::vector<std::vector<int>>().swap(recv);
 
-  assemble_distributed_columns_to_dist_graph(g, c0, loc_e_ptr, loc_e_pins);
+  assemble_distributed_columns_to_dist_graph(g, c0, loc_e_ptr, loc_e_pins, compact_gpu_meta);
   return g;
 }
 
@@ -2054,6 +2112,7 @@ void refresh_ghosts(DistGraph& g, int bins, bool slack_filter) {
 }
 
 int64_t global_pins(const DistGraph& g) {
+  if (g.total_pins_cached >= 0) return g.total_pins_cached;
   int64_t s = 0;
   for (uint32_t pk : g.net_size_sharded) {
     int z = (int)(pk & 0x7fffffffu);

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "gpu/device_comm.hpp"
+#include "gpu/device_contract.hpp"
 #include "gpu/device_dist_graph.hpp"
 #include "gpu/device_vcycle.hpp"
 #include "mpi/mpi_dist.hpp"
@@ -227,21 +228,31 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   int fit = 1;
   std::string tag = cfg.name;
   if (!cfg.mtx.empty()) {
-    g = load_and_slice_mtx_parallel(cfg.mtx, rank, nranks, true, 64);
+    g = load_and_slice_mtx_parallel(cfg.mtx, rank, nranks, true, 64, MPI_COMM_WORLD,
+                                    /*compact_gpu_meta=*/true);
     apply_weights(g, cfg.seed, false);
     if (tag.empty()) tag = stem(cfg.mtx);
   } else {
-    g = make_rmat(cfg.synth_scale, cfg.synth_avg, cfg.seed, rank, nranks, true, 64, &fit);
+    g = make_rmat(cfg.synth_scale, cfg.synth_avg, cfg.seed, rank, nranks, true, 64, &fit,
+                  MPI_COMM_WORLD, /*compact_gpu_meta=*/true);
     if (tag.empty()) tag = "rmat" + std::to_string(cfg.synth_scale);
   }
   double load_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
-  int64_t pins = global_pins(g);
+  const int g_n = g.n;
+  const int g_nnets = g.nnets;
+  const int64_t pins = global_pins(g);
 
   auto t_up0 = std::chrono::steady_clock::now();
   gpu::DeviceDistGraph dg;
   if (!gpu::upload_from_host(g, &dg)) {
     if (rank == 0) std::fprintf(stderr, "[FAIL] upload_from_host failed on %s\n", tag.c_str());
+    return 1;
+  }
+  // Free host DistGraph immediately after GPU upload so host RAM is not pinned during partitioning.
+  g = DistGraph{};
+  if (dg.inc_ptr.len == 0 && !gpu::device_build_incidence(dc, &dg)) {
+    if (rank == 0) std::fprintf(stderr, "[FAIL] device_build_incidence failed on %s\n", tag.c_str());
     return 1;
   }
   double up_ms =
@@ -371,7 +382,7 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
         "ms_total=%.1f ms_coarsen=%.1f ms_init=%.1f ms_refine=%.1f "
         "coarse_n=%d cut=%lld km1=%lld imb=%.5f balanced=%d peak_dev_mb=%.2f ok=%d "
         "part_hash=%016llx\n",
-        tag.c_str(), nranks, cfg.k, g.n, g.nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
+        tag.c_str(), nranks, cfg.k, g_n, g_nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
         ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
         ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1048576.0), ok ? 1 : 0,
         (unsigned long long)part_hash);

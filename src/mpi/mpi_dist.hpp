@@ -57,6 +57,10 @@ struct DistGraph {
   // Sharded hub nets (> hub_cap), local pin shards only:
   std::vector<int> hub_ids;
   std::vector<std::vector<int>> hub_pins;
+  // Optional compact rank-local hub metadata (used when global net_size_sharded/net_owner are omitted):
+  std::vector<int> hub_size_loc;
+  std::vector<int> hub_owner_loc;
+  int64_t total_pins_cached = -1;
 
   // Local vertex -> incident global net IDs:
   std::vector<int64_t> inc_ptr;
@@ -189,11 +193,14 @@ void rebuild_incidence_from_nets(DistGraph& g);
 DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
                            int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
-                             int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
+                             int hub_cap, MPI_Comm comm = MPI_COMM_WORLD,
+                             bool compact_gpu_meta = false);
 DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nranks, bool fanout,
-                                      int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
+                                      int hub_cap, MPI_Comm comm = MPI_COMM_WORLD,
+                                      bool compact_gpu_meta = false);
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
-                    bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD);
+                    bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD,
+                    bool compact_gpu_meta = false);
 DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout,
                    int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 void apply_weights(DistGraph& g, uint64_t seed, bool random_weights);

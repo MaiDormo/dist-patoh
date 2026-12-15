@@ -74,10 +74,12 @@ bool upload_from_host(const DistGraph& h, DeviceDistGraph* d) {
       total_hp += (i < (int)h.hub_pins.size()) ? (int64_t)h.hub_pins[(size_t)i].size() : 0;
     }
     h_hub_data.reserve((size_t)total_hp);
+    const bool use_compact_hub = ((int)h.hub_size_loc.size() == n_hubs &&
+                                  (int)h.hub_owner_loc.size() == n_hubs);
     for (int i = 0; i < n_hubs; ++i) {
       int e = h.hub_ids[(size_t)i];
-      h_hub_size[(size_t)i] = h.net_sz(e);
-      h_hub_owner[(size_t)i] = h.net_own(e);
+      h_hub_size[(size_t)i] = use_compact_hub ? h.hub_size_loc[(size_t)i] : h.net_sz(e);
+      h_hub_owner[(size_t)i] = use_compact_hub ? h.hub_owner_loc[(size_t)i] : h.net_own(e);
       if (!tmp.unit_net_w) h_hub_w[(size_t)i] = h.net_wt(e);
       if (i < (int)h.hub_pins.size()) {
         const auto& pins = h.hub_pins[(size_t)i];
@@ -113,8 +115,10 @@ bool upload_from_host(const DistGraph& h, DeviceDistGraph* d) {
   if (!tmp.unit_net_w) ok = ok && tmp.hub_w.upload(h_hub_w);
   ok = ok && tmp.hub_size.upload(h_hub_size);
   ok = ok && tmp.hub_owner.upload(h_hub_owner);
-  ok = ok && tmp.inc_ptr.upload(h.inc_ptr);
-  ok = ok && tmp.inc_data.upload(h.inc_data);
+  if (!h.inc_ptr.empty()) {
+    ok = ok && tmp.inc_ptr.upload(h.inc_ptr);
+    ok = ok && tmp.inc_data.upload(h.inc_data);
+  }
 
   tmp.has_ghosts = !h.g0_flat.empty() && h.g0_flat.size() == h.inc_data.size() &&
                    h.g1_flat.size() == h.inc_data.size();
