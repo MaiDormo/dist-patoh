@@ -1504,7 +1504,7 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
                          int v_lo, int v_hi, int c_max, uint64_t seed, int round_id,
                          const ScratchBuf<int>& d_target, const ScratchBuf<int64_t>& d_score,
                          gpu::DevBuf<int>* d_loc_parent, gpu::DevBuf<int>* d_loc_weight,
-                         int* out_got) {
+                         int* out_got, bool need_flatten = true) {
   cudaStream_t st = dc.stream;
   ScratchBuf<int64_t> d_send_cnt;
   if (!d_send_cnt.ensure((size_t)dc.nranks, st) ||
@@ -1630,7 +1630,9 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   }
 
   // parent[x] = parent[parent[x]], one sparse gather.
-  if (got_all > 0) {
+  // On Pass 0 (need_flatten == false), every accepted destination d is either a sink or the
+  // lower-ID half of a mutual pair, so parent[d] == d holds identically and flattening is a no-op.
+  if (got_all > 0 && need_flatten) {
     gpu::DevBuf<int> d_p_flat(dc);
     if (!d_p_flat.ensure((size_t)loc) ||
         !gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, *d_loc_parent, d_loc_parent->ptr,
@@ -2034,7 +2036,8 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
 
     int got = 0;
     if (!arbitrate_round_gpu(dc, g, loc, v_lo, v_hi, params.c_max, params.seed, round_id, d_target,
-                             d_score, &d_loc_parent, &d_loc_weight, &got)) {
+                             d_score, &d_loc_parent, &d_loc_weight, &got,
+                             /*need_flatten=*/(lvl_merges > 0))) {
       return false;
     }
     lvl_merges += got;

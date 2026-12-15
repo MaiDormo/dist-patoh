@@ -1381,6 +1381,13 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
     }
     if (glob_waves <= 0) break;
 
+    std::vector<int> glob_wave_B((size_t)glob_waves, 0);
+    for (int cw = 0; cw < loc_waves; ++cw) glob_wave_B[(size_t)cw] = (int)color_waves[(size_t)cw].size();
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(MPI_IN_PLACE, glob_wave_B.data(), glob_waves, MPI_INT, MPI_SUM, dc.comm);
+    }
+
     // 4. Execute conflict-free color waves with global sync & monotonic guard
     for (int cw = 0; cw < glob_waves; ++cw) {
       detail::StageSlot wave_slot =
@@ -1392,11 +1399,7 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
       }
 
       int B_w = (cw < loc_waves) ? (int)color_waves[(size_t)cw].size() : 0;
-      int glob_Bw = B_w;
-      if (dc.nranks > 1) {
-        gpu::ScopedMpiCtrlProf _mp(dc);
-        MPI_Allreduce(&B_w, &glob_Bw, 1, MPI_INT, MPI_SUM, dc.comm);
-      }
+      int glob_Bw = glob_wave_B[(size_t)cw];
       if (glob_Bw <= 0) continue;
 
       int loc_wave_moves = 0;
@@ -2627,6 +2630,13 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
     }
     if (glob_waves <= 0) break;
 
+    std::vector<int> glob_wave_B((size_t)glob_waves, 0);
+    for (int cw = 0; cw < loc_waves; ++cw) glob_wave_B[(size_t)cw] = (int)color_waves[(size_t)cw].size();
+    if (dc.nranks > 1) {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(MPI_IN_PLACE, glob_wave_B.data(), glob_waves, MPI_INT, MPI_SUM, dc.comm);
+    }
+
     ScratchBuf<int> d_need_excl;
     if (!d_need_excl.ensure(1, st)) return false;
 
@@ -2641,11 +2651,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
       }
 
       int B_w = (cw < loc_waves) ? (int)color_waves[(size_t)cw].size() : 0;
-      int glob_Bw = B_w;
-      if (dc.nranks > 1) {
-        gpu::ScopedMpiCtrlProf _mp(dc);
-        MPI_Allreduce(&B_w, &glob_Bw, 1, MPI_INT, MPI_SUM, dc.comm);
-      }
+      int glob_Bw = glob_wave_B[(size_t)cw];
       if (glob_Bw <= 0) continue;
 
       // Slice this wave's vertices and expand wave net runs before deciding if net_has_excl is needed.
@@ -2839,7 +2845,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
         int rmv = 0;
         if (!kway_rebalance_with_state(dc, g, k, params.eps, &d_net_has, &d_net_two,
                                        &rebal_masks_valid, d_owned_ext.ptr, &deg_buckets, &d_pw,
-                                       &cur_pw, &rmv)) {
+                                       &cur_pw, &rmv, /*pw_valid=*/true)) {
           return false;
         }
         if (!rebal_masks_valid || rmv > 0) {

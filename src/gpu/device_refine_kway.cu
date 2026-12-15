@@ -1608,7 +1608,7 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two, bool* masks_valid,
                          KWayWork* work, int* moved_out, const int* owned_ext = nullptr,
                          const JetDegBuckets* buckets = nullptr, DevBuf<int64_t>* io_d_pw = nullptr,
-                         std::vector<int64_t>* io_h_pw = nullptr) {
+                         std::vector<int64_t>* io_h_pw = nullptr, bool pw_valid = false) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   int v_lo = 0, loc = 0;
@@ -1618,7 +1618,9 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
   std::vector<int64_t> local_h_pw;
   DevBuf<int64_t>& d_pw = io_d_pw ? *io_d_pw : local_d_pw;
   std::vector<int64_t>& h_pw = io_h_pw ? *io_h_pw : local_h_pw;
-  if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;
+  if (!(pw_valid && io_d_pw && io_h_pw && d_pw.len >= (size_t)k && (int)h_pw.size() == k)) {
+    if (!compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) return false;
+  }
 
   int64_t tot_w = 0;
   for (int p = 0; p < k; ++p) tot_w += h_pw[(size_t)p];
@@ -2104,12 +2106,12 @@ bool kway_rebalance_with_state(const DeviceComm& dc, DeviceDistGraph* g, int k, 
                                DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
                                bool* masks_valid, const int* owned_ext,
                                const JetDegBuckets* buckets, DevBuf<int64_t>* io_d_pw,
-                               std::vector<int64_t>* io_h_pw, int* moved_out) {
+                               std::vector<int64_t>* io_h_pw, int* moved_out, bool pw_valid) {
   StageSlot sl = stage_slot(&StageAcc::rebal_ms, &StageAcc::n_rebal);
   StageClock clk(sl.ms, sl.n);
   KWayWork work;
   return kway_rebalance_impl(dc, g, k, eps, d_net_has, d_net_two, masks_valid, &work, moved_out,
-                             owned_ext, buckets, io_d_pw, io_h_pw);
+                             owned_ext, buckets, io_d_pw, io_h_pw, pw_valid);
 }
 
 }  // namespace detail
@@ -2199,7 +2201,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
     if (mv > 0 || !cur_bal) {
       int rmv = 0;
       if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
-                               &rmv, d_owned_ext.ptr, &deg_buckets, &d_pw, &h_pw)) {
+                               &rmv, d_owned_ext.ptr, &deg_buckets, &d_pw, &h_pw, pw_valid)) {
         return false;
       }
       round_moved += rmv;
