@@ -326,6 +326,66 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
       }
     }
 
+    auto verify_collectives = [&](const gpu::DeviceComm& test_dc) -> bool {
+      // 1. Small int & int64 allreduce_sum
+      std::vector<int> h_r32(17);
+      std::vector<int64_t> h_r64(13);
+      for (size_t i = 0; i < h_r32.size(); ++i) h_r32[i] = (rank + 1) * 100 + (int)i;
+      for (size_t i = 0; i < h_r64.size(); ++i) h_r64[i] = ((int64_t)rank + 1) * 100000LL + (int64_t)i;
+      // 2. Large int allreduce_sum (> 4096 * S to cover sharded bridge allreduce)
+      std::vector<int> h_rlg(12003);
+      for (size_t i = 0; i < h_rlg.size(); ++i) h_rlg[i] = ((int)i * 7 + rank * 13) & 0xfff;
+      // 3. Variable-length allgatherv (including an empty rank)
+      size_t ag_len = (rank == 1) ? 0u : (size_t)(5 + rank * 7);
+      std::vector<int> h_ag32(ag_len);
+      std::vector<int64_t> h_ag64(ag_len);
+      for (size_t i = 0; i < ag_len; ++i) {
+        h_ag32[i] = rank * 1000 + (int)i;
+        h_ag64[i] = (int64_t)rank * 1000000LL + (int64_t)i;
+      }
+
+      gpu::DevBuf<int> d_r32_t, d_r32_f, d_rlg_t, d_rlg_f, d_ag32_ts, d_ag32_tr, d_ag32_fs, d_ag32_fr;
+      gpu::DevBuf<int64_t> d_r64_t, d_r64_f, d_ag64_ts, d_ag64_tr, d_ag64_fs, d_ag64_fr;
+      std::vector<int> r32_t, r32_f, rlg_t, rlg_f, ag32_t, ag32_f;
+      std::vector<int64_t> r64_t, r64_f, ag64_t, ag64_f;
+      if (!d_r32_t.upload(h_r32) || !d_r32_f.upload(h_r32) || !d_r64_t.upload(h_r64) ||
+          !d_r64_f.upload(h_r64) || !d_rlg_t.upload(h_rlg) || !d_rlg_f.upload(h_rlg) ||
+          !d_ag32_ts.upload(h_ag32) || !d_ag32_fs.upload(h_ag32) || !d_ag64_ts.upload(h_ag64) ||
+          !d_ag64_fs.upload(h_ag64) || !gpu::device_allreduce_sum(test_dc, d_r32_t) ||
+          !gpu::device_allreduce_sum(flat_dc, d_r32_f) ||
+          !gpu::device_allreduce_sum(test_dc, d_r64_t) ||
+          !gpu::device_allreduce_sum(flat_dc, d_r64_f) ||
+          !gpu::device_allreduce_sum(test_dc, d_rlg_t) ||
+          !gpu::device_allreduce_sum(flat_dc, d_rlg_f) ||
+          !gpu::device_allgatherv(test_dc, d_ag32_ts, d_ag32_tr) ||
+          !gpu::device_allgatherv(flat_dc, d_ag32_fs, d_ag32_fr) ||
+          !gpu::device_allgatherv(test_dc, d_ag64_ts, d_ag64_tr) ||
+          !gpu::device_allgatherv(flat_dc, d_ag64_fs, d_ag64_fr) || !d_r32_t.download(r32_t) ||
+          !d_r32_f.download(r32_f) || !d_r64_t.download(r64_t) || !d_r64_f.download(r64_f) ||
+          !d_rlg_t.download(rlg_t) || !d_rlg_f.download(rlg_f) || !d_ag32_tr.download(ag32_t) ||
+          !d_ag32_fr.download(ag32_f) || !d_ag64_tr.download(ag64_t) || !d_ag64_fr.download(ag64_f) ||
+          r32_t != r32_f || r64_t != r64_f || rlg_t != rlg_f || ag32_t != ag32_f ||
+          ag64_t != ag64_f) {
+        return false;
+      }
+      // 4. Broadcast from every root 0..nranks-1
+      for (int root = 0; root < nranks; ++root) {
+        std::vector<int> h_bc(19, 0);
+        if (rank == root) {
+          for (size_t i = 0; i < h_bc.size(); ++i) h_bc[i] = root * 100 + (int)i + 7;
+        }
+        gpu::DevBuf<int> d_bc_t, d_bc_f;
+        std::vector<int> bc_t, bc_f;
+        if (!d_bc_t.upload(h_bc) || !d_bc_f.upload(h_bc) ||
+            !gpu::device_broadcast(test_dc, d_bc_t, root) ||
+            !gpu::device_broadcast(flat_dc, d_bc_f, root) || !d_bc_t.download(bc_t) ||
+            !d_bc_f.download(bc_f) || bc_t != bc_f) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     for (int rma_m = 0; rma_m <= 1; ++rma_m) {
       if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
         local_ok = 0;
@@ -346,6 +406,11 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
           local_ok = 0;
           break;
         }
+      }
+      if (local_ok && !verify_collectives(dc_2t)) local_ok = 0;
+      if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+        local_ok = 0;
+        break;
       }
 
       // C1. Exact bit-for-bit remap + dedup graph parity using dc_2t
@@ -378,6 +443,58 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
             !gpu::download_to_host(dg_2t, &g_out, &dc_2t) || !ks_2t.balanced ||
             (int)g_out.part.size() != rmat.n || distributed_connectivity(g_out, 4) != ks_2t.km1) {
           local_ok = 0;
+        }
+      }
+    }
+
+    // D. Production bridge_mpi transport (NVLink node_nccl + non-blocking pinned MPI bridge,
+    //    with NO cross-node nccl_comm or bridge_nccl initialized).
+    if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+      gpu::DeviceComm dc_bm;
+      bool bm_init = gpu::init_device_comm(MPI_COMM_WORLD, &dc_bm, /*forced_node_size=*/2,
+                                           /*rma_counts_mode=*/1, /*two_tier_mode=*/1,
+                                           /*host_comm=*/false, /*bridge_mpi=*/true) &&
+                     dc_bm.homogeneous_nodes && dc_bm.bridge_mpi && dc_bm.node_nccl != nullptr &&
+                     dc_bm.nccl_comm == nullptr && dc_bm.bridge_nccl == nullptr;
+      if (!gpu::all_ranks_ok(flat_dc, bm_init)) {
+        local_ok = 0;
+      } else {
+        for (int pat = 0; pat < 5; ++pat) {
+          if (!verify_pattern(dc_bm, pat)) local_ok = 0;
+          if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+            local_ok = 0;
+            break;
+          }
+        }
+        if (local_ok && !verify_collectives(dc_bm)) local_ok = 0;
+        if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+          gpu::DeviceDistGraph dg_in, dg_bm;
+          gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
+          DistGraph h_bm_remap;
+          if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid_loc) ||
+              !d_v0n.upload(v0_new) || !d_vwn.upload(vw_new_loc) ||
+              !gpu::device_remap_graph(dc_bm, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
+                                       &dg_bm) ||
+              !gpu::device_dedup_compact_nets(dc_bm, &dg_bm, true) ||
+              !gpu::download_to_host(dg_bm, &h_bm_remap, &dc_bm) ||
+              !graphs_equal(h_ref_remap, h_bm_remap, "comm_bridge_mpi_remap_dedup", rank, true)) {
+            local_ok = 0;
+          }
+        }
+        if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+          gpu::DeviceDistGraph dg_bm;
+          DistGraph g_out;
+          gpu::VCycleParams vp;
+          vp.fold_at = 256;
+          vp.eps = 0.05;
+          vp.seed = 42;
+          gpu::KWayStats ks_bm{};
+          if (!gpu::upload_from_host(rmat, &dg_bm) ||
+              !gpu::device_partition_kway(dc_bm, &dg_bm, 4, vp, &ks_bm) ||
+              !gpu::download_to_host(dg_bm, &g_out, &dc_bm) || !ks_bm.balanced ||
+              (int)g_out.part.size() != rmat.n || distributed_connectivity(g_out, 4) != ks_bm.km1) {
+            local_ok = 0;
+          }
         }
       }
     }
@@ -434,6 +551,26 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
         if (!gpu::all_ranks_ok(flat_dc, host_ok != 0)) {
           host_ok = 0;
           break;
+        }
+      }
+      if (host_ok) {
+        std::vector<int> h_red(11, rank + 3);
+        std::vector<int> h_gat((size_t)(2 + rank * 3), rank + 10);
+        std::vector<int> h_bc(7, rank == 2 ? 42 : 0);
+        gpu::DevBuf<int> d_red_h, d_red_n, d_gat_hs, d_gat_hr, d_gat_ns, d_gat_nr, d_bc_h, d_bc_n;
+        std::vector<int> red_h, red_n, gat_h, gat_n, bc_h, bc_n;
+        if (!d_red_h.upload(h_red) || !d_red_n.upload(h_red) || !d_gat_hs.upload(h_gat) ||
+            !d_gat_ns.upload(h_gat) || !d_bc_h.upload(h_bc) || !d_bc_n.upload(h_bc) ||
+            !gpu::device_allreduce_sum(dc_host_2t, d_red_h) ||
+            !gpu::device_allreduce_sum(flat_dc, d_red_n) ||
+            !gpu::device_allgatherv(dc_host_2t, d_gat_hs, d_gat_hr) ||
+            !gpu::device_allgatherv(flat_dc, d_gat_ns, d_gat_nr) ||
+            !gpu::device_broadcast(dc_host_2t, d_bc_h, 2) ||
+            !gpu::device_broadcast(flat_dc, d_bc_n, 2) || !d_red_h.download(red_h) ||
+            !d_red_n.download(red_n) || !d_gat_hr.download(gat_h) || !d_gat_nr.download(gat_n) ||
+            !d_bc_h.download(bc_h) || !d_bc_n.download(bc_n) || red_h != red_n || gat_h != gat_n ||
+            bc_h != bc_n) {
+          host_ok = 0;
         }
       }
     }
