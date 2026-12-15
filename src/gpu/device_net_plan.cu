@@ -84,6 +84,45 @@ __global__ void k_scatter_hub_plan_meta(int n, const int* __restrict__ meta,
   }
 }
 
+__global__ void k_inc_count_pins_nosmem(int64_t tot_pins, int n, int rank, int nranks,
+                                        const int* __restrict__ v0, const int* __restrict__ data,
+                                        int64_t* __restrict__ send_cnt,
+                                        int64_t* __restrict__ loc_cnt) {
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= tot_pins) return;
+  int v = data[p];
+  if (v >= 0 && v < n) {
+    int dest = dev_block_owner(v, nranks, v0);
+    if (dest == rank)
+      atomicAdd(reinterpret_cast<unsigned long long*>(loc_cnt), 1ULL);
+    else if (dest >= 0 && dest < nranks)
+      atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[dest]), 2ULL);
+  }
+}
+
+__global__ void k_inc_pack_csr_nosmem(int64_t tot_pins, int n_segs, int n, int rank, int nranks,
+                                      int v_lo, const int* __restrict__ v0,
+                                      const int* __restrict__ ids, const int64_t* __restrict__ ptr,
+                                      const int* __restrict__ data, int64_t* __restrict__ loc_cur,
+                                      uint64_t* __restrict__ loc_pairs,
+                                      int64_t* __restrict__ send_cur, int* __restrict__ send_buf) {
+  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  int seg = dev_block_find_seg(ptr, n_segs, tot_pins, p);
+  if (seg < 0) return;
+  int v = data[p];
+  if (v < 0 || v >= n) return;
+  int e = ids[seg];
+  int dest = dev_block_owner(v, nranks, v0);
+  if (dest == rank) {
+    int64_t pos = (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(loc_cur), 1ULL);
+    loc_pairs[pos] = ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)e;
+  } else if (dest >= 0 && dest < nranks) {
+    int64_t pos = (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(&send_cur[dest]), 2ULL);
+    send_buf[pos] = v;
+    send_buf[pos + 1] = e;
+  }
+}
+
 __global__ void k_inc_count_pins(int64_t tot_pins, int n, int rank, int nranks,
                                  const int* __restrict__ v0, const int* __restrict__ data,
                                  int64_t* __restrict__ send_cnt, int64_t* __restrict__ loc_cnt) {
@@ -535,20 +574,33 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
   int n_hubs = (int)g->hub_ids.len;
   int64_t tot_hubs = (int64_t)g->hub_data.len;
 
+  const bool use_smem = (dc.nranks <= detail::max_smem_ranks());
   size_t sm_cnt_bytes = (size_t)(dc.nranks + 1) * sizeof(int);
-  if (((tot_owned > 0 || tot_hubs > 0) && g->n > 0) &&
+  if (use_smem && ((tot_owned > 0 || tot_hubs > 0) && g->n > 0) &&
       !detail::ensure_dyn_smem((const void*)k_inc_count_pins, sm_cnt_bytes)) {
     return false;
   }
   if (tot_owned > 0 && g->n > 0) {
-    k_inc_count_pins<<<grid_for(tot_owned), kBlockSize, sm_cnt_bytes, st>>>(
-        tot_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_data.ptr, d_send_cnt.ptr,
-        d_loc_cnt.ptr);
+    if (use_smem) {
+      k_inc_count_pins<<<grid_for(tot_owned), kBlockSize, sm_cnt_bytes, st>>>(
+          tot_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_data.ptr, d_send_cnt.ptr,
+          d_loc_cnt.ptr);
+    } else {
+      k_inc_count_pins_nosmem<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
+          tot_owned, g->n, dc.rank, dc.nranks, g->v0.ptr, g->owned_data.ptr, d_send_cnt.ptr,
+          d_loc_cnt.ptr);
+    }
   }
   if (tot_hubs > 0 && g->n > 0) {
-    k_inc_count_pins<<<grid_for(tot_hubs), kBlockSize, sm_cnt_bytes, st>>>(
-        tot_hubs, g->n, dc.rank, dc.nranks, g->v0.ptr, g->hub_data.ptr, d_send_cnt.ptr,
-        d_loc_cnt.ptr);
+    if (use_smem) {
+      k_inc_count_pins<<<grid_for(tot_hubs), kBlockSize, sm_cnt_bytes, st>>>(
+          tot_hubs, g->n, dc.rank, dc.nranks, g->v0.ptr, g->hub_data.ptr, d_send_cnt.ptr,
+          d_loc_cnt.ptr);
+    } else {
+      k_inc_count_pins_nosmem<<<grid_for(tot_hubs), kBlockSize, 0, st>>>(
+          tot_hubs, g->n, dc.rank, dc.nranks, g->v0.ptr, g->hub_data.ptr, d_send_cnt.ptr,
+          d_loc_cnt.ptr);
+    }
   }
   if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -622,20 +674,33 @@ bool device_build_incidence(const DeviceComm& dc, DeviceDistGraph* g, bool defer
   }
 
   size_t sm_pack_bytes = (size_t)(dc.nranks + 1) * (sizeof(int64_t) + sizeof(int));
-  if (((tot_owned > 0 && n_owned > 0) || (tot_hubs > 0 && n_hubs > 0)) && g->n > 0 &&
+  if (use_smem && ((tot_owned > 0 && n_owned > 0) || (tot_hubs > 0 && n_hubs > 0)) && g->n > 0 &&
       !detail::ensure_dyn_smem((const void*)k_inc_pack_csr, sm_pack_bytes)) {
     return false;
   }
   if (tot_owned > 0 && n_owned > 0 && g->n > 0) {
-    k_inc_pack_csr<<<grid_for(tot_owned), kBlockSize, sm_pack_bytes, st>>>(
-        tot_owned, n_owned, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->owned_ids.ptr,
-        g->owned_ptr.ptr, g->owned_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr,
-        d_send_buf.ptr);
+    if (use_smem) {
+      k_inc_pack_csr<<<grid_for(tot_owned), kBlockSize, sm_pack_bytes, st>>>(
+          tot_owned, n_owned, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->owned_ids.ptr,
+          g->owned_ptr.ptr, g->owned_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr,
+          d_send_buf.ptr);
+    } else {
+      k_inc_pack_csr_nosmem<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
+          tot_owned, n_owned, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->owned_ids.ptr,
+          g->owned_ptr.ptr, g->owned_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr,
+          d_send_buf.ptr);
+    }
   }
   if (tot_hubs > 0 && n_hubs > 0 && g->n > 0) {
-    k_inc_pack_csr<<<grid_for(tot_hubs), kBlockSize, sm_pack_bytes, st>>>(
-        tot_hubs, n_hubs, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->hub_ids.ptr, g->hub_ptr.ptr,
-        g->hub_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr, d_send_buf.ptr);
+    if (use_smem) {
+      k_inc_pack_csr<<<grid_for(tot_hubs), kBlockSize, sm_pack_bytes, st>>>(
+          tot_hubs, n_hubs, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->hub_ids.ptr, g->hub_ptr.ptr,
+          g->hub_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr, d_send_buf.ptr);
+    } else {
+      k_inc_pack_csr_nosmem<<<grid_for(tot_hubs), kBlockSize, 0, st>>>(
+          tot_hubs, n_hubs, g->n, dc.rank, dc.nranks, v_lo, g->v0.ptr, g->hub_ids.ptr, g->hub_ptr.ptr,
+          g->hub_data.ptr, d_loc_cur.ptr, d_loc_pairs.ptr, d_send_cur.ptr, d_send_buf.ptr);
+    }
   }
   if (cudaGetLastError() != cudaSuccess) return false;
 

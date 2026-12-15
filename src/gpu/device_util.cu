@@ -60,6 +60,20 @@ __global__ void k_lookup_sorted_i32_util(int64_t count, int n_table, const int* 
   out_idx[i] = (pos < n_table && table[pos] == k) ? pos : -1;
 }
 
+__global__ void k_count_hi32_and_extract_lo32_util_nosmem(int64_t n, int nranks,
+                                                           const uint64_t* __restrict__ pairs,
+                                                           int64_t* __restrict__ rank_cnt,
+                                                           int* __restrict__ out_lo) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  uint64_t kv = pairs[i];
+  int r = (int)(uint32_t)(kv >> 32);
+  out_lo[i] = (int)(uint32_t)(kv & 0xffffffffULL);
+  if (r >= 0 && r < nranks) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(&rank_cnt[r]), 1ULL);
+  }
+}
+
 __global__ void k_count_hi32_and_extract_lo32_util(int64_t n, int nranks,
                                                     const uint64_t* __restrict__ pairs,
                                                     int64_t* __restrict__ rank_cnt,
@@ -530,6 +544,22 @@ bool lookup_sorted_i32(cudaStream_t st, int64_t count, int n_table, const int* d
   return cudaGetLastError() == cudaSuccess;
 }
 
+static int g_max_smem_ranks_override = -1;
+
+int max_smem_ranks() {
+  if (g_max_smem_ranks_override >= 0) return g_max_smem_ranks_override;
+  static int cached = -2;
+  if (cached == -2) {
+    cached = 256;
+    if (const char* env = std::getenv("DIST_PATOH_MAX_SMEM_RANKS"); env && env[0]) {
+      cached = std::max(0, std::atoi(env));
+    }
+  }
+  return cached;
+}
+
+void set_max_smem_ranks_override(int limit) { g_max_smem_ranks_override = limit; }
+
 bool count_hi32_and_extract_lo32(cudaStream_t st, int64_t n, int nranks, const uint64_t* d_pairs,
                                  std::vector<int64_t>* out_cnt, int* d_out_lo) {
   out_cnt->assign((size_t)nranks, 0);
@@ -539,10 +569,15 @@ bool count_hi32_and_extract_lo32(cudaStream_t st, int64_t n, int nranks, const u
       cudaMemsetAsync(d_rcnt.ptr, 0, (size_t)nranks * sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
-  size_t sm = (size_t)std::max(1, nranks) * sizeof(int);
-  if (!ensure_dyn_smem((const void*)k_count_hi32_and_extract_lo32_util, sm)) return false;
-  k_count_hi32_and_extract_lo32_util<<<grid_for(n), kBlockSize, sm, st>>>(n, nranks, d_pairs,
-                                                                          d_rcnt.ptr, d_out_lo);
+  if (nranks <= max_smem_ranks()) {
+    size_t sm = (size_t)std::max(1, nranks) * sizeof(int);
+    if (!ensure_dyn_smem((const void*)k_count_hi32_and_extract_lo32_util, sm)) return false;
+    k_count_hi32_and_extract_lo32_util<<<grid_for(n), kBlockSize, sm, st>>>(n, nranks, d_pairs,
+                                                                            d_rcnt.ptr, d_out_lo);
+  } else {
+    k_count_hi32_and_extract_lo32_util_nosmem<<<grid_for(n), kBlockSize, 0, st>>>(
+        n, nranks, d_pairs, d_rcnt.ptr, d_out_lo);
+  }
   if (cudaGetLastError() != cudaSuccess) return false;
   return d_rcnt.download(*out_cnt);
 }

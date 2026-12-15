@@ -498,6 +498,38 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
         }
       }
     }
+
+    // E. Constant-SMEM (nosmem) fallback parity for large-P scalability (> max_smem_ranks):
+    //    covers both assembled-hub remap (locked_direct=false) and direct-hub remap (locked_direct=true),
+    //    plus device_build_incidence and order_by_owner_i32.
+    if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
+      gpu::DeviceDistGraph dg_in, dg_ref_dir, dg_ns_asm, dg_ns_dir;
+      gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
+      DistGraph h_ref_dir, h_ns_asm, h_ns_dir;
+      if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid_loc) ||
+          !d_v0n.upload(v0_new) || !d_vwn.upload(vw_new_loc) ||
+          !gpu::device_remap_graph(flat_dc, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
+                                   &dg_ref_dir, /*locked_direct=*/true) ||
+          !gpu::device_dedup_compact_nets(flat_dc, &dg_ref_dir, true) ||
+          !gpu::download_to_host(dg_ref_dir, &h_ref_dir, &flat_dc)) {
+        local_ok = 0;
+      } else {
+        gpu::detail::set_max_smem_ranks_override(1);
+        bool ns_ok =
+            gpu::device_remap_graph(flat_dc, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
+                                    &dg_ns_asm, /*locked_direct=*/false) &&
+            gpu::device_dedup_compact_nets(flat_dc, &dg_ns_asm, true) &&
+            gpu::download_to_host(dg_ns_asm, &h_ns_asm, &flat_dc) &&
+            graphs_equal(h_ref_remap, h_ns_asm, "nosmem_remap_asm", rank, true) &&
+            gpu::device_remap_graph(flat_dc, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
+                                    &dg_ns_dir, /*locked_direct=*/true) &&
+            gpu::device_dedup_compact_nets(flat_dc, &dg_ns_dir, true) &&
+            gpu::download_to_host(dg_ns_dir, &h_ns_dir, &flat_dc) &&
+            graphs_equal(h_ref_dir, h_ns_dir, "nosmem_remap_dir", rank, true);
+        gpu::detail::set_max_smem_ranks_override(-1);
+        if (!ns_ok) local_ok = 0;
+      }
+    }
   }
 
   int host_ok = 1;
