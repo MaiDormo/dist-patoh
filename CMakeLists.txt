@@ -205,7 +205,6 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     src/gpu/device_refine.cu
     src/gpu/device_refine_fm.cu
     src/gpu/device_refine_fm_kway.cu
-    src/gpu/device_refine_lse.cu
     src/gpu/device_refine_kway.cu
     src/gpu/device_init_bisect.cu
     src/gpu/device_vcycle.cu

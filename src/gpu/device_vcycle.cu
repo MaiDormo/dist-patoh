@@ -15,7 +15,6 @@
 #include "gpu/device_contract.hpp"
 #include "gpu/device_refine.hpp"
 #include "gpu/device_refine_fm.hpp"
-#include "gpu/device_refine_lse.hpp"
 #include "gpu/device_util.cuh"
 #include "gpu/device_vcycle.hpp"
 #include "gpu/device_vcycle_internal.cuh"
@@ -922,104 +921,6 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
   return true;
 }
 
-int lse_mode_for_level(int level, int param_mode) {
-  if (level != 0) return 0;
-  if (param_mode >= 0) return param_mode;
-  const char* e = std::getenv("DIST_PATOH_LSE");
-  if (!e || e[0] == '\0' || e[0] == '0') return 0;
-  if (std::strcmp(e, "polish") == 0) return 2;
-  if (std::strcmp(e, "compare") == 0 || std::strcmp(e, "1") == 0) return 1;
-  return 0;
-}
-
-bool weights_within_eps(int64_t w0, int64_t w1, double eps) {
-  double cap = (1.0 + eps) * (double)(w0 + w1) / 2.0 + 1e-6;
-  return (double)w0 <= cap && (double)w1 <= cap;
-}
-
-bool lse_beats_jet(const gpu::LseRangeResult& lr, bool bal_jet, int64_t cut_jet) {
-  if (!lr.ran) return false;
-  if (lr.balanced != bal_jet) return lr.balanced;
-  return lr.cut < cut_jet;
-}
-
-// Finest-level k=2 gate. compare: Jet+FM and annealed LSE both start from the
-// projected labeling; the better balanced cut is kept. polish: LSE starts from
-// the Jet+FM labeling and replaces it only when the exact cut improves.
-// Coarser levels do not call this. Their start labeling is the Jet projection.
-bool k2_refine_maybe_lse(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
-                         gpu::DeviceDistGraph& fine, const gpu::RefineParams& lrp, bool do_loc_fm,
-                         int lse_mode, int vc_idx) {
-  auto jet_fm = [&]() -> bool {
-    if (!gpu::device_jet_refine(dc, &fine, lrp)) return false;
-    if (do_loc_fm && !gpu::device_localized_fm_bisect(dc, &fine, lrp, self_dc)) return false;
-    return true;
-  };
-  if (lse_mode == 0) return jet_fm();
-
-  cudaStream_t st = dc.stream;
-  int loc = 0;
-  if (!graph_v_range(st, fine, dc.rank, nullptr, nullptr, &loc)) return false;
-
-  gpu::DevBuf<int> proj(dc);
-  gpu::DevBuf<int> jet_part(dc);
-  if (lse_mode == 1) {
-    if (!proj.ensure((size_t)loc)) return false;
-    if (loc > 0 && cudaMemcpyAsync(proj.ptr, fine.part.ptr, (size_t)loc * sizeof(int),
-                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
-      return false;
-    }
-  }
-  if (!jet_fm()) return false;
-
-  int64_t cut_jet = 0;
-  int64_t w0j = 0;
-  int64_t w1j = 0;
-  if (!gpu::device_cut_connectivity(dc, fine, &cut_jet) ||
-      !gpu::device_part_weights(dc, fine, &w0j, &w1j)) {
-    return false;
-  }
-  bool bal_jet = weights_within_eps(w0j, w1j, lrp.eps);
-  if (!jet_part.ensure((size_t)loc)) return false;
-  if (loc > 0 && cudaMemcpyAsync(jet_part.ptr, fine.part.ptr, (size_t)loc * sizeof(int),
-                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
-    return false;
-  }
-  if (lse_mode == 1) {
-    if (loc > 0 && cudaMemcpyAsync(fine.part.ptr, proj.ptr, (size_t)loc * sizeof(int),
-                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
-      return false;
-    }
-    fine.has_ghosts = false;
-    fine.ghost_bins = 0;
-  }
-
-  gpu::LseRangeResult lr;
-  if (!gpu::device_lse_range_refine(dc, &fine, lrp, &lr)) return false;
-  bool keep = lse_beats_jet(lr, bal_jet, cut_jet);
-  if (!keep) {
-    if ((loc > 0 && cudaMemcpyAsync(fine.part.ptr, jet_part.ptr, (size_t)loc * sizeof(int),
-                                    cudaMemcpyDeviceToDevice, st) != cudaSuccess) ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-      return false;
-    }
-    fine.has_ghosts = false;
-    fine.ghost_bins = 0;
-  }
-  if (dc.rank == 0) {
-    const char* mode = (lse_mode == 2) ? "polish" : "compare";
-    std::fprintf(stderr,
-                 "[LSE] vc=%d mode=%s ran=%d skip=%s cut_jet=%lld cut_lse=%lld kept=%s "
-                 "bal_jet=%d bal_lse=%d wj=%lld/%lld wl=%lld/%lld thr=%d moved=%d mean_x=%.4f\n",
-                 vc_idx, mode, (int)lr.ran, lr.skip ? lr.skip : "-", (long long)cut_jet,
-                 (long long)lr.cut, keep ? "lse" : "jet", (int)bal_jet, (int)lr.balanced,
-                 (long long)w0j, (long long)w1j, (long long)lr.w0, (long long)lr.w1,
-                 lr.best_threshold, lr.n_moved, lr.mean_x);
-    std::fflush(stderr);
-  }
-  return true;
-}
-
 bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc,
                        gpu::DeviceDistGraph* g, int k, const gpu::VCycleParams& params,
                        int64_t tot_w, int glob_cap, bool locked_part, uint64_t vc_seed,
@@ -1330,10 +1231,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
     const bool do_loc_fm = params.use_localized_fm;
     if (k == 2) {
-      if (!k2_refine_maybe_lse(dc, self_dc, fine, lrp, do_loc_fm,
-                               lse_mode_for_level(l, params.lse_mode), vc_idx)) {
-        return false;
-      }
+      if (!gpu::device_jet_refine(dc, &fine, lrp)) return false;
+      if (do_loc_fm && !gpu::device_localized_fm_bisect(dc, &fine, lrp, self_dc)) return false;
     } else {
       if (!gpu::device_kway_jet_refine(dc, &fine, k, lrp)) return false;
       if (do_loc_fm) {

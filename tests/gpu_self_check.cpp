@@ -2555,28 +2555,27 @@ bool test_phase6_coverage(const gpu::DeviceComm& dc, const DistGraph& rmat14, in
     }
   }
 
-  // 2. Direct device_bisect_vcycle on rmat14 with lse_mode=1 (compare).
+  // 2. Direct device_bisect_vcycle on rmat14.
   {
     gpu::DeviceDistGraph dg;
     gpu::VCycleParams vp;
     vp.eps = 0.05;
     vp.seed = 7;
-    vp.lse_mode = 1;
     if (!gpu::upload_from_host(rmat14, &dg) || !gpu::device_bisect_vcycle(dc, &dg, vp, nullptr)) {
-      fail("bisect_lse_run");
+      fail("bisect_direct_run");
     } else {
       int64_t cut = 0, km1 = 0;
       double imb = 0.0;
       bool bal = false;
       if (!gpu::device_kway_metrics(dc, dg, 2, &cut, &km1, &imb, &bal, vp.eps) || !bal || cut < 0) {
-        fail("bisect_lse_metrics", cut, bal ? 1 : 0, imb);
+        fail("bisect_direct_metrics", cut, bal ? 1 : 0, imb);
       }
       std::vector<int> p;
       if (!dg.part.download(p) || (int)p.size() < dg.loc) {
-        fail("bisect_lse_dl", (int64_t)p.size(), dg.loc);
+        fail("bisect_direct_dl", (int64_t)p.size(), dg.loc);
       } else {
         for (int i = 0; i < dg.loc; ++i) {
-          if (p[i] < 0 || p[i] >= 2) fail("bisect_lse_range", p[i], 2);
+          if (p[i] < 0 || p[i] >= 2) fail("bisect_direct_range", p[i], 2);
         }
       }
     }

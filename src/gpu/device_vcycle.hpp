@@ -20,7 +20,6 @@ struct VCycleParams {
   double c_max_frac = 0.02;
   bool pfanout = true;
   bool use_localized_fm = true;
-  int lse_mode = -1;  // -1: env DIST_PATOH_LSE, 0: off, 1: compare, 2: polish
   bool community_coarsen = true;
   bool force_recursive = false;
   bool deep_mgp = true;  // Split MPI/NCCL communicators across recursive bisection branches
