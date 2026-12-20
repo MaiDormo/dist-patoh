@@ -9,15 +9,6 @@
 #include "gpu/device_contract.hpp"
 #include "gpu/device_util.cuh"
 
-namespace gpu {
-namespace detail {
-int sort_end_bit_hi32(int64_t hi_count);
-bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
-                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
-                                bool trim_invalid, int end_bit);
-}  // namespace detail
-}  // namespace gpu
-
 namespace {
 
 using namespace gpu::detail;
@@ -353,11 +344,10 @@ bool device_ensure_net_plans(const DeviceComm& dc, DeviceDistGraph* g) {
     }
 
     int64_t n_uniq64 = 0;
-    if (!cub_sort_unique_i32(st, (int64_t)tot_net_refs, d_all_gids.ptr, &d_uniq_gids, &n_uniq64,
+    if (!cub_sort_unique_i32(st, &d_all_gids, &d_uniq_gids, &n_uniq64,
                              /*trim_negative=*/true)) {
       return false;
     }
-    d_all_gids.reset();
     int n_loc = (int)n_uniq64;
     g->n_loc_nets = n_loc;
     if (n_loc > 0) {

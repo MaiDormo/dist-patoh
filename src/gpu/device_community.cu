@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstdlib>
 #include <new>
 #include <utility>
 #include <vector>
@@ -20,7 +19,6 @@ using detail::build_csr_ptr_from_i32;
 using detail::compute_rank_pin_counts;
 using detail::cub_sort_pairs_u64_i32;
 using detail::cub_sort_unique_i32;
-using detail::cub_sort_unique_u64;
 using detail::dev_block_find_seg;
 using detail::dev_block_owner;
 using detail::dev_lookup_attr;
@@ -566,14 +564,6 @@ __global__ void k_lp_modularity_warp(
 }  // namespace
 
 namespace detail {
-
-int sort_end_bit_hi32(int64_t hi_count);
-bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
-                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
-                                bool trim_invalid, int end_bit);
-bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, const uint64_t* d_keys_in,
-                                   ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
-                                   ScratchBuf<int>* d_vals_out, int end_bit);
 
 bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
                             int loc, LocalSmallNets* out, int min_sort_deg,

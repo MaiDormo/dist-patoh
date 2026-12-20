@@ -279,6 +279,10 @@ bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
 bool cub_sort_unique_u64(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
                          ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
                          bool trim_invalid = false);
+int sort_end_bit_hi32(int64_t hi_count);
+bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
+                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
+                                bool trim_invalid, int end_bit);
 bool cub_sort_u64_endbit(cudaStream_t st, int64_t count, const uint64_t* d_keys_in,
                          ScratchBuf<uint64_t>* d_keys_out, int end_bit = 64);
 inline int sort_end_bit_hi32(int max_hi_exclusive) {

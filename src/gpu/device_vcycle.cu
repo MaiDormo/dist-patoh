@@ -1328,10 +1328,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       lrp.rounds = std::min(lrp.rounds, 8);
       lrp.patience = std::min(lrp.patience, 2);
     }
-    bool do_loc_fm = params.use_localized_fm;
-    if (const char* fm_env = std::getenv("DIST_PATOH_LOC_FM")) {
-      do_loc_fm = (std::atoi(fm_env) != 0);
-    }
+    const bool do_loc_fm = params.use_localized_fm;
     if (k == 2) {
       if (!k2_refine_maybe_lse(dc, self_dc, fine, lrp, do_loc_fm,
                                lse_mode_for_level(l, params.lse_mode), vc_idx)) {

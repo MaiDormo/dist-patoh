@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -11,15 +10,6 @@
 #include "gpu/device_coarsen_internal.cuh"
 #include "gpu/device_contract.hpp"
 #include "gpu/device_util.cuh"
-
-namespace gpu {
-namespace detail {
-int sort_end_bit_hi32(int64_t hi_count);
-bool cub_sort_unique_u64_endbit(cudaStream_t st, ScratchBuf<uint64_t>* d_keys_io,
-                                ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
-                                bool trim_invalid, int end_bit);
-}  // namespace detail
-}  // namespace gpu
 
 namespace {
 
@@ -75,33 +65,6 @@ int choose_cta_hash_slots(const void* kernel_ptr) {
   return 2048;
 }
 
-int coarsen_wnorm_mode() {
-  static int cached = -1;
-  if (cached < 0) {
-    const char* v = std::getenv("DIST_PATOH_COARSEN_WNORM");
-    cached = (v && v[0] == '0') ? 0 : 1;  // 1: sc / (wr + wc) (default), 0: raw sc
-  }
-  return cached;
-}
-
-bool coarsen_top2_enabled() {
-  static int cached = -1;
-  if (cached < 0) {
-    const char* v = std::getenv("DIST_PATOH_COARSEN_TOP2");
-    cached = (v && v[0] == '0') ? 0 : 1;
-  }
-  return cached != 0;
-}
-
-bool coarsen_earlystop_enabled() {
-  static int cached = -1;
-  if (cached < 0) {
-    const char* v = std::getenv("DIST_PATOH_COARSEN_EARLYSTOP");
-    cached = (v && v[0] == '0') ? 0 : 1;
-  }
-  return cached != 0;
-}
-
 __device__ __forceinline__ bool dev_is_sink(int v, uint64_t seed, int round_id) {
   uint64_t sd = seed + (uint64_t)round_id * 0x9e3779b97f4a7c15ull;
   return ((dev_mix64(v, sd) ^ (uint64_t)round_id) & 1ULL) == 0ULL;
@@ -117,11 +80,8 @@ __device__ __forceinline__ uint64_t dev_pair_hash64(int a, int b, uint64_t seed,
   return x ^ (x >> 31);
 }
 
-__device__ __forceinline__ uint32_t dev_norm_score_u32(int64_t sc, int wr, int wc, int wnorm_mode) {
+__device__ __forceinline__ uint32_t dev_norm_score_u32(int64_t sc, int wr, int wc) {
   if (sc <= 0) return 1u;
-  if (wnorm_mode == 0) {
-    return (sc > (int64_t)0xffffffffu) ? 0xffffffffu : (uint32_t)sc;
-  }
   constexpr uint64_t scale = 4096ULL;
   int64_t ws = (int64_t)wr + (int64_t)wc;
   uint64_t denom = (ws > 1) ? (uint64_t)ws : 1ULL;
@@ -165,23 +125,18 @@ __device__ __forceinline__ void dev_insert_anchor(int r, int wr, int cr, int& a0
 
 __device__ __forceinline__ bool dev_better_cand(int r, int wr, int64_t sc, int wc, int t,
                                                 int64_t best_sc, int best_wc, int best_t,
-                                                bool sink_first, int wnorm_mode, uint64_t seed,
-                                                int round_id) {
+                                                bool sink_first, uint64_t seed, int round_id) {
   if (best_t < 0) return true;
   bool sk = dev_is_sink(t, seed, round_id);
   bool bsk = dev_is_sink(best_t, seed, round_id);
   if (sink_first && sk != bsk) return sk;
-  if (wnorm_mode == 0) {
-    if (sc != best_sc) return sc > best_sc;
-  } else {
-    int64_t w_cur = (int64_t)wr + (int64_t)wc;
-    int64_t w_best = (int64_t)wr + (int64_t)best_wc;
-    uint64_t d_cur = (w_cur > 1) ? (uint64_t)w_cur : 1ULL;
-    uint64_t d_best = (w_best > 1) ? (uint64_t)w_best : 1ULL;
-    __uint128_t lhs = (__uint128_t)(uint64_t)sc * (__uint128_t)d_best;
-    __uint128_t rhs = (__uint128_t)(uint64_t)best_sc * (__uint128_t)d_cur;
-    if (lhs != rhs) return lhs > rhs;
-  }
+  int64_t w_cur = (int64_t)wr + (int64_t)wc;
+  int64_t w_best = (int64_t)wr + (int64_t)best_wc;
+  uint64_t d_cur = (w_cur > 1) ? (uint64_t)w_cur : 1ULL;
+  uint64_t d_best = (w_best > 1) ? (uint64_t)w_best : 1ULL;
+  __uint128_t lhs = (__uint128_t)(uint64_t)sc * (__uint128_t)d_best;
+  __uint128_t rhs = (__uint128_t)(uint64_t)best_sc * (__uint128_t)d_cur;
+  if (lhs != rhs) return lhs > rhs;
   if (sk != bsk) return sk;
   uint64_t h = dev_pair_hash64(r, t, seed, round_id);
   uint64_t bh = dev_pair_hash64(r, best_t, seed, round_id);
@@ -189,13 +144,12 @@ __device__ __forceinline__ bool dev_better_cand(int r, int wr, int64_t sc, int w
   return t < best_t;
 }
 
-__device__ __forceinline__ void dev_insert_top2(
-    int r, int wr, int c, int64_t sc, int wc, int& best_c, int64_t& best_sc, int& best_wc,
-    int& alt_c, int64_t& alt_sc, int& alt_wc, bool sink_first, int wnorm_mode, uint64_t seed,
-    int round_id) {
+__device__ __forceinline__ void dev_insert_top2(int r, int wr, int c, int64_t sc, int wc,
+                                                int& best_c, int64_t& best_sc, int& best_wc,
+                                                int& alt_c, int64_t& alt_sc, int& alt_wc,
+                                                bool sink_first, uint64_t seed, int round_id) {
   if (c < 0 || c == best_c || c == alt_c) return;
-  if (dev_better_cand(r, wr, sc, wc, c, best_sc, best_wc, best_c, sink_first, wnorm_mode, seed,
-                      round_id)) {
+  if (dev_better_cand(r, wr, sc, wc, c, best_sc, best_wc, best_c, sink_first, seed, round_id)) {
     int old_c = best_c;
     int64_t old_sc = best_sc;
     int old_wc = best_wc;
@@ -204,15 +158,15 @@ __device__ __forceinline__ void dev_insert_top2(
     best_wc = wc;
     if (old_c >= 0 && dev_is_sink(old_c, seed, round_id)) {
       if (dev_better_cand(r, wr, old_sc, old_wc, old_c, alt_sc, alt_wc, alt_c, /*sink_first=*/true,
-                          wnorm_mode, seed, round_id)) {
+                          seed, round_id)) {
         alt_c = old_c;
         alt_sc = old_sc;
         alt_wc = old_wc;
       }
     }
   } else if (dev_is_sink(c, seed, round_id)) {
-    if (dev_better_cand(r, wr, sc, wc, c, alt_sc, alt_wc, alt_c, /*sink_first=*/true, wnorm_mode,
-                        seed, round_id)) {
+    if (dev_better_cand(r, wr, sc, wc, c, alt_sc, alt_wc, alt_c, /*sink_first=*/true, seed,
+                        round_id)) {
       alt_c = c;
       alt_sc = sc;
       alt_wc = wc;
@@ -221,9 +175,8 @@ __device__ __forceinline__ void dev_insert_top2(
 }
 
 __device__ __forceinline__ bool dev_alt_passes_floor(int wr, int64_t best_sc, int best_wc,
-                                                     int64_t alt_sc, int alt_wc, int wnorm_mode) {
+                                                     int64_t alt_sc, int alt_wc) {
   if (alt_sc <= 0 || best_sc <= 0) return false;
-  if (wnorm_mode == 0) return alt_sc * 2 >= best_sc;
   int64_t w_best = (int64_t)wr + (int64_t)best_wc;
   int64_t w_alt = (int64_t)wr + (int64_t)alt_wc;
   uint64_t d_best = (w_best > 1) ? (uint64_t)w_best : 1ULL;
@@ -368,9 +321,8 @@ __global__ void k_scatter_active_list(int loc, const int* __restrict__ active_fl
 // e_pins holds extended vertex indices eu in [0, ext_len).
 __global__ void k_propose_root_warp(
     int n_act, const int* __restrict__ act_li, int v_lo, int ext_len, int c_max, uint64_t seed,
-    int round_id, bool sink_first, int wnorm_mode, bool top_nets,
-    const int64_t* __restrict__ root_ptr, const int* __restrict__ root_members,
-    const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
+    int round_id, bool sink_first, bool top_nets, const int64_t* __restrict__ root_ptr,
+    const int* __restrict__ root_members, const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
     const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const int64_t* __restrict__ e_add, const int* __restrict__ parent_ext,
     const int* __restrict__ pweight_ext, const int* __restrict__ pcomm_ext,
@@ -485,54 +437,36 @@ __global__ void k_propose_root_warp(
     if (c >= 0) {
       int64_t sc = (int64_t)sm_vals[wid][s];
       int wc = sm_w[wid][s];
-      if (out_target2) {
-        dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                        sink_first, wnorm_mode, seed, round_id);
-      } else if (dev_better_cand(r, wr, sc, wc, c, best_sc, best_wc, best_c, sink_first, wnorm_mode,
-                                 seed, round_id)) {
-        best_c = c;
-        best_sc = sc;
-        best_wc = wc;
-      }
+      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc, sink_first,
+                      seed, round_id);
     }
   }
   for (int off = 16; off > 0; off >>= 1) {
     int oc = __shfl_down_sync(0xffffffffu, best_c, off);
     int64_t osc = __shfl_down_sync(0xffffffffu, best_sc, off);
     int owc = __shfl_down_sync(0xffffffffu, best_wc, off);
-    if (out_target2) {
-      int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
-      int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
-      int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
-      dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                      sink_first, wnorm_mode, seed, round_id);
-      dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                      sink_first, wnorm_mode, seed, round_id);
-    } else if (oc >= 0 && dev_better_cand(r, wr, osc, owc, oc, best_sc, best_wc, best_c, sink_first,
-                                          wnorm_mode, seed, round_id)) {
-      best_c = oc;
-      best_sc = osc;
-      best_wc = owc;
-    }
+    int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
+    int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
+    int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
+    dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    sink_first, seed, round_id);
+    dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    sink_first, seed, round_id);
   }
   if (lane == 0) {
     out_target[li] = best_c;
-    out_score[li] =
-        (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc, wnorm_mode) : 0LL;
-    if (out_target2) {
-      bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, seed, round_id) && alt_c >= 0 &&
-                       dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc, wnorm_mode));
-      out_target2[li] = keep_alt ? alt_c : -1;
-      out_score2[li] =
-          keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc, wnorm_mode) : 0LL;
-    }
+    out_score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
+    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, seed, round_id) && alt_c >= 0 &&
+                     dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc));
+    out_target2[li] = keep_alt ? alt_c : -1;
+    out_score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
   }
 }
 
 // Block-level dynamic shared-memory fallback (2048 or 4096 slots) for high-degree vertices
 __global__ void k_propose_root_cta(
     int n_ovf, const int* __restrict__ ovf_li, int cta_slots, int v_lo, int ext_len, int c_max,
-    uint64_t seed, int round_id, bool sink_first, int wnorm_mode, bool top_nets,
+    uint64_t seed, int round_id, bool sink_first, bool top_nets,
     const int64_t* __restrict__ root_ptr, const int* __restrict__ root_members,
     const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
     const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
@@ -631,15 +565,8 @@ __global__ void k_propose_root_cta(
     if (c >= 0) {
       int64_t sc = (int64_t)sm_vals[s];
       int wc = sm_w[s];
-      if (out_target2) {
-        dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                        sink_first, wnorm_mode, seed, round_id);
-      } else if (dev_better_cand(r, wr, sc, wc, c, best_sc, best_wc, best_c, sink_first, wnorm_mode,
-                                 seed, round_id)) {
-        best_c = c;
-        best_sc = sc;
-        best_wc = wc;
-      }
+      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc, sink_first,
+                      seed, round_id);
     }
   }
 
@@ -662,39 +589,27 @@ __global__ void k_propose_root_cta(
       int oc = r_c[threadIdx.x + stride];
       int64_t osc = r_sc[threadIdx.x + stride];
       int owc = r_wc[threadIdx.x + stride];
-      if (out_target2) {
-        int oac = r_ac[threadIdx.x + stride];
-        int64_t oasc = r_asc[threadIdx.x + stride];
-        int oawc = r_awc[threadIdx.x + stride];
-        dev_insert_top2(r, wr, oc, osc, owc, r_c[threadIdx.x], r_sc[threadIdx.x], r_wc[threadIdx.x],
-                        r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x], sink_first,
-                        wnorm_mode, seed, round_id);
-        dev_insert_top2(r, wr, oac, oasc, oawc, r_c[threadIdx.x], r_sc[threadIdx.x],
-                        r_wc[threadIdx.x], r_ac[threadIdx.x], r_asc[threadIdx.x],
-                        r_awc[threadIdx.x], sink_first, wnorm_mode, seed, round_id);
-      } else if (oc >= 0 && dev_better_cand(r, wr, osc, owc, oc, r_sc[threadIdx.x],
-                                            r_wc[threadIdx.x], r_c[threadIdx.x], sink_first,
-                                            wnorm_mode, seed, round_id)) {
-        r_c[threadIdx.x] = oc;
-        r_sc[threadIdx.x] = osc;
-        r_wc[threadIdx.x] = owc;
-      }
+      int oac = r_ac[threadIdx.x + stride];
+      int64_t oasc = r_asc[threadIdx.x + stride];
+      int oawc = r_awc[threadIdx.x + stride];
+      dev_insert_top2(r, wr, oc, osc, owc, r_c[threadIdx.x], r_sc[threadIdx.x], r_wc[threadIdx.x],
+                      r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x], sink_first, seed,
+                      round_id);
+      dev_insert_top2(r, wr, oac, oasc, oawc, r_c[threadIdx.x], r_sc[threadIdx.x],
+                      r_wc[threadIdx.x], r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x],
+                      sink_first, seed, round_id);
     }
     __syncthreads();
   }
   if (threadIdx.x == 0) {
     int bc = r_c[0];
     out_target[li] = bc;
-    out_score[li] =
-        (bc >= 0) ? (int64_t)dev_norm_score_u32(r_sc[0], wr, r_wc[0], wnorm_mode) : 0LL;
-    if (out_target2) {
-      int ac = r_ac[0];
-      bool keep_alt = (bc >= 0 && dev_is_sink(bc, seed, round_id) && ac >= 0 &&
-                       dev_alt_passes_floor(wr, r_sc[0], r_wc[0], r_asc[0], r_awc[0], wnorm_mode));
-      out_target2[li] = keep_alt ? ac : -1;
-      out_score2[li] =
-          keep_alt ? (int64_t)dev_norm_score_u32(r_asc[0], wr, r_awc[0], wnorm_mode) : 0LL;
-    }
+    out_score[li] = (bc >= 0) ? (int64_t)dev_norm_score_u32(r_sc[0], wr, r_wc[0]) : 0LL;
+    int ac = r_ac[0];
+    bool keep_alt = (bc >= 0 && dev_is_sink(bc, seed, round_id) && ac >= 0 &&
+                     dev_alt_passes_floor(wr, r_sc[0], r_wc[0], r_asc[0], r_awc[0]));
+    out_target2[li] = keep_alt ? ac : -1;
+    out_score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(r_asc[0], wr, r_awc[0]) : 0LL;
   }
 }
 
@@ -812,7 +727,7 @@ __global__ void k_ovf2_emit_pins(
 
 // Warp run-length reduction over sorted (bi, c) entries.
 __global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2_li, int v_lo,
-                                    uint64_t seed, int round_id, bool sink_first, int wnorm_mode,
+                                    uint64_t seed, int round_id, bool sink_first,
                                     const int* __restrict__ loc_weight,
                                     const int* __restrict__ batch_ptr,
                                     const uint64_t* __restrict__ sorted_keys,
@@ -854,46 +769,28 @@ __global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2
       sum += padd[sorted_idx[p]];
       ++p;
     }
-    if (out_target2) {
-      dev_insert_top2(r, wr, c, sum, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                      sink_first, wnorm_mode, seed, round_id);
-    } else if (dev_better_cand(r, wr, sum, wc, c, best_sc, best_wc, best_c, sink_first, wnorm_mode,
-                               seed, round_id)) {
-      best_c = c;
-      best_sc = sum;
-      best_wc = wc;
-    }
+    dev_insert_top2(r, wr, c, sum, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc, sink_first,
+                    seed, round_id);
   }
   for (int off = 16; off > 0; off >>= 1) {
     int oc = __shfl_down_sync(0xffffffffu, best_c, off);
     int64_t osc = __shfl_down_sync(0xffffffffu, best_sc, off);
     int owc = __shfl_down_sync(0xffffffffu, best_wc, off);
-    if (out_target2) {
-      int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
-      int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
-      int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
-      dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                      sink_first, wnorm_mode, seed, round_id);
-      dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                      sink_first, wnorm_mode, seed, round_id);
-    } else if (oc >= 0 && dev_better_cand(r, wr, osc, owc, oc, best_sc, best_wc, best_c, sink_first,
-                                          wnorm_mode, seed, round_id)) {
-      best_c = oc;
-      best_sc = osc;
-      best_wc = owc;
-    }
+    int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
+    int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
+    int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
+    dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    sink_first, seed, round_id);
+    dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    sink_first, seed, round_id);
   }
   if (lane == 0) {
     out_target[li] = best_c;
-    out_score[li] =
-        (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc, wnorm_mode) : 0LL;
-    if (out_target2) {
-      bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, seed, round_id) && alt_c >= 0 &&
-                       dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc, wnorm_mode));
-      out_target2[li] = keep_alt ? alt_c : -1;
-      out_score2[li] =
-          keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc, wnorm_mode) : 0LL;
-    }
+    out_score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
+    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, seed, round_id) && alt_c >= 0 &&
+                     dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc));
+    out_target2[li] = keep_alt ? alt_c : -1;
+    out_score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
   }
 }
 
@@ -919,7 +816,7 @@ __global__ void k_promote_alt_targets(int loc, int v_lo, uint64_t seed, int roun
 // Fallback anchor proposal over large owned nets for unmatched local roots
 __global__ void k_anchor_large_owned(
     int n_owned, int n, int v_lo, int v_hi, int loc, const int* __restrict__ ghost_gid, int n_ghost,
-    int c_max, int min_sz, uint64_t seed, int round_id, int wnorm_mode, bool unit_net_w,
+    int c_max, int min_sz, uint64_t seed, int round_id, bool unit_net_w,
     const int* __restrict__ owned_w, const int64_t* __restrict__ owned_ptr,
     const int* __restrict__ owned_data, const int* __restrict__ parent_ext,
     const int* __restrict__ pweight_ext, const int* __restrict__ pcomm_ext,
@@ -969,7 +866,7 @@ __global__ void k_anchor_large_owned(
     int wr = loc_weight[li];
     if ((int64_t)wr + (int64_t)wt > (int64_t)c_max) continue;
     if (loc_comm_id && loc_comm_id[li] != ct) continue;
-    uint32_t sc32 = dev_norm_score_u32(add, wr, wt, wnorm_mode);
+    uint32_t sc32 = dev_norm_score_u32(add, wr, wt);
     unsigned long long cand = ((unsigned long long)sc32 << 32) | (unsigned long long)(~(uint32_t)t);
     atomicMax(&hub_best[li], cand);
   }
@@ -1093,8 +990,7 @@ __global__ void k_hub_unpack_reply6(int n_send, const int* __restrict__ send_ord
 
 __global__ void k_hub_apply_anchors(
     int64_t tot_pins, int n_hubs, int v_lo, int v_hi, int c_max, uint64_t seed, int round_id,
-    int wnorm_mode, bool unit_net_w, const int* __restrict__ hub_w,
-    const int* __restrict__ hub_size, const int64_t* __restrict__ hub_ptr,
+    bool unit_net_w, const int* __restrict__ hub_w, const int* __restrict__ hub_size, const int64_t* __restrict__ hub_ptr,
     const int* __restrict__ hub_data, const int* __restrict__ hub_anc6,
     const int* __restrict__ loc_parent, const int* __restrict__ loc_weight,
     const int* __restrict__ loc_comm_id, const int* __restrict__ out_target,
@@ -1131,7 +1027,7 @@ __global__ void k_hub_apply_anchors(
   int denom = (sz > 1) ? (sz - 1) : 1;
   int64_t add = (1024LL * (int64_t)w) / (int64_t)denom;
   if (add < 1) add = 1;
-  uint32_t sc32 = dev_norm_score_u32(add, wr, wt, wnorm_mode);
+  uint32_t sc32 = dev_norm_score_u32(add, wr, wt);
   unsigned long long cand = ((unsigned long long)sc32 << 32) | (unsigned long long)(~(uint32_t)t);
   atomicMax(&hub_best[li], cand);
 }
@@ -1388,9 +1284,8 @@ __global__ void k_propagate_comm_id(int loc, const int* __restrict__ is_root,
 // ---------- Host orchestration helpers ----------
 
 bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g, int v_lo,
-                         int v_hi, int loc, int c_max, uint64_t seed, int round_id, int wnorm_mode,
-                         bool has_comm, const gpu::DevBuf<int>& d_loc_parent,
-                         const gpu::DevBuf<int>& d_loc_weight, const int* pweight_ext,
+                         int v_hi, int loc, int c_max, uint64_t seed, int round_id, bool has_comm,
+                         const gpu::DevBuf<int>& d_loc_parent, const gpu::DevBuf<int>& d_loc_weight, const int* pweight_ext,
                          const int* pcomm_ext, const ScratchBuf<int>& d_target,
                          ScratchBuf<unsigned long long>* d_hub_best) {
   int n_hubs = (int)g.hub_ids.len;
@@ -1492,7 +1387,7 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   int64_t tot_hp = (int64_t)g.hub_data.len;
   if (n_hubs > 0 && tot_hp > 0 && loc > 0 && d_hub_anc6.len == (size_t)n_hubs * 6) {
     k_hub_apply_anchors<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
-        tot_hp, n_hubs, v_lo, v_hi, c_max, seed, round_id, wnorm_mode, g.unit_net_w, g.hub_w.ptr,
+        tot_hp, n_hubs, v_lo, v_hi, c_max, seed, round_id, g.unit_net_w, g.hub_w.ptr,
         g.hub_size.ptr, g.hub_ptr.ptr, g.hub_data.ptr, d_hub_anc6.ptr, d_loc_parent.ptr,
         d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_hub_best->ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -1705,9 +1600,6 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     }
   }
 
-  const int wnorm_mode = coarsen_wnorm_mode();
-  const bool top2_en = coarsen_top2_enabled();
-  const bool earlystop_en = coarsen_earlystop_enabled();
   const bool top_nets = sn.v_nets_by_eadd;
   int lvl_merges = 0;
   for (int pass = 0; pass < 3; ++pass) {
@@ -1860,21 +1752,14 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     ScratchBuf<int> d_target, d_target2;
     ScratchBuf<int64_t> d_score, d_score2;
     if (!d_target.ensure((size_t)loc, st) || !d_score.ensure((size_t)loc, st) ||
+        !d_target2.ensure((size_t)loc, st) || !d_score2.ensure((size_t)loc, st) ||
         (loc > 0 &&
          (cudaMemsetAsync(d_target.ptr, 0xff, (size_t)loc * sizeof(int), st) != cudaSuccess ||
-          cudaMemsetAsync(d_score.ptr, 0, (size_t)loc * sizeof(int64_t), st) != cudaSuccess))) {
+          cudaMemsetAsync(d_score.ptr, 0, (size_t)loc * sizeof(int64_t), st) != cudaSuccess ||
+          cudaMemsetAsync(d_target2.ptr, 0xff, (size_t)loc * sizeof(int), st) != cudaSuccess ||
+          cudaMemsetAsync(d_score2.ptr, 0, (size_t)loc * sizeof(int64_t), st) != cudaSuccess))) {
       return false;
     }
-    if (top2_en) {
-      if (!d_target2.ensure((size_t)loc, st) || !d_score2.ensure((size_t)loc, st) ||
-          (loc > 0 &&
-           (cudaMemsetAsync(d_target2.ptr, 0xff, (size_t)loc * sizeof(int), st) != cudaSuccess ||
-            cudaMemsetAsync(d_score2.ptr, 0, (size_t)loc * sizeof(int64_t), st) != cudaSuccess))) {
-        return false;
-      }
-    }
-    int* target2_ptr = top2_en ? d_target2.ptr : nullptr;
-    int64_t* score2_ptr = top2_en ? d_score2.ptr : nullptr;
 
     if (loc > 0 && sn.n_nets > 0 && n_root_mem > 0) {
       ScratchBuf<int> d_act_flag;
@@ -1897,10 +1782,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
         int wblocks = (n_act + kWarpsPerBlock - 1) / kWarpsPerBlock;
         k_propose_root_warp<<<wblocks, kWarpThreads, 0, st>>>(
             n_act, d_act_li.ptr, v_lo, ext_len, params.c_max, params.seed, round_id, sink_first,
-            wnorm_mode, top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr,
-            sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr,
-            pcomm_ext_ptr, d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_score.ptr, target2_ptr,
-            score2_ptr, d_ovf_cnt.ptr, d_ovf_li.ptr);
+            top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr,
+            sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr, pcomm_ext_ptr,
+            d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_score.ptr, d_target2.ptr, d_score2.ptr,
+            d_ovf_cnt.ptr, d_ovf_li.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
 
         int n_ovf = 0;
@@ -1919,10 +1804,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
           size_t cta_smem_bytes = (size_t)cta_slots * 16;
           k_propose_root_cta<<<n_ovf, kBlockSize, cta_smem_bytes, st>>>(
               n_ovf, d_ovf_li.ptr, cta_slots, v_lo, ext_len, params.c_max, params.seed, round_id,
-              sink_first, wnorm_mode, top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr,
-              sn.v_nets.ptr, sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr,
-              pweight_ext_ptr, pcomm_ext_ptr, d_loc_weight.ptr, loc_comm_ptr, d_target.ptr,
-              d_score.ptr, target2_ptr, score2_ptr, d_ovf2_cnt.ptr, d_ovf2_li.ptr);
+              sink_first, top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr,
+              sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr,
+              pcomm_ext_ptr, d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_score.ptr,
+              d_target2.ptr, d_score2.ptr, d_ovf2_cnt.ptr, d_ovf2_li.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
 
           int n_ovf2 = 0;
@@ -1989,9 +1874,9 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
                   return false;
                 }
                 k_ovf2_reduce_roots<<<wb, kWarpThreads, 0, st>>>(
-                    nb, b0, d_ovf2_li.ptr, v_lo, params.seed, round_id, sink_first, wnorm_mode,
+                    nb, b0, d_ovf2_li.ptr, v_lo, params.seed, round_id, sink_first,
                     d_loc_weight.ptr, d_bptr.ptr, d_bk1.ptr, d_bi1.ptr, d_badd.ptr, d_bwc.ptr,
-                    d_target.ptr, d_score.ptr, target2_ptr, score2_ptr);
+                    d_target.ptr, d_score.ptr, d_target2.ptr, d_score2.ptr);
                 if (cudaGetLastError() != cudaSuccess) return false;
                 b0 = b1;
               }
@@ -2014,14 +1899,14 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       int max_small = std::min(g.tau_net, std::max(64, g.n / 4));
       k_anchor_large_owned<<<grid_for((int64_t)g.owned_ids.len), kBlockSize, 0, st>>>(
           (int)g.owned_ids.len, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, params.c_max,
-          max_small, params.seed, round_id, wnorm_mode, g.unit_net_w, g.owned_w.ptr,
-          g.owned_ptr.ptr, g.owned_data.ptr, parent_ext_ptr, pweight_ext_ptr, pcomm_ext_ptr,
-          d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_hub_best.ptr);
+          max_small, params.seed, round_id, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr,
+          g.owned_data.ptr, parent_ext_ptr, pweight_ext_ptr, pcomm_ext_ptr, d_loc_weight.ptr,
+          loc_comm_ptr, d_target.ptr, d_hub_best.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!propose_hub_anchors(dc, g, v_lo, v_hi, loc, params.c_max, params.seed, round_id,
-                             wnorm_mode, has_comm, d_loc_parent, d_loc_weight, pweight_ext_ptr,
-                             pcomm_ext_ptr, d_target, &d_hub_best)) {
+    if (!propose_hub_anchors(dc, g, v_lo, v_hi, loc, params.c_max, params.seed, round_id, has_comm,
+                             d_loc_parent, d_loc_weight, pweight_ext_ptr, pcomm_ext_ptr, d_target,
+                             &d_hub_best)) {
       return false;
     }
     if (loc > 0) {
@@ -2043,7 +1928,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     lvl_merges += got;
 
     // Retry sources rejected by the weight cap on their second sink.
-    if (top2_en && got > 0) {
+    if (got > 0) {
       int loc_retry = 0;
       if (loc > 0) {
         ScratchBuf<int> d_rcnt;
@@ -2077,7 +1962,7 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
         got += got2;
       }
     }
-    if (earlystop_en && pass == 1 && (int64_t)lvl_merges * 10 >= (int64_t)g.n * 4) break;
+    if (pass == 1 && (int64_t)lvl_merges * 10 >= (int64_t)g.n * 4) break;
     if (got == 0 && (pass >= 2 || (int64_t)lvl_merges * 4 >= (int64_t)g.n)) break;
   }
   sn = LocalSmallNets{};

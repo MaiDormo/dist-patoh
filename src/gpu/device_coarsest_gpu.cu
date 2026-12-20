@@ -651,10 +651,7 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   int K_spec = std::min(16, std::max(2, B / 4));
   if (K_spec & 1) ++K_spec;
   if (K_spec > B) K_spec = B;
-  bool use_freshpart = !locked_part && (n >= 64 && m > 0);
-  if (const char* fp_env = std::getenv("DIST_PATOH_FRESHPART")) {
-    use_freshpart = use_freshpart && (std::atoi(fp_env) != 0);
-  }
+  const bool use_freshpart = !locked_part && (n >= 64 && m > 0);
   int K_fresh = use_freshpart ? std::max(1, std::min(K_spec / 2, 4)) : 0;
   int K_sf = use_freshpart ? std::min(4, B) : 0;
   int s_blocks = locked_part ? K_top : (B + K_fresh);
