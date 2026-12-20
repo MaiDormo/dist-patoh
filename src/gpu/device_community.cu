@@ -35,7 +35,10 @@ using detail::kCoarsenWarpThreads;
 using detail::kInvalidKey;
 using detail::LocalSmallNets;
 using detail::pack_subset_pins;
+using detail::pack_u64_pair;
 using detail::ScratchBuf;
+using detail::unpack_u64_hi;
+using detail::unpack_u64_lo;
 
 __global__ void k_remap_pins_to_ext(int64_t tot_pins, int n, int v_lo, int v_hi, int loc,
                                     const int* __restrict__ ghost_gid, int n_ghost,
@@ -94,7 +97,8 @@ __global__ void k_collect_small_ship_keys(int n_owned, int n, int rank, int nran
       loc_src[slot] = i;
     } else {
       int slot = atomicAdd(&ship_cur[r], 1);
-      ship_keys[slot] = ((uint64_t)(uint32_t)r << 32) | (uint64_t)(uint32_t)i;
+      // Key layout: (dst_rank << 32) | owned_net_local_idx
+      ship_keys[slot] = pack_u64_pair((uint32_t)r, (uint32_t)i);
     }
   }
 }
@@ -121,7 +125,7 @@ __global__ void k_fill_ship_small_meta(int n_ship, bool unit_net_w, const int* _
                                        int* __restrict__ ship_src) {
   int slot = blockIdx.x * blockDim.x + threadIdx.x;
   if (slot >= n_ship) return;
-  int i = (int)(uint32_t)(ship_keys[slot] & 0xffffffffULL);
+  int i = (int)unpack_u64_lo(ship_keys[slot]);
   int len = (int)(owned_ptr[i + 1] - owned_ptr[i]);
   int w = (unit_net_w || !owned_w) ? 1 : owned_w[i];
   if (w < 1) w = 1;
@@ -186,7 +190,8 @@ __global__ void k_pack_small_local_inc_keys(int64_t tot_pins, int n_nets, int v_
   if (m >= 0) {
     int v = e_pins[p];
     if (v >= v_lo && v < v_hi) {
-      key = ((uint64_t)(uint32_t)(v - v_lo) << 32) | (uint32_t)m;
+      // Key layout: (local_vertex_idx << 32) | local_small_net_idx
+      key = pack_u64_pair((uint32_t)(v - v_lo), (uint32_t)m);
       lpos = atomicAdd(&sm_cnt, 1);
     }
   }
@@ -209,8 +214,8 @@ __global__ void k_extract_v_inc(int64_t n_valid, int loc, const uint64_t* __rest
   uint32_t lv = 0;
   if (valid) {
     const uint64_t kv = uniq[i];
-    v_nets[i] = (int)(uint32_t)kv;
-    lv = (uint32_t)(kv >> 32);
+    v_nets[i] = (int)unpack_u64_lo(kv);
+    lv = unpack_u64_hi(kv);
   }
   // One atomicAdd per contiguous run of the same local vertex in this warp.
   const bool in = valid && (int)lv < loc;
@@ -252,7 +257,8 @@ __device__ __forceinline__ void dev_pack_hi_slot(int64_t dst, int m, int hi,
                                                      int* __restrict__ out_nets) {
   int64_t ea = e_add[m];
   uint32_t ea32 = (ea > (int64_t)0xffffffffu) ? 0xffffffffu : (ea < 0 ? 0u : (uint32_t)ea);
-  out_keys[dst] = ((uint64_t)(uint32_t)hi << 32) | (uint64_t)(~ea32);
+  // Key layout: (hi_vertex_slot << 32) | ~e_add  (bitwise NOT sorts e_add descending)
+  out_keys[dst] = pack_u64_pair((uint32_t)hi, ~ea32);
   out_nets[dst] = m;
 }
 
@@ -561,37 +567,37 @@ __global__ void k_lp_modularity_warp(
   if (lane == 0) out_loc_comm[li] = best_c;
 }
 
-}  // namespace
-
-namespace detail {
-
-bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
-                            int loc, LocalSmallNets* out, int min_sort_deg,
-                            int max_small_override) {
+// Phase 1 of build_local_small_nets:
+// Ship every owned small net (2 <= len <= max_small) to each rank whose vertices it touches,
+// and concatenate local + received nets into out->{n_nets, e_ptr, e_pins, e_add}.
+// Scoping all shipping/receive buffers inside this helper ensures RAII frees them before Phase 2.
+bool exchange_small_nets_to_touched_ranks(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
+                                          int max_small, LocalSmallNets* out) {
   cudaStream_t st = dc.stream;
-  int max_small = (max_small_override > 0) ? max_small_override
-                                           : std::min(g.tau_net, std::max(64, g.n / 4));
-  int n_owned = (int)g.owned_ids.len;
+  const int n_owned = (int)g.owned_ids.len;
 
-  ScratchBuf<int> d_rank_cnt, d_loc_cnt;
-  if (!d_rank_cnt.ensure((size_t)dc.nranks, st) || !d_loc_cnt.ensure(1, st) ||
-      cudaMemsetAsync(d_rank_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
-      cudaMemsetAsync(d_loc_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
-    return false;
-  }
-  if (n_owned > 0 && g.n > 0) {
-    k_count_small_ship<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-        n_owned, g.n, dc.rank, dc.nranks, max_small, g.v0.ptr, g.owned_ptr.ptr, g.owned_data.ptr,
-        d_rank_cnt.ptr, d_loc_cnt.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
+  // Step 1a: Count how many owned small nets touch our rank (loc_cnt) vs. each remote rank.
   std::vector<int> rank_cnt;
   int loc_cnt = 0;
-  if (!d_rank_cnt.download(rank_cnt) ||
-      cudaMemcpyAsync(&loc_cnt, d_loc_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
+  {
+    ScratchBuf<int> d_rank_cnt, d_loc_cnt;
+    if (!d_rank_cnt.ensure((size_t)dc.nranks, st) || !d_loc_cnt.ensure(1, st) ||
+        cudaMemsetAsync(d_rank_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
+        cudaMemsetAsync(d_loc_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    if (n_owned > 0 && g.n > 0) {
+      k_count_small_ship<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+          n_owned, g.n, dc.rank, dc.nranks, max_small, g.v0.ptr, g.owned_ptr.ptr, g.owned_data.ptr,
+          d_rank_cnt.ptr, d_loc_cnt.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (!d_rank_cnt.download(rank_cnt) ||
+        cudaMemcpyAsync(&loc_cnt, d_loc_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
   }
 
   std::vector<int> ship_disp((size_t)dc.nranks, 0);
@@ -601,138 +607,137 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
     if (r != dc.rank) n_ship += rank_cnt[(size_t)r];
   }
 
-  ScratchBuf<int> d_loc_cur, d_loc_meta, d_loc_len, d_loc_src_raw, d_loc_src, d_loc_pins;
-  ScratchBuf<int> d_ship_cur, d_ship_len, d_ship_src;
-  ScratchBuf<uint64_t> d_ship_keys_raw, d_ship_keys;
-  DevBuf<int> d_ship_meta(dc), d_ship_pins(dc);  // NCCL send buffers
-  ScratchBuf<int64_t> d_loc_off, d_ship_off;
-  if (!d_loc_cur.ensure(1, st) ||
-      cudaMemsetAsync(d_loc_cur.ptr, 0, sizeof(int), st) != cudaSuccess ||
-      !d_ship_cur.upload(ship_disp, st) || !d_loc_src_raw.ensure((size_t)loc_cnt, st) ||
-      !d_ship_keys_raw.ensure((size_t)n_ship, st)) {
-    return false;
-  }
-  if (n_owned > 0 && g.n > 0) {
-    k_collect_small_ship_keys<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-        n_owned, g.n, dc.rank, dc.nranks, max_small, g.v0.ptr, g.owned_ptr.ptr, g.owned_data.ptr,
-        d_loc_cur.ptr, d_loc_src_raw.ptr, d_ship_cur.ptr, d_ship_keys_raw.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  // Sort and unique the local net ids.
-  d_loc_cur.reset();
-  d_ship_cur.reset();
-  d_rank_cnt.reset();
-  d_loc_cnt.reset();
-  if (loc_cnt > 0) {
-    int64_t n_u = 0;
-    if (!cub_sort_unique_i32(st, &d_loc_src_raw, &d_loc_src, &n_u)) {
+  // Step 1b: Collect and deduplicate (rank, owned_net_idx) keys in canonical ascending order.
+  ScratchBuf<int> d_loc_src;
+  ScratchBuf<uint64_t> d_ship_keys;
+  {
+    ScratchBuf<int> d_loc_cur, d_loc_src_raw, d_ship_cur;
+    ScratchBuf<uint64_t> d_ship_keys_raw;
+    if (!d_loc_cur.ensure(1, st) ||
+        cudaMemsetAsync(d_loc_cur.ptr, 0, sizeof(int), st) != cudaSuccess ||
+        !d_ship_cur.upload(ship_disp, st) || !d_loc_src_raw.ensure((size_t)loc_cnt, st) ||
+        !d_ship_keys_raw.ensure((size_t)n_ship, st)) {
       return false;
     }
-    loc_cnt = (int)n_u;
-  }
-  d_loc_src_raw.reset();
-  if (n_ship > 0) {
-    int64_t n_u = 0;
-    if (!cub_sort_unique_u64_endbit(st, &d_ship_keys_raw, &d_ship_keys, &n_u, false,
-                                    sort_end_bit_hi32(dc.nranks))) {
-      return false;
+    if (n_owned > 0 && g.n > 0) {
+      k_collect_small_ship_keys<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+          n_owned, g.n, dc.rank, dc.nranks, max_small, g.v0.ptr, g.owned_ptr.ptr, g.owned_data.ptr,
+          d_loc_cur.ptr, d_loc_src_raw.ptr, d_ship_cur.ptr, d_ship_keys_raw.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
     }
-    n_ship = (int)n_u;
+    d_loc_cur.reset();
+    d_ship_cur.reset();
+    if (loc_cnt > 0) {
+      int64_t n_u = 0;
+      if (!cub_sort_unique_i32(st, &d_loc_src_raw, &d_loc_src, &n_u)) return false;
+      loc_cnt = (int)n_u;
+    }
+    if (n_ship > 0) {
+      int64_t n_u = 0;
+      if (!gpu::detail::cub_sort_unique_u64_endbit(st, &d_ship_keys_raw, &d_ship_keys, &n_u, false,
+                                                   gpu::detail::sort_end_bit_hi32(dc.nranks))) {
+        return false;
+      }
+      n_ship = (int)n_u;
+    }
   }
-  d_ship_keys_raw.reset();
 
-  if (!d_loc_meta.ensure((size_t)loc_cnt * 2, st) || !d_loc_len.ensure((size_t)loc_cnt, st) ||
-      !d_ship_meta.ensure((size_t)n_ship * 2) || !d_ship_len.ensure((size_t)n_ship, st) ||
-      !d_ship_src.ensure((size_t)n_ship, st)) {
-    return false;
-  }
-  if (n_ship > 0) {
-    std::vector<int64_t> dedup_rc64;
-    if (!count_hi32_and_extract_lo32(st, (int64_t)n_ship, dc.nranks, d_ship_keys.ptr, &dedup_rc64,
-                                     d_ship_src.ptr)) {
+  // Step 1c: Pack metadata (weight, len) and pin payloads for local nets and outgoing shipments.
+  ScratchBuf<int> d_loc_meta, d_loc_pins;
+  gpu::DevBuf<int> d_recv_meta(dc), d_recv_pins(dc);
+  int64_t loc_tot_pins = 0;
+  {
+    ScratchBuf<int> d_loc_len, d_ship_len, d_ship_src;
+    ScratchBuf<int64_t> d_loc_off, d_ship_off;
+    gpu::DevBuf<int> d_ship_meta(dc), d_ship_pins(dc);  // NCCL send buffers
+    if (!d_loc_meta.ensure((size_t)loc_cnt * 2, st) || !d_loc_len.ensure((size_t)loc_cnt, st) ||
+        !d_ship_meta.ensure((size_t)n_ship * 2) || !d_ship_len.ensure((size_t)n_ship, st) ||
+        !d_ship_src.ensure((size_t)n_ship, st)) {
       return false;
     }
-    int cur_disp = 0;
+    if (n_ship > 0) {
+      std::vector<int64_t> dedup_rc64;
+      if (!gpu::detail::count_hi32_and_extract_lo32(st, (int64_t)n_ship, dc.nranks, d_ship_keys.ptr,
+                                                    &dedup_rc64, d_ship_src.ptr)) {
+        return false;
+      }
+      int cur_disp = 0;
+      for (int r = 0; r < dc.nranks; ++r) {
+        ship_disp[(size_t)r] = cur_disp;
+        rank_cnt[(size_t)r] = (int)dedup_rc64[(size_t)r];
+        if (r != dc.rank) cur_disp += rank_cnt[(size_t)r];
+      }
+    } else {
+      std::fill(rank_cnt.begin(), rank_cnt.end(), 0);
+      std::fill(ship_disp.begin(), ship_disp.end(), 0);
+    }
+    if (loc_cnt > 0) {
+      k_fill_loc_small_meta<<<grid_for(loc_cnt), kBlockSize, 0, st>>>(
+          loc_cnt, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, d_loc_src.ptr, d_loc_meta.ptr,
+          d_loc_len.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (n_ship > 0) {
+      k_fill_ship_small_meta<<<grid_for(n_ship), kBlockSize, 0, st>>>(
+          n_ship, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, d_ship_keys.ptr, d_ship_meta.ptr,
+          d_ship_len.ptr, d_ship_src.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    d_ship_keys.reset();
+
+    int64_t ship_tot_pins = 0;
+    if (!build_csr_ptr_from_i32(st, d_loc_len.ptr, loc_cnt, &d_loc_off, &loc_tot_pins) ||
+        !build_csr_ptr_from_i32(st, d_ship_len.ptr, n_ship, &d_ship_off, &ship_tot_pins)) {
+      return false;
+    }
+    if (loc_tot_pins > 0) {
+      if (!d_loc_pins.ensure((size_t)loc_tot_pins, st) ||
+          !pack_subset_pins(st, loc_tot_pins, loc_cnt, d_loc_src.ptr, g.owned_ptr.ptr,
+                            g.owned_data.ptr, d_loc_off.ptr, d_loc_pins.ptr)) {
+        return false;
+      }
+    }
+    if (ship_tot_pins > 0) {
+      if (!d_ship_pins.ensure((size_t)ship_tot_pins) ||
+          !pack_subset_pins(st, ship_tot_pins, n_ship, d_ship_src.ptr, g.owned_ptr.ptr,
+                            g.owned_data.ptr, d_ship_off.ptr, d_ship_pins.ptr)) {
+        return false;
+      }
+    }
+
+    std::vector<int> send_meta_cnt((size_t)dc.nranks, 0);
+    std::vector<int64_t> send_pin_cnt;
     for (int r = 0; r < dc.nranks; ++r) {
-      ship_disp[(size_t)r] = cur_disp;
-      rank_cnt[(size_t)r] = (int)dedup_rc64[(size_t)r];
-      if (r != dc.rank) cur_disp += rank_cnt[(size_t)r];
+      if (r != dc.rank) send_meta_cnt[(size_t)r] = rank_cnt[(size_t)r] * 2;
     }
-  } else {
-    std::fill(rank_cnt.begin(), rank_cnt.end(), 0);
-    std::fill(ship_disp.begin(), ship_disp.end(), 0);
-  }
-  if (loc_cnt > 0) {
-    k_fill_loc_small_meta<<<grid_for(loc_cnt), kBlockSize, 0, st>>>(
-        loc_cnt, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, d_loc_src.ptr, d_loc_meta.ptr,
-        d_loc_len.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  if (n_ship > 0) {
-    k_fill_ship_small_meta<<<grid_for(n_ship), kBlockSize, 0, st>>>(
-        n_ship, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, d_ship_keys.ptr, d_ship_meta.ptr,
-        d_ship_len.ptr, d_ship_src.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  d_ship_keys.reset();
-
-  int64_t loc_tot_pins = 0, ship_tot_pins = 0;
-  if (!build_csr_ptr_from_i32(st, d_loc_len.ptr, loc_cnt, &d_loc_off, &loc_tot_pins) ||
-      !build_csr_ptr_from_i32(st, d_ship_len.ptr, n_ship, &d_ship_off, &ship_tot_pins)) {
-    return false;
-  }
-  if (loc_tot_pins > 0) {
-    if (!d_loc_pins.ensure((size_t)loc_tot_pins, st) ||
-        !pack_subset_pins(st, loc_tot_pins, loc_cnt, d_loc_src.ptr, g.owned_ptr.ptr,
-                          g.owned_data.ptr, d_loc_off.ptr, d_loc_pins.ptr)) {
+    if (!compute_rank_pin_counts(st, dc.nranks, dc.rank, rank_cnt, ship_disp, d_ship_off.ptr,
+                                 &send_pin_cnt)) {
       return false;
     }
-  }
-  if (ship_tot_pins > 0) {
-    if (!d_ship_pins.ensure((size_t)ship_tot_pins) ||
-        !pack_subset_pins(st, ship_tot_pins, n_ship, d_ship_src.ptr, g.owned_ptr.ptr,
-                          g.owned_data.ptr, d_ship_off.ptr, d_ship_pins.ptr)) {
+    d_loc_len.reset();
+    d_loc_src.reset();
+    d_loc_off.reset();
+    d_ship_len.reset();
+    d_ship_src.reset();
+    d_ship_off.reset();
+
+    std::vector<int> rmeta_cnt;
+    std::vector<int64_t> rpin_cnt;
+    if (!gpu::device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, rmeta_cnt) ||
+        !gpu::device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, rpin_cnt)) {
       return false;
     }
   }
 
-  std::vector<int> send_meta_cnt((size_t)dc.nranks, 0);
-  std::vector<int64_t> send_pin_cnt;
-  for (int r = 0; r < dc.nranks; ++r) {
-    if (r != dc.rank) send_meta_cnt[(size_t)r] = rank_cnt[(size_t)r] * 2;
-  }
-  if (!compute_rank_pin_counts(st, dc.nranks, dc.rank, rank_cnt, ship_disp, d_ship_off.ptr,
-                               &send_pin_cnt)) {
-    return false;
-  }
-  d_loc_len.reset();
-  d_loc_src.reset();
-  d_loc_off.reset();
-  d_ship_len.reset();
-  d_ship_src.reset();
-  d_ship_off.reset();
-
-  DevBuf<int> d_recv_meta(dc), d_recv_pins(dc);
-  std::vector<int> rmeta_cnt;
-  std::vector<int64_t> rpin_cnt;
-  if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, rmeta_cnt) ||
-      !device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, rpin_cnt)) {
-    return false;
-  }
-  d_ship_meta.reset();
-  d_ship_pins.reset();
-
-  int recv_cnt = (int)(d_recv_meta.len / 2);
-  int m_tot = loc_cnt + recv_cnt;
+  // Step 1d: Concatenate [local | received] nets into out->{e_ptr, e_pins, e_add}.
+  const int recv_cnt = (int)(d_recv_meta.len / 2);
+  const int m_tot = loc_cnt + recv_cnt;
   out->n_nets = m_tot;
-  if (m_tot == 0) {
-    std::vector<int64_t> z_v((size_t)loc + 1, 0);
-    return out->e_ptr.upload(std::vector<int64_t>{0}, st) && out->v_ptr.upload(z_v, st);
-  }
+  if (m_tot == 0) return out->e_ptr.upload(std::vector<int64_t>{0}, st);
 
   ScratchBuf<int> d_all_meta, d_all_len;
-  size_t recv_tot_pins = d_recv_pins.len;
-  size_t tot_pins = (size_t)loc_tot_pins + recv_tot_pins;
+  const size_t recv_tot_pins = d_recv_pins.len;
+  const size_t tot_pins = (size_t)loc_tot_pins + recv_tot_pins;
   if (!d_all_meta.ensure((size_t)m_tot * 2, st) || !d_all_len.ensure((size_t)m_tot, st) ||
       !out->e_add.ensure((size_t)m_tot, st) || !out->e_pins.ensure(tot_pins, st)) {
     return false;
@@ -764,24 +769,28 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
   k_unpack_small_meta<<<grid_for(m_tot), kBlockSize, 0, st>>>(m_tot, d_all_meta.ptr, d_all_len.ptr,
                                                               out->e_add.ptr);
   d_all_meta.reset();
-  if (cudaGetLastError() != cudaSuccess ||
-      !build_csr_ptr_from_i32(st, d_all_len.ptr, m_tot, &out->e_ptr, nullptr)) {
-    return false;
-  }
-  d_all_len.reset();
+  return cudaGetLastError() == cudaSuccess &&
+         build_csr_ptr_from_i32(st, d_all_len.ptr, m_tot, &out->e_ptr, nullptr);
+}
 
-  // Build local vertex -> small net incidence (v_ptr, v_nets) via filtered CUB sort+unique.
-  if (loc == 0 || tot_pins == 0) {
-    std::vector<int64_t> z_v((size_t)loc + 1, 0);
-    return out->v_ptr.upload(z_v, st);
+// Phase 2 of build_local_small_nets:
+// Invert net -> pin CSR into local vertex -> small-net CSR (v_ptr, v_nets) in canonical net order.
+// Filters to local pins (v_lo <= v < v_hi) before sorting so CUB only sorts ~1/P of total pins.
+bool build_local_vertex_to_net_csr(cudaStream_t st, int v_lo, int v_hi, int loc,
+                                   LocalSmallNets* out, ScratchBuf<int>* out_vdeg) {
+  const int64_t tot_pins = (int64_t)out->e_pins.len;
+  if (loc == 0 || tot_pins == 0 || out->n_nets == 0) {
+    out_vdeg->reset();
+    return out->v_ptr.upload(std::vector<int64_t>((size_t)loc + 1, 0), st);
   }
+
   ScratchBuf<int64_t> d_loc_pin_cnt;
   if (!d_loc_pin_cnt.ensure(1, st) ||
       cudaMemsetAsync(d_loc_pin_cnt.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
-  k_count_small_local_pins<<<grid_for((int64_t)tot_pins), kBlockSize, 0, st>>>(
-      (int64_t)tot_pins, v_lo, v_hi, out->e_pins.ptr, d_loc_pin_cnt.ptr);
+  k_count_small_local_pins<<<grid_for(tot_pins), kBlockSize, 0, st>>>(
+      tot_pins, v_lo, v_hi, out->e_pins.ptr, d_loc_pin_cnt.ptr);
   int64_t n_loc_pins = 0;
   if (cudaGetLastError() != cudaSuccess ||
       cudaMemcpyAsync(&n_loc_pins, d_loc_pin_cnt.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost,
@@ -790,87 +799,114 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
     return false;
   }
   if (n_loc_pins <= 0) {
-    std::vector<int64_t> z_v((size_t)loc + 1, 0);
-    return out->v_ptr.upload(z_v, st);
+    out_vdeg->reset();
+    return out->v_ptr.upload(std::vector<int64_t>((size_t)loc + 1, 0), st);
   }
+
   ScratchBuf<uint64_t> d_vkeys, d_vuniq;
   if (!d_vkeys.ensure((size_t)n_loc_pins, st) ||
       cudaMemsetAsync(d_loc_pin_cnt.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
-  k_pack_small_local_inc_keys<<<grid_for((int64_t)tot_pins), kBlockSize, 0, st>>>(
-      (int64_t)tot_pins, m_tot, v_lo, v_hi, out->e_ptr.ptr, out->e_pins.ptr, d_loc_pin_cnt.ptr,
+  k_pack_small_local_inc_keys<<<grid_for(tot_pins), kBlockSize, 0, st>>>(
+      tot_pins, out->n_nets, v_lo, v_hi, out->e_ptr.ptr, out->e_pins.ptr, d_loc_pin_cnt.ptr,
       d_vkeys.ptr);
   d_loc_pin_cnt.reset();
   if (cudaGetLastError() != cudaSuccess) return false;
+
   int64_t n_vuniq = 0;
-  if (!cub_sort_unique_u64_endbit(st, &d_vkeys, &d_vuniq, &n_vuniq,
-                                 /*trim_invalid=*/false, sort_end_bit_hi32(loc))) {
+  if (!gpu::detail::cub_sort_unique_u64_endbit(st, &d_vkeys, &d_vuniq, &n_vuniq,
+                                               /*trim_invalid=*/false,
+                                               gpu::detail::sort_end_bit_hi32(loc))) {
     return false;
   }
   if (n_vuniq <= 0) {
-    std::vector<int64_t> z_v((size_t)loc + 1, 0);
-    return out->v_ptr.upload(z_v, st);
+    out_vdeg->reset();
+    return out->v_ptr.upload(std::vector<int64_t>((size_t)loc + 1, 0), st);
   }
 
-  ScratchBuf<int> d_vdeg;
-  if (!d_vdeg.ensure((size_t)loc, st) ||
-      cudaMemsetAsync(d_vdeg.ptr, 0, (size_t)loc * sizeof(int), st) != cudaSuccess ||
+  if (!out_vdeg->ensure((size_t)loc, st) ||
+      cudaMemsetAsync(out_vdeg->ptr, 0, (size_t)loc * sizeof(int), st) != cudaSuccess ||
       !out->v_nets.ensure((size_t)n_vuniq, st)) {
     return false;
   }
-  k_extract_v_inc<<<grid_for(n_vuniq), kBlockSize, 0, st>>>(n_vuniq, loc, d_vuniq.ptr, d_vdeg.ptr,
-                                                            out->v_nets.ptr);
+  k_extract_v_inc<<<grid_for(n_vuniq), kBlockSize, 0, st>>>(n_vuniq, loc, d_vuniq.ptr,
+                                                            out_vdeg->ptr, out->v_nets.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   d_vuniq.reset();
-  if (!build_csr_ptr_from_i32(st, d_vdeg.ptr, loc, &out->v_ptr, nullptr)) return false;
+  return build_csr_ptr_from_i32(st, out_vdeg->ptr, loc, &out->v_ptr, nullptr);
+}
 
+// Phase 3 of build_local_small_nets:
+// For vertices with degree > min_sort_deg, reorder v_nets by descending e_add (tightest nets first)
+// while breaking ties by canonical ascending net ID via stable radix sort.
+bool sort_hi_deg_nets_by_eadd(cudaStream_t st, int loc, int min_sort_deg,
+                              ScratchBuf<int>* d_vdeg, LocalSmallNets* out) {
   out->v_nets_by_eadd = false;
-  if (loc > 0) {
-    // Sort v_nets by descending edge-add for vertices with degree above min_sort_deg.
-    ScratchBuf<int> d_hi_flag, d_hi_pcnt;
-    ScratchBuf<int64_t> d_hi_vslot, d_hi_pptr;
-    if (!d_hi_flag.ensure((size_t)loc, st) || !d_hi_pcnt.ensure((size_t)loc, st)) return false;
-    k_mark_hi_deg<<<grid_for(loc), kBlockSize, 0, st>>>(loc, min_sort_deg, d_vdeg.ptr,
-                                                        d_hi_flag.ptr, d_hi_pcnt.ptr);
-    d_vdeg.reset();
-    int64_t n_hi64 = 0, n_hi_pins = 0;
-    if (cudaGetLastError() != cudaSuccess ||
-        !build_csr_ptr_from_i32(st, d_hi_flag.ptr, loc, &d_hi_vslot, &n_hi64) ||
-        !build_csr_ptr_from_i32(st, d_hi_pcnt.ptr, loc, &d_hi_pptr, &n_hi_pins)) {
-      return false;
-    }
-    d_hi_pcnt.reset();
-    if (n_hi64 == 0) {
-      out->v_nets_by_eadd = true;
-    } else if (n_hi_pins > 0 && n_hi_pins <= (int64_t)INT_MAX) {
-      int n_hi = (int)n_hi64;
-      ScratchBuf<int> d_hi_vlist, d_enets;
-      ScratchBuf<uint64_t> d_ekeys;
-      if (!d_hi_vlist.ensure((size_t)n_hi, st) || !d_ekeys.ensure((size_t)n_hi_pins, st) ||
-          !d_enets.ensure((size_t)n_hi_pins, st)) {
-        return false;
-      }
-      k_scatter_hi_vlist<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_hi_flag.ptr, d_hi_vslot.ptr,
-                                                               d_hi_vlist.ptr);
-      d_hi_flag.reset();
-      d_hi_vslot.reset();
-      k_pack_hi_eadd_block<<<n_hi, kBlockSize, 0, st>>>(
-          n_hi, d_hi_vlist.ptr, out->v_ptr.ptr, out->v_nets.ptr, d_hi_pptr.ptr, out->e_add.ptr,
-          d_ekeys.ptr, d_enets.ptr);
-      if (cudaGetLastError() != cudaSuccess ||
-          !cub_sort_pairs_u64_i32_endbit(st, (int)n_hi_pins, &d_ekeys, &d_enets,
-                                         sort_end_bit_hi32(n_hi))) {
-        return false;
-      }
-      d_ekeys.reset();
-      k_scatter_hi_vnets_block<<<n_hi, kBlockSize, 0, st>>>(
-          n_hi, d_hi_vlist.ptr, out->v_ptr.ptr, d_hi_pptr.ptr, d_enets.ptr, out->v_nets.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-      out->v_nets_by_eadd = true;
-    }
+  if (loc <= 0 || d_vdeg->len == 0) return true;
+
+  ScratchBuf<int> d_hi_flag, d_hi_pcnt;
+  ScratchBuf<int64_t> d_hi_vslot, d_hi_pptr;
+  if (!d_hi_flag.ensure((size_t)loc, st) || !d_hi_pcnt.ensure((size_t)loc, st)) return false;
+  k_mark_hi_deg<<<grid_for(loc), kBlockSize, 0, st>>>(loc, min_sort_deg, d_vdeg->ptr,
+                                                      d_hi_flag.ptr, d_hi_pcnt.ptr);
+  d_vdeg->reset();
+  int64_t n_hi64 = 0, n_hi_pins = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !build_csr_ptr_from_i32(st, d_hi_flag.ptr, loc, &d_hi_vslot, &n_hi64) ||
+      !build_csr_ptr_from_i32(st, d_hi_pcnt.ptr, loc, &d_hi_pptr, &n_hi_pins)) {
+    return false;
   }
+  d_hi_pcnt.reset();
+  if (n_hi64 == 0) {
+    out->v_nets_by_eadd = true;
+    return true;
+  }
+  if (n_hi_pins <= 0 || n_hi_pins > (int64_t)INT_MAX) return true;
+
+  const int n_hi = (int)n_hi64;
+  ScratchBuf<int> d_hi_vlist, d_enets;
+  ScratchBuf<uint64_t> d_ekeys;
+  if (!d_hi_vlist.ensure((size_t)n_hi, st) || !d_ekeys.ensure((size_t)n_hi_pins, st) ||
+      !d_enets.ensure((size_t)n_hi_pins, st)) {
+    return false;
+  }
+  k_scatter_hi_vlist<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_hi_flag.ptr, d_hi_vslot.ptr,
+                                                           d_hi_vlist.ptr);
+  d_hi_flag.reset();
+  d_hi_vslot.reset();
+  k_pack_hi_eadd_block<<<n_hi, kBlockSize, 0, st>>>(n_hi, d_hi_vlist.ptr, out->v_ptr.ptr,
+                                                    out->v_nets.ptr, d_hi_pptr.ptr, out->e_add.ptr,
+                                                    d_ekeys.ptr, d_enets.ptr);
+  if (cudaGetLastError() != cudaSuccess ||
+      !gpu::detail::cub_sort_pairs_u64_i32_endbit(st, (int)n_hi_pins, &d_ekeys, &d_enets,
+                                                  gpu::detail::sort_end_bit_hi32(n_hi))) {
+    return false;
+  }
+  d_ekeys.reset();
+  k_scatter_hi_vnets_block<<<n_hi, kBlockSize, 0, st>>>(
+      n_hi, d_hi_vlist.ptr, out->v_ptr.ptr, d_hi_pptr.ptr, d_enets.ptr, out->v_nets.ptr);
+  if (cudaGetLastError() != cudaSuccess) return false;
+  out->v_nets_by_eadd = true;
   return true;
+}
+
+}  // namespace
+
+namespace detail {
+
+bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
+                            int loc, LocalSmallNets* out, int min_sort_deg,
+                            int max_small_override) {
+  const int max_small = (max_small_override > 0) ? max_small_override
+                                                 : std::min(g.tau_net, std::max(64, g.n / 4));
+  if (!exchange_small_nets_to_touched_ranks(dc, g, max_small, out)) return false;
+  if (out->n_nets == 0) {
+    return out->v_ptr.upload(std::vector<int64_t>((size_t)loc + 1, 0), dc.stream);
+  }
+  ScratchBuf<int> d_vdeg;
+  if (!build_local_vertex_to_net_csr(dc.stream, v_lo, v_hi, loc, out, &d_vdeg)) return false;
+  return sort_hi_deg_nets_by_eadd(dc.stream, loc, min_sort_deg, &d_vdeg, out);
 }
 
 bool remap_pins_to_ext(cudaStream_t st, int64_t tot_pins, int n, int v_lo, int v_hi, int loc,

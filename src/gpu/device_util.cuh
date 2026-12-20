@@ -17,6 +17,17 @@ namespace detail {
 constexpr int kBlockSize = 256;
 constexpr uint64_t kInvalidKey = 0xffffffffffffffffULL;
 
+// Self-documenting helpers for 64-bit packed (hi32, lo32) sort/dedup keys.
+__host__ __device__ __forceinline__ uint64_t pack_u64_pair(uint32_t hi, uint32_t lo) {
+  return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+__host__ __device__ __forceinline__ uint32_t unpack_u64_hi(uint64_t kv) {
+  return (uint32_t)(kv >> 32);
+}
+__host__ __device__ __forceinline__ uint32_t unpack_u64_lo(uint64_t kv) {
+  return (uint32_t)(kv & 0xffffffffULL);
+}
+
 inline int grid_for(int64_t n) { return (n <= 0) ? 0 : (int)((n + kBlockSize - 1) / kBlockSize); }
 
 // Stream-ordered RAII scratch buffer backed by cudaMallocAsync / cudaFreeAsync (default mempool).

@@ -20,6 +20,48 @@ constexpr int kWarpThreads = kCoarsenWarpThreads;
 constexpr int kWarpHashSlots = kCoarsenWarpHashSlots;
 constexpr int kMaxNetsPerMember = 256;
 
+// Zero-overhead POD views passed by value to the 2-hop heavy-edge rating kernels so
+// kernel signatures stay readable instead of taking 25+ raw pointer arguments.
+
+// Local small-net CSR + extended-vertex incidence table for one coarsening level.
+struct SmallNetsView {
+  const int64_t* __restrict__ v_ptr;   // [loc + 1] vertex -> small-net CSR offsets
+  const int* __restrict__ v_nets;      // vertex -> local small-net IDs
+  const int64_t* __restrict__ e_ptr;   // [n_nets + 1] net -> pin CSR offsets
+  const int* __restrict__ e_pins;      // extended vertex IDs eu in [0, ext_len)
+  const int64_t* __restrict__ e_add;   // [n_nets] per-pin heavy-edge score contribution
+  int ext_len;                         // loc + n_ghost
+  bool top_nets;                       // true if v_nets is pre-sorted descending by e_add
+};
+
+// Active-root CSR and per-pass coarsening parameters on the local rank.
+struct CoarsenRootView {
+  int v_lo;
+  int c_max;
+  uint64_t seed;
+  int round_id;
+  bool sink_first;
+  const int64_t* __restrict__ root_ptr;     // [loc + 1] active-root -> member CSR offsets
+  const int* __restrict__ root_members;     // local member vertex indices belonging to each root
+  const int* __restrict__ loc_weight;       // [loc] current root weight
+  const int* __restrict__ loc_comm_id;      // [loc] optional community ID (nullptr if unused)
+};
+
+// Current parent/weight/community attributes indexed by extended vertex ID eu in [0, ext_len).
+struct CoarsenExtView {
+  const int* __restrict__ parent_ext;
+  const int* __restrict__ pweight_ext;
+  const int* __restrict__ pcomm_ext;  // nullptr when community constraints are disabled
+};
+
+// Per-local-root primary and runner-up sink proposal buffers (length loc).
+struct CoarsenProposalOut {
+  int* __restrict__ target;
+  int64_t* __restrict__ score;
+  int* __restrict__ target2;
+  int64_t* __restrict__ score2;
+};
+
 __device__ __forceinline__ void dev_net_iter_bounds(int64_t nb, int64_t ne, int64_t net_cap,
                                                     bool top_nets, int gv, uint64_t seed,
                                                     int round_id, int64_t& head_end,
@@ -194,13 +236,14 @@ __global__ void k_init_pass0_parent_ext(int ext_len, int v_lo, int loc,
   parent_ext[eu] = (eu < loc) ? (v_lo + eu) : ghost_gid[eu - loc];
 }
 
+// Pack two 32-bit attributes (weight, comm_id) into one 64-bit word: (a << 32) | b.
 __global__ void k_pack_i32_pair_to_i64(int n, const int* __restrict__ a,
                                        const int* __restrict__ b, int64_t* __restrict__ out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   uint32_t ua = (uint32_t)a[i];
   uint32_t ub = b ? (uint32_t)b[i] : 0u;
-  out[i] = (int64_t)(((uint64_t)ua << 32) | (uint64_t)ub);
+  out[i] = (int64_t)pack_u64_pair(ua, ub);
 }
 
 __global__ void k_unpack_i64_to_i32_pair(int n, const int64_t* __restrict__ in,
@@ -208,8 +251,8 @@ __global__ void k_unpack_i64_to_i32_pair(int n, const int64_t* __restrict__ in,
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   uint64_t v = (uint64_t)in[i];
-  a[i] = (int)(uint32_t)(v >> 32);
-  if (b) b[i] = (int)(uint32_t)(v & 0xffffffffULL);
+  a[i] = (int)unpack_u64_hi(v);
+  if (b) b[i] = (int)unpack_u64_lo(v);
 }
 
 __global__ void k_materialize_parent_attrs(
@@ -238,9 +281,10 @@ __global__ void k_materialize_parent_attrs(
     }
     if (lo < n_rem && rem_gid[lo] == c) {
       if (rem_wc) {
+        // rem_wc packs (weight << 32) | comm_id.
         uint64_t pk = (uint64_t)rem_wc[lo];
-        pweight_ext[eu] = (int)(uint32_t)(pk >> 32);
-        if (pcomm_ext) pcomm_ext[eu] = (int)(uint32_t)(pk & 0xffffffffULL);
+        pweight_ext[eu] = (int)unpack_u64_hi(pk);
+        if (pcomm_ext) pcomm_ext[eu] = (int)unpack_u64_lo(pk);
       } else {
         pweight_ext[eu] = rem_w[lo];
         if (pcomm_ext) pcomm_ext[eu] = -1;
@@ -295,13 +339,14 @@ __global__ void k_fill_root_member_keys(int loc, int v_lo, int v_hi, int c_max, 
   if (loc_parent[r_li] != r) return;
   if (loc_weight[r_li] >= c_max || dev_is_sink(r, seed, round_id)) return;
   int pos = atomicAdd(&root_cur[r_li], 1);
-  member_keys[pos] = ((uint64_t)(uint32_t)r_li << 32) | (uint64_t)(uint32_t)li;
+  // Key layout: (root_local_idx << 32) | member_local_idx for canonical per-root ordering.
+  member_keys[pos] = pack_u64_pair((uint32_t)r_li, (uint32_t)li);
 }
 
 __global__ void k_unpack_root_members(int n_mem, const uint64_t* __restrict__ sorted_keys,
                                       int* __restrict__ root_members) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n_mem) root_members[i] = (int)(uint32_t)(sorted_keys[i] & 0xffffffffULL);
+  if (i < n_mem) root_members[i] = (int)unpack_u64_lo(sorted_keys[i]);
 }
 
 __global__ void k_mark_active_roots(int loc, const int64_t* __restrict__ root_ptr,
@@ -317,18 +362,11 @@ __global__ void k_scatter_active_list(int loc, const int* __restrict__ active_fl
   if (li < loc && active_flag[li]) active_li[(int)active_slot[li]] = li;
 }
 
-// Warp shared-memory 2-hop rating for active local roots.
-// e_pins holds extended vertex indices eu in [0, ext_len).
-__global__ void k_propose_root_warp(
-    int n_act, const int* __restrict__ act_li, int v_lo, int ext_len, int c_max, uint64_t seed,
-    int round_id, bool sink_first, bool top_nets, const int64_t* __restrict__ root_ptr,
-    const int* __restrict__ root_members, const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
-    const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
-    const int64_t* __restrict__ e_add, const int* __restrict__ parent_ext,
-    const int* __restrict__ pweight_ext, const int* __restrict__ pcomm_ext,
-    const int* __restrict__ loc_weight, const int* __restrict__ loc_comm_id,
-    int* __restrict__ out_target, int64_t* __restrict__ out_score, int* __restrict__ out_target2,
-    int64_t* __restrict__ out_score2, int* __restrict__ ovf_cnt, int* __restrict__ ovf_li) {
+// Tier 1: Warp shared-memory 2-hop rating for active local roots.
+// High-degree roots or hash-table overflows are appended to ovf_li for Tier 2 (CTA).
+__global__ void k_propose_root_warp(int n_act, const int* __restrict__ act_li, CoarsenRootView rv,
+                                    SmallNetsView sn, CoarsenExtView ext, CoarsenProposalOut out,
+                                    int* __restrict__ ovf_cnt, int* __restrict__ ovf_li) {
   __shared__ int sm_keys[kWarpsPerBlock][kWarpHashSlots];
   __shared__ unsigned long long sm_vals[kWarpsPerBlock][kWarpHashSlots];
   __shared__ int sm_w[kWarpsPerBlock][kWarpHashSlots];
@@ -340,25 +378,25 @@ __global__ void k_propose_root_warp(
   if (idx >= n_act) return;
 
   int li = act_li[idx];
-  int r = v_lo + li;
-  int wr = loc_weight[li];
-  int r_comm = loc_comm_id ? loc_comm_id[li] : 0;
+  int r = rv.v_lo + li;
+  int wr = rv.loc_weight[li];
+  int r_comm = rv.loc_comm_id ? rv.loc_comm_id[li] : 0;
 
-  int64_t mb = root_ptr[li], me = root_ptr[li + 1];
-  // Degree above 96, with no community ids, goes to the 4096-slot block kernel.
-  if (!pcomm_ext) {
+  int64_t mb = rv.root_ptr[li], me = rv.root_ptr[li + 1];
+  // Degree above 96, with no community ids, goes straight to the 4096-slot block kernel.
+  if (!ext.pcomm_ext) {
     int64_t tot_deg = 0;
     for (int64_t mi = mb; mi < me; ++mi) {
-      int m_li = root_members[mi];
-      tot_deg += (v_ptr[m_li + 1] - v_ptr[m_li]);
+      int m_li = rv.root_members[mi];
+      tot_deg += (sn.v_ptr[m_li + 1] - sn.v_ptr[m_li]);
       if (tot_deg > 96) break;
     }
     if (tot_deg > 96) {
       if (lane == 0) {
-        out_target[li] = -1;
-        out_score[li] = 0;
-        if (out_target2) out_target2[li] = -1;
-        if (out_score2) out_score2[li] = 0;
+        out.target[li] = -1;
+        out.score[li] = 0;
+        if (out.target2) out.target2[li] = -1;
+        if (out.score2) out.score2[li] = 0;
         ovf_li[atomicAdd(ovf_cnt, 1)] = li;
       }
       return;
@@ -375,29 +413,29 @@ __global__ void k_propose_root_warp(
 
   int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
   for (int64_t mi = mb; mi < me; ++mi) {
-    int m_li = root_members[mi];
-    int gv = v_lo + m_li;
-    int64_t nb = v_ptr[m_li], ne = v_ptr[m_li + 1];
+    int m_li = rv.root_members[mi];
+    int gv = rv.v_lo + m_li;
+    int64_t nb = sn.v_ptr[m_li], ne = sn.v_ptr[m_li + 1];
     int64_t head_end = ne, tail_beg = ne, tail_step = 1;
-    dev_net_iter_bounds(nb, ne, net_cap, top_nets, gv, seed, round_id, head_end, tail_beg,
+    dev_net_iter_bounds(nb, ne, net_cap, sn.top_nets, gv, rv.seed, rv.round_id, head_end, tail_beg,
                         tail_step);
     for (int phase = 0; phase < 2; ++phase) {
       int64_t lo = (phase == 0) ? nb : tail_beg;
       int64_t hi = (phase == 0) ? head_end : ne;
       int64_t stp = (phase == 0) ? 1 : tail_step;
       for (int64_t ti = lo; ti < hi; ti += stp) {
-        int e = v_nets[ti];
-        int64_t add = e_add[e];
+        int e = sn.v_nets[ti];
+        int64_t add = sn.e_add[e];
         if (add <= 0) continue;
-        int64_t pb = e_ptr[e], pe = e_ptr[e + 1];
+        int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
         for (int64_t p = pb + lane; p < pe; p += 32) {
-          int eu = e_pins[p];
-          if (eu == m_li || eu < 0 || eu >= ext_len) continue;
-          int c = parent_ext[eu];
+          int eu = sn.e_pins[p];
+          if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
+          int c = ext.parent_ext[eu];
           if (c < 0 || c == r) continue;
-          int wc = pweight_ext[eu];
-          if ((int64_t)wr + (int64_t)wc > (int64_t)c_max) continue;
-          if (pcomm_ext && pcomm_ext[eu] != r_comm) continue;
+          int wc = ext.pweight_ext[eu];
+          if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
+          if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
 
           uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kWarpHashSlots - 1);
           bool stored = false;
@@ -420,10 +458,10 @@ __global__ void k_propose_root_warp(
 
   if (sm_ovf[wid]) {
     if (lane == 0) {
-      out_target[li] = -1;
-      out_score[li] = 0;
-      if (out_target2) out_target2[li] = -1;
-      if (out_score2) out_score2[li] = 0;
+      out.target[li] = -1;
+      out.score[li] = 0;
+      if (out.target2) out.target2[li] = -1;
+      if (out.score2) out.score2[li] = 0;
       ovf_li[atomicAdd(ovf_cnt, 1)] = li;
     }
     return;
@@ -437,8 +475,8 @@ __global__ void k_propose_root_warp(
     if (c >= 0) {
       int64_t sc = (int64_t)sm_vals[wid][s];
       int wc = sm_w[wid][s];
-      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc, sink_first,
-                      seed, round_id);
+      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                      rv.sink_first, rv.seed, rv.round_id);
     }
   }
   for (int off = 16; off > 0; off >>= 1) {
@@ -449,32 +487,26 @@ __global__ void k_propose_root_warp(
     int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
     int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
     dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                    sink_first, seed, round_id);
+                    rv.sink_first, rv.seed, rv.round_id);
     dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                    sink_first, seed, round_id);
+                    rv.sink_first, rv.seed, rv.round_id);
   }
   if (lane == 0) {
-    out_target[li] = best_c;
-    out_score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
-    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, seed, round_id) && alt_c >= 0 &&
+    out.target[li] = best_c;
+    out.score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
+    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, rv.seed, rv.round_id) && alt_c >= 0 &&
                      dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc));
-    out_target2[li] = keep_alt ? alt_c : -1;
-    out_score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
+    out.target2[li] = keep_alt ? alt_c : -1;
+    out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
   }
 }
 
-// Block-level dynamic shared-memory fallback (2048 or 4096 slots) for high-degree vertices
-__global__ void k_propose_root_cta(
-    int n_ovf, const int* __restrict__ ovf_li, int cta_slots, int v_lo, int ext_len, int c_max,
-    uint64_t seed, int round_id, bool sink_first, bool top_nets,
-    const int64_t* __restrict__ root_ptr, const int* __restrict__ root_members,
-    const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
-    const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
-    const int64_t* __restrict__ e_add, const int* __restrict__ parent_ext,
-    const int* __restrict__ pweight_ext, const int* __restrict__ pcomm_ext,
-    const int* __restrict__ loc_weight, const int* __restrict__ loc_comm_id,
-    int* __restrict__ out_target, int64_t* __restrict__ out_score, int* __restrict__ out_target2,
-    int64_t* __restrict__ out_score2, int* __restrict__ ovf2_cnt, int* __restrict__ ovf2_li) {
+// Tier 2: Block-level dynamic shared-memory fallback (2048 or 4096 slots) for high-degree roots.
+// Remaining mega-roots that overflow even the CTA table are appended to ovf2_li for Tier 3.
+__global__ void k_propose_root_cta(int n_ovf, const int* __restrict__ ovf_li, int cta_slots,
+                                   CoarsenRootView rv, SmallNetsView sn, CoarsenExtView ext,
+                                   CoarsenProposalOut out, int* __restrict__ ovf2_cnt,
+                                   int* __restrict__ ovf2_li) {
   extern __shared__ unsigned long long dyn_smem[];
   unsigned long long* sm_vals = dyn_smem;
   int* sm_keys = reinterpret_cast<int*>(sm_vals + cta_slots);
@@ -492,40 +524,40 @@ __global__ void k_propose_root_cta(
   __syncthreads();
 
   int li = ovf_li[blockIdx.x];
-  int r = v_lo + li;
-  int wr = loc_weight[li];
-  int r_comm = loc_comm_id ? loc_comm_id[li] : 0;
+  int r = rv.v_lo + li;
+  int wr = rv.loc_weight[li];
+  int r_comm = rv.loc_comm_id ? rv.loc_comm_id[li] : 0;
 
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int nwarps = blockDim.x >> 5;
 
-  int64_t mb = root_ptr[li], me = root_ptr[li + 1];
+  int64_t mb = rv.root_ptr[li], me = rv.root_ptr[li + 1];
   int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
   for (int64_t mi = mb; mi < me; ++mi) {
-    int m_li = root_members[mi];
-    int gv = v_lo + m_li;
-    int64_t nb = v_ptr[m_li], ne = v_ptr[m_li + 1];
+    int m_li = rv.root_members[mi];
+    int gv = rv.v_lo + m_li;
+    int64_t nb = sn.v_ptr[m_li], ne = sn.v_ptr[m_li + 1];
     int64_t head_end = ne, tail_beg = ne, tail_step = 1;
-    dev_net_iter_bounds(nb, ne, net_cap, top_nets, gv, seed, round_id, head_end, tail_beg,
+    dev_net_iter_bounds(nb, ne, net_cap, sn.top_nets, gv, rv.seed, rv.round_id, head_end, tail_beg,
                         tail_step);
     for (int phase = 0; phase < 2; ++phase) {
       int64_t lo = (phase == 0) ? nb : tail_beg;
       int64_t hi = (phase == 0) ? head_end : ne;
       int64_t stp = (phase == 0) ? 1 : tail_step;
       for (int64_t ti = lo + (int64_t)wid * stp; ti < hi; ti += (int64_t)nwarps * stp) {
-        int e = v_nets[ti];
-        int64_t add = e_add[e];
+        int e = sn.v_nets[ti];
+        int64_t add = sn.e_add[e];
         if (add <= 0) continue;
-        int64_t pb = e_ptr[e], pe = e_ptr[e + 1];
+        int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
         for (int64_t p = pb + lane; p < pe; p += 32) {
-          int eu = e_pins[p];
-          if (eu == m_li || eu < 0 || eu >= ext_len) continue;
-          int c = parent_ext[eu];
+          int eu = sn.e_pins[p];
+          if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
+          int c = ext.parent_ext[eu];
           if (c < 0 || c == r) continue;
-          int wc = pweight_ext[eu];
-          if ((int64_t)wr + (int64_t)wc > (int64_t)c_max) continue;
-          if (pcomm_ext && pcomm_ext[eu] != r_comm) continue;
+          int wc = ext.pweight_ext[eu];
+          if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
+          if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
 
           uint32_t slot = ((uint32_t)c * 2654435761u) & slot_mask;
           bool stored = false;
@@ -548,10 +580,10 @@ __global__ void k_propose_root_cta(
 
   if (sm_ovf) {
     if (threadIdx.x == 0) {
-      out_target[li] = -1;
-      out_score[li] = 0;
-      if (out_target2) out_target2[li] = -1;
-      if (out_score2) out_score2[li] = 0;
+      out.target[li] = -1;
+      out.score[li] = 0;
+      if (out.target2) out.target2[li] = -1;
+      if (out.score2) out.score2[li] = 0;
       ovf2_li[atomicAdd(ovf2_cnt, 1)] = li;
     }
     return;
@@ -565,8 +597,8 @@ __global__ void k_propose_root_cta(
     if (c >= 0) {
       int64_t sc = (int64_t)sm_vals[s];
       int wc = sm_w[s];
-      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc, sink_first,
-                      seed, round_id);
+      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                      rv.sink_first, rv.seed, rv.round_id);
     }
   }
 
@@ -593,72 +625,65 @@ __global__ void k_propose_root_cta(
       int64_t oasc = r_asc[threadIdx.x + stride];
       int oawc = r_awc[threadIdx.x + stride];
       dev_insert_top2(r, wr, oc, osc, owc, r_c[threadIdx.x], r_sc[threadIdx.x], r_wc[threadIdx.x],
-                      r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x], sink_first, seed,
-                      round_id);
+                      r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x], rv.sink_first,
+                      rv.seed, rv.round_id);
       dev_insert_top2(r, wr, oac, oasc, oawc, r_c[threadIdx.x], r_sc[threadIdx.x],
                       r_wc[threadIdx.x], r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x],
-                      sink_first, seed, round_id);
+                      rv.sink_first, rv.seed, rv.round_id);
     }
     __syncthreads();
   }
   if (threadIdx.x == 0) {
     int bc = r_c[0];
-    out_target[li] = bc;
-    out_score[li] = (bc >= 0) ? (int64_t)dev_norm_score_u32(r_sc[0], wr, r_wc[0]) : 0LL;
+    out.target[li] = bc;
+    out.score[li] = (bc >= 0) ? (int64_t)dev_norm_score_u32(r_sc[0], wr, r_wc[0]) : 0LL;
     int ac = r_ac[0];
-    bool keep_alt = (bc >= 0 && dev_is_sink(bc, seed, round_id) && ac >= 0 &&
+    bool keep_alt = (bc >= 0 && dev_is_sink(bc, rv.seed, rv.round_id) && ac >= 0 &&
                      dev_alt_passes_floor(wr, r_sc[0], r_wc[0], r_asc[0], r_awc[0]));
-    out_target2[li] = keep_alt ? ac : -1;
-    out_score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(r_asc[0], wr, r_awc[0]) : 0LL;
+    out.target2[li] = keep_alt ? ac : -1;
+    out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(r_asc[0], wr, r_awc[0]) : 0LL;
   }
 }
 
-// Exact deterministic sort-based fallback for mega-roots overflowing the 2048-slot CTA hash table
-__global__ void k_ovf2_count_pins(
-    int n_ovf2, const int* __restrict__ ovf2_li, int v_lo, int ext_len, int c_max, uint64_t seed,
-    int round_id, bool top_nets, const int64_t* __restrict__ root_ptr,
-    const int* __restrict__ root_members, const int64_t* __restrict__ v_ptr,
-    const int* __restrict__ v_nets, const int64_t* __restrict__ e_ptr,
-    const int* __restrict__ e_pins, const int64_t* __restrict__ e_add,
-    const int* __restrict__ parent_ext, const int* __restrict__ pweight_ext,
-    const int* __restrict__ pcomm_ext, const int* __restrict__ loc_weight,
-    const int* __restrict__ loc_comm_id, int* __restrict__ out_cnt) {
+// Tier 3: Exact deterministic sort-based fallback for mega-roots overflowing the CTA hash table.
+__global__ void k_ovf2_count_pins(int n_ovf2, const int* __restrict__ ovf2_li, CoarsenRootView rv,
+                                  SmallNetsView sn, CoarsenExtView ext, int* __restrict__ out_cnt) {
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int bi = blockIdx.x * kWarpsPerBlock + wid;
   if (bi >= n_ovf2) return;
 
   int li = ovf2_li[bi];
-  int r = v_lo + li;
-  int wr = loc_weight[li];
-  int r_comm = loc_comm_id ? loc_comm_id[li] : 0;
+  int r = rv.v_lo + li;
+  int wr = rv.loc_weight[li];
+  int r_comm = rv.loc_comm_id ? rv.loc_comm_id[li] : 0;
   int cnt = 0;
 
-  int64_t mb = root_ptr[li], me = root_ptr[li + 1];
+  int64_t mb = rv.root_ptr[li], me = rv.root_ptr[li + 1];
   int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
   for (int64_t mi = mb; mi < me; ++mi) {
-    int m_li = root_members[mi];
-    int gv = v_lo + m_li;
-    int64_t nb = v_ptr[m_li], ne = v_ptr[m_li + 1];
+    int m_li = rv.root_members[mi];
+    int gv = rv.v_lo + m_li;
+    int64_t nb = sn.v_ptr[m_li], ne = sn.v_ptr[m_li + 1];
     int64_t head_end = ne, tail_beg = ne, tail_step = 1;
-    dev_net_iter_bounds(nb, ne, net_cap, top_nets, gv, seed, round_id, head_end, tail_beg,
+    dev_net_iter_bounds(nb, ne, net_cap, sn.top_nets, gv, rv.seed, rv.round_id, head_end, tail_beg,
                         tail_step);
     for (int phase = 0; phase < 2; ++phase) {
       int64_t lo = (phase == 0) ? nb : tail_beg;
       int64_t hi = (phase == 0) ? head_end : ne;
       int64_t stp = (phase == 0) ? 1 : tail_step;
       for (int64_t ti = lo; ti < hi; ti += stp) {
-        int e = v_nets[ti];
-        if (e_add[e] <= 0) continue;
-        int64_t pb = e_ptr[e], pe = e_ptr[e + 1];
+        int e = sn.v_nets[ti];
+        if (sn.e_add[e] <= 0) continue;
+        int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
         for (int64_t p = pb + lane; p < pe; p += 32) {
-          int eu = e_pins[p];
-          if (eu == m_li || eu < 0 || eu >= ext_len) continue;
-          int c = parent_ext[eu];
+          int eu = sn.e_pins[p];
+          if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
+          int c = ext.parent_ext[eu];
           if (c < 0 || c == r) continue;
-          int wc = pweight_ext[eu];
-          if ((int64_t)wr + (int64_t)wc > (int64_t)c_max) continue;
-          if (pcomm_ext && pcomm_ext[eu] != r_comm) continue;
+          int wc = ext.pweight_ext[eu];
+          if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
+          if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
           ++cnt;
         }
       }
@@ -668,54 +693,50 @@ __global__ void k_ovf2_count_pins(
   if (lane == 0) out_cnt[bi] = cnt;
 }
 
-__global__ void k_ovf2_emit_pins(
-    int nb, int b0, const int* __restrict__ ovf2_li, int v_lo, int ext_len, int c_max,
-    uint64_t seed, int round_id, bool top_nets, const int64_t* __restrict__ root_ptr,
-    const int* __restrict__ root_members, const int64_t* __restrict__ v_ptr,
-    const int* __restrict__ v_nets, const int64_t* __restrict__ e_ptr,
-    const int* __restrict__ e_pins, const int64_t* __restrict__ e_add,
-    const int* __restrict__ parent_ext, const int* __restrict__ pweight_ext,
-    const int* __restrict__ pcomm_ext, const int* __restrict__ loc_weight,
-    const int* __restrict__ loc_comm_id, int* __restrict__ bcur, uint64_t* __restrict__ out_keys,
-    int* __restrict__ out_idx, int64_t* __restrict__ out_add, int* __restrict__ out_wc) {
+__global__ void k_ovf2_emit_pins(int nb, int b0, const int* __restrict__ ovf2_li,
+                                 CoarsenRootView rv, SmallNetsView sn, CoarsenExtView ext,
+                                 int* __restrict__ bcur, uint64_t* __restrict__ out_keys,
+                                 int* __restrict__ out_idx, int64_t* __restrict__ out_add,
+                                 int* __restrict__ out_wc) {
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int bi = blockIdx.x * kWarpsPerBlock + wid;
   if (bi >= nb) return;
 
   int li = ovf2_li[b0 + bi];
-  int r = v_lo + li;
-  int wr = loc_weight[li];
-  int r_comm = loc_comm_id ? loc_comm_id[li] : 0;
+  int r = rv.v_lo + li;
+  int wr = rv.loc_weight[li];
+  int r_comm = rv.loc_comm_id ? rv.loc_comm_id[li] : 0;
 
-  int64_t mb = root_ptr[li], me = root_ptr[li + 1];
+  int64_t mb = rv.root_ptr[li], me = rv.root_ptr[li + 1];
   int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
   for (int64_t mi = mb; mi < me; ++mi) {
-    int m_li = root_members[mi];
-    int gv = v_lo + m_li;
-    int64_t nb_v = v_ptr[m_li], ne_v = v_ptr[m_li + 1];
+    int m_li = rv.root_members[mi];
+    int gv = rv.v_lo + m_li;
+    int64_t nb_v = sn.v_ptr[m_li], ne_v = sn.v_ptr[m_li + 1];
     int64_t head_end = ne_v, tail_beg = ne_v, tail_step = 1;
-    dev_net_iter_bounds(nb_v, ne_v, net_cap, top_nets, gv, seed, round_id, head_end, tail_beg,
-                        tail_step);
+    dev_net_iter_bounds(nb_v, ne_v, net_cap, sn.top_nets, gv, rv.seed, rv.round_id, head_end,
+                        tail_beg, tail_step);
     for (int phase = 0; phase < 2; ++phase) {
       int64_t lo = (phase == 0) ? nb_v : tail_beg;
       int64_t hi = (phase == 0) ? head_end : ne_v;
       int64_t stp = (phase == 0) ? 1 : tail_step;
       for (int64_t ti = lo; ti < hi; ti += stp) {
-        int e = v_nets[ti];
-        int64_t add = e_add[e];
+        int e = sn.v_nets[ti];
+        int64_t add = sn.e_add[e];
         if (add <= 0) continue;
-        int64_t pb = e_ptr[e], pe = e_ptr[e + 1];
+        int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
         for (int64_t p = pb + lane; p < pe; p += 32) {
-          int eu = e_pins[p];
-          if (eu == m_li || eu < 0 || eu >= ext_len) continue;
-          int c = parent_ext[eu];
+          int eu = sn.e_pins[p];
+          if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
+          int c = ext.parent_ext[eu];
           if (c < 0 || c == r) continue;
-          int wc = pweight_ext[eu];
-          if ((int64_t)wr + (int64_t)wc > (int64_t)c_max) continue;
-          if (pcomm_ext && pcomm_ext[eu] != r_comm) continue;
+          int wc = ext.pweight_ext[eu];
+          if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
+          if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
           int pos = atomicAdd(&bcur[bi], 1);
-          out_keys[pos] = ((uint64_t)(uint32_t)bi << 32) | (uint64_t)(uint32_t)c;
+          // Key layout: (batch_root_idx << 32) | candidate_root_gid.
+          out_keys[pos] = pack_u64_pair((uint32_t)bi, (uint32_t)c);
           out_idx[pos] = pos;
           out_add[pos] = add;
           out_wc[pos] = (wc > 1) ? wc : 1;
@@ -725,24 +746,20 @@ __global__ void k_ovf2_emit_pins(
   }
 }
 
-// Warp run-length reduction over sorted (bi, c) entries.
-__global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2_li, int v_lo,
-                                    uint64_t seed, int round_id, bool sink_first,
-                                    const int* __restrict__ loc_weight,
-                                    const int* __restrict__ batch_ptr,
+// Warp run-length reduction over sorted (batch_root_idx, candidate_root_gid) entries.
+__global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2_li,
+                                    CoarsenRootView rv, const int* __restrict__ batch_ptr,
                                     const uint64_t* __restrict__ sorted_keys,
                                     const int* __restrict__ sorted_idx,
                                     const int64_t* __restrict__ padd,
-                                    const int* __restrict__ pwc, int* __restrict__ out_target,
-                                    int64_t* __restrict__ out_score, int* __restrict__ out_target2,
-                                    int64_t* __restrict__ out_score2) {
+                                    const int* __restrict__ pwc, CoarsenProposalOut out) {
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int bi = blockIdx.x * kWarpsPerBlock + wid;
   if (bi >= nb) return;
   int li = ovf2_li[b0 + bi];
-  int r = v_lo + li;
-  int wr = loc_weight[li];
+  int r = rv.v_lo + li;
+  int wr = rv.loc_weight[li];
   int beg = batch_ptr[bi], end = batch_ptr[bi + 1];
   int len = end - beg;
   int chunk = (len + 31) >> 5;
@@ -762,15 +779,15 @@ __global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2
   int p = p0;
   while (p < p1) {
     uint64_t key = sorted_keys[p];
-    int c = (int)(uint32_t)(key & 0xffffffffULL);
+    int c = (int)unpack_u64_lo(key);
     int wc = pwc[sorted_idx[p]];
     int64_t sum = 0;
     while (p < p1 && sorted_keys[p] == key) {
       sum += padd[sorted_idx[p]];
       ++p;
     }
-    dev_insert_top2(r, wr, c, sum, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc, sink_first,
-                    seed, round_id);
+    dev_insert_top2(r, wr, c, sum, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    rv.sink_first, rv.seed, rv.round_id);
   }
   for (int off = 16; off > 0; off >>= 1) {
     int oc = __shfl_down_sync(0xffffffffu, best_c, off);
@@ -780,17 +797,17 @@ __global__ void k_ovf2_reduce_roots(int nb, int b0, const int* __restrict__ ovf2
     int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
     int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
     dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                    sink_first, seed, round_id);
+                    rv.sink_first, rv.seed, rv.round_id);
     dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                    sink_first, seed, round_id);
+                    rv.sink_first, rv.seed, rv.round_id);
   }
   if (lane == 0) {
-    out_target[li] = best_c;
-    out_score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
-    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, seed, round_id) && alt_c >= 0 &&
+    out.target[li] = best_c;
+    out.score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
+    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, rv.seed, rv.round_id) && alt_c >= 0 &&
                      dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc));
-    out_target2[li] = keep_alt ? alt_c : -1;
-    out_score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
+    out.target2[li] = keep_alt ? alt_c : -1;
+    out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
   }
 }
 
@@ -867,7 +884,8 @@ __global__ void k_anchor_large_owned(
     if ((int64_t)wr + (int64_t)wt > (int64_t)c_max) continue;
     if (loc_comm_id && loc_comm_id[li] != ct) continue;
     uint32_t sc32 = dev_norm_score_u32(add, wr, wt);
-    unsigned long long cand = ((unsigned long long)sc32 << 32) | (unsigned long long)(~(uint32_t)t);
+    // Packed (norm_score << 32) | ~target so atomicMax prefers highest score, then lowest target ID.
+    unsigned long long cand = (unsigned long long)pack_u64_pair(sc32, ~(uint32_t)t);
     atomicMax(&hub_best[li], cand);
   }
 }
@@ -1028,7 +1046,8 @@ __global__ void k_hub_apply_anchors(
   int64_t add = (1024LL * (int64_t)w) / (int64_t)denom;
   if (add < 1) add = 1;
   uint32_t sc32 = dev_norm_score_u32(add, wr, wt);
-  unsigned long long cand = ((unsigned long long)sc32 << 32) | (unsigned long long)(~(uint32_t)t);
+  // Packed (norm_score << 32) | ~target so atomicMax prefers highest score, then lowest target ID.
+  unsigned long long cand = (unsigned long long)pack_u64_pair(sc32, ~(uint32_t)t);
   atomicMax(&hub_best[li], cand);
 }
 
@@ -1040,8 +1059,8 @@ __global__ void k_commit_hub_anchors(int loc, const unsigned long long* __restri
   if (out_target[li] >= 0) return;
   unsigned long long b = hub_best[li];
   if (b == 0ULL) return;
-  out_score[li] = (int64_t)(uint32_t)(b >> 32);
-  out_target[li] = (int)(~(uint32_t)(b & 0xffffffffULL));
+  out_score[li] = (int64_t)unpack_u64_hi((uint64_t)b);
+  out_target[li] = (int)(~unpack_u64_lo((uint64_t)b));
 }
 
 // ---------- Mutual and star arbitration. Arrays are length loc. ----------
@@ -1071,8 +1090,8 @@ __global__ void k_arb_pack_send(int loc, int v_lo, int nranks, const int* __rest
   uint64_t usc = (uint64_t)score[li];
   send_buf[pos + 0] = s;
   send_buf[pos + 1] = d;
-  send_buf[pos + 2] = (int)(uint32_t)(usc & 0xffffffffULL);
-  send_buf[pos + 3] = (int)(uint32_t)(usc >> 32);
+  send_buf[pos + 2] = (int)unpack_u64_lo(usc);
+  send_buf[pos + 3] = (int)unpack_u64_hi(usc);
   send_buf[pos + 4] = loc_weight[li];
 }
 
@@ -1085,7 +1104,8 @@ __global__ void k_arb_recv_tie_keys(int n_in, uint64_t seed, int round_id,
   int s = recv_buf[base + 0];
   int d = recv_buf[base + 1];
   uint32_t h32 = (uint32_t)(dev_pair_hash64(s, d, seed, round_id) >> 32);
-  out_keys[i] = ((uint64_t)h32 << 32) | (uint64_t)(uint32_t)s;
+  // Key layout: (pair_hash_hi32 << 32) | src_gid for deterministic tie-breaking.
+  out_keys[i] = pack_u64_pair(h32, (uint32_t)s);
   out_idx[i] = i;
 }
 
@@ -1100,11 +1120,11 @@ __global__ void k_arb_recv_keys_ordered(int n_in, const int* __restrict__ order_
   int d = recv_buf[base + 1];
   uint32_t lo = (uint32_t)recv_buf[base + 2];
   uint32_t hi = (uint32_t)recv_buf[base + 3];
-  int64_t sc = (int64_t)(((uint64_t)hi << 32) | lo);
-  // Sort key is (destination, ~score).
+  int64_t sc = (int64_t)pack_u64_pair(hi, lo);
+  // Key layout: (dest_gid << 32) | ~score so ascending sort groups by destination, highest score first.
   uint32_t sc32 =
       (sc > (int64_t)0xffffffffu) ? 0xffffffffu : (sc < 0 ? 0u : (uint32_t)sc);
-  out_keys[pos] = ((uint64_t)(uint32_t)d << 32) | (uint64_t)(~sc32);
+  out_keys[pos] = pack_u64_pair((uint32_t)d, ~sc32);
   out_idx[pos] = ri;
 }
 
@@ -1119,11 +1139,11 @@ __global__ void k_arb_accept_count(int n_in, int v_lo, int v_hi, int nranks, int
                                    int64_t* __restrict__ conf_cnt) {
   int pos = blockIdx.x * blockDim.x + threadIdx.x;
   if (pos >= n_in) return;
-  int d = (int)(uint32_t)(sorted_keys[pos] >> 32);
-  if (pos > 0 && (int)(uint32_t)(sorted_keys[pos - 1] >> 32) == d) return;
+  int d = (int)unpack_u64_hi(sorted_keys[pos]);
+  if (pos > 0 && (int)unpack_u64_hi(sorted_keys[pos - 1]) == d) return;
 
   int end = pos + 1;
-  while (end < n_in && (int)(uint32_t)(sorted_keys[end] >> 32) == d) ++end;
+  while (end < n_in && (int)unpack_u64_hi(sorted_keys[end]) == d) ++end;
 
   if (d < v_lo || d >= v_hi) return;
   int d_li = d - v_lo;
@@ -1215,7 +1235,8 @@ __global__ void k_iso_weight_keys(int n_iso, const int* __restrict__ iso_list,
   if (i >= n_iso) return;
   int li = iso_list[i];
   uint32_t w = (loc_weight[li] > 0) ? (uint32_t)loc_weight[li] : 0u;
-  out_keys[i] = ((uint64_t)w << 32) | (uint64_t)(uint32_t)li;
+  // Key layout: (root_weight << 32) | local_idx to pair light roots deterministically.
+  out_keys[i] = pack_u64_pair(w, (uint32_t)li);
 }
 
 __global__ void k_iso_comm_keys(int n_iso, const int* __restrict__ iso_list,
@@ -1541,6 +1562,546 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   return true;
 }
 
+// Owns per-pass parent/weight/community buffers indexed by extended vertex ID eu in [0, ext_len).
+// Call release_halo_bufs() once proposal kernels finish (before arbitration) to free peak VRAM.
+struct ExtParentAttrs {
+  gpu::DevBuf<int> d_parent_ext;
+  gpu::DevBuf<int> d_pweight_halo;
+  ScratchBuf<int> d_pw_ext;
+  ScratchBuf<int> d_pc_ext;
+  CoarsenExtView view{nullptr, nullptr, nullptr};
+
+  explicit ExtParentAttrs(const gpu::DeviceComm& dc) : d_parent_ext(dc), d_pweight_halo(dc) {}
+
+  void release_halo_bufs() {
+    d_parent_ext.reset();
+    d_pweight_halo.reset();
+  }
+};
+
+// Phase 1 (per pass): Populate extended parent, weight, and community arrays for all local + ghost
+// vertices referenced by small nets and owned large nets.
+bool build_ext_parent_attrs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
+                            const gpu::DeviceVertexHalo& coarsen_halo, int pass, int v_lo, int v_hi,
+                            int loc, int ext_len, const int* ghost_gid_ptr, int c_max,
+                            bool has_comm, const int* loc_comm_ptr,
+                            const gpu::DevBuf<int>& d_loc_parent,
+                            const gpu::DevBuf<int>& d_loc_weight, ExtParentAttrs* out) {
+  cudaStream_t st = dc.stream;
+  out->view.parent_ext = d_loc_parent.ptr;
+  out->view.pweight_ext = d_loc_weight.ptr;
+  out->view.pcomm_ext = loc_comm_ptr;
+
+  if (dc.nranks <= 1) {
+    if (pass >= 1 && loc > 0) {
+      if (!out->d_pw_ext.ensure((size_t)loc, st)) return false;
+      if (has_comm && !out->d_pc_ext.ensure((size_t)loc, st)) return false;
+      k_materialize_parent_attrs<<<grid_for(loc), kBlockSize, 0, st>>>(
+          loc, v_lo, v_hi, d_loc_parent.ptr, d_loc_weight.ptr, loc_comm_ptr, nullptr, nullptr,
+          nullptr, 0, c_max + 1, out->d_pw_ext.ptr, has_comm ? out->d_pc_ext.ptr : nullptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      out->view.pweight_ext = out->d_pw_ext.ptr;
+      out->view.pcomm_ext = has_comm ? out->d_pc_ext.ptr : nullptr;
+    }
+    return true;
+  }
+
+  if (pass == 0) {
+    // Pass 0 fast path: every vertex is its own parent, so pull weight (+ comm_id) via the halo.
+    if (!out->d_parent_ext.ensure((size_t)ext_len)) return false;
+    if (ext_len > 0) {
+      k_init_pass0_parent_ext<<<grid_for(ext_len), kBlockSize, 0, st>>>(
+          ext_len, v_lo, loc, ghost_gid_ptr, out->d_parent_ext.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    out->view.parent_ext = out->d_parent_ext.ptr;
+    if (!has_comm) {
+      if (!gpu::device_halo_pull(dc, coarsen_halo, d_loc_weight, &out->d_pweight_halo)) {
+        return false;
+      }
+      out->view.pweight_ext = out->d_pweight_halo.ptr;
+      out->view.pcomm_ext = nullptr;
+    } else {
+      gpu::DevBuf<int64_t> d_loc_wc(dc), d_wc_ext(dc);
+      if (!d_loc_wc.ensure((size_t)loc)) return false;
+      if (loc > 0) {
+        k_pack_i32_pair_to_i64<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, d_loc_weight.ptr, loc_comm_ptr, d_loc_wc.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      if (!gpu::device_halo_pull(dc, coarsen_halo, d_loc_wc, &d_wc_ext)) return false;
+      if (!out->d_pw_ext.ensure((size_t)ext_len, st) ||
+          !out->d_pc_ext.ensure((size_t)ext_len, st)) {
+        return false;
+      }
+      if (ext_len > 0) {
+        k_unpack_i64_to_i32_pair<<<grid_for(ext_len), kBlockSize, 0, st>>>(
+            ext_len, d_wc_ext.ptr, out->d_pw_ext.ptr, out->d_pc_ext.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      out->view.pweight_ext = out->d_pw_ext.ptr;
+      out->view.pcomm_ext = out->d_pc_ext.ptr;
+    }
+    return true;
+  }
+
+  // Pass >= 1: pull current parent IDs across the halo, then sparsely gather remote root attrs.
+  if (!gpu::device_halo_pull(dc, coarsen_halo, d_loc_parent, &out->d_parent_ext)) return false;
+  out->view.parent_ext = out->d_parent_ext.ptr;
+
+  ScratchBuf<int> d_rem_r_gid, d_rem_r_w;
+  ScratchBuf<int64_t> d_rem_r_wc;
+  int n_rem_r = 0;
+  if (!extract_unique_remote_gids(st, g.n, v_lo, v_hi, out->d_parent_ext.ptr, ext_len, &d_rem_r_gid,
+                                  &n_rem_r)) {
+    return false;
+  }
+  if (!has_comm) {
+    if (n_rem_r > 0 && !d_rem_r_w.ensure((size_t)n_rem_r, st)) return false;
+    if (!gpu::device_gather_sorted_unique(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_weight,
+                                          d_rem_r_gid.ptr, n_rem_r, c_max + 1, d_rem_r_w.ptr)) {
+      return false;
+    }
+  } else {
+    gpu::DevBuf<int64_t> d_loc_wc(dc);
+    if (!d_loc_wc.ensure((size_t)loc)) return false;
+    if (loc > 0) {
+      k_pack_i32_pair_to_i64<<<grid_for(loc), kBlockSize, 0, st>>>(
+          loc, d_loc_weight.ptr, loc_comm_ptr, d_loc_wc.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (n_rem_r > 0 && !d_rem_r_wc.ensure((size_t)n_rem_r, st)) return false;
+    int64_t def_wc = (int64_t)pack_u64_pair((uint32_t)(c_max + 1), (uint32_t)(-1));
+    if (!gpu::device_gather_sorted_unique_i64(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_wc,
+                                              d_rem_r_gid.ptr, n_rem_r, def_wc, d_rem_r_wc.ptr)) {
+      return false;
+    }
+  }
+
+  if (!out->d_pw_ext.ensure((size_t)ext_len, st)) return false;
+  if (has_comm && !out->d_pc_ext.ensure((size_t)ext_len, st)) return false;
+  if (ext_len > 0) {
+    k_materialize_parent_attrs<<<grid_for(ext_len), kBlockSize, 0, st>>>(
+        ext_len, v_lo, v_hi, out->d_parent_ext.ptr, d_loc_weight.ptr, loc_comm_ptr, d_rem_r_gid.ptr,
+        has_comm ? nullptr : d_rem_r_w.ptr, has_comm ? d_rem_r_wc.ptr : nullptr, n_rem_r, c_max + 1,
+        out->d_pw_ext.ptr, has_comm ? out->d_pc_ext.ptr : nullptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  out->view.pweight_ext = out->d_pw_ext.ptr;
+  out->view.pcomm_ext = has_comm ? out->d_pc_ext.ptr : nullptr;
+  return true;
+}
+
+// Phase 2 (per pass): Group local vertices belonging to active non-sink roots (weight < c_max)
+// into a CSR (d_root_ptr, d_root_members). On pass >= 1, members are sorted canonically by
+// (root_li, member_li) for bitwise determinism across runs.
+bool build_root_member_csr(cudaStream_t st, int pass, int loc, int v_lo, int v_hi, int c_max,
+                           uint64_t seed, int round_id, const gpu::DevBuf<int>& d_loc_parent,
+                           const gpu::DevBuf<int>& d_loc_weight, ScratchBuf<int64_t>* d_root_ptr,
+                           ScratchBuf<int>* d_root_members, int* out_n_root_mem) {
+  ScratchBuf<int> d_root_deg;
+  if (!d_root_deg.ensure((size_t)loc, st) ||
+      (loc > 0 && cudaMemsetAsync(d_root_deg.ptr, 0, (size_t)loc * sizeof(int), st) !=
+                      cudaSuccess)) {
+    return false;
+  }
+  if (loc > 0) {
+    k_count_root_members<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, v_lo, v_hi, c_max, seed, round_id, d_loc_parent.ptr, d_loc_weight.ptr,
+        d_root_deg.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+
+  int64_t n_root_mem64 = 0;
+  if (!build_csr_ptr_from_i32(st, d_root_deg.ptr, loc, d_root_ptr, &n_root_mem64)) return false;
+  int n_root_mem = (int)n_root_mem64;
+
+  ScratchBuf<int> d_root_cur;
+  if (!d_root_cur.ensure((size_t)loc, st) || !d_root_members->ensure((size_t)n_root_mem, st)) {
+    return false;
+  }
+  if (loc > 0 && n_root_mem > 0) {
+    ScratchBuf<uint64_t> d_rm_keys, d_rm_sorted;
+    if (!d_rm_keys.ensure((size_t)n_root_mem, st)) return false;
+    k_copy_i64_to_i32<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_root_ptr->ptr, d_root_cur.ptr);
+    k_fill_root_member_keys<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, v_lo, v_hi, c_max, seed, round_id, d_loc_parent.ptr, d_loc_weight.ptr, d_root_cur.ptr,
+        d_rm_keys.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (pass >= 1) {
+      int64_t n_u = 0;
+      if (!cub_sort_unique_u64_endbit(st, &d_rm_keys, &d_rm_sorted, &n_u, false,
+                                      sort_end_bit_hi32(loc))) {
+        return false;
+      }
+      k_unpack_root_members<<<grid_for(n_root_mem), kBlockSize, 0, st>>>(
+          n_root_mem, d_rm_sorted.ptr, d_root_members->ptr);
+    } else {
+      k_unpack_root_members<<<grid_for(n_root_mem), kBlockSize, 0, st>>>(
+          n_root_mem, d_rm_keys.ptr, d_root_members->ptr);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  *out_n_root_mem = n_root_mem;
+  return true;
+}
+
+// Phase 3 (per pass): 3-tier heavy-edge rating over LocalSmallNets for all active roots:
+//   Tier 1 (warp): 128-slot static shared-memory hash table per warp.
+//   Tier 2 (CTA):  2048/4096-slot dynamic shared-memory hash table per block for overflows.
+//   Tier 3 (sort): exact batched radix-sort + run-length reduction for mega-roots.
+bool propose_small_net_targets(cudaStream_t st, int loc, int n_root_mem, int n_small_nets,
+                               CoarsenRootView rv, SmallNetsView sn_view, CoarsenExtView ext_view,
+                               CoarsenProposalOut prop_out) {
+  if (loc <= 0 || n_small_nets <= 0 || n_root_mem <= 0) return true;
+
+  ScratchBuf<int> d_act_flag;
+  ScratchBuf<int64_t> d_act_slot;
+  if (!d_act_flag.ensure((size_t)loc, st)) return false;
+  k_mark_active_roots<<<grid_for(loc), kBlockSize, 0, st>>>(loc, rv.root_ptr, d_act_flag.ptr);
+  int64_t n_act64 = 0;
+  if (!build_csr_ptr_from_i32(st, d_act_flag.ptr, loc, &d_act_slot, &n_act64)) return false;
+  int n_act = (int)n_act64;
+  if (n_act <= 0) return true;
+
+  // Tier 1: Warp-level shared-memory rating.
+  ScratchBuf<int> d_act_li, d_ovf_cnt, d_ovf_li;
+  if (!d_act_li.ensure((size_t)n_act, st) || !d_ovf_cnt.ensure(1, st) ||
+      !d_ovf_li.ensure((size_t)n_act, st) ||
+      cudaMemsetAsync(d_ovf_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+    return false;
+  }
+  k_scatter_active_list<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_act_flag.ptr, d_act_slot.ptr,
+                                                              d_act_li.ptr);
+  int wblocks = (n_act + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  k_propose_root_warp<<<wblocks, kWarpThreads, 0, st>>>(
+      n_act, d_act_li.ptr, rv, sn_view, ext_view, prop_out, d_ovf_cnt.ptr, d_ovf_li.ptr);
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  int n_ovf = 0;
+  if (cudaMemcpyAsync(&n_ovf, d_ovf_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  if (n_ovf <= 0) return true;
+
+  // Tier 2: Block-level (CTA) dynamic shared-memory rating for high-degree overflows.
+  ScratchBuf<int> d_ovf2_cnt, d_ovf2_li;
+  if (!d_ovf2_cnt.ensure(1, st) || !d_ovf2_li.ensure((size_t)n_ovf, st) ||
+      cudaMemsetAsync(d_ovf2_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+    return false;
+  }
+  int cta_slots = choose_cta_hash_slots((const void*)k_propose_root_cta);
+  size_t cta_smem_bytes = (size_t)cta_slots * 16;
+  k_propose_root_cta<<<n_ovf, kBlockSize, cta_smem_bytes, st>>>(
+      n_ovf, d_ovf_li.ptr, cta_slots, rv, sn_view, ext_view, prop_out, d_ovf2_cnt.ptr,
+      d_ovf2_li.ptr);
+  if (cudaGetLastError() != cudaSuccess) return false;
+
+  int n_ovf2 = 0;
+  if (cudaMemcpyAsync(&n_ovf2, d_ovf2_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  if (n_ovf2 <= 0) return true;
+
+  // Tier 3: Batched exact sort-and-reduce fallback for mega-roots overflowing the CTA hash table.
+  ScratchBuf<int> d_ovf2_pcnt;
+  ScratchBuf<int64_t> d_ovf2_pptr;
+  if (!d_ovf2_pcnt.ensure((size_t)n_ovf2, st)) return false;
+  int w2blocks = (n_ovf2 + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  k_ovf2_count_pins<<<w2blocks, kWarpThreads, 0, st>>>(n_ovf2, d_ovf2_li.ptr, rv, sn_view, ext_view,
+                                                       d_ovf2_pcnt.ptr);
+  int64_t tot_ovf2_pins = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !build_csr_ptr_from_i32(st, d_ovf2_pcnt.ptr, n_ovf2, &d_ovf2_pptr, &tot_ovf2_pins)) {
+    return false;
+  }
+  if (tot_ovf2_pins <= 0) return true;
+
+  std::vector<int64_t> h_pptr;
+  if (!d_ovf2_pptr.download(h_pptr)) return false;
+  constexpr int64_t kMaxBatchPins = 32000000LL;
+  ScratchBuf<uint64_t> d_bk0, d_bk1;
+  ScratchBuf<int> d_bi0, d_bi1, d_bwc, d_bptr, d_bcur;
+  ScratchBuf<int64_t> d_badd;
+  int b0 = 0;
+  while (b0 < n_ovf2) {
+    int b1 = b0 + 1;
+    while (b1 < n_ovf2 && (h_pptr[(size_t)(b1 + 1)] - h_pptr[(size_t)b0]) <= kMaxBatchPins) {
+      ++b1;
+    }
+    int nb = b1 - b0;
+    int64_t bp64 = h_pptr[(size_t)b1] - h_pptr[(size_t)b0];
+    if (bp64 <= 0) {
+      b0 = b1;
+      continue;
+    }
+    int bp = (int)bp64;
+    std::vector<int> h_bptr((size_t)nb + 1, 0);
+    for (int i = 0; i <= nb; ++i) {
+      h_bptr[(size_t)i] = (int)(h_pptr[(size_t)(b0 + i)] - h_pptr[(size_t)b0]);
+    }
+    if (!d_bptr.upload(h_bptr, st) || !d_bcur.upload(h_bptr, st) || !d_bk0.ensure((size_t)bp, st) ||
+        !d_bi0.ensure((size_t)bp, st) || !d_badd.ensure((size_t)bp, st) ||
+        !d_bwc.ensure((size_t)bp, st)) {
+      return false;
+    }
+    int wb = (nb + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    k_ovf2_emit_pins<<<wb, kWarpThreads, 0, st>>>(nb, b0, d_ovf2_li.ptr, rv, sn_view, ext_view,
+                                                  d_bcur.ptr, d_bk0.ptr, d_bi0.ptr, d_badd.ptr,
+                                                  d_bwc.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !cub_sort_pairs_u64_i32(st, bp, d_bk0.ptr, &d_bk1, d_bi0.ptr, &d_bi1)) {
+      return false;
+    }
+    k_ovf2_reduce_roots<<<wb, kWarpThreads, 0, st>>>(nb, b0, d_ovf2_li.ptr, rv, d_bptr.ptr,
+                                                     d_bk1.ptr, d_bi1.ptr, d_badd.ptr, d_bwc.ptr,
+                                                     prop_out);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    b0 = b1;
+  }
+  return true;
+}
+
+// Phase 4 (per pass): Fallback anchor proposals for roots still unmatched after small-net rating,
+// scanning large owned nets and sharded hub nets via atomicMax on packed (score, ~target).
+bool propose_large_and_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
+                                   int v_lo, int v_hi, int loc, const int* ghost_gid_ptr,
+                                   int n_ghost, int c_max, uint64_t seed, int round_id,
+                                   bool has_comm, const int* loc_comm_ptr,
+                                   const gpu::DevBuf<int>& d_loc_parent,
+                                   const gpu::DevBuf<int>& d_loc_weight, CoarsenExtView ext_view,
+                                   ScratchBuf<int>* d_target, ScratchBuf<int64_t>* d_score) {
+  cudaStream_t st = dc.stream;
+  ScratchBuf<unsigned long long> d_hub_best;
+  if (loc > 0) {
+    if (!d_hub_best.ensure((size_t)loc, st) ||
+        cudaMemsetAsync(d_hub_best.ptr, 0, (size_t)loc * sizeof(unsigned long long), st) !=
+            cudaSuccess) {
+      return false;
+    }
+  }
+  if (g.owned_ids.len > 0 && loc > 0) {
+    int max_small = std::min(g.tau_net, std::max(64, g.n / 4));
+    k_anchor_large_owned<<<grid_for((int64_t)g.owned_ids.len), kBlockSize, 0, st>>>(
+        (int)g.owned_ids.len, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, c_max, max_small, seed,
+        round_id, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr, g.owned_data.ptr,
+        ext_view.parent_ext, ext_view.pweight_ext, ext_view.pcomm_ext, d_loc_weight.ptr,
+        loc_comm_ptr, d_target->ptr, d_hub_best.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!propose_hub_anchors(dc, g, v_lo, v_hi, loc, c_max, seed, round_id, has_comm, d_loc_parent,
+                           d_loc_weight, ext_view.pweight_ext, ext_view.pcomm_ext, *d_target,
+                           &d_hub_best)) {
+    return false;
+  }
+  if (loc > 0) {
+    k_commit_hub_anchors<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_hub_best.ptr, d_target->ptr,
+                                                               d_score->ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  d_hub_best.reset();
+  return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+// Phase 5 (per pass): Promote non-sink sources that were rejected by c_max in round 1 to their
+// runner-up sink (d_target2) and run a second arbitration pass if any rank has candidates.
+bool retry_secondary_sinks(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g, int loc,
+                           int v_lo, int v_hi, int c_max, uint64_t seed, int round_id,
+                           const ScratchBuf<int>& d_target2, const ScratchBuf<int64_t>& d_score2,
+                           ScratchBuf<int>* d_target, ScratchBuf<int64_t>* d_score,
+                           gpu::DevBuf<int>* d_loc_parent, gpu::DevBuf<int>* d_loc_weight,
+                           int* out_got2) {
+  *out_got2 = 0;
+  cudaStream_t st = dc.stream;
+  int loc_retry = 0;
+  if (loc > 0) {
+    ScratchBuf<int> d_rcnt;
+    if (!d_rcnt.ensure(1, st) || cudaMemsetAsync(d_rcnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_promote_alt_targets<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, v_lo, seed, round_id, d_loc_parent->ptr, d_target2.ptr, d_score2.ptr, d_target->ptr,
+        d_score->ptr, d_rcnt.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&loc_retry, d_rcnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+  }
+  int any_retry = (loc_retry > 0) ? 1 : 0;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(MPI_IN_PLACE, &any_retry, 1, MPI_INT, MPI_MAX, dc.comm);
+  }
+  if (!any_retry) return true;
+  return arbitrate_round_gpu(dc, g, loc, v_lo, v_hi, c_max, seed, round_id + 100003, *d_target,
+                             *d_score, d_loc_parent, d_loc_weight, out_got2);
+}
+
+// Phase 6 (post-pass fallback): If heavy-edge passes merged fewer than n/8 vertices, pair
+// remaining light isolated roots locally in deterministic (comm_id, weight, li) order.
+bool pair_isolated_roots(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g, int loc,
+                         int v_lo, int v_hi, int c_max, int lvl_merges, const int* loc_comm_ptr,
+                         gpu::DevBuf<int>* d_loc_parent, gpu::DevBuf<int>* d_loc_weight) {
+  cudaStream_t st = dc.stream;
+  int n_iso = 0;
+  if (loc >= 2) {
+    ScratchBuf<int> d_iso_cnt, d_iso_list;
+    if (!d_iso_cnt.ensure(1, st) ||
+        cudaMemsetAsync(d_iso_cnt.ptr, 0, sizeof(int), st) != cudaSuccess ||
+        !d_iso_list.ensure((size_t)loc, st)) {
+      return false;
+    }
+    k_collect_iso_roots<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, v_lo, c_max, d_loc_parent->ptr, d_loc_weight->ptr, d_iso_cnt.ptr, d_iso_list.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&n_iso, d_iso_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (n_iso >= 2) {
+      // Sort unmatched roots by (community id, weight, local index).
+      ScratchBuf<uint64_t> d_ik0, d_ik1;
+      ScratchBuf<int> d_iso_sorted;
+      if (!d_ik0.ensure((size_t)n_iso, st)) return false;
+      k_iso_weight_keys<<<grid_for(n_iso), kBlockSize, 0, st>>>(
+          n_iso, d_iso_list.ptr, d_loc_weight->ptr, d_ik0.ptr);
+      if (cudaGetLastError() != cudaSuccess ||
+          !cub_sort_pairs_u64_i32(st, n_iso, d_ik0.ptr, &d_ik1, d_iso_list.ptr, &d_iso_sorted)) {
+        return false;
+      }
+      if (loc_comm_ptr) {
+        ScratchBuf<int> d_iso_comm_sorted;
+        k_iso_comm_keys<<<grid_for(n_iso), kBlockSize, 0, st>>>(n_iso, d_iso_sorted.ptr,
+                                                                loc_comm_ptr, d_ik0.ptr);
+        if (cudaGetLastError() != cudaSuccess ||
+            !cub_sort_pairs_u64_i32(st, n_iso, d_ik0.ptr, &d_ik1, d_iso_sorted.ptr,
+                                    &d_iso_comm_sorted)) {
+          return false;
+        }
+        d_iso_sorted = std::move(d_iso_comm_sorted);
+      }
+      int group_sz =
+          ((int64_t)lvl_merges * 32 < (int64_t)g.n) ? std::max(2, std::min(8, c_max)) : 2;
+      int n_groups = (n_iso + group_sz - 1) / group_sz;
+      k_pair_iso_local<<<grid_for(n_groups), kBlockSize, 0, st>>>(
+          n_iso, v_lo, group_sz, c_max, d_iso_sorted.ptr, loc_comm_ptr, d_loc_parent->ptr,
+          d_loc_weight->ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+  }
+  int any_iso = (loc >= 2 && n_iso >= 2) ? 1 : 0;
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    MPI_Allreduce(MPI_IN_PLACE, &any_iso, 1, MPI_INT, MPI_MAX, dc.comm);
+  }
+  if (any_iso) {
+    // Flatten parent[x] = parent[parent[x]] after local isolate pairing.
+    gpu::DevBuf<int> d_p_flat(dc);
+    if (!d_p_flat.ensure((size_t)loc) ||
+        !gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, *d_loc_parent, d_loc_parent->ptr,
+                                   loc, -1, d_p_flat.ptr)) {
+      return false;
+    }
+    *d_loc_parent = std::move(d_p_flat);
+  }
+  return true;
+}
+
+// Phase 7: Assign contiguous coarse vertex IDs per rank, build coarse_of[], remap and deduplicate
+// all owned/hub hyperedges into the coarse DeviceDistGraph, and propagate community IDs.
+bool finalize_coarse_graph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g,
+                           const gpu::CoarsenParams& params, int v_lo, int v_hi, int loc,
+                           bool has_comm, const int* loc_comm_ptr, gpu::DevBuf<int>* d_loc_parent,
+                           gpu::DevBuf<int>* d_loc_weight, gpu::DeviceVertexHalo* coarsen_halo,
+                           gpu::CoarsenOutput* res) {
+  cudaStream_t st = dc.stream;
+  ScratchBuf<int> d_is_root;
+  ScratchBuf<int64_t> d_rslot_ptr;
+  int64_t loc_roots64 = 0;
+  if (loc > 0) {
+    if (!d_is_root.ensure((size_t)loc, st)) return false;
+    k_mark_local_roots<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, d_loc_parent->ptr,
+                                                             d_is_root.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !build_csr_ptr_from_i32(st, d_is_root.ptr, loc, &d_rslot_ptr, &loc_roots64)) {
+      return false;
+    }
+  }
+  int loc_roots = (int)loc_roots64;
+  std::vector<int> root_cnts((size_t)dc.nranks, loc_roots);
+  if (dc.nranks > 1) {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allgather(&loc_roots, 1, MPI_INT, root_cnts.data(), 1, MPI_INT, dc.comm) !=
+        MPI_SUCCESS) {
+      return false;
+    }
+  }
+  std::vector<int> v0_new((size_t)dc.nranks + 1, 0);
+  for (int r = 0; r < dc.nranks; ++r) {
+    v0_new[(size_t)r + 1] = v0_new[(size_t)r] + root_cnts[(size_t)r];
+  }
+  int ncoarse = v0_new[(size_t)dc.nranks];
+
+  res->ncoarse = ncoarse;
+  res->shrunk = (ncoarse < g.n && ncoarse > 0);
+  if (!res->shrunk) return true;
+
+  gpu::DevBuf<int> d_loc_rid(dc), d_loc_vw_new(dc), d_v0_new(dc);
+  if (!d_loc_rid.ensure((size_t)loc) || !d_loc_vw_new.ensure((size_t)loc_roots) ||
+      !d_v0_new.upload(v0_new) || !res->coarse_of.ensure((size_t)loc)) {
+    return false;
+  }
+  if (loc > 0) {
+    k_assign_local_root_ids<<<grid_for(loc), kBlockSize, 0, st>>>(
+        loc, v0_new[(size_t)dc.rank], d_is_root.ptr, d_rslot_ptr.ptr, d_loc_weight->ptr,
+        d_loc_rid.ptr, d_loc_vw_new.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_rid, d_loc_parent->ptr, loc,
+                                 -1, res->coarse_of.ptr)) {
+    return false;
+  }
+
+  // Free matching state before graph contraction allocates the coarse hyperedges.
+  d_loc_parent->reset();
+  d_loc_weight->reset();
+  d_loc_rid.reset();
+
+  if (!gpu::device_remap_graph(dc, g, res->coarse_of, ncoarse, d_v0_new, d_loc_vw_new,
+                               /*fanout=*/true, /*build_inc=*/false, &res->coarse,
+                               params.locked_direct, coarsen_halo)) {
+    return false;
+  }
+  d_loc_vw_new.reset();
+  d_v0_new.reset();
+
+  if (ncoarse > 0) {
+    if (!gpu::device_dedup_compact_nets(dc, &res->coarse, /*majority_owner=*/true,
+                                        /*defer_incidence=*/true)) {
+      return false;
+    }
+  }
+  if (has_comm) {
+    gpu::DevBuf<int> d_loc_comm(dc);
+    if (!d_loc_comm.ensure((size_t)loc_roots)) return false;
+    if (loc > 0 && loc_roots > 0 && loc_comm_ptr) {
+      k_propagate_comm_id<<<grid_for(loc), kBlockSize, 0, st>>>(
+          loc, d_is_root.ptr, d_rslot_ptr.ptr, loc_comm_ptr, d_loc_comm.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    res->coarse.comm_id = std::move(d_loc_comm);
+    res->coarse.has_comm_id = true;
+  }
+  return true;
+}
+
 }  // namespace
 
 namespace gpu {
@@ -1580,11 +2141,10 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
+  // Build local small-net view + vertex halo over remote pins, then remap sn.e_pins to [0, ext_len).
   LocalSmallNets sn;
   if (!build_local_small_nets(dc, g, v_lo, v_hi, loc, &sn)) return false;
 
-  // Halo over remote pins in sn.e_pins and g.owned_data.
-  // Remap sn.e_pins to extended indices [0, loc + n_ghost).
   DeviceVertexHalo coarsen_halo;
   if (!device_halo_build(dc, g.n, v_lo, v_hi, loc, g.v0, sn.e_pins.ptr, (int64_t)sn.e_pins.len,
                          &coarsen_halo, g.owned_data.ptr, (int64_t)g.owned_data.len)) {
@@ -1600,153 +2160,29 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     }
   }
 
-  const bool top_nets = sn.v_nets_by_eadd;
+  const SmallNetsView sn_view{sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr, sn.e_pins.ptr,
+                              sn.e_add.ptr, ext_len,       sn.v_nets_by_eadd};
+
+  // Run up to 3 matching passes: rate small nets -> anchor large/hub nets -> arbitrate -> retry.
   int lvl_merges = 0;
   for (int pass = 0; pass < 3; ++pass) {
     int round_id = params.pass_seed * 17 + pass;
     bool sink_first = (pass >= 1 && (int64_t)lvl_merges * 4 < (int64_t)g.n);
 
-    // Fill parent, weight, and community arrays indexed by extended vertex id.
-    DevBuf<int> d_parent_ext(dc), d_pweight_halo(dc);
-    ScratchBuf<int> d_pw_ext, d_pc_ext;
-    const int* parent_ext_ptr = d_loc_parent.ptr;
-    const int* pweight_ext_ptr = d_loc_weight.ptr;
-    const int* pcomm_ext_ptr = loc_comm_ptr;
-
-    if (dc.nranks <= 1) {
-      if (pass >= 1 && loc > 0) {
-        if (!d_pw_ext.ensure((size_t)loc, st)) return false;
-        if (has_comm && !d_pc_ext.ensure((size_t)loc, st)) return false;
-        k_materialize_parent_attrs<<<grid_for(loc), kBlockSize, 0, st>>>(
-            loc, v_lo, v_hi, d_loc_parent.ptr, d_loc_weight.ptr, loc_comm_ptr, nullptr, nullptr,
-            nullptr, 0, params.c_max + 1, d_pw_ext.ptr, has_comm ? d_pc_ext.ptr : nullptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-        pweight_ext_ptr = d_pw_ext.ptr;
-        pcomm_ext_ptr = has_comm ? d_pc_ext.ptr : nullptr;
-      }
-    } else if (pass == 0) {
-      // Pass 0: parent is the vertex id. Pull weight and community id through the halo.
-      if (!d_parent_ext.ensure((size_t)ext_len)) return false;
-      if (ext_len > 0) {
-        k_init_pass0_parent_ext<<<grid_for(ext_len), kBlockSize, 0, st>>>(
-            ext_len, v_lo, loc, ghost_gid_ptr, d_parent_ext.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-      }
-      parent_ext_ptr = d_parent_ext.ptr;
-      if (!has_comm) {
-        if (!device_halo_pull(dc, coarsen_halo, d_loc_weight, &d_pweight_halo)) return false;
-        pweight_ext_ptr = d_pweight_halo.ptr;
-        pcomm_ext_ptr = nullptr;
-      } else {
-        DevBuf<int64_t> d_loc_wc(dc), d_wc_ext(dc);
-        if (!d_loc_wc.ensure((size_t)loc)) return false;
-        if (loc > 0) {
-          k_pack_i32_pair_to_i64<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, d_loc_weight.ptr, loc_comm_ptr, d_loc_wc.ptr);
-          if (cudaGetLastError() != cudaSuccess) return false;
-        }
-        if (!device_halo_pull(dc, coarsen_halo, d_loc_wc, &d_wc_ext)) return false;
-        if (!d_pw_ext.ensure((size_t)ext_len, st) || !d_pc_ext.ensure((size_t)ext_len, st)) {
-          return false;
-        }
-        if (ext_len > 0) {
-          k_unpack_i64_to_i32_pair<<<grid_for(ext_len), kBlockSize, 0, st>>>(
-              ext_len, d_wc_ext.ptr, d_pw_ext.ptr, d_pc_ext.ptr);
-          if (cudaGetLastError() != cudaSuccess) return false;
-        }
-        pweight_ext_ptr = d_pw_ext.ptr;
-        pcomm_ext_ptr = d_pc_ext.ptr;
-      }
-    } else {
-      if (!device_halo_pull(dc, coarsen_halo, d_loc_parent, &d_parent_ext)) return false;
-      parent_ext_ptr = d_parent_ext.ptr;
-
-      ScratchBuf<int> d_rem_r_gid, d_rem_r_w;
-      ScratchBuf<int64_t> d_rem_r_wc;
-      int n_rem_r = 0;
-      if (!extract_unique_remote_gids(st, g.n, v_lo, v_hi, d_parent_ext.ptr, ext_len, &d_rem_r_gid,
-                                      &n_rem_r)) {
-        return false;
-      }
-      if (!has_comm) {
-        if (n_rem_r > 0 && !d_rem_r_w.ensure((size_t)n_rem_r, st)) return false;
-        if (!device_gather_sorted_unique(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_weight,
-                                         d_rem_r_gid.ptr, n_rem_r, params.c_max + 1,
-                                         d_rem_r_w.ptr)) {
-          return false;
-        }
-      } else {
-        DevBuf<int64_t> d_loc_wc(dc);
-        if (!d_loc_wc.ensure((size_t)loc)) return false;
-        if (loc > 0) {
-          k_pack_i32_pair_to_i64<<<grid_for(loc), kBlockSize, 0, st>>>(
-              loc, d_loc_weight.ptr, loc_comm_ptr, d_loc_wc.ptr);
-          if (cudaGetLastError() != cudaSuccess) return false;
-        }
-        if (n_rem_r > 0 && !d_rem_r_wc.ensure((size_t)n_rem_r, st)) return false;
-        int64_t def_wc =
-            (int64_t)(((uint64_t)(uint32_t)(params.c_max + 1) << 32) | (uint64_t)(uint32_t)(-1));
-        if (!device_gather_sorted_unique_i64(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_wc,
-                                             d_rem_r_gid.ptr, n_rem_r, def_wc, d_rem_r_wc.ptr)) {
-          return false;
-        }
-      }
-
-      if (!d_pw_ext.ensure((size_t)ext_len, st)) return false;
-      if (has_comm && !d_pc_ext.ensure((size_t)ext_len, st)) return false;
-      if (ext_len > 0) {
-        k_materialize_parent_attrs<<<grid_for(ext_len), kBlockSize, 0, st>>>(
-            ext_len, v_lo, v_hi, d_parent_ext.ptr, d_loc_weight.ptr, loc_comm_ptr, d_rem_r_gid.ptr,
-            has_comm ? nullptr : d_rem_r_w.ptr, has_comm ? d_rem_r_wc.ptr : nullptr, n_rem_r,
-            params.c_max + 1, d_pw_ext.ptr, has_comm ? d_pc_ext.ptr : nullptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-      }
-      pweight_ext_ptr = d_pw_ext.ptr;
-      pcomm_ext_ptr = has_comm ? d_pc_ext.ptr : nullptr;
-    }
-
-    ScratchBuf<int> d_root_deg;
-    if (!d_root_deg.ensure((size_t)loc, st) ||
-        (loc > 0 && cudaMemsetAsync(d_root_deg.ptr, 0, (size_t)loc * sizeof(int), st) != cudaSuccess)) {
+    ExtParentAttrs ext_attrs(dc);
+    if (!build_ext_parent_attrs(dc, g, coarsen_halo, pass, v_lo, v_hi, loc, ext_len, ghost_gid_ptr,
+                                params.c_max, has_comm, loc_comm_ptr, d_loc_parent, d_loc_weight,
+                                &ext_attrs)) {
       return false;
-    }
-    if (loc > 0) {
-      k_count_root_members<<<grid_for(loc), kBlockSize, 0, st>>>(
-          loc, v_lo, v_hi, params.c_max, params.seed, round_id, d_loc_parent.ptr, d_loc_weight.ptr,
-          d_root_deg.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
     }
 
     ScratchBuf<int64_t> d_root_ptr;
-    int64_t n_root_mem64 = 0;
-    if (!build_csr_ptr_from_i32(st, d_root_deg.ptr, loc, &d_root_ptr, &n_root_mem64)) return false;
-    int n_root_mem = (int)n_root_mem64;
-
-    ScratchBuf<int> d_root_cur, d_root_members;
-    if (!d_root_cur.ensure((size_t)loc, st) || !d_root_members.ensure((size_t)n_root_mem, st)) {
+    ScratchBuf<int> d_root_members;
+    int n_root_mem = 0;
+    if (!build_root_member_csr(st, pass, loc, v_lo, v_hi, params.c_max, params.seed, round_id,
+                               d_loc_parent, d_loc_weight, &d_root_ptr, &d_root_members,
+                               &n_root_mem)) {
       return false;
-    }
-    if (loc > 0 && n_root_mem > 0) {
-      ScratchBuf<uint64_t> d_rm_keys, d_rm_sorted;
-      if (!d_rm_keys.ensure((size_t)n_root_mem, st)) return false;
-      k_copy_i64_to_i32<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_root_ptr.ptr, d_root_cur.ptr);
-      k_fill_root_member_keys<<<grid_for(loc), kBlockSize, 0, st>>>(
-          loc, v_lo, v_hi, params.c_max, params.seed, round_id, d_loc_parent.ptr, d_loc_weight.ptr,
-          d_root_cur.ptr, d_rm_keys.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-      if (pass >= 1) {
-        int64_t n_u = 0;
-        if (!detail::cub_sort_unique_u64_endbit(st, &d_rm_keys, &d_rm_sorted, &n_u, false,
-                                              detail::sort_end_bit_hi32(loc))) {
-          return false;
-        }
-        k_unpack_root_members<<<grid_for(n_root_mem), kBlockSize, 0, st>>>(
-            n_root_mem, d_rm_sorted.ptr, d_root_members.ptr);
-      } else {
-        k_unpack_root_members<<<grid_for(n_root_mem), kBlockSize, 0, st>>>(
-            n_root_mem, d_rm_keys.ptr, d_root_members.ptr);
-      }
-      if (cudaGetLastError() != cudaSuccess) return false;
     }
 
     ScratchBuf<int> d_target, d_target2;
@@ -1761,163 +2197,20 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       return false;
     }
 
-    if (loc > 0 && sn.n_nets > 0 && n_root_mem > 0) {
-      ScratchBuf<int> d_act_flag;
-      ScratchBuf<int64_t> d_act_slot;
-      if (!d_act_flag.ensure((size_t)loc, st)) return false;
-      k_mark_active_roots<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_root_ptr.ptr,
-                                                                d_act_flag.ptr);
-      int64_t n_act64 = 0;
-      if (!build_csr_ptr_from_i32(st, d_act_flag.ptr, loc, &d_act_slot, &n_act64)) return false;
-      int n_act = (int)n_act64;
-      if (n_act > 0) {
-        ScratchBuf<int> d_act_li, d_ovf_cnt, d_ovf_li;
-        if (!d_act_li.ensure((size_t)n_act, st) || !d_ovf_cnt.ensure(1, st) ||
-            !d_ovf_li.ensure((size_t)n_act, st) ||
-            cudaMemsetAsync(d_ovf_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
-          return false;
-        }
-        k_scatter_active_list<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_act_flag.ptr,
-                                                                    d_act_slot.ptr, d_act_li.ptr);
-        int wblocks = (n_act + kWarpsPerBlock - 1) / kWarpsPerBlock;
-        k_propose_root_warp<<<wblocks, kWarpThreads, 0, st>>>(
-            n_act, d_act_li.ptr, v_lo, ext_len, params.c_max, params.seed, round_id, sink_first,
-            top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr,
-            sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr, pcomm_ext_ptr,
-            d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_score.ptr, d_target2.ptr, d_score2.ptr,
-            d_ovf_cnt.ptr, d_ovf_li.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-
-        int n_ovf = 0;
-        if (cudaMemcpyAsync(&n_ovf, d_ovf_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-        if (n_ovf > 0) {
-          ScratchBuf<int> d_ovf2_cnt, d_ovf2_li;
-          if (!d_ovf2_cnt.ensure(1, st) || !d_ovf2_li.ensure((size_t)n_ovf, st) ||
-              cudaMemsetAsync(d_ovf2_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
-            return false;
-          }
-          int cta_slots = choose_cta_hash_slots((const void*)k_propose_root_cta);
-          size_t cta_smem_bytes = (size_t)cta_slots * 16;
-          k_propose_root_cta<<<n_ovf, kBlockSize, cta_smem_bytes, st>>>(
-              n_ovf, d_ovf_li.ptr, cta_slots, v_lo, ext_len, params.c_max, params.seed, round_id,
-              sink_first, top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr,
-              sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr,
-              pcomm_ext_ptr, d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_score.ptr,
-              d_target2.ptr, d_score2.ptr, d_ovf2_cnt.ptr, d_ovf2_li.ptr);
-          if (cudaGetLastError() != cudaSuccess) return false;
-
-          int n_ovf2 = 0;
-          if (cudaMemcpyAsync(&n_ovf2, d_ovf2_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                  cudaSuccess ||
-              cudaStreamSynchronize(st) != cudaSuccess) {
-            return false;
-          }
-          if (n_ovf2 > 0) {
-            ScratchBuf<int> d_ovf2_pcnt;
-            ScratchBuf<int64_t> d_ovf2_pptr;
-            if (!d_ovf2_pcnt.ensure((size_t)n_ovf2, st)) return false;
-            int w2blocks = (n_ovf2 + kWarpsPerBlock - 1) / kWarpsPerBlock;
-            k_ovf2_count_pins<<<w2blocks, kWarpThreads, 0, st>>>(
-                n_ovf2, d_ovf2_li.ptr, v_lo, ext_len, params.c_max, params.seed, round_id, top_nets,
-                d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr,
-                sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr, pcomm_ext_ptr,
-                d_loc_weight.ptr, loc_comm_ptr, d_ovf2_pcnt.ptr);
-            int64_t tot_ovf2_pins = 0;
-            if (cudaGetLastError() != cudaSuccess ||
-                !build_csr_ptr_from_i32(st, d_ovf2_pcnt.ptr, n_ovf2, &d_ovf2_pptr,
-                                        &tot_ovf2_pins)) {
-              return false;
-            }
-            if (tot_ovf2_pins > 0) {
-              std::vector<int64_t> h_pptr;
-              if (!d_ovf2_pptr.download(h_pptr)) return false;
-              constexpr int64_t kMaxBatchPins = 32000000LL;
-              ScratchBuf<uint64_t> d_bk0, d_bk1;
-              ScratchBuf<int> d_bi0, d_bi1, d_bwc, d_bptr, d_bcur;
-              ScratchBuf<int64_t> d_badd;
-              int b0 = 0;
-              while (b0 < n_ovf2) {
-                int b1 = b0 + 1;
-                while (b1 < n_ovf2 && (h_pptr[(size_t)(b1 + 1)] - h_pptr[(size_t)b0]) <=
-                                          kMaxBatchPins) {
-                  ++b1;
-                }
-                int nb = b1 - b0;
-                int64_t bp64 = h_pptr[(size_t)b1] - h_pptr[(size_t)b0];
-                if (bp64 <= 0) {
-                  b0 = b1;
-                  continue;
-                }
-                int bp = (int)bp64;
-                std::vector<int> h_bptr((size_t)nb + 1, 0);
-                for (int i = 0; i <= nb; ++i) {
-                  h_bptr[(size_t)i] = (int)(h_pptr[(size_t)(b0 + i)] - h_pptr[(size_t)b0]);
-                }
-                if (!d_bptr.upload(h_bptr, st) || !d_bcur.upload(h_bptr, st) ||
-                    !d_bk0.ensure((size_t)bp, st) || !d_bi0.ensure((size_t)bp, st) ||
-                    !d_badd.ensure((size_t)bp, st) || !d_bwc.ensure((size_t)bp, st)) {
-                  return false;
-                }
-                int wb = (nb + kWarpsPerBlock - 1) / kWarpsPerBlock;
-                k_ovf2_emit_pins<<<wb, kWarpThreads, 0, st>>>(
-                    nb, b0, d_ovf2_li.ptr, v_lo, ext_len, params.c_max, params.seed, round_id,
-                    top_nets, d_root_ptr.ptr, d_root_members.ptr, sn.v_ptr.ptr, sn.v_nets.ptr,
-                    sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr, parent_ext_ptr, pweight_ext_ptr,
-                    pcomm_ext_ptr, d_loc_weight.ptr, loc_comm_ptr, d_bcur.ptr, d_bk0.ptr, d_bi0.ptr,
-                    d_badd.ptr, d_bwc.ptr);
-                if (cudaGetLastError() != cudaSuccess ||
-                    !cub_sort_pairs_u64_i32(st, bp, d_bk0.ptr, &d_bk1, d_bi0.ptr, &d_bi1)) {
-                  return false;
-                }
-                k_ovf2_reduce_roots<<<wb, kWarpThreads, 0, st>>>(
-                    nb, b0, d_ovf2_li.ptr, v_lo, params.seed, round_id, sink_first,
-                    d_loc_weight.ptr, d_bptr.ptr, d_bk1.ptr, d_bi1.ptr, d_badd.ptr, d_bwc.ptr,
-                    d_target.ptr, d_score.ptr, d_target2.ptr, d_score2.ptr);
-                if (cudaGetLastError() != cudaSuccess) return false;
-                b0 = b1;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Anchor proposals for unmatched roots on large owned nets and sharded hubs.
-    ScratchBuf<unsigned long long> d_hub_best;
-    if (loc > 0) {
-      if (!d_hub_best.ensure((size_t)loc, st) ||
-          cudaMemsetAsync(d_hub_best.ptr, 0, (size_t)loc * sizeof(unsigned long long), st) !=
-              cudaSuccess) {
-        return false;
-      }
-    }
-    if (g.owned_ids.len > 0 && loc > 0) {
-      int max_small = std::min(g.tau_net, std::max(64, g.n / 4));
-      k_anchor_large_owned<<<grid_for((int64_t)g.owned_ids.len), kBlockSize, 0, st>>>(
-          (int)g.owned_ids.len, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, params.c_max,
-          max_small, params.seed, round_id, g.unit_net_w, g.owned_w.ptr, g.owned_ptr.ptr,
-          g.owned_data.ptr, parent_ext_ptr, pweight_ext_ptr, pcomm_ext_ptr, d_loc_weight.ptr,
-          loc_comm_ptr, d_target.ptr, d_hub_best.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-    }
-    if (!propose_hub_anchors(dc, g, v_lo, v_hi, loc, params.c_max, params.seed, round_id, has_comm,
-                             d_loc_parent, d_loc_weight, pweight_ext_ptr, pcomm_ext_ptr, d_target,
-                             &d_hub_best)) {
+    const CoarsenRootView rv{v_lo,           params.c_max,     params.seed,
+                             round_id,       sink_first,       d_root_ptr.ptr,
+                             d_root_members.ptr, d_loc_weight.ptr, loc_comm_ptr};
+    const CoarsenProposalOut prop_out{d_target.ptr, d_score.ptr, d_target2.ptr, d_score2.ptr};
+    if (!propose_small_net_targets(st, loc, n_root_mem, sn.n_nets, rv, sn_view, ext_attrs.view,
+                                   prop_out)) {
       return false;
     }
-    if (loc > 0) {
-      k_commit_hub_anchors<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_hub_best.ptr, d_target.ptr,
-                                                                 d_score.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+    if (!propose_large_and_hub_anchors(dc, g, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, params.c_max,
+                                       params.seed, round_id, has_comm, loc_comm_ptr, d_loc_parent,
+                                       d_loc_weight, ext_attrs.view, &d_target, &d_score)) {
+      return false;
     }
-    d_hub_best.reset();
-    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-    d_parent_ext.reset();
-    d_pweight_halo.reset();
+    ext_attrs.release_halo_bufs();
 
     int got = 0;
     if (!arbitrate_round_gpu(dc, g, loc, v_lo, v_hi, params.c_max, params.seed, round_id, d_target,
@@ -1927,40 +2220,15 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     }
     lvl_merges += got;
 
-    // Retry sources rejected by the weight cap on their second sink.
     if (got > 0) {
-      int loc_retry = 0;
-      if (loc > 0) {
-        ScratchBuf<int> d_rcnt;
-        if (!d_rcnt.ensure(1, st) ||
-            cudaMemsetAsync(d_rcnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
-          return false;
-        }
-        k_promote_alt_targets<<<grid_for(loc), kBlockSize, 0, st>>>(
-            loc, v_lo, params.seed, round_id, d_loc_parent.ptr, d_target2.ptr, d_score2.ptr,
-            d_target.ptr, d_score.ptr, d_rcnt.ptr);
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(&loc_retry, d_rcnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-                cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
-          return false;
-        }
-      }
-      int any_retry = (loc_retry > 0) ? 1 : 0;
-      if (dc.nranks > 1) {
-        gpu::ScopedMpiCtrlProf _mp(dc);
-        MPI_Allreduce(MPI_IN_PLACE, &any_retry, 1, MPI_INT, MPI_MAX, dc.comm);
-      }
-      if (any_retry) {
-        int got2 = 0;
-        if (!arbitrate_round_gpu(dc, g, loc, v_lo, v_hi, params.c_max, params.seed,
-                                 round_id + 100003, d_target, d_score, &d_loc_parent,
+      int got2 = 0;
+      if (!retry_secondary_sinks(dc, g, loc, v_lo, v_hi, params.c_max, params.seed, round_id,
+                                 d_target2, d_score2, &d_target, &d_score, &d_loc_parent,
                                  &d_loc_weight, &got2)) {
-          return false;
-        }
-        lvl_merges += got2;
-        got += got2;
+        return false;
       }
+      lvl_merges += got2;
+      got += got2;
     }
     if (pass == 1 && (int64_t)lvl_merges * 10 >= (int64_t)g.n * 4) break;
     if (got == 0 && (pass >= 2 || (int64_t)lvl_merges * 4 >= (int64_t)g.n)) break;
@@ -1968,150 +2236,16 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   sn = LocalSmallNets{};
   coarsen_halo.reset();
 
-  // Pair remaining isolated local roots.
   if ((int64_t)lvl_merges * 8 < (int64_t)g.n) {
-    int n_iso = 0;
-    if (loc >= 2) {
-      ScratchBuf<int> d_iso_cnt, d_iso_list;
-      if (!d_iso_cnt.ensure(1, st) ||
-          cudaMemsetAsync(d_iso_cnt.ptr, 0, sizeof(int), st) != cudaSuccess ||
-          !d_iso_list.ensure((size_t)loc, st)) {
-        return false;
-      }
-      k_collect_iso_roots<<<grid_for(loc), kBlockSize, 0, st>>>(
-          loc, v_lo, params.c_max, d_loc_parent.ptr, d_loc_weight.ptr, d_iso_cnt.ptr,
-          d_iso_list.ptr);
-      if (cudaGetLastError() != cudaSuccess ||
-          cudaMemcpyAsync(&n_iso, d_iso_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
-              cudaSuccess ||
-          cudaStreamSynchronize(st) != cudaSuccess) {
-        return false;
-      }
-      if (n_iso >= 2) {
-        // Sort unmatched roots by (community id, weight, local index).
-        ScratchBuf<uint64_t> d_ik0, d_ik1;
-        ScratchBuf<int> d_iso_sorted;
-        if (!d_ik0.ensure((size_t)n_iso, st)) return false;
-        k_iso_weight_keys<<<grid_for(n_iso), kBlockSize, 0, st>>>(
-            n_iso, d_iso_list.ptr, d_loc_weight.ptr, d_ik0.ptr);
-        if (cudaGetLastError() != cudaSuccess ||
-            !cub_sort_pairs_u64_i32(st, n_iso, d_ik0.ptr, &d_ik1, d_iso_list.ptr, &d_iso_sorted)) {
-          return false;
-        }
-        if (loc_comm_ptr) {
-          ScratchBuf<int> d_iso_comm_sorted;
-          k_iso_comm_keys<<<grid_for(n_iso), kBlockSize, 0, st>>>(
-              n_iso, d_iso_sorted.ptr, loc_comm_ptr, d_ik0.ptr);
-          if (cudaGetLastError() != cudaSuccess ||
-              !cub_sort_pairs_u64_i32(st, n_iso, d_ik0.ptr, &d_ik1, d_iso_sorted.ptr,
-                                      &d_iso_comm_sorted)) {
-            return false;
-          }
-          d_iso_sorted = std::move(d_iso_comm_sorted);
-        }
-        int group_sz =
-            ((int64_t)lvl_merges * 32 < (int64_t)g.n) ? std::max(2, std::min(8, params.c_max)) : 2;
-        int n_groups = (n_iso + group_sz - 1) / group_sz;
-        k_pair_iso_local<<<grid_for(n_groups), kBlockSize, 0, st>>>(
-            n_iso, v_lo, group_sz, params.c_max, d_iso_sorted.ptr, loc_comm_ptr, d_loc_parent.ptr,
-            d_loc_weight.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-      }
-    }
-    int any_iso = (loc >= 2 && n_iso >= 2) ? 1 : 0;
-    if (dc.nranks > 1) {
-      gpu::ScopedMpiCtrlProf _mp(dc);
-      MPI_Allreduce(MPI_IN_PLACE, &any_iso, 1, MPI_INT, MPI_MAX, dc.comm);
-    }
-    if (any_iso) {
-      // parent[x] = parent[parent[x]] after isolate pairing.
-      DevBuf<int> d_p_flat(dc);
-      if (!d_p_flat.ensure((size_t)loc) ||
-          !device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_parent, d_loc_parent.ptr,
-                                loc, -1, d_p_flat.ptr)) {
-        return false;
-      }
-      d_loc_parent = std::move(d_p_flat);
-    }
-  }
-
-  // Contiguous coarse ids per rank, and the new local vertex weights.
-  ScratchBuf<int> d_is_root;
-  ScratchBuf<int64_t> d_rslot_ptr;
-  int64_t loc_roots64 = 0;
-  if (loc > 0) {
-    if (!d_is_root.ensure((size_t)loc, st)) return false;
-    k_mark_local_roots<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, d_loc_parent.ptr,
-                                                             d_is_root.ptr);
-    if (cudaGetLastError() != cudaSuccess ||
-        !build_csr_ptr_from_i32(st, d_is_root.ptr, loc, &d_rslot_ptr, &loc_roots64)) {
+    if (!pair_isolated_roots(dc, g, loc, v_lo, v_hi, params.c_max, lvl_merges, loc_comm_ptr,
+                             &d_loc_parent, &d_loc_weight)) {
       return false;
     }
   }
-  int loc_roots = (int)loc_roots64;
-  std::vector<int> root_cnts((size_t)dc.nranks, loc_roots);
-  if (dc.nranks > 1) {
-    gpu::ScopedMpiCtrlProf _mp(dc);
-    if (MPI_Allgather(&loc_roots, 1, MPI_INT, root_cnts.data(), 1, MPI_INT, dc.comm) !=
-        MPI_SUCCESS) {
-      return false;
-    }
-  }
-  std::vector<int> v0_new((size_t)dc.nranks + 1, 0);
-  for (int r = 0; r < dc.nranks; ++r)
-    v0_new[(size_t)r + 1] = v0_new[(size_t)r] + root_cnts[(size_t)r];
-  int ncoarse = v0_new[(size_t)dc.nranks];
 
-  res.ncoarse = ncoarse;
-  res.shrunk = (ncoarse < g.n && ncoarse > 0);
-  if (!res.shrunk) {
-    *out = std::move(res);
-    return true;
-  }
-
-  DevBuf<int> d_loc_rid(dc), d_loc_vw_new(dc), d_v0_new(dc);
-  if (!d_loc_rid.ensure((size_t)loc) || !d_loc_vw_new.ensure((size_t)loc_roots) ||
-      !d_v0_new.upload(v0_new) || !res.coarse_of.ensure((size_t)loc)) {
+  if (!finalize_coarse_graph(dc, g, params, v_lo, v_hi, loc, has_comm, loc_comm_ptr, &d_loc_parent,
+                             &d_loc_weight, &coarsen_halo, &res)) {
     return false;
-  }
-  if (loc > 0) {
-    k_assign_local_root_ids<<<grid_for(loc), kBlockSize, 0, st>>>(
-        loc, v0_new[(size_t)dc.rank], d_is_root.ptr, d_rslot_ptr.ptr, d_loc_weight.ptr,
-        d_loc_rid.ptr, d_loc_vw_new.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
-  }
-  if (!device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_rid, d_loc_parent.ptr, loc, -1,
-                            res.coarse_of.ptr)) {
-    return false;
-  }
-
-  d_loc_parent.reset();
-  d_loc_weight.reset();
-  d_loc_rid.reset();
-
-  if (!device_remap_graph(dc, g, res.coarse_of, ncoarse, d_v0_new, d_loc_vw_new, /*fanout=*/true,
-                          /*build_inc=*/false, &res.coarse, params.locked_direct, &coarsen_halo)) {
-    return false;
-  }
-  d_loc_vw_new.reset();
-  d_v0_new.reset();
-
-  if (ncoarse > 0) {
-    if (!device_dedup_compact_nets(dc, &res.coarse, /*majority_owner=*/true,
-                                   /*defer_incidence=*/true)) {
-      return false;
-    }
-  }
-  if (has_comm) {
-    DevBuf<int> d_loc_comm;
-    if (!d_loc_comm.ensure((size_t)loc_roots)) return false;
-    if (loc > 0 && loc_roots > 0 && loc_comm_ptr) {
-      k_propagate_comm_id<<<grid_for(loc), kBlockSize, 0, st>>>(
-          loc, d_is_root.ptr, d_rslot_ptr.ptr, loc_comm_ptr, d_loc_comm.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-    }
-    res.coarse.comm_id = std::move(d_loc_comm);
-    res.coarse.has_comm_id = true;
   }
 
   *out = std::move(res);
