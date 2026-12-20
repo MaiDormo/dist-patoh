@@ -19,7 +19,6 @@ namespace detail {
 std::mutex& active_comms_mu();
 std::vector<const DeviceComm*>& active_comms();
 void register_device_comm(const DeviceComm* dc);
-void unregister_device_comm(const DeviceComm* dc);
 
 }  // namespace detail
 

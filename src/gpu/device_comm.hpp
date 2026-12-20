@@ -51,22 +51,6 @@ struct CommProf {
     a2a_bytes_sent += o.a2a_bytes_sent;
     a2a_bytes_recv += o.a2a_bytes_recv;
   }
-
-  void max_with(const CommProf& o) {
-    ms_nccl_a2a = std::max(ms_nccl_a2a, o.ms_nccl_a2a);
-    ms_nccl_other = std::max(ms_nccl_other, o.ms_nccl_other);
-    ms_mpi_counts = std::max(ms_mpi_counts, o.ms_mpi_counts);
-    ms_mpi_ctrl = std::max(ms_mpi_ctrl, o.ms_mpi_ctrl);
-    ms_a2a_pack = std::max(ms_a2a_pack, o.ms_a2a_pack);
-    a2a_calls = std::max(a2a_calls, o.a2a_calls);
-    a2a_known_calls = std::max(a2a_known_calls, o.a2a_known_calls);
-    allreduce_calls = std::max(allreduce_calls, o.allreduce_calls);
-    allgatherv_calls = std::max(allgatherv_calls, o.allgatherv_calls);
-    bcast_calls = std::max(bcast_calls, o.bcast_calls);
-    mpi_ctrl_calls = std::max(mpi_ctrl_calls, o.mpi_ctrl_calls);
-    a2a_bytes_sent = std::max(a2a_bytes_sent, o.a2a_bytes_sent);
-    a2a_bytes_recv = std::max(a2a_bytes_recv, o.a2a_bytes_recv);
-  }
 };
 
 // Move-only RAII wrapper owning an MPI communicator, CUDA stream, NCCL

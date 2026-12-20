@@ -32,13 +32,6 @@ void register_device_comm(const DeviceComm* dc) {
   if (std::find(v.begin(), v.end(), dc) == v.end()) v.push_back(dc);
 }
 
-void unregister_device_comm(const DeviceComm* dc) {
-  if (!dc) return;
-  std::lock_guard<std::mutex> lk(active_comms_mu());
-  auto& v = active_comms();
-  v.erase(std::remove(v.begin(), v.end(), dc), v.end());
-}
-
 bool is_registered_locked(const DeviceComm* dc) {
   if (!dc) return false;
   const auto& v = active_comms();
