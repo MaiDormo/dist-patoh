@@ -76,8 +76,13 @@ while [[ $# -gt 0 ]]; do
       RUN_CTEST=1
       shift
       ;;
-    --test)
+    --test|--self-check)
       RUN_TEST=1
+      shift
+      ;;
+    --determinism)
+      RUN_TEST=1
+      ARGS+=(--determinism)
       shift
       ;;
     -h|--help)
@@ -125,7 +130,12 @@ if [[ "$MPI" == *openmpi* || "$MPI" == *ompi* || "$MPI" == *hpcx* ]]; then
 fi
 
 if [[ "$RUN_TEST" -eq 1 ]]; then
-  exec "$MPI" "${MPI_FLAGS[@]}" -np "$NP" "$EVAL_BIN" --self-check "${ARGS[@]}"
+  TEST_BIN="$(dirname "$EVAL_BIN")/test_gpu"
+  if [[ ! -x "$TEST_BIN" ]]; then
+    echo "error: test_gpu binary not found next to $EVAL_BIN" >&2
+    exit 1
+  fi
+  exec "$MPI" "${MPI_FLAGS[@]}" -np "$NP" "$TEST_BIN" "${ARGS[@]}"
 fi
 
 exec "$MPI" "${MPI_FLAGS[@]}" -np "$NP" "$EVAL_BIN" "${ARGS[@]}"

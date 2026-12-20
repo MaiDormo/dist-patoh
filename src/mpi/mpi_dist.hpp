@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 
-#include "serial/hypergraph.hpp"
-
 struct LocalNetSlotIndex {
   std::vector<int64_t> net_ptr;
   std::vector<int> slot_li, slot_j;
@@ -190,8 +188,6 @@ void alltoallv_ints(DistGraph& g, const std::vector<std::vector<int>>& send,
 void allgatherv_ints_comm(MPI_Comm comm, const std::vector<int>& local, std::vector<int>& all);
 void rebuild_incidence_from_nets(DistGraph& g);
 
-DistGraph slice_hypergraph(const Hypergraph& h, int rank, int nranks, bool fanout,
-                           int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
                              int hub_cap, MPI_Comm comm = MPI_COMM_WORLD,
                              bool compact_gpu_meta = false);
@@ -201,17 +197,6 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
                     bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD,
                     bool compact_gpu_meta = false);
-DistGraph make_hub(int hub_pins, int degree, int rank, int nranks, bool fanout,
-                   int hub_cap, MPI_Comm comm = MPI_COMM_WORLD);
 void apply_weights(DistGraph& g, uint64_t seed, bool random_weights);
 
-// Host reference oracles (used by GPU parity self-checks in apps/eval_gpu.cpp):
-DistGraph remap_graph(const DistGraph& g, const std::vector<int>& map, int n_new,
-                      const std::vector<int>& v0_new, const std::vector<int>& vw_new,
-                      bool build_inc = true);
-void dedup_compact_nets(DistGraph& g, bool majority_owner = false);
-void refresh_ghosts(DistGraph& g, int bins, bool slack_filter);
-
 int64_t global_pins(const DistGraph& g);
-int64_t distributed_connectivity(const DistGraph& g, int k);
-void part_weight_vec(const DistGraph& g, std::vector<int64_t>& w, int k);

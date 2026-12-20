@@ -270,6 +270,9 @@ bool build_csr_ptr_from_i32(cudaStream_t st, const int* d_counts, int64_t n,
 bool cub_sort_unique_i32(cudaStream_t st, int64_t count, const int* d_keys,
                          ScratchBuf<int>* d_uniq, int64_t* out_nuniq,
                          bool trim_negative = false);
+bool cub_sort_unique_i32(cudaStream_t st, ScratchBuf<int>* d_keys_io,
+                         ScratchBuf<int>* d_uniq, int64_t* out_nuniq,
+                         bool trim_negative = false);
 bool cub_sort_unique_u64(cudaStream_t st, int64_t count, const uint64_t* d_keys,
                          ScratchBuf<uint64_t>* d_uniq, int64_t* out_nuniq,
                          bool trim_invalid = false);
@@ -292,6 +295,11 @@ bool extract_u64_lo32(cudaStream_t st, int64_t n, const uint64_t* d_in, int* d_o
 bool cub_sort_pairs_u64_i32(cudaStream_t st, int n, const uint64_t* d_keys_in,
                             ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
                             ScratchBuf<int>* d_vals_out);
+bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, const uint64_t* d_keys_in,
+                                   ScratchBuf<uint64_t>* d_keys_out, const int* d_vals_in,
+                                   ScratchBuf<int>* d_vals_out, int end_bit);
+bool cub_sort_pairs_u64_i32_endbit(cudaStream_t st, int n, ScratchBuf<uint64_t>* d_keys_io,
+                                   ScratchBuf<int>* d_vals_io, int end_bit);
 bool fill_iota_i32(cudaStream_t st, int n, int offset, DevBuf<int>* out);
 bool fill_const_i32(cudaStream_t st, int n, int val, int* d_out);
 bool i32_to_i64_arr(cudaStream_t st, int n, const int* d_in, int64_t* d_out);

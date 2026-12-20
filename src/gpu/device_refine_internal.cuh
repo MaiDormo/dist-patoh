@@ -167,42 +167,56 @@ inline StageAcc*& stage_acc_ptr() {
 
 // Pauses an outer span so nested work is counted once, on the inner slot.
 struct StageClock {
-  double* slot = nullptr;
-  int* cnt = nullptr;
-  StageClock* outer = nullptr;
-  std::chrono::steady_clock::time_point t0{};
-  bool running = false;
+  struct Span {
+    double* slot = nullptr;
+    int* cnt = nullptr;
+    std::chrono::steady_clock::time_point t0{};
+    bool running = false;
+  };
 
-  static StageClock*& top() {
-    static StageClock* p = nullptr;
-    return p;
+  struct Stack {
+    static constexpr int kMaxDepth = 32;
+    Span items[kMaxDepth]{};
+    int depth = 0;
+  };
+
+  bool active = false;
+
+  static Stack& stack() {
+    static Stack s;
+    return s;
   }
 
-  StageClock(double* s, int* c) : slot(s), cnt(c) {
-    if (!slot) return;
-    outer = top();
-    if (outer && outer->running && outer->slot) {
-      *outer->slot += std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - outer->t0)
-                          .count();
-      outer->running = false;
+  StageClock(double* s, int* c) {
+    if (!s) return;
+    Stack& st = stack();
+    if (st.depth >= Stack::kMaxDepth) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (st.depth > 0) {
+      Span& outer = st.items[st.depth - 1];
+      if (outer.running && outer.slot) {
+        *outer.slot += std::chrono::duration<double, std::milli>(now - outer.t0).count();
+        outer.running = false;
+      }
     }
-    t0 = std::chrono::steady_clock::now();
-    running = true;
-    top() = this;
+    st.items[st.depth++] = Span{s, c, now, true};
+    active = true;
   }
 
   ~StageClock() {
-    if (!slot) return;
-    if (running) {
-      *slot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                   .count();
+    if (!active) return;
+    Stack& st = stack();
+    if (st.depth <= 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    Span cur = st.items[--st.depth];
+    if (cur.running && cur.slot) {
+      *cur.slot += std::chrono::duration<double, std::milli>(now - cur.t0).count();
     }
-    if (cnt) ++*cnt;
-    top() = outer;
-    if (outer) {
-      outer->t0 = std::chrono::steady_clock::now();
-      outer->running = true;
+    if (cur.cnt) ++*cur.cnt;
+    if (st.depth > 0) {
+      Span& outer = st.items[st.depth - 1];
+      outer.t0 = now;
+      outer.running = true;
     }
   }
 

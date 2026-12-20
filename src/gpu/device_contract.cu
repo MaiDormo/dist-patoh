@@ -1084,15 +1084,13 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
           n_src_hubs, rem_ptr.ptr, rem_ids.ptr, g.hub_owner.ptr, unit ? nullptr : g.hub_w.ptr,
           unit ? 0 : 1, loc_own.ptr, unit ? nullptr : loc_w.ptr);
       if (cudaGetLastError() != cudaSuccess ||
-          !cub_sort_unique_u64(st, (int64_t)n_src_hubs, loc_own.ptr, &uniq_own, &n_uo, true)) {
+          !cub_sort_unique_u64(st, &loc_own, &uniq_own, &n_uo, true)) {
         return false;
       }
-      loc_own.reset();
       if (!unit) {
-        if (!cub_sort_unique_u64(st, (int64_t)n_src_hubs, loc_w.ptr, &uniq_w, &n_uw, true)) {
+        if (!cub_sort_unique_u64(st, &loc_w, &uniq_w, &n_uw, true)) {
           return false;
         }
-        loc_w.reset();
       }
     }
     if (!route_u64_by_hi32_mod_p(dc, &uniq_own, &own_pairs, &n_own)) return false;
@@ -1499,7 +1497,7 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
           g.owned_ptr.ptr, g.owned_data.ptr, d_new_len.ptr, d_ovf_keys.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
       int64_t n_ovf_uniq = 0;
-      if (!cub_sort_unique_u64(st, tot_owned_pins, d_ovf_keys.ptr, &d_ovf_uniq, &n_ovf_uniq)) {
+      if (!cub_sort_unique_u64(st, &d_ovf_keys, &d_ovf_uniq, &n_ovf_uniq)) {
         return false;
       }
       if (n_ovf_uniq > 0) {

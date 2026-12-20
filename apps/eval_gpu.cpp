@@ -15,122 +15,11 @@
 #include "gpu/device_comm.hpp"
 #include "gpu/device_contract.hpp"
 #include "gpu/device_dist_graph.hpp"
+#include "gpu/device_launch_env.hpp"
 #include "gpu/device_vcycle.hpp"
 #include "mpi/mpi_dist.hpp"
-#include "tests/gpu_self_check.hpp"
 
 namespace {
-
-int get_local_node_rank(int* local_size = nullptr, MPI_Comm* shm_out = nullptr) {
-  MPI_Comm shm_comm = MPI_COMM_NULL;
-  MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shm_comm);
-  int local_rank = 0;
-  MPI_Comm_rank(shm_comm, &local_rank);
-  if (local_size) MPI_Comm_size(shm_comm, local_size);
-  if (shm_out) {
-    *shm_out = shm_comm;
-  } else {
-    MPI_Comm_free(&shm_comm);
-  }
-  return local_rank;
-}
-
-// One rank per GPU is a hard requirement: device_dist_graph.cu binds ranks
-// with `local_rank % device_count`.  Comparing device *counts* against the
-// number of local ranks would wrongly skip a per-rank `CUDA_VISIBLE_DEVICES`
-// layout (each rank then sees count 1).  Instead, bind the device exactly as
-// the engine will and require the bound physical devices to be distinct by
-// UUID, which covers both layouts and both failure modes (more ranks than
-// GPUs, or several ranks pinned to the same GPU).
-struct LocalDeviceCheck {
-  int skip = 0;
-  int fail = 0;
-  char detail[256] = {0};
-};
-
-LocalDeviceCheck check_local_devices(int local_rank, MPI_Comm shm, bool allow_shared_gpu) {
-  LocalDeviceCheck r;
-  int dev_count = 0;
-  const cudaError_t err = cudaGetDeviceCount(&dev_count);
-  int bound = 0;
-  if (err == cudaSuccess && dev_count > 0) {
-    bound = gpu::gpu_set_device_for_rank(local_rank) ? 1 : 0;
-  }
-
-  // A rank that cannot bind must not leave its peers waiting in the UUID
-  // exchange below: take one node-wide vote first, then either everyone
-  // gathers UUIDs or no one does.
-  int all_bound = 0;
-  MPI_Allreduce(&bound, &all_bound, 1, MPI_INT, MPI_MIN, shm);
-  if (!all_bound) {
-    if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver) {
-      r.skip = 1;
-      std::snprintf(r.detail, sizeof(r.detail), "no usable CUDA device (%s)",
-                    cudaGetErrorString(err));
-    } else if (err != cudaSuccess) {
-      r.fail = 1;
-      std::snprintf(r.detail, sizeof(r.detail), "cudaGetDeviceCount: %s",
-                    cudaGetErrorString(err));
-    } else if (dev_count <= 0) {
-      r.fail = 1;
-      std::snprintf(r.detail, sizeof(r.detail), "cudaGetDeviceCount reported no devices");
-    } else {
-      r.fail = 1;
-      std::snprintf(r.detail, sizeof(r.detail), "failed to bind CUDA device");
-    }
-  } else {
-    int dev = 0;
-    cudaDeviceProp prop{};
-    const int props_ok = (cudaGetDevice(&dev) == cudaSuccess &&
-                          cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
-                             ? 1
-                             : 0;
-    int all_props = 0;
-    MPI_Allreduce(&props_ok, &all_props, 1, MPI_INT, MPI_MIN, shm);
-    if (!all_props) {
-      if (!props_ok) {
-        r.fail = 1;
-        std::snprintf(r.detail, sizeof(r.detail), "cudaGetDeviceProperties failed");
-      }
-    } else {
-      // A CUDA UUID is 16 raw bytes; send it in a fixed-size slot so every
-      // rank contributes identically regardless of how many devices it sees.
-      static constexpr int kSlot = 16;
-      char uuid[kSlot];
-      std::memcpy(uuid, prop.uuid.bytes, sizeof(uuid));
-      int lsize = 1;
-      MPI_Comm_size(shm, &lsize);
-      std::vector<char> all((size_t)lsize * kSlot, 0);
-      if (MPI_Allgather(uuid, kSlot, MPI_CHAR, all.data(), kSlot, MPI_CHAR, shm) != MPI_SUCCESS) {
-        r.fail = 1;
-        std::snprintf(r.detail, sizeof(r.detail), "MPI_Allgather of CUDA UUIDs failed");
-      } else {
-        for (int i = 0; i < lsize && !r.skip; ++i) {
-          for (int j = i + 1; j < lsize; ++j) {
-            if (!allow_shared_gpu &&
-                std::memcmp(&all[(size_t)i * kSlot], &all[(size_t)j * kSlot], kSlot) == 0) {
-              r.skip = 1;
-              std::snprintf(r.detail, sizeof(r.detail),
-                            "%d local MPI rank(s) bind the same CUDA device; use at most one "
-                            "rank per GPU",
-                            lsize);
-              break;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Propagate the verdict to every rank in this shared-memory domain so the
-  // caller can print one message and the whole job exits consistently.
-  int loc[2] = {r.skip, r.fail};
-  int all[2] = {0, 0};
-  MPI_Allreduce(loc, all, 2, MPI_INT, MPI_MAX, shm);
-  r.skip = all[0];
-  r.fail = all[1];
-  return r;
-}
 
 void print_prof_telemetry(const gpu::KWayStats& ks, int nranks) {
   const auto& sk = ks.input_skew;
@@ -207,7 +96,6 @@ struct BenchCfg {
   bool deep_mgp = true;
   int vcycles = 12;  // hard cap; a gain under 1% stops the loop earlier
   bool prof = false;
-  bool determinism = false;
   int node_size = 0;
   int rma_counts = -1;
   int two_tier = -1;
@@ -459,53 +347,10 @@ int main(int argc, char** argv) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
-  bool host_comm = false;
-  for (int i = 1; i + 1 < argc; ++i) {
-    if (std::string(argv[i]) == "--host-comm") host_comm = (std::atoi(argv[i + 1]) != 0);
-  }
-
-  // One rank per GPU is a hard requirement (see check_local_devices).  CTest
-  // treats 77 as SKIP, so a host where local ranks cannot bind distinct GPUs
-  // does not report a spurious failure for np=3/8.  The decision is taken
-  // collectively so every rank exits with the same code.
-  int local_size = 1;
-  MPI_Comm shm = MPI_COMM_NULL;
-  const int local_rank = get_local_node_rank(&local_size, &shm);
-  const LocalDeviceCheck dcheck = check_local_devices(local_rank, shm, host_comm);
-  int shm_rank = 0;
-  MPI_Comm_rank(shm, &shm_rank);
-  if (dcheck.skip && shm_rank == 0) {
-    std::printf("[SKIP] %s\n", dcheck.detail[0] ? dcheck.detail
-                                                : "local ranks cannot bind distinct CUDA devices");
-    std::fflush(stdout);
-  }
-  if (dcheck.fail) {
-    std::fprintf(stderr, "[FAIL] rank %d: %s\n", rank,
-                 dcheck.detail[0] ? dcheck.detail : "CUDA device setup failed on a peer rank");
-  }
-  int any_fail = 0, any_skip = 0;
-  MPI_Allreduce(&dcheck.fail, &any_fail, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-  MPI_Allreduce(&dcheck.skip, &any_skip, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-  MPI_Comm_free(&shm);
-  if (any_fail) {
-    if (rank == 0) std::fprintf(stderr, "[FAIL] CUDA device setup failed on at least one rank\n");
-    MPI_Finalize();
-    return 1;
-  }
-  if (any_skip) {
-    if (rank == 0 && !dcheck.skip) {
-      std::printf("[SKIP] at least one node cannot map local MPI ranks to distinct CUDA devices\n");
-      std::fflush(stdout);
-    }
-    MPI_Finalize();
-    return 77;
-  }
-
   BenchCfg cfg;
   if (const char* bm = std::getenv("DIST_PATOH_BRIDGE_MPI"); bm && std::atoi(bm) != 0) {
     cfg.bridge_mpi = true;
   }
-  bool self_check = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next_s = [&](const char* flag) -> std::string {
@@ -519,12 +364,13 @@ int main(int argc, char** argv) {
     if (a == "-h" || a == "--help") {
       if (rank == 0) {
         std::printf(
-            "Usage: eval_gpu [--mtx <path> | --rmat <scale>] [--k <parts>] [--eps <tol>] "
+            "Usage: eval_gpu (--mtx <path> | --rmat <scale>) [--k <parts>] [--eps <tol>] "
             "[--seed <s>]\n"
             "                [--fold-at <n>] [--stack-stride <f>] [--pfanout 0|1] [--comm 0|1]\n"
             "                [--loc-fm 0|1] [--lse off|compare|polish]\n"
             "                [--vcycles <n>] [--rec 0|1] [--deep-mgp 0|1] [--prof 0|1]\n"
-            "                [--part-out <path>] [--name <tag>] [--self-check] [--determinism]\n");
+            "                [--part-out <path>] [--name <tag>]\n"
+            "Note: GPU self-checks and determinism suites live in the separate `test_gpu` binary.\n");
       }
       MPI_Finalize();
       return 0;
@@ -575,10 +421,6 @@ int main(int argc, char** argv) {
       cfg.deep_mgp = (std::atoi(next_s("--deep-mgp").c_str()) != 0);
     else if (a == "--prof")
       cfg.prof = (std::atoi(next_s("--prof").c_str()) != 0);
-    else if (a == "--determinism")
-      cfg.determinism = true;
-    else if (a == "--self-check")
-      self_check = true;
     else if (a == "--node-size")
       cfg.node_size = std::atoi(next_s("--node-size").c_str());
     else if (a == "--rma-counts")
@@ -595,10 +437,18 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (self_check && (!cfg.mtx.empty() || cfg.synth_scale > 0)) {
-    if (rank == 0) std::fprintf(stderr, "error: --self-check cannot be combined with --mtx/--rmat\n");
+  if (cfg.mtx.empty() && cfg.synth_scale <= 0) {
+    if (rank == 0) {
+      std::fprintf(stderr, "error: specify --mtx <path> or --rmat <scale> (run test_gpu for self-checks)\n");
+    }
     MPI_Finalize();
     return 2;
+  }
+
+  const int dev_rc = gpu::bind_and_check_local_cuda_devices(MPI_COMM_WORLD, rank, cfg.host_comm);
+  if (dev_rc != 0) {
+    MPI_Finalize();
+    return dev_rc;
   }
 
   int rc = 0;
@@ -611,13 +461,7 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    if (!cfg.mtx.empty() || cfg.synth_scale > 0) {
-      rc = run_bench_mode(dc, cfg, rank, nranks);
-    } else if (cfg.determinism) {
-      rc = run_gpu_determinism_checks(dc, rank, nranks) ? 0 : 1;
-    } else {
-      rc = run_gpu_self_checks(dc, rank, nranks) ? 0 : 1;
-    }
+    rc = run_bench_mode(dc, cfg, rank, nranks);
   }
 
   MPI_Finalize();

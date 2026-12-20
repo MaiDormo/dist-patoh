@@ -160,9 +160,9 @@ endif()
 
 function(dist_patoh_attach_nccl tgt def_name)
   if(DIST_PATOH_NCCL_FOUND)
-    target_include_directories(${tgt} PRIVATE "${DIST_PATOH_NCCL_INCLUDE_DIR}")
-    target_link_libraries(${tgt} "${DIST_PATOH_NCCL_LIBRARY}")
-    target_compile_definitions(${tgt} PRIVATE ${def_name})
+    target_include_directories(${tgt} PUBLIC "${DIST_PATOH_NCCL_INCLUDE_DIR}")
+    target_link_libraries(${tgt} PUBLIC "${DIST_PATOH_NCCL_LIBRARY}")
+    target_compile_definitions(${tgt} PUBLIC ${def_name})
     set_property(TARGET ${tgt} APPEND PROPERTY BUILD_RPATH "${DIST_PATOH_NCCL_LIB_DIR}")
   endif()
 endfunction()
@@ -173,17 +173,25 @@ else()
   find_package(MPI QUIET COMPONENTS CXX)
 endif()
 
+set(MPI_CORE_SOURCES
+  src/mpi/mpi_dist.cpp
+  src/mpi/mpi_io.cpp
+  src/mpi/mpi_generators.cpp
+)
+
+set(MPI_ORACLE_SOURCES
+  src/mpi/mpi_host_oracle.cpp
+)
+
 # Host DistGraph loader/slice helpers used only to ingest Level-0 onto the GPU.
-# The multilevel V-cycle itself lives entirely in src/gpu/ (eval_gpu).
+# The multilevel V-cycle itself lives entirely in src/gpu/ (dist_patoh_gpu_core).
 if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
-  add_executable(eval_gpu
-    apps/eval_gpu.cpp
-    tests/gpu_self_check.cpp
-    ${IO_SOURCES}
-    ${SERIAL_SOURCES}
-    src/mpi/mpi_dist.cpp
+  add_library(dist_patoh_gpu_core STATIC
+    ${MPI_CORE_SOURCES}
     src/gpu/device_dist_graph.cu
     src/gpu/device_comm.cu
+    src/gpu/device_comm_twotier.cu
+    src/gpu/device_comm_pool.cu
     src/gpu/device_util.cu
     src/gpu/device_halo.cu
     src/gpu/device_net_plan.cu
@@ -192,22 +200,41 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     src/gpu/device_community.cu
     src/gpu/device_coarsen.cu
     src/gpu/device_coarsest_gpu.cu
+    src/gpu/device_coarsest_bipartite.cu
+    src/gpu/device_coarsest_polish.cu
     src/gpu/device_refine.cu
     src/gpu/device_refine_fm.cu
+    src/gpu/device_refine_fm_kway.cu
     src/gpu/device_refine_lse.cu
     src/gpu/device_refine_kway.cu
     src/gpu/device_init_bisect.cu
-    src/gpu/device_vcycle.cu)
-  set_property(TARGET eval_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
-  target_include_directories(eval_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-  target_link_libraries(eval_gpu OpenMP::OpenMP_CXX MPI::MPI_CXX CUDA::cudart)
-  target_compile_options(eval_gpu PRIVATE
+    src/gpu/device_vcycle.cu
+    src/gpu/device_vcycle_extract.cu
+    src/gpu/device_vcycle_metrics.cu)
+  set_property(TARGET dist_patoh_gpu_core PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
+  target_include_directories(dist_patoh_gpu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(dist_patoh_gpu_core PUBLIC OpenMP::OpenMP_CXX MPI::MPI_CXX CUDA::cudart)
+  target_compile_options(dist_patoh_gpu_core PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3 -Xcompiler=-O3>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
-  target_compile_definitions(eval_gpu PRIVATE DIST_MPI_CUDA)
+  target_compile_definitions(dist_patoh_gpu_core PUBLIC DIST_MPI_CUDA)
+  dist_patoh_attach_nccl(dist_patoh_gpu_core DIST_MPI_NCCL)
+
+  add_executable(eval_gpu apps/eval_gpu.cpp)
+  target_link_libraries(eval_gpu PRIVATE dist_patoh_gpu_core)
+  target_compile_options(eval_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
   dist_patoh_attach_nccl(eval_gpu DIST_MPI_NCCL)
-  message(STATUS "eval_gpu: pure-GPU NCCL engine (one rank per GPU)")
+
+  add_executable(test_gpu
+    tests/gpu_self_check.cpp
+    ${MPI_ORACLE_SOURCES}
+    ${COMMON_SOURCES})
+  target_link_libraries(test_gpu PRIVATE dist_patoh_gpu_core)
+  target_compile_options(test_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+  dist_patoh_attach_nccl(test_gpu DIST_MPI_NCCL)
+
+  message(STATUS "eval_gpu & test_gpu: pure-GPU NCCL engine (one rank per GPU)")
 elseif(USE_CUDA)
   message(WARNING "USE_CUDA=ON but CUDAToolkit/NCCL not found; eval_gpu will not be built")
 endif()
@@ -229,7 +256,7 @@ if(USE_ZOLTAN)
     HINTS ${ZOLTAN_ROOT}/lib ${ZOLTAN_ROOT}/lib64 ${ZOLTAN_ROOT}/build/src
     PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
   if(ZOLTAN_INCLUDE_DIR AND ZOLTAN_CONFIG_INCLUDE_DIR AND ZOLTAN_LIBRARY)
-    add_executable(zoltan_part apps/zoltan_part.cpp src/mpi/mpi_dist.cpp ${COMMON_SOURCES})
+    add_executable(zoltan_part apps/zoltan_part.cpp ${MPI_CORE_SOURCES} ${COMMON_SOURCES})
     target_include_directories(zoltan_part PRIVATE
       ${ZOLTAN_INCLUDE_DIR} ${ZOLTAN_CONFIG_INCLUDE_DIR} ${MPI_CXX_INCLUDE_DIRS})
     target_link_libraries(zoltan_part OpenMP::OpenMP_CXX
@@ -257,9 +284,9 @@ if(BUILD_TESTING)
   set_tests_properties(serial_check_dist_patoh PROPERTIES LABELS "serial;quick")
   add_test(NAME serial_selftest_wire COMMAND check_dist_patoh --selftest-wire)
   set_tests_properties(serial_selftest_wire PROPERTIES LABELS "serial;quick")
-  if(TARGET eval_gpu)
+  if(TARGET test_gpu)
     if(USE_METIS AND METIS_LIB)
-      target_link_libraries(eval_gpu ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
+      target_link_libraries(test_gpu PRIVATE ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
     endif()
     set(_gpu_ref_cache_dir "${CMAKE_CURRENT_BINARY_DIR}/Testing/serial_ref_cache")
     set(_mpi_np_flag "${MPIEXEC_NUMPROC_FLAG}")
@@ -272,14 +299,14 @@ if(BUILD_TESTING)
       set(_mpi_extra_flags --oversubscribe --bind-to none)
     endif()
     # The engine assumes one rank per GPU (device_dist_graph.cu binds
-    # local_rank % device_count).  eval_gpu returns 77 when the local ranks
+    # local_rank % device_count).  test_gpu returns 77 when the local ranks
     # cannot bind distinct physical devices (including per-rank
     # CUDA_VISIBLE_DEVICES layouts that alias one GPU), so CTest reports SKIP
     # instead of a bogus failure.
     foreach(NP 1 2 3 4 8)
       add_test(NAME gpu_self_check_np${NP}
         COMMAND ${MPIEXEC_EXECUTABLE} ${_mpi_extra_flags} ${_mpi_np_flag} ${NP}
-                $<TARGET_FILE:eval_gpu>)
+                $<TARGET_FILE:test_gpu>)
       if(NP EQUAL 8)
         set(_lbl "gpu;multinode")
       elseif(NP EQUAL 3)
@@ -295,7 +322,7 @@ if(BUILD_TESTING)
     foreach(NP 1 2 4 8)
       add_test(NAME gpu_determinism_np${NP}
         COMMAND ${MPIEXEC_EXECUTABLE} ${_mpi_extra_flags} ${_mpi_np_flag} ${NP}
-                $<TARGET_FILE:eval_gpu> --determinism)
+                $<TARGET_FILE:test_gpu> --determinism)
       if(NP EQUAL 8)
         set(_lbl "gpu;repeatability;multinode")
       else()

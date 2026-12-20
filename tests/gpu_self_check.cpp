@@ -1,5 +1,3 @@
-#include "gpu_self_check.hpp"
-
 #include <mpi.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -24,10 +22,12 @@
 #include "gpu/device_comm.hpp"
 #include "gpu/device_contract.hpp"
 #include "gpu/device_dist_graph.hpp"
+#include "gpu/device_launch_env.hpp"
 #include "gpu/device_refine.hpp"
 #include "gpu/device_refine_fm.hpp"
 #include "gpu/device_vcycle.hpp"
 #include "mpi/mpi_dist.hpp"
+#include "mpi/mpi_host_oracle.hpp"
 #include "serial/init_partition.hpp"
 #include "serial/multilevel.hpp"
 
@@ -2792,4 +2792,85 @@ bool run_gpu_self_checks(const gpu::DeviceComm& dc, int rank, int nranks) {
   ok = test_coarsen_and_refine(dc, rmat_w, "rmat12_weighted") && ok;
   ok = test_vcycle_and_kway(dc, rmat_w, 4, "rmat12_weighted") && ok;
   return ok;
+}
+
+int main(int argc, char** argv) {
+  MPI_Init(&argc, &argv);
+  int rank = 0, nranks = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &nranks);
+
+  bool determinism = false;
+  int node_size = 0;
+  int rma_counts = -1;
+  int two_tier = -1;
+  bool host_comm = false;
+  bool bridge_mpi = false;
+  if (const char* bm = std::getenv("DIST_PATOH_BRIDGE_MPI"); bm && std::atoi(bm) != 0) {
+    bridge_mpi = true;
+  }
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    auto next_s = [&](const char* flag) -> std::string {
+      if (i + 1 >= argc) {
+        if (rank == 0) std::fprintf(stderr, "error: %s requires a value\n", flag);
+        MPI_Finalize();
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (a == "-h" || a == "--help") {
+      if (rank == 0) {
+        std::printf(
+            "Usage: test_gpu [--self-check | --determinism] [--node-size <n>] [--rma-counts <m>]\n"
+            "                [--two-tier <m>] [--host-comm 0|1] [--bridge-mpi 0|1]\n");
+      }
+      MPI_Finalize();
+      return 0;
+    } else if (a == "--determinism") {
+      determinism = true;
+    } else if (a == "--self-check") {
+      determinism = false;
+    } else if (a == "--node-size") {
+      node_size = std::atoi(next_s("--node-size").c_str());
+    } else if (a == "--rma-counts") {
+      rma_counts = std::atoi(next_s("--rma-counts").c_str());
+    } else if (a == "--two-tier") {
+      two_tier = std::atoi(next_s("--two-tier").c_str());
+    } else if (a == "--host-comm") {
+      host_comm = (std::atoi(next_s("--host-comm").c_str()) != 0);
+    } else if (a == "--bridge-mpi") {
+      bridge_mpi = (std::atoi(next_s("--bridge-mpi").c_str()) != 0);
+    } else {
+      if (rank == 0) std::fprintf(stderr, "error: unknown argument '%s'\n", a.c_str());
+      MPI_Finalize();
+      return 2;
+    }
+  }
+
+  const int dev_rc = gpu::bind_and_check_local_cuda_devices(MPI_COMM_WORLD, rank, host_comm);
+  if (dev_rc != 0) {
+    MPI_Finalize();
+    return dev_rc;
+  }
+
+  int rc = 0;
+  {
+    gpu::DeviceComm dc;
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, node_size, rma_counts, two_tier, host_comm,
+                               bridge_mpi)) {
+      if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
+      MPI_Finalize();
+      return 1;
+    }
+    if (determinism) {
+      rc = run_gpu_determinism_checks(dc, rank, nranks) ? 0 : 1;
+    } else {
+      rc = run_gpu_self_checks(dc, rank, nranks) ? 0 : 1;
+    }
+  }
+
+  MPI_Finalize();
+  return rc;
 }
