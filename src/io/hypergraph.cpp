@@ -1,4 +1,4 @@
-#include "serial/hypergraph.hpp"
+#include "io/hypergraph.hpp"
 #include "io/csr.hpp"
 
 Hypergraph build_hypergraph(const CSR& a) {

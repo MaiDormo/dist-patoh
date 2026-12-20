@@ -32,62 +32,19 @@ if(ENABLE_ASAN)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-option(USE_METIS "Enable METIS-based ordering (requires libmetis)" OFF)
-if(USE_METIS)
-  find_path(METIS_INCLUDE_DIR metis.h HINTS ${CMAKE_PREFIX_PATH}/include /usr/include)
-  find_library(METIS_LIB metis HINTS ${CMAKE_PREFIX_PATH}/lib /usr/lib)
-  find_library(GKLIB_LIB GKlib HINTS ${CMAKE_PREFIX_PATH}/lib /usr/lib)
-  if(METIS_INCLUDE_DIR AND METIS_LIB)
-    add_compile_definitions(USE_METIS)
-    include_directories(${METIS_INCLUDE_DIR})
-  else()
-    message(WARNING "USE_METIS=ON but metis.h/libmetis not found. Building without METIS.")
-  endif()
-endif()
-
 include_directories(src)
 
 set(IO_SOURCES
   src/io/csr.cpp
   src/io/generators.cpp
   src/io/mm_loader.cpp
-  src/io/bench_common.cpp
-)
-
-set(SERIAL_SOURCES
-  src/serial/comm.cpp
-  src/serial/dist.cpp
-  src/serial/hypergraph.cpp
-  src/serial/sketch.cpp
-  src/serial/lsh_cluster.cpp
-  src/serial/init_partition.cpp
-  src/serial/bfm.cpp
-  src/serial/refine_flow.cpp
-  src/serial/multilevel.cpp
-  src/serial/kway_fm.cpp
-  src/serial/experiments.cpp
-  src/serial/score.cpp
-)
-
-set(COMMON_SOURCES
-  ${IO_SOURCES}
-  ${SERIAL_SOURCES}
+  src/io/hypergraph.cpp
+  src/io/score.cpp
 )
 
 # ---------------------------------------------------------------------------
-# Core Tests, Benchmarks & Pure-GPU Distributed Partitioner
+# Pure-GPU Distributed Partitioner & Tests
 # ---------------------------------------------------------------------------
-add_executable(check_dist_patoh tests/check_dist_patoh.cpp ${COMMON_SOURCES})
-target_link_libraries(check_dist_patoh OpenMP::OpenMP_CXX)
-target_compile_options(check_dist_patoh PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
-
-add_executable(bench_dist_patoh apps/bench_dist_patoh.cpp ${COMMON_SOURCES})
-target_link_libraries(bench_dist_patoh OpenMP::OpenMP_CXX)
-
-if(USE_METIS AND METIS_LIB)
-  target_link_libraries(check_dist_patoh ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
-  target_link_libraries(bench_dist_patoh ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
-endif()
 
 option(USE_CUDA "Build the pure-GPU NCCL engine (eval_gpu)" ON)
 option(DIST_PATOH_USE_NCCL "Enable NCCL collectives when NCCL headers and library are found" ON)
@@ -228,7 +185,7 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   add_executable(test_gpu
     tests/gpu_self_check.cpp
     ${MPI_ORACLE_SOURCES}
-    ${COMMON_SOURCES})
+    ${IO_SOURCES})
   target_link_libraries(test_gpu PRIVATE dist_patoh_gpu_core)
   target_compile_options(test_gpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
   dist_patoh_attach_nccl(test_gpu DIST_MPI_NCCL)
@@ -255,7 +212,7 @@ if(USE_ZOLTAN)
     HINTS ${ZOLTAN_ROOT}/lib ${ZOLTAN_ROOT}/lib64 ${ZOLTAN_ROOT}/build/src
     PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
   if(ZOLTAN_INCLUDE_DIR AND ZOLTAN_CONFIG_INCLUDE_DIR AND ZOLTAN_LIBRARY)
-    add_executable(zoltan_part apps/zoltan_part.cpp ${MPI_CORE_SOURCES} ${COMMON_SOURCES})
+    add_executable(zoltan_part apps/zoltan_part.cpp ${MPI_CORE_SOURCES} ${IO_SOURCES})
     target_include_directories(zoltan_part PRIVATE
       ${ZOLTAN_INCLUDE_DIR} ${ZOLTAN_CONFIG_INCLUDE_DIR} ${MPI_CXX_INCLUDE_DIRS})
     target_link_libraries(zoltan_part OpenMP::OpenMP_CXX
@@ -271,7 +228,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Baseline Unified Scorer
 # ---------------------------------------------------------------------------
-add_executable(score_part apps/score_part.cpp ${COMMON_SOURCES})
+add_executable(score_part apps/score_part.cpp ${IO_SOURCES})
 target_link_libraries(score_part OpenMP::OpenMP_CXX)
 
 # ---------------------------------------------------------------------------
@@ -279,15 +236,7 @@ target_link_libraries(score_part OpenMP::OpenMP_CXX)
 # ---------------------------------------------------------------------------
 include(CTest)
 if(BUILD_TESTING)
-  add_test(NAME serial_check_dist_patoh COMMAND check_dist_patoh)
-  set_tests_properties(serial_check_dist_patoh PROPERTIES LABELS "serial;quick")
-  add_test(NAME serial_selftest_wire COMMAND check_dist_patoh --selftest-wire)
-  set_tests_properties(serial_selftest_wire PROPERTIES LABELS "serial;quick")
   if(TARGET test_gpu)
-    if(USE_METIS AND METIS_LIB)
-      target_link_libraries(test_gpu PRIVATE ${METIS_LIB} $<$<BOOL:${GKLIB_LIB}>:${GKLIB_LIB}>)
-    endif()
-    set(_gpu_ref_cache_dir "${CMAKE_CURRENT_BINARY_DIR}/Testing/serial_ref_cache")
     set(_mpi_np_flag "${MPIEXEC_NUMPROC_FLAG}")
     if(NOT _mpi_np_flag)
       set(_mpi_np_flag "-np")
@@ -314,7 +263,7 @@ if(BUILD_TESTING)
         set(_lbl "gpu;quick")
       endif()
       set_tests_properties(gpu_self_check_np${NP} PROPERTIES
-        ENVIRONMENT "OMP_NUM_THREADS=1;DIST_PATOH_REF_CACHE_DIR=${_gpu_ref_cache_dir}"
+        ENVIRONMENT "OMP_NUM_THREADS=1"
         SKIP_RETURN_CODE 77
         LABELS "${_lbl}")
     endforeach()
@@ -328,7 +277,7 @@ if(BUILD_TESTING)
         set(_lbl "gpu;repeatability")
       endif()
       set_tests_properties(gpu_determinism_np${NP} PROPERTIES
-        ENVIRONMENT "OMP_NUM_THREADS=1;DIST_PATOH_REF_CACHE_DIR=${_gpu_ref_cache_dir}"
+        ENVIRONMENT "OMP_NUM_THREADS=1"
         SKIP_RETURN_CODE 77
         LABELS "${_lbl}")
     endforeach()

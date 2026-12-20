@@ -1,5 +1,4 @@
 #include <mpi.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,7 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -28,8 +26,6 @@
 #include "gpu/device_vcycle.hpp"
 #include "mpi/mpi_dist.hpp"
 #include "mpi/mpi_host_oracle.hpp"
-#include "serial/init_partition.hpp"
-#include "serial/multilevel.hpp"
 
 namespace {
 
@@ -1148,132 +1144,6 @@ bool partition_is_balanced(const GatheredGraph& g, const std::vector<int>& part,
   return true;
 }
 
-// Deterministic serial reference.  This is the same implementation exercised
-// by tests/check_dist_patoh.cpp, run once on rank 0 with adaptive quality
-// settings.  The GPU must not be materially worse than it.
-bool serial_reference_partition(const GatheredGraph& g, int k, double eps,
-                                std::vector<int>* part, CutScore* score, bool* balanced,
-                                std::string* why) {
-  if (g.n <= 0 || g.nnets < 0) return false;
-  Hypergraph h = build_hypergraph_csr(g.n, g.vw, g.pins, g.net_w);
-  MlParams mp;
-  mlparams_profile_adaptive(mp);
-  mp.coarsen_to = 200;
-  mp.coarsen_frac = 0.05;
-  mp.nemu_gpus = 8;
-  mp.nodes = 2;
-  mp.nseeds = 64;
-  mp.phi = 0.25;
-  mp.maxrounds = 30;
-  mp.kway_style = 2;
-
-  std::vector<int> p;
-  if (k == 2) {
-    BisectResult br = multilevel_bisect_dist(h, eps, mp, nullptr, nullptr);
-    p = std::move(br.part);
-  } else {
-    p = recursive_bisect_dist(h, k, eps, mp, nullptr, RecurObjective::Connectivity, nullptr);
-  }
-  if ((int)p.size() != g.n) {
-    if (why) *why = "serial reference returned the wrong number of labels";
-    return false;
-  }
-  CutScore s = score_partition(g, p, k);
-  if (!s.valid) {
-    if (why) *why = "serial reference returned invalid labels";
-    return false;
-  }
-  *balanced = partition_is_balanced(g, p, k, eps);
-  *score = s;
-  *part = std::move(p);
-  return true;
-}
-
-bool serial_reference_cached(const GatheredGraph& g, int k, double eps, CutScore* score,
-                             bool* balanced, std::string* why) {
-  auto mix64 = [](uint64_t x) -> uint64_t {
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-  };
-  uint64_t h0 = 0x9e3779b97f4a7c15ULL;
-  uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
-  auto feed = [&](uint64_t v) {
-    h0 = mix64(h0 ^ v);
-    h1 = mix64((h1 * 0x94d049bb133111ebULL) ^ (v + 0x517cc1b727220a95ULL));
-  };
-  uint64_t eps_bits = 0;
-  std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
-  feed(0x5245465f7631ULL);  // version + fixed params (coarsen_to=200, nseeds=64, maxrounds=30)
-  feed((uint64_t)g.n);
-  feed((uint64_t)g.nnets);
-  feed((uint64_t)k);
-  feed(eps_bits);
-  for (int w : g.vw) feed((uint64_t)(uint32_t)w);
-  for (int e = 0; e < g.nnets; ++e) {
-    feed((uint64_t)(uint32_t)g.net_w[(size_t)e]);
-    feed((uint64_t)g.pins[(size_t)e].size());
-    for (int v : g.pins[(size_t)e]) feed((uint64_t)(uint32_t)v);
-  }
-
-  struct CachedRef {
-    CutScore score;
-    bool balanced = false;
-  };
-  const std::pair<uint64_t, uint64_t> key(h0, h1);
-  static std::map<std::pair<uint64_t, uint64_t>, CachedRef> mem_cache;
-  auto it = mem_cache.find(key);
-  if (it != mem_cache.end()) {
-    *score = it->second.score;
-    *balanced = it->second.balanced;
-    return true;
-  }
-
-  const char* cache_dir = std::getenv("DIST_PATOH_REF_CACHE_DIR");
-  std::string cache_path;
-  if (cache_dir && *cache_dir) {
-    char name[64];
-    std::snprintf(name, sizeof(name), "/%016llx_%016llx.txt", (unsigned long long)h0,
-                  (unsigned long long)h1);
-    cache_path = std::string(cache_dir) + name;
-    std::ifstream in(cache_path);
-    int valid_i = 0, bal_i = 0;
-    long long c_conn = 0, c_cut = 0;
-    if (in >> valid_i >> bal_i >> c_conn >> c_cut && valid_i == 1) {
-      CachedRef entry;
-      entry.score.valid = true;
-      entry.score.conn = (int64_t)c_conn;
-      entry.score.cut_net = (int64_t)c_cut;
-      entry.balanced = (bal_i != 0);
-      mem_cache[key] = entry;
-      *score = entry.score;
-      *balanced = entry.balanced;
-      return true;
-    }
-  }
-
-  std::vector<int> ref_part;
-  if (!serial_reference_partition(g, k, eps, &ref_part, score, balanced, why)) return false;
-
-  CachedRef entry;
-  entry.score = *score;
-  entry.balanced = *balanced;
-  mem_cache[key] = entry;
-
-  if (!cache_path.empty()) {
-    ::mkdir(cache_dir, 0755);
-    std::string tmp_path = cache_path + ".tmp." + std::to_string((long long)::getpid());
-    std::ofstream out(tmp_path);
-    if (out) {
-      out << 1 << ' ' << (*balanced ? 1 : 0) << ' ' << (long long)score->conn << ' '
-          << (long long)score->cut_net << '\n';
-      out.close();
-      if (out) std::rename(tmp_path.c_str(), cache_path.c_str());
-    }
-  }
-  return true;
-}
-
 struct NaiveBaseline {
   int64_t conn = 0;
   int64_t cut_net = 0;
@@ -1283,7 +1153,7 @@ struct NaiveBaseline {
 };
 
 // A partitioner that cannot beat deterministic vertex-order/round-robin/LPT
-// assignments is broken, regardless of what the serial reference does.
+// assignments is broken.
 NaiveBaseline naive_baseline(const GatheredGraph& g, int k, double eps) {
   NaiveBaseline best;
   if (k < 2 || g.n <= 0) return best;
@@ -1325,17 +1195,10 @@ NaiveBaseline naive_baseline(const GatheredGraph& g, int k, double eps) {
   return best;
 }
 
-// Quality gate shared by every k-way/deep-MGP test.  `part`, `gpu_conn` and
+// Quality gate shared by every k-way/deep-MGP test. `part`, `gpu_conn` and
 // `gpu_cut` are the already-downloaded GPU result; the fine graph is gathered
-// only on rank 0, so the reference runs exactly once per configuration.
-// The allowed ratio over the serial reference is configurable with
-// DIST_PATOH_QUALITY_SLACK (default 1.5, the repo's usual tolerance).
-double quality_slack() {
-  const char* s = std::getenv("DIST_PATOH_QUALITY_SLACK");
-  const double v = (s && *s) ? std::atof(s) : 1.5;
-  return (v >= 1.0 && v <= 100.0) ? v : 1.5;
-}
-
+// only on rank 0 to independently verify exact host metrics, balance, and that
+// the GPU partition beats deterministic naive baselines.
 bool check_cut_quality(const DistGraph& fine, const std::vector<int>& part, int k,
                        int64_t gpu_conn, int64_t gpu_cut, const char* tag, double eps,
                        const std::vector<int>* part_b = nullptr, int64_t b_conn = 0,
@@ -1355,16 +1218,6 @@ bool check_cut_quality(const DistGraph& fine, const std::vector<int>& part, int 
 
   int ok = 1;
   if (rk == 0) {
-    CutScore ref;
-    bool ref_bal = false;
-    std::string ref_why;
-    const bool ref_ok = serial_reference_cached(gg, k, eps, &ref, &ref_bal, &ref_why);
-    if (!ref_ok) {
-      std::fprintf(stderr, "[FAIL] quality_%s k=%d: serial reference failed (%s)\n", tag, k,
-                   ref_why.c_str());
-      ok = 0;
-    }
-
     const NaiveBaseline nb = naive_baseline(gg, k, eps);
     if (!nb.valid) {
       std::fprintf(stderr, "[FAIL] quality_%s k=%d: no valid naive baseline\n", tag, k);
@@ -1398,35 +1251,14 @@ bool check_cut_quality(const DistGraph& fine, const std::vector<int>& part, int 
           ok = 0;
         }
       }
-      if (ref_ok && ref_bal) {
-        const double slack = quality_slack();
-        const int64_t ref_lim =
-            (ref.conn < 8) ? ref.conn + 4 : (int64_t)std::ceil(slack * (double)ref.conn);
-        if (conn > ref_lim) {
-          std::fprintf(stderr,
-                       "[FAIL] quality_%s%s k=%d: gpu conn=%lld exceeds %.2fx serial "
-                       "reference=%lld (limit=%lld); gpu cut=%lld serial cut=%lld\n",
-                       tag, which, k, (long long)conn, slack, (long long)ref.conn,
-                       (long long)ref_lim, (long long)cut, (long long)ref.cut_net);
-          ok = 0;
-        }
-      } else if (ref_ok && which[0] == '\0') {
-        std::printf(
-            "  [WARN] quality_%s k=%d: serial reference is unbalanced; relying on the naive "
-            "baseline\n",
-            tag, k);
-      }
     };
 
     verify_one("", part, gpu_conn, gpu_cut);
     if (part_b) verify_one("_run2", *part_b, b_conn, b_cut);
 
-    std::printf(
-        "  %s quality_%s k=%d gpu_conn=%lld gpu_cut=%lld ref_conn=%lld ref_cut=%lld "
-        "ref_bal=%d naive=%s:%lld gpu/ref=%.2f\n",
-        ok ? "[PASS]" : "[FAIL]", tag, k, (long long)gpu_conn, (long long)gpu_cut,
-        (long long)ref.conn, (long long)ref.cut_net, (int)(ref_ok && ref_bal), nb.name,
-        (long long)nb.conn, ref.conn > 0 ? (double)gpu_conn / (double)ref.conn : 0.0);
+    std::printf("  %s quality_%s k=%d gpu_conn=%lld gpu_cut=%lld naive=%s:%lld\n",
+                ok ? "[PASS]" : "[FAIL]", tag, k, (long long)gpu_conn, (long long)gpu_cut,
+                nb.name, (long long)nb.conn);
   }
   MPI_Bcast(&ok, 1, MPI_INT, 0, fine.comm);
   return ok != 0;

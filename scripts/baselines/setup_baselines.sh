@@ -176,7 +176,7 @@ if [[ "$WITH_PYTHON" == 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# C++ utilities: score_part, zoltan_part, bench_dist_patoh
+# C++ utilities: score_part, zoltan_part
 # ---------------------------------------------------------------------------
 if [[ "$DO_BUILD" == 1 ]]; then
   echo "== configuring $BUILD"
@@ -188,7 +188,7 @@ if [[ "$DO_BUILD" == 1 ]]; then
     CMAKE_ARGS+=(-DUSE_ZOLTAN=ON -DZOLTAN_ROOT="$ZOLTAN_ROOT")
   fi
   cmake "${CMAKE_ARGS[@]}"
-  TARGETS=(score_part bench_dist_patoh)
+  TARGETS=(score_part)
   if [[ "$WITH_ZOLTAN" == 1 && -n "$ZOLTAN_ROOT" ]]; then
     TARGETS+=(zoltan_part)
   fi

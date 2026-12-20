@@ -11,7 +11,7 @@
 
 #include "io/csr.hpp"
 #include "io/mm_loader.hpp"
-#include "serial/score.hpp"
+#include "io/score.hpp"
 
 int main(int argc, char** argv) {
   std::string mtx, part, order;

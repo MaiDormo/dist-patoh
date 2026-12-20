@@ -2,8 +2,8 @@
 // Host-side CPU reference oracles and test-only distributed hypergraph helpers
 // (used by tests/gpu_self_check.cpp; not linked into the production eval_gpu binary).
 
+#include "io/hypergraph.hpp"
 #include "mpi/mpi_dist.hpp"
-#include "serial/hypergraph.hpp"
 
 #include <cstdint>
 #include <vector>

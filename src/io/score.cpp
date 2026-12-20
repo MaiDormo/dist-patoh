@@ -1,4 +1,4 @@
-#include "serial/score.hpp"
+#include "io/score.hpp"
 #include "io/csr.hpp"
 
 #include <algorithm>
