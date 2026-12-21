@@ -1,14 +1,14 @@
 tool,preset,matrix,k,workers,seed,part_s,load_s,cut,km1,imb,edge_cut2,status,note
-dist-patoh,gpu-adaptive,web-Google,2,4,1,2.0854,,5479,5479,0.05000,,ok,2026-12-15 adaptive loop np=4 ms_total; hash 4d18e97049c753ad
-dist-patoh,gpu-adaptive,web-Google,16,4,1,2.9368,,13935,22441,0.04262,,ok,2026-12-15 adaptive loop np=4 ms_total; hash b54c6bad1f5f0fa0
-dist-patoh,gpu-adaptive,as-Skitter,2,4,1,2.3006,,134353,134353,0.04618,,ok,2026-12-15 adaptive loop np=4 ms_total; hash a379baf6f5bfa1a3
-dist-patoh,gpu-adaptive,delaunay_n23,2,4,1,1.0358,,5456,5456,0.00398,,ok,2026-12-15 adaptive loop np=4 ms_total; hash b07d1adf53990569
-dist-patoh,gpu-adaptive,nlpkkt120,2,4,1,2.2509,,72479,72479,0.04984,,ok,2026-12-15 adaptive loop np=4 ms_total; hash 808c5e630f193410
-dist-patoh,gpu-adaptive,soc-LiveJournal1,2,4,1,10.5566,,647365,647365,0.05000,,ok,2026-12-15 adaptive loop np=4 ms_total; hash 8685556776273d75
-dist-patoh,gpu-adaptive,kmer_V2a,64,4,1,18.9620,,638221,654477,0.05000,,ok,2026-12-15 adaptive loop np=4 ms_total; hash ee9db38576b91d9c
-dist-patoh,gpu-adaptive,sk-2005,2,4,1,104.8294,,23122,23122,0.05000,,ok,2026-12-15 adaptive loop np=4 ms_total; hash 2d26b64723eb11c6
-dist-patoh,gpu-adaptive,GAP-twitter,2,4,1,159.5754,,439426,439426,0.05000,,ok,2026-12-15 adaptive loop np=4 ms_total; hash f41545b408ff1af6
-dist-patoh,gpu-adaptive,com-Friendster,2,4,42,245.4075,,11892417,11892417,0.05000,,ok,2026-12-15 adaptive loop; seed 42; hash 4e64944f16f01216
+dist-patoh,gpu-adaptive,web-Google,2,4,1,1.9995,,5479,5479,0.05000,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash 4d18e97049c753ad
+dist-patoh,gpu-adaptive,web-Google,16,4,1,2.8988,,13935,22441,0.04262,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash b54c6bad1f5f0fa0
+dist-patoh,gpu-adaptive,as-Skitter,2,4,1,1.9661,,134353,134353,0.04618,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash a379baf6f5bfa1a3
+dist-patoh,gpu-adaptive,delaunay_n23,2,4,1,0.7514,,5456,5456,0.00398,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash b07d1adf53990569
+dist-patoh,gpu-adaptive,nlpkkt120,2,4,1,1.6499,,72479,72479,0.04984,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash 808c5e630f193410
+dist-patoh,gpu-adaptive,soc-LiveJournal1,2,4,1,7.8998,,647365,647365,0.05000,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash 8685556776273d75
+dist-patoh,gpu-adaptive,kmer_V2a,64,4,1,17.7619,,638221,654477,0.05000,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash ee9db38576b91d9c
+dist-patoh,gpu-adaptive,sk-2005,2,4,1,57.3476,,23122,23122,0.05000,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash 2d26b64723eb11c6
+dist-patoh,gpu-adaptive,GAP-twitter,2,4,1,73.5533,,439426,439426,0.05000,,ok,2026-12-21 d79b8af adaptive loop np=4 ms_total; hash f41545b408ff1af6
+dist-patoh,gpu-adaptive,com-Friendster,2,4,42,114.8830,,11892417,11892417,0.05000,,ok,2026-12-21 d79b8af adaptive loop; seed 42; hash 4e64944f16f01216
 zoltan,phg,web-Google,2,32,,2.60297,,6632,,,6.54716e-06,ok,RES ms is Zoltan_LB_Partition only; binary prints no km1; no PHG seed set
 zoltan,phg,web-Google,16,32,,4.53927,,36001,,,0.0117893,ok,zoltan_cut is the hyperedge cut not km1
 zoltan,phg,as-Skitter,2,32,,5.26292,,171001,,,1.76844e-06,ok,RES ms is Zoltan_LB_Partition only

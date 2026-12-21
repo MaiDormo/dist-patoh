@@ -17,7 +17,7 @@
 
 ## Benchmarks & Scaling (`4× NVIDIA H200 NVL`, $\varepsilon = 0.05$)
 
-*Measured on `4× NVIDIA H200 NVL` (2026-12-15; excluding file I/O). Quality, runtime, and billion-pin runs use the adaptive V-cycle loop (stops when balanced improvement falls below 1%, capped at 12 cycles); strong scaling uses `--vcycles 2`. Multi-node InfiniBand and physical 8-GPU runs are not yet executed; two-tier and `--bridge-mpi` collectives are verified in single-node emulated lanes (`test_device_comm_scalable`).*
+*Measured on `4× NVIDIA H200 NVL` (2026-12-21, commit `d79b8af`; excluding file I/O). Quality, runtime, and billion-pin runs use the adaptive V-cycle loop (stops when balanced improvement falls below 1%, capped at 12 cycles); strong scaling uses `--vcycles 2`. Multi-node InfiniBand and physical 8-GPU runs are not yet executed; two-tier and `--bridge-mpi` collectives are verified in single-node emulated lanes (`test_device_comm_scalable`).*
 
 ### Cut Quality vs. SOTA (5-Seed Mean, `np=4`)
 
@@ -30,21 +30,21 @@
 
 ![Multi-GPU Strong Scaling and HBM Capacity](docs/figures/scaling_4gpu.png)
 
-- Above `~50M` pins (`--vcycles 2`), `np=1 → 4` delivers **`1.60×–2.59×`** end-to-end speedup (**`1.56×–2.48×`** coarsening, **`3.58×`** refinement on `1.94B`-pin `sk-2005`) and **`2.63×–3.87×`** lower peak HBM per GPU (`40.5 GB → 12.3 GB` on `sk-2005`, `1.9 GB → 0.5 GB` on `delaunay_n23`).
+- Above `~50M` pins (`--vcycles 2`), `np=1 → 4` delivers **`1.46×–2.40×`** end-to-end speedup (**`1.84×–2.73×`** coarsening, **`2.39×`** refinement on `1.94B`-pin `sk-2005`, **`2.00×`** refinement on `627M`-pin `rmat23`) and **`2.63×–3.88×`** lower peak HBM per GPU (`40.6 GB → 12.3 GB` on `sk-2005`, `1.9 GB → 0.5 GB` on `delaunay_n23`).
 
 ### Runtime vs. 32-Core CPU (`seed 1`)
 
 ![Runtime vs. 32-core CPU baselines](docs/figures/runtime_vs_cpu.png)
 
-- **Small/medium graphs:** **`5.1×–23.6×`** faster than `Mt-KaHyPar-Q` (32 cores); `Mt-KaHyPar-D` is faster only on `web-Google` (`1.58 s` vs. `2.09 s` at `k=2`, `1.71 s` vs. `2.94 s` at `k=16`).
-- **`sk-2005` (`1.94B` pins, `k=2`):** **`104.8 s`** on 4× H200 vs. **`1.09 h`** (`37.5×` faster) for `Mt-KaHyPar-Q` and **`2.11 h`** (`72.4×` faster) for `Mt-KaHyPar-D`, while achieving a lower cut (`23,122` vs. `27,295` / `45,245`). Zoltan (`np=32`) ran out of memory.
-- **`GAP-twitter` (`1.46B` pins, `k=2`):** **`159.6 s`** vs. **`48.9 min`** (`18.4×`) for `Mt-KaHyPar-Q` and **`41.0 min`** (`15.4×`) for `Mt-KaHyPar-D`, with **`31.1%–33.5%` lower cut** (`439,426` vs. `637,726` / `660,425`). Full 32-core CSV/logs: [`docs/data/cpu32_vs_gpu_2026-12-12.md`](docs/data/cpu32_vs_gpu_2026-12-12.md).
+- **Small/medium graphs:** **`5.4×–27.7×`** faster than `Mt-KaHyPar-Q` (32 cores); `Mt-KaHyPar-D` is faster only on `web-Google` (`1.58 s` vs. `2.00 s` at `k=2`, `1.71 s` vs. `2.90 s` at `k=16`).
+- **`sk-2005` (`1.94B` pins, `k=2`):** **`57.3 s`** on 4× H200 vs. **`1.09 h`** (`68.5×` faster) for `Mt-KaHyPar-Q` and **`2.11 h`** (`132.4×` faster) for `Mt-KaHyPar-D`, while achieving a lower cut (`23,122` vs. `27,295` / `45,245`). Zoltan (`np=32`) ran out of memory.
+- **`GAP-twitter` (`1.46B` pins, `k=2`):** **`73.6 s`** vs. **`48.9 min`** (`39.9×`) for `Mt-KaHyPar-Q` and **`41.0 min`** (`33.5×`) for `Mt-KaHyPar-D`, with **`31.1%–33.5%` lower cut** (`439,426` vs. `637,726` / `660,425`). Full 32-core CSV/logs: [`docs/data/cpu32_vs_gpu_2026-12-12.md`](docs/data/cpu32_vs_gpu_2026-12-12.md).
 
 ### Speed–Quality Pareto (`seed 1`, 32 Cores)
 
 ![Speed and cut quality quadrants](docs/figures/speed_quality_quadrants.png)
 
-- Across all 9 graphs in Panel B (`k=2`, `web-Google k=16`, `kmer_V2a`, `sk-2005`, `GAP-twitter`), `dist-patoh` averages **`1.10×` time / `1.06×` quality** relative to per-graph best, ahead of both `Mt-KaHyPar-D` (`3.61×` / `1.19×`) and `Mt-KaHyPar-Q` (`11.65×` / `1.07×`).
+- Across all 9 graphs in Panel B (`k=2`, `web-Google k=16`, `kmer_V2a`, `sk-2005`, `GAP-twitter`), `dist-patoh` averages **`1.09×` time / `1.06×` quality** relative to per-graph best, ahead of both `Mt-KaHyPar-D` (`4.78×` / `1.19×`) and `Mt-KaHyPar-Q` (`15.41×` / `1.07×`).
 
 ### Billion-Pin & High-$k$ Footprint (`np=4`)
 
@@ -52,10 +52,10 @@
 
 | Hypergraph ($k$) | Vertices | Pins | Cut / $\text{km1}$ | Runtime (4× H200) | Peak HBM / GPU |
 |---|---:|---:|---:|---:|---:|
-| `kmer_V2a` ($k=64$) | `55.0M` | `116.9M` | **`654,477`** (`km1`) | `19.0 s` | `2.0 GB` |
-| `sk-2005` ($k=2$) | `50.6M` | `1.94B` | **`23,122`** | `104.8 s` | `12.3 GB` |
-| `GAP-twitter` ($k=2$) | `61.6M` | `1.46B` | **`439,426`** | `159.6 s` | `34.7 GB` |
-| `com-Friendster` ($k=2$, seed 42) | `65.6M` | `3.60B` | **`11,892,417`** | `245.4 s` | `60.7 GB` |
+| `kmer_V2a` ($k=64$) | `55.0M` | `116.9M` | **`654,477`** (`km1`) | `17.8 s` | `2.0 GB` |
+| `sk-2005` ($k=2$) | `50.6M` | `1.94B` | **`23,122`** | `57.3 s` | `12.3 GB` |
+| `GAP-twitter` ($k=2$) | `61.6M` | `1.46B` | **`439,426`** | `73.6 s` | `34.7 GB` |
+| `com-Friendster` ($k=2$, seed 42) | `65.6M` | `3.60B` | **`11,892,417`** | `114.9 s` | `60.7 GB` |
 
 *Regenerate figures from verified logs with `python3 scripts/analysis/plot_readme_figures.py`.*
 

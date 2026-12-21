@@ -2,7 +2,7 @@
 """Generate the README figures.
 
 All GPU measurements (quality, strong scaling, runtime, speed/quality, and
-billion-pin bars) were remeasured on 2026-12-15 (commit 64d77a2, 4x H200 NVL,
+billion-pin bars) were remeasured on 2026-12-21 (commit d79b8af, 4x H200 NVL,
 eps=0.05). Quality, runtime, speed/quality, and billion-pin bars use the
 adaptive V-cycle loop (balanced gain under 1% stops the loop; hard cap 12,
 np=4); strong scaling uses controlled two-cycle runs (--vcycles 2, np=1..4).
@@ -17,7 +17,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "figures")
+SVG_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "typst-doc", "figures")
 os.makedirs(OUT_DIR, exist_ok=True)
+
+
+def save_fig(fig, stem, **kwargs):
+    png_path = os.path.join(OUT_DIR, f"{stem}.png")
+    fig.savefig(png_path, dpi=220, **kwargs)
+    print("Wrote", png_path)
+    if os.path.isdir(SVG_DIR):
+        svg_path = os.path.join(SVG_DIR, f"{stem}.svg")
+        fig.savefig(svg_path, **kwargs)
+        print("Wrote", svg_path)
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
@@ -48,7 +59,7 @@ C_LIGHT = "#94a3b8"
 
 
 def plot_sota_quality():
-    # Verified 5-seed SOTA data (np=4, eps=0.05, 4x H200 NVL, 2026-12-15) vs Zoltan PHG (np=4) & Mt-KaHyPar (8t)
+    # Verified 5-seed SOTA data (np=4, eps=0.05, 4x H200 NVL, 2026-12-21, commit d79b8af) vs Zoltan PHG (np=4) & Mt-KaHyPar (8t)
     graphs = [
         ("web-Google\n(k=2)", [5479, 5084, 5544, 5196, 5441], 6431, 6547, 4884),
         ("web-Google\n(k=16, km1)", [22441, 22489, 22547, 22362, 22484], 34234, 23020, 21679),
@@ -113,22 +124,20 @@ def plot_sota_quality():
     ax.legend(loc="upper right", ncol=2, fontsize=8.5, framealpha=0.95)
 
     fig.tight_layout()
-    out = os.path.join(OUT_DIR, "sota_quality.png")
-    fig.savefig(out, dpi=220)
+    save_fig(fig, "sota_quality")
     plt.close(fig)
-    print("Wrote", out)
 
 
 def plot_scaling_4gpu():
-    # np=1, 2, 4 on 2026-12-15 (4x H200 NVL, seed=1, eps=0.05, vcycles=2).
+    # np=1, 2, 4 on 2026-12-21 (commit d79b8af, 4x H200 NVL, seed=1, eps=0.05, vcycles=2).
     # Tuple: label, np1 total, np4 total, np1 coarsen, np4 coarsen, np1 refine, np4 refine,
     # peak HBM GB (MiB/1024) at np=1, 2, 4.
     graphs = [
-        ("delaunay_n23\n(50M)", 1646.9, 1031.4, 815.5, 524.3, 509.3, 407.2, 1.910, 1.008, 0.509),
-        ("LiveJournal1\n(68M)", 7707.7, 4628.8, 2727.9, 1694.3, 4383.6, 2527.4, 4.562, 2.788, 1.482),
-        ("nlpkkt120\n(97M)", 3053.0, 1649.1, 1179.7, 523.0, 1661.5, 976.7, 2.781, 1.432, 0.718),
-        ("rmat23\n(627M)", 40486.8, 18380.3, 18277.4, 7680.2, 16470.9, 7575.7, 35.456, 22.374, 13.504),
-        ("sk-2005\n(1.94B)", 62248.7, 24000.9, 34089.4, 13719.6, 23074.6, 6439.5, 40.508, 22.115, 12.253),
+        ("delaunay_n23\n(50M)", 1244.0, 824.8, 888.9, 347.6, 281.5, 401.1, 1.912, 1.009, 0.509),
+        ("LiveJournal1\n(68M)", 5436.6, 3436.3, 2100.1, 1143.6, 2449.0, 1940.7, 4.564, 2.789, 1.483),
+        ("nlpkkt120\n(97M)", 1876.1, 1286.1, 866.3, 464.9, 813.3, 638.4, 2.783, 1.433, 0.718),
+        ("rmat23\n(627M)", 18670.7, 7767.5, 9413.4, 3450.8, 6399.6, 3201.1, 35.456, 22.375, 13.505),
+        ("sk-2005\n(1.94B)", 26640.9, 13147.1, 15029.5, 7325.3, 8810.6, 3680.7, 40.551, 22.131, 12.266),
     ]
 
     labels = [g[0] for g in graphs]
@@ -156,12 +165,12 @@ def plot_scaling_4gpu():
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=8.5)
     ax1.set_ylabel("Speedup (np=1 → np=4)")
-    ax1.set_ylim(0, 4.10)
+    ax1.set_ylim(0, 3.45)
     ax1.grid(axis="y", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
     ax1.set_title("A. Strong Scaling by Phase (1 → 4× H200 NVL)")
-    ax1.legend(loc="upper left", fontsize=8.5)
+    ax1.legend(loc="upper left", ncol=3, fontsize=7.9, columnspacing=0.9, handletextpad=0.4)
 
     # Right: Per-GPU Peak HBM scaling (np=1, 2, 4) for large graphs + reduction ratios
     x2 = np.arange(len(labels))
@@ -190,20 +199,18 @@ def plot_scaling_4gpu():
     ax2.legend(loc="upper left", fontsize=8.5)
 
     fig.tight_layout()
-    out = os.path.join(OUT_DIR, "scaling_4gpu.png")
-    fig.savefig(out, dpi=220)
+    save_fig(fig, "scaling_4gpu")
     plt.close(fig)
-    print("Wrote", out)
 
 
 def plot_billion_pin_profile():
-    # Adaptive loop, np=4, eps=0.05, 2026-12-15. Friendster is seed 42.
+    # Adaptive loop, np=4, eps=0.05, 2026-12-21 (commit d79b8af). Friendster is seed 42.
     # Phases and peak HBM come from that run's GPU_BENCH line. HBM is MiB/1024.
     items = [
-        ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 4.190, 2.617, 11.702, 18.962, 2.02, "km1 = 654,477"),
-        ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 67.312, 0.479, 30.105, 104.829, 12.32, "cut = 23,122"),
-        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 95.516, 4.372, 49.571, 159.575, 34.72, "cut = 439,426"),
-        ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 139.480, 14.498, 78.779, 245.408, 60.67, "cut = 11,892,417"),
+        ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 3.556, 2.607, 11.394, 17.762, 2.02, "km1 = 654,477"),
+        ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 37.090, 0.464, 16.628, 57.348, 12.33, "cut = 23,122"),
+        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 41.277, 1.410, 26.050, 73.553, 34.73, "cut = 439,426"),
+        ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 57.861, 4.665, 46.743, 114.883, 60.68, "cut = 11,892,417"),
     ]
 
     labels = [it[0] for it in items]
@@ -229,7 +236,7 @@ def plot_billion_pin_profile():
     ax1.set_yticklabels(labels, fontsize=8.6)
     ax1.invert_yaxis()
     ax1.set_xlabel("Partitioning Runtime on 4× H200 NVL (seconds, excl. I/O)")
-    ax1.set_xlim(0, 420)
+    ax1.set_xlim(0, 210)
     ax1.grid(axis="x", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
@@ -255,10 +262,8 @@ def plot_billion_pin_profile():
     ax2.legend(loc="lower right", fontsize=8.2)
 
     fig.tight_layout()
-    out = os.path.join(OUT_DIR, "billion_pin_profile.png")
-    fig.savefig(out, dpi=220)
+    save_fig(fig, "billion_pin_profile")
     plt.close(fig)
-    print("Wrote", out)
 
 
 def plot_cpu_runtime():
@@ -266,15 +271,15 @@ def plot_cpu_runtime():
     # CPU rows to refresh this figure. A string is a missing-run label, not a time.
     # sk-2005 Zoltan was OOM-killed. Quality finished at cut 27295 in 3928 s.
     rows = [
-        ("web-Google", "k = 2", 2.085, 2.603, 1.580, 10.972),
-        ("web-Google", "k = 16", 2.937, 4.539, 1.711, 20.005),
-        ("as-Skitter", "k = 2", 2.301, 5.263, 5.473, 54.405),
-        ("delaunay_n23", "k = 2", 1.036, 9.908, 4.027, 6.314),
-        ("nlpkkt120", "k = 2", 2.251, 7.997, 3.816, 33.427),
-        ("soc-LiveJournal1", "k = 2", 10.557, 28.648, 38.237, 68.158),
-        ("kmer_V2a", "k = 64", 18.962, 111.473, 31.405, 96.683),
-        ("sk-2005", "k = 2", 104.829, "OOM", 7593.197, 3927.840),
-        ("GAP-twitter", "k = 2", 159.575, "skipped", 2462.066, 2931.637),
+        ("web-Google", "k = 2", 1.9995, 2.603, 1.580, 10.972),
+        ("web-Google", "k = 16", 2.8988, 4.539, 1.711, 20.005),
+        ("as-Skitter", "k = 2", 1.9661, 5.263, 5.473, 54.405),
+        ("delaunay_n23", "k = 2", 0.7514, 9.908, 4.027, 6.314),
+        ("nlpkkt120", "k = 2", 1.6499, 7.997, 3.816, 33.427),
+        ("soc-LiveJournal1", "k = 2", 7.8998, 28.648, 38.237, 68.158),
+        ("kmer_V2a", "k = 64", 17.7619, 111.473, 31.405, 96.683),
+        ("sk-2005", "k = 2", 57.3476, "OOM", 7593.197, 3927.840),
+        ("GAP-twitter", "k = 2", 73.5533, "skipped", 2462.066, 2931.637),
     ]
     # Top-to-bottom within a group matches this legend order.
     series = [
@@ -346,7 +351,7 @@ def plot_cpu_runtime():
             handle = ax.scatter(xs, ys, s=42, color=color, zorder=3, linewidths=0)
             handles.append(handle)
 
-    ax.set_xlim(0.7, 7.0e4)
+    ax.set_xlim(0.55, 7.0e4)
     ax.set_yticks(y)
     ax.set_yticklabels([f"{name}    {k}" for name, k, *_ in rows], fontsize=9.5)
     ax.set_xlabel("Partition time (s), load excluded")
@@ -367,10 +372,8 @@ def plot_cpu_runtime():
              "8.1× means dist-patoh is that many times faster than that run.",
              fontsize=8, color="#64748b")
     fig.subplots_adjust(left=0.20, right=0.97, top=0.84, bottom=0.10)
-    out = os.path.join(OUT_DIR, "runtime_vs_cpu.png")
-    fig.savefig(out, dpi=220)
+    save_fig(fig, "runtime_vs_cpu")
     plt.close(fig)
-    print("Wrote", out)
 
 
 def _geomean(vals):
@@ -405,15 +408,15 @@ def plot_tradeoff_quadrant():
     # (name, gpu_t, gpu_q, z_t, z_q, d_t, d_q, q_t, q_q)
     # k>2 quality is km1. Zoltan does not report km1.
     rows = [
-        ("web-Google k=2", 2.0854, 5479, 2.60297, 6632, 1.5801, 5642, 10.9716, 5690),
-        ("web-Google k=16", 2.9368, 22441, None, None, 1.7110, 23355, 20.0049, 20611),
-        ("as-Skitter", 2.3006, 134353, 5.26292, 171001, 5.4729, 124407, 54.4050, 127059),
-        ("delaunay_n23", 1.0358, 5456, 9.90839, 6856, 4.0267, 5462, 6.3144, 4904),
-        ("nlpkkt120", 2.2509, 72479, 7.99653, 66269, 3.8164, 68306, 33.4270, 58560),
-        ("soc-LiveJournal1", 10.5566, 647365, 28.648, 859435, 38.2367, 711221, 68.1576, 639582),
-        ("kmer_V2a k=64", 18.9620, 654477, None, None, 31.4050, 636491, 96.6832, 616218),
-        ("sk-2005", 104.8294, 23122, None, None, 7593.1969, 45245, 3927.8397, 27295),
-        ("GAP-twitter", 159.5754, 439426, None, None, 2462.0661, 637726, 2931.637, 660425),
+        ("web-Google k=2", 1.9995, 5479, 2.60297, 6632, 1.5801, 5642, 10.9716, 5690),
+        ("web-Google k=16", 2.8988, 22441, None, None, 1.7110, 23355, 20.0049, 20611),
+        ("as-Skitter", 1.9661, 134353, 5.26292, 171001, 5.4729, 124407, 54.4050, 127059),
+        ("delaunay_n23", 0.7514, 5456, 9.90839, 6856, 4.0267, 5462, 6.3144, 4904),
+        ("nlpkkt120", 1.6499, 72479, 7.99653, 66269, 3.8164, 68306, 33.4270, 58560),
+        ("soc-LiveJournal1", 7.8998, 647365, 28.648, 859435, 38.2367, 711221, 68.1576, 639582),
+        ("kmer_V2a k=64", 17.7619, 654477, None, None, 31.4050, 636491, 96.6832, 616218),
+        ("sk-2005", 57.3476, 23122, None, None, 7593.1969, 45245, 3927.8397, 27295),
+        ("GAP-twitter", 73.5533, 439426, None, None, 2462.0661, 637726, 2931.637, 660425),
     ]
     four = [
         ("dist-patoh", 1, 2, C_NAVY, "o"),
@@ -481,10 +484,8 @@ def plot_tradeoff_quadrant():
              "k > 2 uses km1.  Panel A excludes sk-2005 and GAP-twitter because Zoltan did not finish.",
              ha="center", fontsize=8, color="#64748b")
     fig.tight_layout()
-    out = os.path.join(OUT_DIR, "speed_quality_quadrants.png")
-    fig.savefig(out, dpi=220, bbox_inches="tight")
+    save_fig(fig, "speed_quality_quadrants", bbox_inches="tight")
     plt.close(fig)
-    print("Wrote", out)
 
 
 
