@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -16,10 +17,23 @@ bool gpu_set_device_for_rank(int local_rank) {
   if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return false;
   int dev = ((local_rank % count) + count) % count;
   if (cudaSetDevice(dev) != cudaSuccess) return false;
-  // Keep up to 1 GiB of the default mempool cached across ScratchBuf frees.
+  // Keep a bounded fraction of VRAM cached in the default mempool across ScratchBuf frees
+  // to avoid repeated OS page map/unmap stalls without starving persistent/NCCL allocations.
   cudaMemPool_t pool = nullptr;
   if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool != nullptr) {
+    size_t free_b = 0, total_b = 0;
     uint64_t thresh = 1ULL << 30;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+      // DevBuf and ScratchBuf share CUDA's default mempool; keep ~87.5% of VRAM reserved
+      // (leaving max(4 GiB, total/8) for NCCL/driver) so active graphs avoid OS munmap/mmap
+      // thrashing on every cudaStreamSynchronize. OOM paths call trim_all_gpu_pools().
+      uint64_t reserve = std::max<uint64_t>(4ULL << 30, (uint64_t)(total_b / 8));
+      thresh = (total_b > reserve) ? ((uint64_t)total_b - reserve) : ((uint64_t)total_b / 2);
+    }
+    if (const char* env = std::getenv("DIST_PATOH_MEMPOOL_MB"); env && env[0]) {
+      long long mb = std::atoll(env);
+      if (mb >= 0) thresh = (uint64_t)mb << 20;
+    }
     cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
   }
   return true;
@@ -278,11 +292,17 @@ bool download_to_host(const DeviceDistGraph& d, DistGraph* h, const DeviceComm* 
     }
   }
 
-  if (ok && d.has_ghosts) {
+  if (ok && (d.has_ghosts ||
+             (d.owned_sig0.len > 0 && d.owned_sig0.len == d.owned_ids.len &&
+              d.owned_sig1.len == d.owned_ids.len) ||
+             (d.hub_sig0.len > 0 && d.hub_sig0.len == d.hub_ids.len &&
+              d.hub_sig1.len == d.hub_ids.len))) {
     ok = ok && d.owned_sig0.download(tmp.owned_sig0);
     ok = ok && d.owned_sig1.download(tmp.owned_sig1);
     ok = ok && d.hub_sig0.download(tmp.hub_sig0);
     ok = ok && d.hub_sig1.download(tmp.hub_sig1);
+  }
+  if (ok && d.has_ghosts) {
     ok = ok && d.g0_flat.download(tmp.g0_flat);
     ok = ok && d.g1_flat.download(tmp.g1_flat);
     if (ok && !tmp.inc_ptr.empty()) {

@@ -22,7 +22,6 @@ namespace gpu {
 namespace {
 
 using detail::build_csr_ptr_from_i32;
-using detail::build_jet_deg_buckets;
 using detail::build_owned_ext_scratch;
 using detail::cub_sort_pairs_u64_i32;
 using detail::cub_sort_u64_endbit;
@@ -32,7 +31,6 @@ using detail::dev_mix64;
 using detail::fill_const_i32;
 using detail::graph_v_range;
 using detail::grid_for;
-using detail::JetDegBuckets;
 using detail::kBlockSize;
 using detail::kDefaultGhostBins;
 using detail::ScratchBuf;

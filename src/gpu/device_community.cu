@@ -19,11 +19,13 @@ using detail::build_csr_ptr_from_i32;
 using detail::compute_rank_pin_counts;
 using detail::cub_sort_pairs_u64_i32;
 using detail::cub_sort_unique_i32;
-using detail::dev_block_find_seg;
 using detail::dev_block_owner;
-using detail::dev_lookup_attr;
+using detail::build_sorted_i32_buckets;
+using detail::dev_lookup_attr_bkt;
+using detail::dev_upper_bound_seg;
+using detail::dev_vtx_to_ext_bkt;
+using detail::SortedI32Buckets;
 using detail::dev_mix64;
-using detail::dev_vtx_to_ext;
 using detail::extract_unique_remote_gids;
 using detail::fill_iota_i32;
 using detail::graph_v_range;
@@ -32,7 +34,6 @@ using detail::kBlockSize;
 using detail::kCoarsenWarpHashSlots;
 using detail::kCoarsenWarpsPerBlock;
 using detail::kCoarsenWarpThreads;
-using detail::kInvalidKey;
 using detail::LocalSmallNets;
 using detail::pack_subset_pins;
 using detail::pack_u64_pair;
@@ -42,11 +43,14 @@ using detail::unpack_u64_lo;
 
 __global__ void k_remap_pins_to_ext(int64_t tot_pins, int n, int v_lo, int v_hi, int loc,
                                     const int* __restrict__ ghost_gid, int n_ghost,
+                                    const int* __restrict__ bkt, int bkt_num, int shift,
                                     int* __restrict__ e_pins) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= tot_pins) return;
   int u = e_pins[p];
-  e_pins[p] = (u >= 0 && u < n) ? dev_vtx_to_ext(u, v_lo, v_hi, loc, ghost_gid, n_ghost) : -1;
+  e_pins[p] = (u >= 0 && u < n)
+                  ? dev_vtx_to_ext_bkt(u, v_lo, v_hi, loc, ghost_gid, n_ghost, bkt, bkt_num, shift)
+                  : -1;
 }
 
 __global__ void k_count_small_ship(int n_owned, int n, int rank, int nranks, int max_small,
@@ -54,6 +58,39 @@ __global__ void k_count_small_ship(int n_owned, int n, int rank, int nranks, int
                                    const int64_t* __restrict__ owned_ptr,
                                    const int* __restrict__ owned_data,
                                    int* __restrict__ rank_net_cnt, int* __restrict__ loc_net_cnt) {
+  if (nranks <= 64) {
+    __shared__ int sm_cnt[64];
+    int tid = threadIdx.x;
+    if (tid < nranks) sm_cnt[tid] = 0;
+    __syncthreads();
+    int i = blockIdx.x * blockDim.x + tid;
+    uint64_t rmask = 0ULL;
+    if (i < n_owned) {
+      int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
+      int len = (int)(e - b);
+      if (len >= 2 && len <= max_small) {
+        for (int64_t p = b; p < e; ++p) {
+          int v = owned_data[p];
+          if (v < 0 || v >= n) continue;
+          int r = dev_block_owner(v, nranks, v0);
+          rmask |= (1ULL << r);
+        }
+      }
+    }
+    int lane = tid & 31;
+    for (int r = 0; r < nranks; ++r) {
+      uint32_t m = __ballot_sync(0xffffffffu, ((rmask >> r) & 1ULL) != 0ULL);
+      if (lane == 0 && m) atomicAdd(&sm_cnt[r], __popc(m));
+    }
+    __syncthreads();
+    if (tid < nranks && sm_cnt[tid] > 0) {
+      if (tid == rank)
+        atomicAdd(loc_net_cnt, sm_cnt[tid]);
+      else
+        atomicAdd(&rank_net_cnt[tid], sm_cnt[tid]);
+    }
+    return;
+  }
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
@@ -80,6 +117,62 @@ __global__ void k_collect_small_ship_keys(int n_owned, int n, int rank, int nran
                                           int* __restrict__ loc_cur, int* __restrict__ loc_src,
                                           int* __restrict__ ship_cur,
                                           uint64_t* __restrict__ ship_keys) {
+  if (nranks <= 64) {
+    __shared__ int sm_cnt[64];
+    __shared__ int sm_base[64];
+    int tid = threadIdx.x;
+    if (tid < nranks) sm_cnt[tid] = 0;
+    __syncthreads();
+    int i = blockIdx.x * blockDim.x + tid;
+    uint64_t rmask = 0ULL;
+    if (i < n_owned) {
+      int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
+      int len = (int)(e - b);
+      if (len >= 2 && len <= max_small) {
+        for (int64_t p = b; p < e; ++p) {
+          int v = owned_data[p];
+          if (v < 0 || v >= n) continue;
+          int r = dev_block_owner(v, nranks, v0);
+          rmask |= (1ULL << r);
+        }
+      }
+    }
+    int lane = tid & 31;
+    // First pass: count per-rank in block SMEM via warp ballot (zero SMEM bank conflicts)
+    for (int r = 0; r < nranks; ++r) {
+      uint32_t m = __ballot_sync(0xffffffffu, ((rmask >> r) & 1ULL) != 0ULL);
+      if (lane == 0 && m) atomicAdd(&sm_cnt[r], __popc(m));
+    }
+    __syncthreads();
+    if (tid < nranks) {
+      int c = sm_cnt[tid];
+      if (c > 0) {
+        sm_base[tid] = (tid == rank) ? atomicAdd(loc_cur, c) : atomicAdd(&ship_cur[tid], c);
+      } else {
+        sm_base[tid] = 0;
+      }
+      sm_cnt[tid] = 0;
+    }
+    __syncthreads();
+    // Second pass: warp-aggregated local offsets + coalesced writes
+    for (int r = 0; r < nranks; ++r) {
+      bool has = ((rmask >> r) & 1ULL) != 0ULL;
+      uint32_t m = __ballot_sync(0xffffffffu, has);
+      if (!m) continue;
+      int w_off = 0;
+      if (lane == 0) w_off = atomicAdd(&sm_cnt[r], __popc(m));
+      w_off = __shfl_sync(0xffffffffu, w_off, 0);
+      if (has) {
+        int slot = sm_base[r] + w_off + __popc(m & ((1u << lane) - 1u));
+        if (r == rank) {
+          loc_src[slot] = i;
+        } else {
+          ship_keys[slot] = pack_u64_pair((uint32_t)r, (uint32_t)i);
+        }
+      }
+    }
+    return;
+  }
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_owned) return;
   int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
@@ -172,38 +265,97 @@ __global__ void k_count_small_local_pins(int64_t tot_pins, int v_lo, int v_hi,
   }
 }
 
+constexpr int64_t kSmallIncTilePins = 4096;
+
 __global__ void k_pack_small_local_inc_keys(int64_t tot_pins, int n_nets, int v_lo, int v_hi,
                                             const int64_t* __restrict__ e_ptr,
                                             const int* __restrict__ e_pins,
                                             int64_t* __restrict__ cur,
                                             uint64_t* __restrict__ out_keys) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int m = dev_block_find_seg(e_ptr, n_nets, tot_pins, p);
-
+  __shared__ int sm_lo, sm_hi;
   __shared__ int sm_cnt;
   __shared__ int64_t sm_base;
-  if (threadIdx.x == 0) sm_cnt = 0;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kSmallIncTilePins;
+  if (p_lo >= tot_pins || n_nets <= 0) return;
+  int64_t p_hi = p_lo + kSmallIncTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
+  if (tid == 0) {
+    sm_lo = dev_upper_bound_seg(e_ptr, n_nets, p_lo);
+    sm_cnt = 0;
+  }
+  if (tid == 1) sm_hi = dev_upper_bound_seg(e_ptr, n_nets, p_hi - 1);
+  __syncthreads();
+  int m_lo = sm_lo, m_hi = sm_hi;
+
+  // Pass 1: count local pins in this 4096-pin tile
+  int lcnt = 0;
+  for (int64_t p = p_lo + tid; p < p_hi; p += blockDim.x) {
+    int v = e_pins[p];
+    if (v >= v_lo && v < v_hi) ++lcnt;
+  }
+  for (int off = 16; off > 0; off >>= 1) lcnt += __shfl_down_sync(0xffffffffu, lcnt, off);
+  if (lane == 0 && lcnt > 0) atomicAdd(&sm_cnt, lcnt);
+  __syncthreads();
+  const int tile_cnt = sm_cnt;
+  __syncthreads();
+  if (tile_cnt == 0) return;
+  if (tid == 0) {
+    sm_base = (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(cur),
+                                 (unsigned long long)tile_cnt);
+    sm_cnt = 0;
+  }
   __syncthreads();
 
-  uint64_t key = 0ULL;
-  int lpos = -1;
-  if (m >= 0) {
-    int v = e_pins[p];
-    if (v >= v_lo && v < v_hi) {
-      // Key layout: (local_vertex_idx << 32) | local_small_net_idx
-      key = pack_u64_pair((uint32_t)(v - v_lo), (uint32_t)m);
-      lpos = atomicAdd(&sm_cnt, 1);
+  // Pass 2: emit (v - v_lo, m) using warp-per-net (zero binary search!)
+  if (m_hi - m_lo < 8) {
+    for (int m = m_lo; m <= m_hi; ++m) {
+      int64_t eb = e_ptr[m], ee = e_ptr[m + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      if (eb >= ee) continue;
+      int64_t ee_al = eb + (((ee - eb) + 31) & ~31LL);
+      for (int64_t p = eb + tid; p < ee_al; p += blockDim.x) {
+        int v = (p < ee) ? e_pins[p] : -1;
+        bool ok = (v >= v_lo && v < v_hi);
+        uint32_t bm = __ballot_sync(0xffffffffu, ok);
+        if (bm) {
+          int woff = 0;
+          if (lane == 0) woff = atomicAdd(&sm_cnt, __popc(bm));
+          woff = __shfl_sync(0xffffffffu, woff, 0);
+          if (ok) {
+            int pos = woff + __popc(bm & ((1u << lane) - 1u));
+            out_keys[sm_base + pos] = pack_u64_pair((uint32_t)(v - v_lo), (uint32_t)m);
+          }
+        }
+      }
+    }
+  } else {
+    for (int m = m_lo + wid; m <= m_hi; m += nwarps) {
+      int64_t eb = e_ptr[m], ee = e_ptr[m + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      if (eb >= ee) continue;
+      int64_t ee_al = eb + (((ee - eb) + 31) & ~31LL);
+      for (int64_t p = eb + lane; p < ee_al; p += 32) {
+        int v = (p < ee) ? e_pins[p] : -1;
+        bool ok = (v >= v_lo && v < v_hi);
+        uint32_t bm = __ballot_sync(0xffffffffu, ok);
+        if (bm) {
+          int woff = 0;
+          if (lane == 0) woff = atomicAdd(&sm_cnt, __popc(bm));
+          woff = __shfl_sync(0xffffffffu, woff, 0);
+          if (ok) {
+            int pos = woff + __popc(bm & ((1u << lane) - 1u));
+            out_keys[sm_base + pos] = pack_u64_pair((uint32_t)(v - v_lo), (uint32_t)m);
+          }
+        }
+      }
     }
   }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    sm_base = (sm_cnt > 0)
-                  ? (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(cur),
-                                       (unsigned long long)sm_cnt)
-                  : 0LL;
-  }
-  __syncthreads();
-  if (lpos >= 0) out_keys[sm_base + lpos] = key;
 }
 
 __global__ void k_extract_v_inc(int64_t n_valid, int loc, const uint64_t* __restrict__ uniq,
@@ -471,9 +623,43 @@ __global__ void k_lp_scatter_recv_cvol(int n_recv, int v_lo, int v_hi,
   if (c >= v_lo && c < v_hi && v > 0) atomicAdd(&loc_cvol[c - v_lo], (unsigned long long)v);
 }
 
+__global__ void k_lp_compact_active(int loc, int v_lo, int sweep, uint64_t seed,
+                                      const int64_t* __restrict__ v_ptr,
+                                      const int* __restrict__ cur_comm,
+                                      int* __restrict__ out_loc_comm, int* __restrict__ act_cnt,
+                                      int* __restrict__ act_li) {
+  __shared__ int sm_cnt;
+  __shared__ int sm_base;
+  if (threadIdx.x == 0) sm_cnt = 0;
+  __syncthreads();
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  bool active = false;
+  if (li < loc) {
+    int v = v_lo + li;
+    bool ok = (v_ptr[li] < v_ptr[li + 1]) &&
+              (((dev_mix64(v, seed) + (uint64_t)sweep) & 1ULL) == 0ULL);
+    if (ok) {
+      active = true;
+    } else {
+      out_loc_comm[li] = cur_comm[li];
+    }
+  }
+  uint32_t bm = __ballot_sync(0xffffffffu, active);
+  int lane = threadIdx.x & 31;
+  int woff = 0;
+  if (lane == 0 && bm) woff = atomicAdd(&sm_cnt, __popc(bm));
+  woff = __shfl_sync(0xffffffffu, woff, 0);
+  int lpos = woff + __popc(bm & ((1u << lane) - 1u));
+  __syncthreads();
+  if (threadIdx.x == 0 && sm_cnt > 0) sm_base = atomicAdd(act_cnt, sm_cnt);
+  __syncthreads();
+  if (active) act_li[sm_base + lpos] = li;
+}
+
 __global__ void k_lp_modularity_warp(
-    int loc, int v_lo, int v_hi, int n, int ext_len, const int* __restrict__ rem_c_gid,
-    const int64_t* __restrict__ rem_c_vol, int n_rem_c, int sweep, uint64_t seed,
+    int n_act, const int* __restrict__ act_li, int v_lo, int v_hi, int n, int ext_len,
+    const int* __restrict__ rem_c_gid, const int64_t* __restrict__ rem_c_vol, int n_rem_c,
+    const int* __restrict__ rem_bkt, int rem_bkt_num, int rem_shift, int sweep, uint64_t seed,
     double inv_tot_vol, const int64_t* __restrict__ v_ptr, const int* __restrict__ v_nets,
     const int64_t* __restrict__ e_ptr, const int* __restrict__ e_pins,
     const int64_t* __restrict__ e_add, const int64_t* __restrict__ loc_deg,
@@ -481,20 +667,17 @@ __global__ void k_lp_modularity_warp(
     int* __restrict__ out_loc_comm) {
   __shared__ int sm_keys[kCoarsenWarpsPerBlock][kCoarsenWarpHashSlots];
   __shared__ unsigned long long sm_vals[kCoarsenWarpsPerBlock][kCoarsenWarpHashSlots];
+  __shared__ uint32_t sm_bloom[kCoarsenWarpsPerBlock][32];
 
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int li = blockIdx.x * kCoarsenWarpsPerBlock + wid;
-  if (li >= loc) return;
+  int idx = blockIdx.x * kCoarsenWarpsPerBlock + wid;
+  if (idx >= n_act) return;
 
+  int li = act_li[idx];
   int v = v_lo + li;
   int cur_c = comm_ext[li];
   int64_t nb = v_ptr[li], ne = v_ptr[li + 1];
-  // Update half of vertices per sweep based on parity of (dev_mix64(v, seed) + sweep)
-  if (nb >= ne || (((dev_mix64(v, seed) + (uint64_t)sweep) & 1ULL) != 0ULL)) {
-    if (lane == 0) out_loc_comm[li] = cur_c;
-    return;
-  }
 
   for (int s = lane; s < kCoarsenWarpHashSlots; s += 32) {
     sm_keys[wid][s] = -1;
@@ -505,24 +688,71 @@ __global__ void k_lp_modularity_warp(
   int64_t deg = ne - nb;
   int64_t step = (deg > 128) ? (deg / 128) : 1;
   int64_t off0 = (step > 1) ? (int64_t)(dev_mix64(v, seed + (uint64_t)sweep) % (uint64_t)step) : 0;
+  bool table_full = false;
   for (int64_t ti = nb + off0; ti < ne; ti += step) {
     int e = v_nets[ti];
     int64_t add = e_add[e];
     if (add <= 0) continue;
     int64_t pb = e_ptr[e], pe = e_ptr[e + 1];
-    for (int64_t p = pb + lane; p < pe; p += 32) {
-      int eu = e_pins[p];
-      if (eu == li || eu < 0 || eu >= ext_len) continue;
-      int c = comm_ext[eu];
-      if (c < 0 || c >= n) continue;
-      uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kCoarsenWarpHashSlots - 1);
-      for (int probe = 0; probe < kCoarsenWarpHashSlots; ++probe) {
-        int old = atomicCAS(&sm_keys[wid][slot], -1, c);
-        if (old == -1 || old == c) {
-          atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
-          break;
+    if (!table_full) {
+      bool lane_ovf = false;
+      for (int64_t p = pb + lane; p < pe; p += 32) {
+        int eu = e_pins[p];
+        if (eu == li || eu < 0 || eu >= ext_len) continue;
+        int c = comm_ext[eu];
+        if (c < 0 || c >= n) continue;
+        uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kCoarsenWarpHashSlots - 1);
+        bool found = false;
+        for (int probe = 0; probe < kCoarsenWarpHashSlots; ++probe) {
+          int old = atomicCAS(&sm_keys[wid][slot], -1, c);
+          if (old == -1 || old == c) {
+            atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
+            found = true;
+            break;
+          }
+          slot = (slot + 1u) & (uint32_t)(kCoarsenWarpHashSlots - 1);
         }
-        slot = (slot + 1u) & (uint32_t)(kCoarsenWarpHashSlots - 1);
+        if (!found) lane_ovf = true;
+      }
+      if (__any_sync(0xffffffffu, lane_ovf)) {
+        sm_bloom[wid][lane] = 0u;
+        __syncwarp();
+        for (int s = lane; s < kCoarsenWarpHashSlots; s += 32) {
+          int k = sm_keys[wid][s];
+          if (k >= 0) {
+            uint32_t bh1 = (uint32_t)k * 2654435761u;
+            uint32_t bh2 = (uint32_t)k * 2246822519u;
+            uint32_t b1 = bh1 >> 22;
+            uint32_t b2 = bh2 >> 22;
+            atomicOr(&sm_bloom[wid][b1 >> 5], 1u << (b1 & 31));
+            atomicOr(&sm_bloom[wid][b2 >> 5], 1u << (b2 & 31));
+          }
+        }
+        __syncwarp();
+        table_full = true;
+      }
+    } else {
+      for (int64_t p = pb + lane; p < pe; p += 32) {
+        int eu = e_pins[p];
+        if (eu == li || eu < 0 || eu >= ext_len) continue;
+        int c = comm_ext[eu];
+        if (c < 0 || c >= n) continue;
+        uint32_t h1 = (uint32_t)c * 2654435761u;
+        uint32_t h2 = (uint32_t)c * 2246822519u;
+        uint32_t b1 = h1 >> 22;
+        uint32_t b2 = h2 >> 22;
+        if (((sm_bloom[wid][b1 >> 5] & (1u << (b1 & 31))) == 0u) ||
+            ((sm_bloom[wid][b2 >> 5] & (1u << (b2 & 31))) == 0u)) {
+          continue;
+        }
+        uint32_t slot = h1 & (uint32_t)(kCoarsenWarpHashSlots - 1);
+        for (int probe = 0; probe < kCoarsenWarpHashSlots; ++probe) {
+          if (sm_keys[wid][slot] == c) {
+            atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
+            break;
+          }
+          slot = (slot + 1u) & (uint32_t)(kCoarsenWarpHashSlots - 1);
+        }
       }
     }
   }
@@ -531,8 +761,12 @@ __global__ void k_lp_modularity_warp(
   double dv = (double)loc_deg[li];
   double scale = (step > 1) ? (double)step : 1.0;
   int best_c = cur_c;
-  int64_t cur_vol_val =
-      dev_lookup_attr<int64_t>(cur_c, v_lo, v_hi, loc_cvol, rem_c_gid, rem_c_vol, n_rem_c, 0LL);
+  int64_t cur_vol_val = 0LL;
+  if (lane == 0) {
+    cur_vol_val = dev_lookup_attr_bkt<int64_t>(cur_c, v_lo, v_hi, loc_cvol, rem_c_gid, rem_c_vol,
+                                               n_rem_c, rem_bkt, rem_bkt_num, rem_shift, 0LL);
+  }
+  cur_vol_val = __shfl_sync(0xffffffffu, cur_vol_val, 0);
   int64_t vol_diff = cur_vol_val - loc_deg[li];
   double cur_vol_adj = (double)(vol_diff > 0 ? vol_diff : 0);
   double best_q = -dv * cur_vol_adj * inv_tot_vol;
@@ -543,8 +777,9 @@ __global__ void k_lp_modularity_warp(
       double sc = (double)sm_vals[wid][s] * scale;
       double vc = (c == cur_c)
                       ? cur_vol_adj
-                      : (double)dev_lookup_attr<int64_t>(c, v_lo, v_hi, loc_cvol, rem_c_gid,
-                                                         rem_c_vol, n_rem_c, 0LL);
+                      : (double)dev_lookup_attr_bkt<int64_t>(c, v_lo, v_hi, loc_cvol, rem_c_gid,
+                                                             rem_c_vol, n_rem_c, rem_bkt,
+                                                             rem_bkt_num, rem_shift, 0LL);
       double q = sc - dv * vc * inv_tot_vol;
       if (q > best_q ||
           (q == best_q &&
@@ -808,7 +1043,8 @@ bool build_local_vertex_to_net_csr(cudaStream_t st, int v_lo, int v_hi, int loc,
       cudaMemsetAsync(d_loc_pin_cnt.ptr, 0, sizeof(int64_t), st) != cudaSuccess) {
     return false;
   }
-  k_pack_small_local_inc_keys<<<grid_for(tot_pins), kBlockSize, 0, st>>>(
+  int n_ptiles = (int)((tot_pins + kSmallIncTilePins - 1) / kSmallIncTilePins);
+  k_pack_small_local_inc_keys<<<n_ptiles, kBlockSize, 0, st>>>(
       tot_pins, out->n_nets, v_lo, v_hi, out->e_ptr.ptr, out->e_pins.ptr, d_loc_pin_cnt.ptr,
       d_vkeys.ptr);
   d_loc_pin_cnt.reset();
@@ -912,8 +1148,10 @@ bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int 
 bool remap_pins_to_ext(cudaStream_t st, int64_t tot_pins, int n, int v_lo, int v_hi, int loc,
                        const int* ghost_gid, int n_ghost, int* e_pins) {
   if (tot_pins <= 0) return true;
-  k_remap_pins_to_ext<<<grid_for(tot_pins), kBlockSize, 0, st>>>(tot_pins, n, v_lo, v_hi, loc,
-                                                                 ghost_gid, n_ghost, e_pins);
+  SortedI32Buckets bkt;
+  if (!build_sorted_i32_buckets(st, n_ghost, n, ghost_gid, &bkt)) return false;
+  k_remap_pins_to_ext<<<grid_for(tot_pins), kBlockSize, 0, st>>>(
+      tot_pins, n, v_lo, v_hi, loc, ghost_gid, n_ghost, bkt.ptr(), bkt.bkt_num, bkt.shift, e_pins);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1080,12 +1318,32 @@ bool device_detect_communities(const DeviceComm& dc, DeviceDistGraph* g, int swe
     }
 
     if (loc > 0) {
-      int wblocks = (loc + kCoarsenWarpsPerBlock - 1) / kCoarsenWarpsPerBlock;
-      k_lp_modularity_warp<<<wblocks, kCoarsenWarpThreads, 0, st>>>(
-          loc, v_lo, v_hi, g->n, lp_ext_len, d_rem_c_gid.ptr, d_rem_c_vol.ptr, n_rem_c, sw, seed,
-          inv_tot_vol, sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr,
-          d_loc_deg.ptr, comm_ext_ptr, d_loc_cvol.ptr, d_loc_comm_next.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      ScratchBuf<int> d_act_cnt, d_act_li;
+      if (!d_act_cnt.ensure(1, st) || !d_act_li.ensure((size_t)loc, st) ||
+          cudaMemsetAsync(d_act_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+        return false;
+      }
+      k_lp_compact_active<<<grid_for(loc), kBlockSize, 0, st>>>(
+          loc, v_lo, sw, seed, sn.v_ptr.ptr, d_loc_comm.ptr, d_loc_comm_next.ptr, d_act_cnt.ptr,
+          d_act_li.ptr);
+      int n_act = 0;
+      if (cudaGetLastError() != cudaSuccess ||
+          cudaMemcpyAsync(&n_act, d_act_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+              cudaSuccess ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
+      if (n_act > 0) {
+        SortedI32Buckets rem_bkt;
+        if (!build_sorted_i32_buckets(st, n_rem_c, g->n, d_rem_c_gid.ptr, &rem_bkt)) return false;
+        int wblocks = (n_act + kCoarsenWarpsPerBlock - 1) / kCoarsenWarpsPerBlock;
+        k_lp_modularity_warp<<<wblocks, kCoarsenWarpThreads, 0, st>>>(
+            n_act, d_act_li.ptr, v_lo, v_hi, g->n, lp_ext_len, d_rem_c_gid.ptr, d_rem_c_vol.ptr,
+            n_rem_c, rem_bkt.ptr(), rem_bkt.bkt_num, rem_bkt.shift, sw, seed, inv_tot_vol,
+            sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr, sn.e_pins.ptr, sn.e_add.ptr, d_loc_deg.ptr,
+            comm_ext_ptr, d_loc_cvol.ptr, d_loc_comm_next.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
     if (loc > 0 && cudaMemcpyAsync(d_loc_comm.ptr, d_loc_comm_next.ptr, (size_t)loc * sizeof(int),
                                    cudaMemcpyDeviceToDevice, st) != cudaSuccess) {

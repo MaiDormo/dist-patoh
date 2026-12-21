@@ -20,6 +20,7 @@ using detail::build_csr_ptr_from_i32;
 using detail::cub_sort_pairs_u64_i32;
 using detail::dev_block_find_seg;
 using detail::dev_mix64;
+using detail::dev_upper_bound_seg;
 using detail::graph_v_range;
 using detail::grid_for;
 using detail::kBlockSize;
@@ -131,21 +132,7 @@ __global__ void k_diff_step_owned(int n_owned, int n, bool unit_net_w,
   }
 }
 
-__global__ void k_diff_hub_local_sums(int64_t tot_hp, int n_hubs, int n,
-                                      const int64_t* __restrict__ hub_ptr,
-                                      const int* __restrict__ hub_data,
-                                      const double* __restrict__ x,
-                                      int64_t* __restrict__ loc_hsum) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_hp, p);
-  if (hi < 0) return;
-  int u = hub_data[p];
-  if (u >= 0 && u < n) {
-    int64_t q = (int64_t)llround(x[u] * kDiffQ);
-    atomicAdd(reinterpret_cast<unsigned long long*>(&loc_hsum[hi]),
-              static_cast<unsigned long long>(q));
-  }
-}
+
 
 __global__ void k_pack_hub_i64_send(int n, const int* __restrict__ send_idx,
                                     const int64_t* __restrict__ loc_val,
@@ -201,6 +188,335 @@ __global__ void k_diff_step_hubs(int64_t tot_hp, int n_hubs, int n, bool unit_ne
   double S = (double)hub_sum_q[hi] * kInvDiffQ;
   int64_t q = (int64_t)llround(scale * (S - x[u]) * kDiffQ);
   atomicAdd(reinterpret_cast<unsigned long long*>(&num[u]), static_cast<unsigned long long>(q));
+}
+
+constexpr int kDiffSmemMaxN = 2048;
+constexpr int64_t kDiffTilePins = 4096;
+
+__global__ void k_diff_init_deg_owned_smem(int n_owned, int n, bool unit_net_w,
+                                           const int* __restrict__ owned_w,
+                                           const int64_t* __restrict__ owned_ptr,
+                                           const int* __restrict__ owned_data,
+                                           int64_t* __restrict__ den) {
+  extern __shared__ unsigned long long sm_den[];
+  int tid = threadIdx.x;
+  for (int v = tid; v < n; v += blockDim.x) sm_den[v] = 0ULL;
+  __syncthreads();
+  int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + tid; i < n_owned; i += stride) {
+    int64_t b = owned_ptr[i], end = owned_ptr[i + 1];
+    if (end - b < 2) continue;
+    int wi = (unit_net_w || !owned_w) ? 1 : owned_w[i];
+    unsigned long long w = (unsigned long long)(wi > 1 ? wi : 1);
+    for (int64_t p = b; p < end; ++p) {
+      int u = owned_data[p];
+      if (u >= 0 && u < n) atomicAdd(&sm_den[u], w);
+    }
+  }
+  __syncthreads();
+  for (int v = tid; v < n; v += blockDim.x) {
+    unsigned long long s = sm_den[v];
+    if (s != 0ULL) atomicAdd(reinterpret_cast<unsigned long long*>(&den[v]), s);
+  }
+}
+
+__global__ void k_diff_init_deg_hubs_smem(int64_t tot_hp, int n_hubs, int n, bool unit_net_w,
+                                          const int* __restrict__ hub_w,
+                                          const int* __restrict__ hub_size,
+                                          const int64_t* __restrict__ hub_ptr,
+                                          const int* __restrict__ hub_data,
+                                          int64_t* __restrict__ den) {
+  extern __shared__ unsigned long long sm_den[];
+  __shared__ int sm_lo, sm_hi;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  for (int v = tid; v < n; v += blockDim.x) sm_den[v] = 0ULL;
+  __syncthreads();
+
+  int64_t n_tiles = (tot_hp + kDiffTilePins - 1) / kDiffTilePins;
+  for (int64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+    int64_t p_lo = tile * kDiffTilePins;
+    int64_t p_hi = p_lo + kDiffTilePins;
+    if (p_hi > tot_hp) p_hi = tot_hp;
+    if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+    if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+    __syncthreads();
+    int hi_lo = sm_lo, hi_hi = sm_hi;
+    if (hi_lo == hi_hi) {
+      int hi = hi_lo;
+      int sz = hub_size ? hub_size[hi] : 2;
+      if (sz >= 2) {
+        int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+        unsigned long long w = (unsigned long long)(wi > 1 ? wi : 1);
+        for (int64_t p = p_lo + tid; p < p_hi; p += blockDim.x) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) atomicAdd(&sm_den[u], w);
+        }
+      }
+    } else if (hi_hi - hi_lo < 8) {
+      for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+        int sz = hub_size ? hub_size[hi] : 2;
+        if (sz < 2) continue;
+        int64_t eb = hub_ptr[hi], ee = hub_ptr[hi + 1];
+        if (eb < p_lo) eb = p_lo;
+        if (ee > p_hi) ee = p_hi;
+        if (eb >= ee) continue;
+        int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+        unsigned long long w = (unsigned long long)(wi > 1 ? wi : 1);
+        for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) atomicAdd(&sm_den[u], w);
+        }
+      }
+    } else {
+      for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+        int sz = hub_size ? hub_size[hi] : 2;
+        if (sz < 2) continue;
+        int64_t eb = hub_ptr[hi], ee = hub_ptr[hi + 1];
+        if (eb < p_lo) eb = p_lo;
+        if (ee > p_hi) ee = p_hi;
+        if (eb >= ee) continue;
+        int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+        unsigned long long w = (unsigned long long)(wi > 1 ? wi : 1);
+        for (int64_t p = eb + lane; p < ee; p += 32) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) atomicAdd(&sm_den[u], w);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  for (int v = tid; v < n; v += blockDim.x) {
+    unsigned long long s = sm_den[v];
+    if (s != 0ULL) atomicAdd(reinterpret_cast<unsigned long long*>(&den[v]), s);
+  }
+}
+
+__global__ void k_diff_step_owned_smem(int n_owned, int n, bool unit_net_w,
+                                       const int* __restrict__ owned_w,
+                                       const int64_t* __restrict__ owned_ptr,
+                                       const int* __restrict__ owned_data,
+                                       const double* __restrict__ x, int64_t* __restrict__ num) {
+  extern __shared__ unsigned long long sm_raw[];
+  unsigned long long* sm_num = sm_raw;
+  double* sm_x = reinterpret_cast<double*>(sm_raw + n);
+  int tid = threadIdx.x;
+  for (int v = tid; v < n; v += blockDim.x) {
+    sm_num[v] = 0ULL;
+    sm_x[v] = x[v];
+  }
+  __syncthreads();
+  int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t i = (int64_t)blockIdx.x * blockDim.x + tid; i < n_owned; i += stride) {
+    int64_t b = owned_ptr[i], end = owned_ptr[i + 1];
+    int len = (int)(end - b);
+    if (len < 2) continue;
+    int wi = (unit_net_w || !owned_w) ? 1 : owned_w[i];
+    double w = (wi > 1) ? (double)wi : 1.0;
+    double sum = 0.0;
+    for (int64_t p = b; p < end; ++p) {
+      int u = owned_data[p];
+      if (u >= 0 && u < n) sum += sm_x[u];
+    }
+    double scale = w / (double)(len - 1);
+    for (int64_t p = b; p < end; ++p) {
+      int u = owned_data[p];
+      if (u >= 0 && u < n) {
+        int64_t q = (int64_t)llround(scale * (sum - sm_x[u]) * kDiffQ);
+        atomicAdd(&sm_num[u], static_cast<unsigned long long>(q));
+      }
+    }
+  }
+  __syncthreads();
+  for (int v = tid; v < n; v += blockDim.x) {
+    unsigned long long s = sm_num[v];
+    if (s != 0ULL) atomicAdd(reinterpret_cast<unsigned long long*>(&num[v]), s);
+  }
+}
+
+__global__ void k_diff_hub_local_sums_tiled(int64_t tot_hp, int n_hubs, int n,
+                                            const int64_t* __restrict__ hub_ptr,
+                                            const int* __restrict__ hub_data,
+                                            const double* __restrict__ x,
+                                            int64_t* __restrict__ loc_hsum) {
+  extern __shared__ double sm_x[];
+  __shared__ int sm_lo, sm_hi;
+  __shared__ unsigned long long sm_warp[kBlockSize / 32];
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  const bool use_smx = (n <= kDiffSmemMaxN);
+  if (use_smx) {
+    for (int v = tid; v < n; v += blockDim.x) sm_x[v] = x[v];
+    __syncthreads();
+  }
+
+  int64_t n_tiles = (tot_hp + kDiffTilePins - 1) / kDiffTilePins;
+  for (int64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+    int64_t p_lo = tile * kDiffTilePins;
+    int64_t p_hi = p_lo + kDiffTilePins;
+    if (p_hi > tot_hp) p_hi = tot_hp;
+    if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+    if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+    __syncthreads();
+    int hi_lo = sm_lo, hi_hi = sm_hi;
+    if (hi_hi - hi_lo < 8) {
+      for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+        int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+        int64_t eb = (hb < p_lo) ? p_lo : hb;
+        int64_t ee = (he > p_hi) ? p_hi : he;
+        int64_t acc = 0;
+        for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) {
+            double xu = use_smx ? sm_x[u] : x[u];
+            acc += (int64_t)llround(xu * kDiffQ);
+          }
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sm_warp[wid] = static_cast<unsigned long long>(acc);
+        __syncthreads();
+        if (wid == 0) {
+          int64_t s = (lane < nwarps) ? static_cast<int64_t>(sm_warp[lane]) : 0LL;
+          for (int off = nwarps >> 1; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+          }
+          if (lane == 0 && s != 0LL) {
+            if (eb == hb && ee == he) {
+              loc_hsum[hi] = s;
+            } else {
+              atomicAdd(reinterpret_cast<unsigned long long*>(&loc_hsum[hi]),
+                        static_cast<unsigned long long>(s));
+            }
+          }
+        }
+        __syncthreads();
+      }
+    } else {
+      for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+        int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+        int64_t eb = (hb < p_lo) ? p_lo : hb;
+        int64_t ee = (he > p_hi) ? p_hi : he;
+        if (eb >= ee) continue;
+        int64_t acc = 0;
+        for (int64_t p = eb + lane; p < ee; p += 32) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) {
+            double xu = use_smx ? sm_x[u] : x[u];
+            acc += (int64_t)llround(xu * kDiffQ);
+          }
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0 && acc != 0LL) {
+          if (eb == hb && ee == he) {
+            loc_hsum[hi] = acc;
+          } else {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&loc_hsum[hi]),
+                      static_cast<unsigned long long>(acc));
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+__global__ void k_diff_step_hubs_smem(int64_t tot_hp, int n_hubs, int n, bool unit_net_w,
+                                      const int* __restrict__ hub_w,
+                                      const int* __restrict__ hub_size,
+                                      const int64_t* __restrict__ hub_ptr,
+                                      const int* __restrict__ hub_data,
+                                      const int64_t* __restrict__ hub_sum_q,
+                                      const double* __restrict__ x, int64_t* __restrict__ num) {
+  extern __shared__ unsigned long long sm_raw[];
+  unsigned long long* sm_num = sm_raw;
+  double* sm_x = reinterpret_cast<double*>(sm_raw + n);
+  __shared__ int sm_lo, sm_hi;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  for (int v = tid; v < n; v += blockDim.x) {
+    sm_num[v] = 0ULL;
+    sm_x[v] = x[v];
+  }
+  __syncthreads();
+
+  int64_t n_tiles = (tot_hp + kDiffTilePins - 1) / kDiffTilePins;
+  for (int64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+    int64_t p_lo = tile * kDiffTilePins;
+    int64_t p_hi = p_lo + kDiffTilePins;
+    if (p_hi > tot_hp) p_hi = tot_hp;
+    if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+    if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+    __syncthreads();
+    int hi_lo = sm_lo, hi_hi = sm_hi;
+    if (hi_lo == hi_hi) {
+      int hi = hi_lo;
+      int sz = hub_size ? hub_size[hi] : 2;
+      if (sz >= 2) {
+        int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+        double w = (wi > 1) ? (double)wi : 1.0;
+        double scale = w / (double)(sz - 1);
+        double S = (double)hub_sum_q[hi] * kInvDiffQ;
+        for (int64_t p = p_lo + tid; p < p_hi; p += blockDim.x) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) {
+            int64_t q = (int64_t)llround(scale * (S - sm_x[u]) * kDiffQ);
+            atomicAdd(&sm_num[u], static_cast<unsigned long long>(q));
+          }
+        }
+      }
+    } else if (hi_hi - hi_lo < 8) {
+      for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+        int sz = hub_size ? hub_size[hi] : 2;
+        if (sz < 2) continue;
+        int64_t eb = hub_ptr[hi], ee = hub_ptr[hi + 1];
+        if (eb < p_lo) eb = p_lo;
+        if (ee > p_hi) ee = p_hi;
+        if (eb >= ee) continue;
+        int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+        double w = (wi > 1) ? (double)wi : 1.0;
+        double scale = w / (double)(sz - 1);
+        double S = (double)hub_sum_q[hi] * kInvDiffQ;
+        for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) {
+            int64_t q = (int64_t)llround(scale * (S - sm_x[u]) * kDiffQ);
+            atomicAdd(&sm_num[u], static_cast<unsigned long long>(q));
+          }
+        }
+      }
+    } else {
+      for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+        int sz = hub_size ? hub_size[hi] : 2;
+        if (sz < 2) continue;
+        int64_t eb = hub_ptr[hi], ee = hub_ptr[hi + 1];
+        if (eb < p_lo) eb = p_lo;
+        if (ee > p_hi) ee = p_hi;
+        if (eb >= ee) continue;
+        int wi = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+        double w = (wi > 1) ? (double)wi : 1.0;
+        double scale = w / (double)(sz - 1);
+        double S = (double)hub_sum_q[hi] * kInvDiffQ;
+        for (int64_t p = eb + lane; p < ee; p += 32) {
+          int u = hub_data[p];
+          if (u >= 0 && u < n) {
+            int64_t q = (int64_t)llround(scale * (S - sm_x[u]) * kDiffQ);
+            atomicAdd(&sm_num[u], static_cast<unsigned long long>(q));
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+  for (int v = tid; v < n; v += blockDim.x) {
+    unsigned long long s = sm_num[v];
+    if (s != 0ULL) atomicAdd(reinterpret_cast<unsigned long long*>(&num[v]), s);
+  }
 }
 
 __global__ void k_diff_init_x_random(int n, uint64_t seed, double* __restrict__ x) {
@@ -398,9 +714,17 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
   for (int it = 0; it < sweeps; ++it) {
     if (cudaMemsetAsync(d_num.ptr, 0, (size_t)n * sizeof(int64_t), st) != cudaSuccess) return false;
     if (n_owned > 0) {
-      k_diff_step_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-          n_owned, n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr, d_x.ptr,
-          d_num.ptr);
+      if (n <= kDiffSmemMaxN && n_owned >= 4096) {
+        int nb = std::min<int>(grid_for(n_owned), 1056);
+        size_t sm = (size_t)n * (sizeof(unsigned long long) + sizeof(double));
+        k_diff_step_owned_smem<<<nb, kBlockSize, sm, st>>>(
+            n_owned, n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr, d_x.ptr,
+            d_num.ptr);
+      } else {
+        k_diff_step_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+            n_owned, n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr, d_x.ptr,
+            d_num.ptr);
+      }
     }
     if (g->any_sharded_hubs) {
       if (n_hubs > 0) {
@@ -409,7 +733,10 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
           return false;
         }
         if (tot_hp > 0) {
-          k_diff_hub_local_sums<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
+          int64_t n_tiles = (tot_hp + kDiffTilePins - 1) / kDiffTilePins;
+          int nb = (int)std::min<int64_t>(n_tiles, 2112);
+          size_t sm = (n <= kDiffSmemMaxN) ? ((size_t)n * sizeof(double)) : 0;
+          k_diff_hub_local_sums_tiled<<<nb, kBlockSize, sm, st>>>(
               tot_hp, n_hubs, n, g->hub_ptr.ptr, g->hub_data.ptr, d_x.ptr, d_loc_hsum.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
         }
@@ -454,9 +781,18 @@ bool run_spectral_bisect_gpu(const DeviceComm& dc, DeviceDistGraph* g, bool dipo
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
       }
       if (n_hubs > 0 && tot_hp > 0) {
-        k_diff_step_hubs<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
-            tot_hp, n_hubs, n, g->unit_net_w, g->hub_w.ptr, g->hub_size.ptr, g->hub_ptr.ptr,
-            g->hub_data.ptr, d_loc_hsum.ptr, d_x.ptr, d_num.ptr);
+        if (n <= kDiffSmemMaxN) {
+          int64_t n_tiles = (tot_hp + kDiffTilePins - 1) / kDiffTilePins;
+          int nb = (int)std::min<int64_t>(n_tiles, 1056);
+          size_t sm = (size_t)n * (sizeof(unsigned long long) + sizeof(double));
+          k_diff_step_hubs_smem<<<nb, kBlockSize, sm, st>>>(
+              tot_hp, n_hubs, n, g->unit_net_w, g->hub_w.ptr, g->hub_size.ptr, g->hub_ptr.ptr,
+              g->hub_data.ptr, d_loc_hsum.ptr, d_x.ptr, d_num.ptr);
+        } else {
+          k_diff_step_hubs<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
+              tot_hp, n_hubs, n, g->unit_net_w, g->hub_w.ptr, g->hub_size.ptr, g->hub_ptr.ptr,
+              g->hub_data.ptr, d_loc_hsum.ptr, d_x.ptr, d_num.ptr);
+        }
       }
     }
     if (cudaGetLastError() != cudaSuccess || !device_allreduce_sum(dc, d_num)) return false;
@@ -614,14 +950,31 @@ bool device_init_bisect_impl(const DeviceComm& dc, DeviceDistGraph* g, const Ref
     int n_hubs = (int)g->hub_ids.len;
     int64_t tot_hp = (int64_t)g->hub_data.len;
     if (n_owned > 0) {
-      k_diff_init_deg_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-          n_owned, g->n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr,
-          d_spec_den.ptr);
+      if (g->n <= kDiffSmemMaxN && n_owned >= 4096) {
+        int nb = std::min<int>(grid_for(n_owned), 1056);
+        size_t sm = (size_t)g->n * sizeof(unsigned long long);
+        k_diff_init_deg_owned_smem<<<nb, kBlockSize, sm, st>>>(
+            n_owned, g->n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr,
+            d_spec_den.ptr);
+      } else {
+        k_diff_init_deg_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+            n_owned, g->n, g->unit_net_w, g->owned_w.ptr, g->owned_ptr.ptr, g->owned_data.ptr,
+            d_spec_den.ptr);
+      }
     }
     if (n_hubs > 0 && tot_hp > 0) {
-      k_diff_init_deg_hubs<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
-          tot_hp, n_hubs, g->n, g->unit_net_w, g->hub_w.ptr, g->hub_size.ptr, g->hub_ptr.ptr,
-          g->hub_data.ptr, d_spec_den.ptr);
+      if (g->n <= kDiffSmemMaxN) {
+        int64_t n_tiles = (tot_hp + kDiffTilePins - 1) / kDiffTilePins;
+        int nb = (int)std::min<int64_t>(n_tiles, 1056);
+        size_t sm = (size_t)g->n * sizeof(unsigned long long);
+        k_diff_init_deg_hubs_smem<<<nb, kBlockSize, sm, st>>>(
+            tot_hp, n_hubs, g->n, g->unit_net_w, g->hub_w.ptr, g->hub_size.ptr, g->hub_ptr.ptr,
+            g->hub_data.ptr, d_spec_den.ptr);
+      } else {
+        k_diff_init_deg_hubs<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
+            tot_hp, n_hubs, g->n, g->unit_net_w, g->hub_w.ptr, g->hub_size.ptr, g->hub_ptr.ptr,
+            g->hub_data.ptr, d_spec_den.ptr);
+      }
     }
     if (cudaGetLastError() != cudaSuccess || !device_allreduce_sum(dc, d_spec_den)) return false;
   }

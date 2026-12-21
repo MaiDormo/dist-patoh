@@ -355,6 +355,60 @@ __device__ __forceinline__ int dev_lower_bound_i32(const int* __restrict__ arr, 
   return lo;
 }
 
+struct SortedI32Buckets {
+  ScratchBuf<int> d_bkt;
+  int bkt_num = 0;
+  int shift = 0;
+  const int* ptr() const { return (bkt_num > 0) ? d_bkt.ptr : nullptr; }
+};
+
+bool build_sorted_i32_buckets(cudaStream_t st, int n_arr, int key_upper_excl,
+                              const int* d_arr, SortedI32Buckets* out);
+
+__device__ __forceinline__ int dev_lower_bound_i32_bkt(const int* __restrict__ arr, int n, int key,
+                                                       const int* __restrict__ bkt, int bkt_num,
+                                                       int shift) {
+  int lo = 0, hi = n;
+  if (bkt && key >= 0) {
+    int b = (int)((uint32_t)key >> shift);
+    if (b < bkt_num) {
+      lo = bkt[b];
+      hi = bkt[b + 1];
+    }
+  }
+  while (lo < hi) {
+    int mid = lo + ((hi - lo) >> 1);
+    if (arr[mid] < key)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+__device__ __forceinline__ int dev_vtx_to_ext_bkt(int v, int v_lo, int v_hi, int loc,
+                                                  const int* __restrict__ ghost_gid, int n_ghost,
+                                                  const int* __restrict__ bkt, int bkt_num,
+                                                  int shift) {
+  if (v >= v_lo && v < v_hi) return v - v_lo;
+  if (n_ghost <= 0 || !ghost_gid) return -1;
+  int pos = dev_lower_bound_i32_bkt(ghost_gid, n_ghost, v, bkt, bkt_num, shift);
+  return (pos < n_ghost && ghost_gid[pos] == v) ? (loc + pos) : -1;
+}
+
+template <typename T>
+__device__ __forceinline__ T dev_lookup_attr_bkt(int v, int v_lo, int v_hi,
+                                                 const T* __restrict__ loc_arr,
+                                                 const int* __restrict__ rem_gid,
+                                                 const T* __restrict__ rem_arr, int n_rem,
+                                                 const int* __restrict__ bkt, int bkt_num,
+                                                 int shift, T def_val) {
+  if (v >= v_lo && v < v_hi) return loc_arr[v - v_lo];
+  if (n_rem <= 0 || !rem_gid) return def_val;
+  int pos = dev_lower_bound_i32_bkt(rem_gid, n_rem, v, bkt, bkt_num, shift);
+  return (pos < n_rem && rem_gid[pos] == v) ? rem_arr[pos] : def_val;
+}
+
 __device__ __forceinline__ int dev_lookup_u64_hi32(const uint64_t* __restrict__ pairs, int n,
                                                    uint32_t key_hi, int fallback) {
   int lo = 0, hi = n;

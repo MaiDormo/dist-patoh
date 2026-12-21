@@ -63,11 +63,7 @@ struct DevBuf {
 
   void reset() {
     if (ptr) {
-      if (pool_dc) {
-        detail::dev_pool_release(pool_dc, ptr, cap_bytes);
-      } else {
-        cudaFree(ptr);
-      }
+      detail::dev_pool_release(pool_dc, ptr, cap_bytes);
     }
     ptr = nullptr;
     len = 0;

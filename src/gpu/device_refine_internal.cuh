@@ -77,9 +77,14 @@ __device__ __forceinline__ int clamp_gain_i32(int64_t g) {
 
 struct JetDegBuckets {
   ScratchBuf<int> d_ids;
+  ScratchBuf<int> d_chunk_i;
+  ScratchBuf<int64_t> d_chunk_lo;
+  ScratchBuf<int64_t> d_chunk_hi;
   int n_small = 0;
   int n_med = 0;
   int n_huge = 0;
+  int monster_deg = 0;
+  int n_chunks = 0;
   bool identity = false;
   bool ready = false;
   bool has_monster = false;

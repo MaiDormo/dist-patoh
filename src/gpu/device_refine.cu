@@ -80,55 +80,149 @@ __global__ void k_sum_part_weights(int loc, const int* __restrict__ vw,
   }
 }
 
-__device__ __forceinline__ void dev_warp_accum_bin_votes(int seg, bool is0, int stride,
-                                                         int* __restrict__ dst0,
-                                                         int* __restrict__ dst1) {
-  uint32_t m0 = __ballot_sync(0xffffffffu, seg >= 0 && is0);
-  uint32_t m1 = __ballot_sync(0xffffffffu, seg >= 0 && !is0);
-  uint32_t peers = __match_any_sync(0xffffffffu, seg);
-  int lane = threadIdx.x & 31;
-  if (seg >= 0 && lane == (__ffs((int)peers) - 1)) {
-    int c0 = __popc(peers & m0);
-    int c1 = __popc(peers & m1);
-    if (c0) atomicAdd(&dst0[seg * stride], c0);
-    if (c1) atomicAdd(&dst1[seg * stride], c1);
-  }
-}
-
 __global__ void k_build_owned_ext(int64_t tot_pins, int n, int v_lo, int v_hi, int loc,
                                   const int* __restrict__ ghost_gid, int n_ghost,
-                                  const int* __restrict__ owned_data,
+                                  const int* __restrict__ ghost_bkt, int ghost_bkt_num,
+                                  int ghost_shift, const int* __restrict__ owned_data,
                                   int* __restrict__ owned_ext) {
   int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= tot_pins) return;
   int v = owned_data[p];
-  owned_ext[p] = (v >= 0 && v < n) ? dev_vtx_to_ext(v, v_lo, v_hi, loc, ghost_gid, n_ghost) : -1;
+  owned_ext[p] = (v >= 0 && v < n)
+                     ? dev_vtx_to_ext_bkt(v, v_lo, v_hi, loc, ghost_gid, n_ghost, ghost_bkt,
+                                          ghost_bkt_num, ghost_shift)
+                     : -1;
 }
+
+constexpr int64_t kSigTilePins = 4096;
 
 __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n, int v_lo, int v_hi,
                                        int loc, const int* __restrict__ ghost_gid, int n_ghost,
-                                       const int64_t* __restrict__ owned_ptr,
+                                       const int* __restrict__ ghost_bkt, int ghost_bkt_num,
+                                       int ghost_shift, const int64_t* __restrict__ owned_ptr,
                                        const int* __restrict__ owned_data,
                                        const int* __restrict__ owned_ext,
                                        const int* __restrict__ part_ext, int* __restrict__ sig0,
                                        int* __restrict__ sig1) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int i = dev_block_find_seg(owned_ptr, n_owned, tot_pins, p);
-  int seg = -1, pv = 0;
-  if (i >= 0) {
-    int ev = -1;
-    if (owned_ext) {
-      ev = owned_ext[p];
-    } else {
-      int v = owned_data[p];
-      if (v >= 0 && v < n) ev = dev_vtx_to_ext(v, v_lo, v_hi, loc, ghost_gid, n_ghost);
+  __shared__ int sm_lo, sm_hi;
+  __shared__ int sm_c0[kBlockSize / 32];
+  __shared__ int sm_c1[kBlockSize / 32];
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kSigTilePins;
+  if (p_lo >= tot_pins || n_owned <= 0) return;
+  int64_t p_hi = p_lo + kSigTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(owned_ptr, n_owned, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(owned_ptr, n_owned, p_hi - 1);
+  __syncthreads();
+  int i_lo = sm_lo, i_hi = sm_hi;
+  if (i_hi - i_lo < 8) {
+    for (int i = i_lo; i <= i_hi; ++i) {
+      int64_t hb = owned_ptr[i], he = owned_ptr[i + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      int c0 = 0, c1 = 0;
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        int ev = owned_ext
+                     ? owned_ext[p]
+                     : ((owned_data[p] >= 0 && owned_data[p] < n)
+                            ? dev_vtx_to_ext_bkt(owned_data[p], v_lo, v_hi, loc, ghost_gid, n_ghost,
+                                                 ghost_bkt, ghost_bkt_num, ghost_shift)
+                            : -1);
+        if (ev >= 0) {
+          if (part_ext[ev] == 0) ++c0;
+          else ++c1;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        c0 += __shfl_down_sync(0xffffffffu, c0, off);
+        c1 += __shfl_down_sync(0xffffffffu, c1, off);
+      }
+      if (lane == 0) { sm_c0[wid] = c0; sm_c1[wid] = c1; }
+      __syncthreads();
+      if (wid == 0) {
+        int s0 = (lane < nwarps) ? sm_c0[lane] : 0;
+        int s1 = (lane < nwarps) ? sm_c1[lane] : 0;
+        for (int off = nwarps >> 1; off > 0; off >>= 1) {
+          s0 += __shfl_down_sync(0xffffffffu, s0, off);
+          s1 += __shfl_down_sync(0xffffffffu, s1, off);
+        }
+        if (lane == 0) {
+          if (eb == hb && ee == he) {
+            if (s0) sig0[i] = s0;
+            if (s1) sig1[i] = s1;
+          } else {
+            if (s0) atomicAdd(&sig0[i], s0);
+            if (s1) atomicAdd(&sig1[i], s1);
+          }
+        }
+      }
+      __syncthreads();
     }
-    if (ev >= 0) {
-      seg = i;
-      pv = part_ext[ev];
+  } else if (i_hi - i_lo < 256) {
+    for (int i = i_lo + wid; i <= i_hi; i += nwarps) {
+      int64_t hb = owned_ptr[i], he = owned_ptr[i + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      if (eb >= ee) continue;
+      int c0 = 0, c1 = 0;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int ev = owned_ext
+                     ? owned_ext[p]
+                     : ((owned_data[p] >= 0 && owned_data[p] < n)
+                            ? dev_vtx_to_ext_bkt(owned_data[p], v_lo, v_hi, loc, ghost_gid, n_ghost,
+                                                 ghost_bkt, ghost_bkt_num, ghost_shift)
+                            : -1);
+        if (ev >= 0) {
+          if (part_ext[ev] == 0) ++c0;
+          else ++c1;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        c0 += __shfl_down_sync(0xffffffffu, c0, off);
+        c1 += __shfl_down_sync(0xffffffffu, c1, off);
+      }
+      if (lane == 0) {
+        if (eb == hb && ee == he) {
+          if (c0) sig0[i] = c0;
+          if (c1) sig1[i] = c1;
+        } else {
+          if (c0) atomicAdd(&sig0[i], c0);
+          if (c1) atomicAdd(&sig1[i], c1);
+        }
+      }
+    }
+  } else {
+    for (int i = i_lo + tid; i <= i_hi; i += blockDim.x) {
+      int64_t hb = owned_ptr[i], he = owned_ptr[i + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      if (eb >= ee) continue;
+      int c0 = 0, c1 = 0;
+      for (int64_t p = eb; p < ee; ++p) {
+        int ev = owned_ext
+                     ? owned_ext[p]
+                     : ((owned_data[p] >= 0 && owned_data[p] < n)
+                            ? dev_vtx_to_ext_bkt(owned_data[p], v_lo, v_hi, loc, ghost_gid, n_ghost,
+                                                 ghost_bkt, ghost_bkt_num, ghost_shift)
+                            : -1);
+        if (ev >= 0) {
+          if (part_ext[ev] == 0) ++c0;
+          else ++c1;
+        }
+      }
+      if (eb == hb && ee == he) {
+        if (c0) sig0[i] = c0;
+        if (c1) sig1[i] = c1;
+      } else {
+        if (c0) atomicAdd(&sig0[i], c0);
+        if (c1) atomicAdd(&sig1[i], c1);
+      }
     }
   }
-  dev_warp_accum_bin_votes(seg, pv == 0, 1, sig0, sig1);
 }
 
 __global__ void k_sum_cut_owned(int n_owned, bool unit_net_w, const int* __restrict__ owned_w,
@@ -159,17 +253,88 @@ __global__ void k_accum_hub_sig_local(int64_t tot_pins, int n_hubs, int v_lo, in
                                       const int* __restrict__ hub_data,
                                       const int* __restrict__ part_loc, int* __restrict__ loc_s0,
                                       int* __restrict__ loc_s1) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
-  int seg = -1, pv = 0;
-  if (hi >= 0) {
-    int v = hub_data[p];
-    if (v >= v_lo && v < v_hi) {
-      seg = hi;
-      pv = part_loc[v - v_lo];
+  __shared__ int sm_lo, sm_hi;
+  __shared__ int sm_c0[kBlockSize / 32];
+  __shared__ int sm_c1[kBlockSize / 32];
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kSigTilePins;
+  if (p_lo >= tot_pins || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kSigTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+  __syncthreads();
+  int hi_lo = sm_lo, hi_hi = sm_hi;
+  if (hi_hi - hi_lo < 8) {
+    for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+      int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      int c0 = 0, c1 = 0;
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        int v = hub_data[p];
+        if (v >= v_lo && v < v_hi) {
+          if (part_loc[v - v_lo] == 0) ++c0;
+          else ++c1;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        c0 += __shfl_down_sync(0xffffffffu, c0, off);
+        c1 += __shfl_down_sync(0xffffffffu, c1, off);
+      }
+      if (lane == 0) { sm_c0[wid] = c0; sm_c1[wid] = c1; }
+      __syncthreads();
+      if (wid == 0) {
+        int s0 = (lane < nwarps) ? sm_c0[lane] : 0;
+        int s1 = (lane < nwarps) ? sm_c1[lane] : 0;
+        for (int off = nwarps >> 1; off > 0; off >>= 1) {
+          s0 += __shfl_down_sync(0xffffffffu, s0, off);
+          s1 += __shfl_down_sync(0xffffffffu, s1, off);
+        }
+        if (lane == 0) {
+          if (eb == hb && ee == he) {
+            if (s0) loc_s0[hi] = s0;
+            if (s1) loc_s1[hi] = s1;
+          } else {
+            if (s0) atomicAdd(&loc_s0[hi], s0);
+            if (s1) atomicAdd(&loc_s1[hi], s1);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  } else {
+    for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+      int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      if (eb >= ee) continue;
+      int c0 = 0, c1 = 0;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int v = hub_data[p];
+        if (v >= v_lo && v < v_hi) {
+          if (part_loc[v - v_lo] == 0) ++c0;
+          else ++c1;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        c0 += __shfl_down_sync(0xffffffffu, c0, off);
+        c1 += __shfl_down_sync(0xffffffffu, c1, off);
+      }
+      if (lane == 0) {
+        if (eb == hb && ee == he) {
+          if (c0) loc_s0[hi] = c0;
+          if (c1) loc_s1[hi] = c1;
+        } else {
+          if (c0) atomicAdd(&loc_s0[hi], c0);
+          if (c1) atomicAdd(&loc_s1[hi], c1);
+        }
+      }
     }
   }
-  dev_warp_accum_bin_votes(seg, pv == 0, 1, loc_s0, loc_s1);
 }
 
 __global__ void k_pack_hub_s01_send(int n, const int* __restrict__ send_idx,
@@ -208,7 +373,8 @@ __global__ void k_unpack_hub_s01_and_pk(int n, int cap, const int* __restrict__ 
                                         const int* __restrict__ hub_loc_net,
                                         const int* __restrict__ recv_s01,
                                         int* __restrict__ hub_sig0, int* __restrict__ hub_sig1,
-                                        uint32_t* __restrict__ loc_sig_pk) {
+                                        uint32_t* __restrict__ loc_sig_pk,
+                                        uint16_t* __restrict__ loc_sig_pk16) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n) return;
   int hi = send_idx[k];
@@ -216,12 +382,13 @@ __global__ void k_unpack_hub_s01_and_pk(int n, int cap, const int* __restrict__ 
   int s1 = recv_s01[k * 2 + 1];
   hub_sig0[hi] = s0;
   hub_sig1[hi] = s1;
-  if (loc_sig_pk && hub_loc_net) {
+  if ((loc_sig_pk || loc_sig_pk16) && hub_loc_net) {
     int le = hub_loc_net[hi];
     if (le >= 0) {
       int c0 = (s0 < 0) ? 0 : ((s0 > cap) ? cap : s0);
       int c1 = (s1 < 0) ? 0 : ((s1 > cap) ? cap : s1);
-      loc_sig_pk[le] = ((uint32_t)c0 << 16) | (uint32_t)c1;
+      if (loc_sig_pk) loc_sig_pk[le] = ((uint32_t)c0 << 16) | (uint32_t)c1;
+      if (loc_sig_pk16) loc_sig_pk16[le] = (uint16_t)(((uint32_t)c0 << 8) | (uint32_t)c1);
     }
   }
 }
@@ -231,11 +398,22 @@ __global__ void k_sum_cut_owned_hubs(int n_own_h, bool unit_net_w,
                                      const int* __restrict__ own_s01,
                                      unsigned long long* __restrict__ cut_out) {
   int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s >= n_own_h) return;
-  if (own_s01[s * 2 + 0] > 0 && own_s01[s * 2 + 1] > 0) {
+  unsigned long long v = 0ULL;
+  if (s < n_own_h && own_s01[s * 2 + 0] > 0 && own_s01[s * 2 + 1] > 0) {
     int w = (unit_net_w || !owned_hub_w) ? 1 : owned_hub_w[s];
     if (w < 1) w = 1;
-    atomicAdd(cut_out, (unsigned long long)(uint32_t)w);
+    v = (unsigned long long)(uint32_t)w;
+  }
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+  __shared__ unsigned long long sm[kBlockSize / 32];
+  int tid = threadIdx.x;
+  if ((tid & 31) == 0) sm[tid >> 5] = v;
+  __syncthreads();
+  if (tid < 32) {
+    int nw = blockDim.x >> 5;
+    unsigned long long acc = (tid < nw) ? sm[tid] : 0ULL;
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (tid == 0 && acc > 0ULL) atomicAdd(cut_out, acc);
   }
 }
 
@@ -281,6 +459,34 @@ __global__ void k_scatter_boundary_loc_sigs(int n_recv, const int* __restrict__ 
   if (le >= 0) loc_sig_pk[le] = (uint32_t)recv_pk[k];
 }
 
+__global__ void k_pack_owned_loc_sigs16(int n_owned, int cap, const int* __restrict__ owned_loc_net,
+                                        const int* __restrict__ sig0, const int* __restrict__ sig1,
+                                        uint16_t* __restrict__ loc_sig_pk16) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_owned) return;
+  int le = owned_loc_net[i];
+  if (le < 0) return;
+  int s0 = sig0[i];
+  int s1 = sig1[i];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  loc_sig_pk16[le] = (uint16_t)(((uint32_t)s0 << 8) | (uint32_t)s1);
+}
+
+__global__ void k_scatter_boundary_loc_sigs16(int n_recv, const int* __restrict__ recv_loc_idx,
+                                              const int* __restrict__ recv_pk,
+                                              uint16_t* __restrict__ loc_sig_pk16) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_recv) return;
+  int le = recv_loc_idx[k];
+  if (le >= 0) {
+    uint32_t pk = (uint32_t)recv_pk[k];
+    loc_sig_pk16[le] = (uint16_t)(((pk >> 16) << 8) | (pk & 0xffu));
+  }
+}
+
 __global__ void k_fill_ghost_slots(int64_t inc_len, int n_loc_nets,
                                    const int* __restrict__ inc_loc_net,
                                    const uint32_t* __restrict__ loc_sig_pk,
@@ -298,18 +504,50 @@ __global__ void k_fill_ghost_slots(int64_t inc_len, int n_loc_nets,
   g1_flat[idx] = (uint8_t)(pk & 0xffffu);
 }
 
+__global__ void k_fill_ghost_slots16(int64_t inc_len, int n_loc_nets,
+                                     const int* __restrict__ inc_loc_net,
+                                     const uint16_t* __restrict__ loc_sig_pk16,
+                                     uint8_t* __restrict__ g0_flat, uint8_t* __restrict__ g1_flat) {
+  int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= inc_len) return;
+  int le = inc_loc_net[idx];
+  if (le < 0 || le >= n_loc_nets) {
+    g0_flat[idx] = 255;
+    g1_flat[idx] = 255;
+    return;
+  }
+  uint16_t pk = loc_sig_pk16[le];
+  g0_flat[idx] = (uint8_t)(pk >> 8);
+  g1_flat[idx] = (uint8_t)(pk & 0xffu);
+}
+
 // ---------- Adaptive Gain Evaluation Kernels (Thread / Warp / Block per Vertex) ----------
 
-template <bool kPfanout>
+template <bool kPfanout, bool kUsePk16>
 __device__ __forceinline__ void dev_accum_slot_gain(
     int p, int n_loc_nets, bool unit_net_w, const int* __restrict__ inc_loc_net,
     const int* __restrict__ loc_net_w, const uint8_t* __restrict__ g0,
-    const uint8_t* __restrict__ g1, PfLut9 lut, int64_t j, int64_t& gain_acc, uint32_t& bnd_acc) {
-  uint8_t s0 = g0[j], s1 = g1[j];
-  if (s0 == 255 || s1 == 255) return;
+    const uint8_t* __restrict__ g1, const uint16_t* __restrict__ loc_sig_pk16, PfLut9 lut,
+    int64_t j, int64_t& gain_acc, uint32_t& bnd_acc) {
+  uint8_t s0, s1;
+  int le = -1;
+  if constexpr (kUsePk16) {
+    le = inc_loc_net ? inc_loc_net[j] : -1;
+    if (le < 0 || le >= n_loc_nets) return;
+    uint16_t pk = __ldg(&loc_sig_pk16[le]);
+    s0 = (uint8_t)(pk >> 8);
+    s1 = (uint8_t)(pk & 0xffu);
+  } else {
+    s0 = g0[j];
+    s1 = g1[j];
+    if (s0 == 255 || s1 == 255) return;
+  }
   if ((s0 > 0 && s1 > 0) || (p == 0 && s0 == 1) || (p == 1 && s1 == 1)) bnd_acc = 1u;
-  int le = inc_loc_net ? inc_loc_net[j] : -1;
-  int64_t w = (unit_net_w || !loc_net_w || le < 0 || le >= n_loc_nets) ? 1LL : (int64_t)loc_net_w[le];
+  int64_t w = 1LL;
+  if (!unit_net_w && loc_net_w) {
+    if constexpr (!kUsePk16) le = inc_loc_net ? inc_loc_net[j] : -1;
+    if (le >= 0 && le < n_loc_nets) w = (int64_t)loc_net_w[le];
+  }
   if (w < 1) w = 1;
   if constexpr (!kPfanout) {
     if (p == 0) {
@@ -329,22 +567,29 @@ __device__ __forceinline__ void dev_accum_slot_gain(
   }
 }
 
-// Count local vertices per incident-degree bucket (<32, 32..511, >=512) plus monster count (>=8192)
+// Count local vertices per incident-degree bucket (<32, 32..511, >=512) plus monster count & pins
 __global__ void k_count_deg_buckets(int loc, const int64_t* __restrict__ inc_ptr,
-                                    int monster_deg, int* __restrict__ g_cnt4) {
+                                    int monster_deg, int* __restrict__ g_cnt4,
+                                    unsigned long long* __restrict__ g_mpins) {
   __shared__ int sm[4];
+  __shared__ unsigned long long sm_mp;
   int tid = threadIdx.x;
   if (tid < 4) sm[tid] = 0;
+  if (tid == 0) sm_mp = 0ULL;
   __syncthreads();
   int li = blockIdx.x * blockDim.x + tid;
   if (li < loc) {
     int64_t deg = inc_ptr[li + 1] - inc_ptr[li];
     int b = (deg >= 512) ? 2 : ((deg >= 32) ? 1 : 0);
     atomicAdd(&sm[b], 1);
-    if (deg >= (int64_t)monster_deg) atomicAdd(&sm[3], 1);
+    if (deg >= (int64_t)monster_deg) {
+      atomicAdd(&sm[3], 1);
+      atomicAdd(&sm_mp, (unsigned long long)deg);
+    }
   }
   __syncthreads();
   if (tid < 4 && sm[tid] > 0) atomicAdd(&g_cnt4[tid], sm[tid]);
+  if (tid == 0 && sm_mp > 0ULL && g_mpins) atomicAdd(g_mpins, sm_mp);
 }
 
 // Scatter local vertex indices into contiguous small/medium/huge degree ranges
@@ -368,13 +613,14 @@ __global__ void k_scatter_deg_buckets(int loc, const int64_t* __restrict__ inc_p
   if (li < loc) d_ids[sm_base[b] + lpos] = li;
 }
 
-template <bool kPfanout>
+template <bool kPfanout, bool kUsePk16>
 __global__ void k_jet_eval_gains_thread(
     int count, const int* __restrict__ v_list, int n_loc_nets, bool unit_net_w,
     const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
     const int* __restrict__ loc_net_w, const uint8_t* __restrict__ g0,
-    const uint8_t* __restrict__ g1, const int* __restrict__ part_loc, PfLut9 lut,
-    int* __restrict__ out_gains, uint8_t* __restrict__ out_bnd) {
+    const uint8_t* __restrict__ g1, const uint16_t* __restrict__ loc_sig_pk16,
+    const int* __restrict__ part_loc, PfLut9 lut, int* __restrict__ out_gains,
+    uint8_t* __restrict__ out_bnd) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= count) return;
   int li = v_list ? v_list[idx] : idx;
@@ -383,22 +629,21 @@ __global__ void k_jet_eval_gains_thread(
   int64_t gain = 0;
   uint32_t bnd = 0u;
   for (int64_t j = nb; j < ne; ++j) {
-    dev_accum_slot_gain<kPfanout>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0, g1, lut, j,
-                                  gain, bnd);
+    dev_accum_slot_gain<kPfanout, kUsePk16>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0,
+                                            g1, loc_sig_pk16, lut, j, gain, bnd);
   }
   out_gains[li] = clamp_gain_i32(gain);
   out_bnd[li] = (uint8_t)bnd;
 }
 
-template <bool kPfanout>
-__global__ void k_jet_eval_gains_warp(int count, const int* __restrict__ v_list, int n_loc_nets,
-                                      bool unit_net_w, const int64_t* __restrict__ inc_ptr,
-                                      const int* __restrict__ inc_loc_net,
-                                      const int* __restrict__ loc_net_w,
-                                      const uint8_t* __restrict__ g0,
-                                      const uint8_t* __restrict__ g1,
-                                      const int* __restrict__ part_loc, PfLut9 lut,
-                                      int* __restrict__ out_gains, uint8_t* __restrict__ out_bnd) {
+template <bool kPfanout, bool kUsePk16>
+__global__ void k_jet_eval_gains_warp(
+    int count, const int* __restrict__ v_list, int n_loc_nets, bool unit_net_w,
+    const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
+    const int* __restrict__ loc_net_w, const uint8_t* __restrict__ g0,
+    const uint8_t* __restrict__ g1, const uint16_t* __restrict__ loc_sig_pk16,
+    const int* __restrict__ part_loc, PfLut9 lut, int* __restrict__ out_gains,
+    uint8_t* __restrict__ out_bnd) {
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int idx = blockIdx.x * kEvalWarpsPerBlock + wid;
@@ -408,9 +653,10 @@ __global__ void k_jet_eval_gains_warp(int count, const int* __restrict__ v_list,
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
   int64_t gain = 0;
   uint32_t bnd = 0u;
+  #pragma unroll 4
   for (int64_t j = nb + lane; j < ne; j += 32) {
-    dev_accum_slot_gain<kPfanout>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0, g1, lut, j,
-                                  gain, bnd);
+    dev_accum_slot_gain<kPfanout, kUsePk16>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0,
+                                            g1, loc_sig_pk16, lut, j, gain, bnd);
   }
   for (int off = 16; off > 0; off >>= 1) {
     gain += __shfl_down_sync(0xffffffffu, gain, off);
@@ -422,13 +668,14 @@ __global__ void k_jet_eval_gains_warp(int count, const int* __restrict__ v_list,
   }
 }
 
-template <bool kPfanout>
+template <bool kPfanout, bool kUsePk16>
 __global__ void k_jet_eval_gains_block(
     int count, const int* __restrict__ v_list, int n_loc_nets, bool unit_net_w,
     const int64_t* __restrict__ inc_ptr, const int* __restrict__ inc_loc_net,
     const int* __restrict__ loc_net_w, const uint8_t* __restrict__ g0,
-    const uint8_t* __restrict__ g1, const int* __restrict__ part_loc, PfLut9 lut,
-    int* __restrict__ out_gains, uint8_t* __restrict__ out_bnd, int monster_deg) {
+    const uint8_t* __restrict__ g1, const uint16_t* __restrict__ loc_sig_pk16,
+    const int* __restrict__ part_loc, PfLut9 lut, int* __restrict__ out_gains,
+    uint8_t* __restrict__ out_bnd, int monster_deg) {
   int idx = blockIdx.x;
   if (idx >= count) return;
   int li = v_list ? v_list[idx] : idx;
@@ -438,9 +685,10 @@ __global__ void k_jet_eval_gains_block(
   if (monster_deg > 0 && (ne - nb) >= (int64_t)monster_deg) return;
   int64_t gain = 0;
   uint32_t bnd = 0u;
+  #pragma unroll 4
   for (int64_t j = nb + threadIdx.x; j < ne; j += blockDim.x) {
-    dev_accum_slot_gain<kPfanout>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0, g1, lut, j,
-                                  gain, bnd);
+    dev_accum_slot_gain<kPfanout, kUsePk16>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0,
+                                            g1, loc_sig_pk16, lut, j, gain, bnd);
   }
   for (int off = 16; off > 0; off >>= 1) {
     gain += __shfl_down_sync(0xffffffffu, gain, off);
@@ -654,62 +902,12 @@ constexpr int kJetMonsterDeg = 8192;
 constexpr int kJetGainChunk = 4096;
 constexpr int kJetMaxChunks = 262144;
 
-bool build_jet_deg_buckets_impl(cudaStream_t st, int loc, const int64_t* inc_ptr,
-                                JetDegBuckets* out) {
-  out->n_small = out->n_med = out->n_huge = 0;
-  out->identity = true;
-  out->ready = true;
-  out->has_monster = false;
-  if (loc <= 0) return true;
-
-  ScratchBuf<int> d_cnt4;
-  if (!d_cnt4.ensure(4, st) || cudaMemsetAsync(d_cnt4.ptr, 0, 4 * sizeof(int), st) != cudaSuccess) {
-    return false;
-  }
-  k_count_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, kJetMonsterDeg,
-                                                            d_cnt4.ptr);
-  int cnt[4] = {0, 0, 0, 0};
-  if (cudaGetLastError() != cudaSuccess ||
-      cudaMemcpyAsync(cnt, d_cnt4.ptr, 4 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess) {
-    return false;
-  }
-  out->n_small = cnt[0];
-  out->n_med = cnt[1];
-  out->n_huge = cnt[2];
-  out->has_monster = (cnt[3] > 0);
-
-  int non_empty = (cnt[0] > 0) + (cnt[1] > 0) + (cnt[2] > 0);
-  if (non_empty <= 1) {
-    out->identity = true;
-    return true;
-  }
-  out->identity = false;
-  int off[3] = {0, cnt[0], cnt[0] + cnt[1]};
-  if (!out->d_ids.ensure((size_t)loc, st) ||
-      cudaMemcpyAsync(d_cnt4.ptr, off, 3 * sizeof(int), cudaMemcpyHostToDevice, st) !=
-          cudaSuccess) {
-    return false;
-  }
-  k_scatter_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, d_cnt4.ptr,
-                                                              out->d_ids.ptr);
-  return cudaGetLastError() == cudaSuccess;
-}
-
-bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
-                         const int* owned_ext = nullptr,
-                         ScratchBuf<uint32_t>* opt_loc_sig_pk = nullptr,
-                         bool fill_ghosts = true);
-
 __global__ void k_reserve_monster_chunks(int n_huge, const int* __restrict__ v_list,
                                          const int64_t* __restrict__ inc_ptr, int monster_deg,
                                          int chunk_sz, int max_chunks, int* __restrict__ cursor,
                                          int* __restrict__ overflow, int* __restrict__ chunk_i,
                                          int64_t* __restrict__ chunk_lo,
-                                         int64_t* __restrict__ chunk_hi,
-                                         int64_t* __restrict__ partial_gain,
-                                         int* __restrict__ partial_bnd) {
+                                         int64_t* __restrict__ chunk_hi) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_huge) return;
   int li = v_list ? v_list[i] : i;
@@ -717,8 +915,6 @@ __global__ void k_reserve_monster_chunks(int n_huge, const int* __restrict__ v_l
   int64_t ne = inc_ptr[li + 1];
   int64_t deg = ne - nb;
   if (deg < (int64_t)monster_deg) return;
-  partial_gain[i] = 0;
-  partial_bnd[i] = 0;
   int nch = (int)((deg + chunk_sz - 1) / chunk_sz);
   int base = atomicAdd(cursor, nch);
   if (base > max_chunks || nch > max_chunks - base) {
@@ -735,13 +931,109 @@ __global__ void k_reserve_monster_chunks(int n_huge, const int* __restrict__ v_l
   }
 }
 
-template <bool kPfanout>
+bool build_jet_deg_buckets_impl(cudaStream_t st, int loc, const int64_t* inc_ptr,
+                                JetDegBuckets* out) {
+  out->n_small = out->n_med = out->n_huge = 0;
+  out->monster_deg = 0;
+  out->n_chunks = 0;
+  out->identity = true;
+  out->ready = true;
+  out->has_monster = false;
+  out->d_chunk_i.reset();
+  out->d_chunk_lo.reset();
+  out->d_chunk_hi.reset();
+  if (loc <= 0) return true;
+
+  ScratchBuf<int> d_cnt4;
+  ScratchBuf<unsigned long long> d_mpins;
+  if (!d_cnt4.ensure(4, st) || !d_mpins.ensure(1, st) ||
+      cudaMemsetAsync(d_cnt4.ptr, 0, 4 * sizeof(int), st) != cudaSuccess ||
+      cudaMemsetAsync(d_mpins.ptr, 0, sizeof(unsigned long long), st) != cudaSuccess) {
+    return false;
+  }
+  k_count_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, kJetMonsterDeg,
+                                                            d_cnt4.ptr, d_mpins.ptr);
+  int cnt[4] = {0, 0, 0, 0};
+  unsigned long long tot_mpins = 0ULL;
+  if (cudaGetLastError() != cudaSuccess ||
+      cudaMemcpyAsync(cnt, d_cnt4.ptr, 4 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+          cudaSuccess ||
+      cudaMemcpyAsync(&tot_mpins, d_mpins.ptr, sizeof(unsigned long long), cudaMemcpyDeviceToHost,
+                      st) != cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  out->n_small = cnt[0];
+  out->n_med = cnt[1];
+  out->n_huge = cnt[2];
+  out->has_monster = (cnt[3] > 0);
+
+  int non_empty = (cnt[0] > 0) + (cnt[1] > 0) + (cnt[2] > 0);
+  if (non_empty <= 1) {
+    out->identity = true;
+  } else {
+    out->identity = false;
+    int off[3] = {0, cnt[0], cnt[0] + cnt[1]};
+    if (!out->d_ids.ensure((size_t)loc, st) ||
+        cudaMemcpyAsync(d_cnt4.ptr, off, 3 * sizeof(int), cudaMemcpyHostToDevice, st) !=
+            cudaSuccess) {
+      return false;
+    }
+    k_scatter_deg_buckets<<<grid_for(loc), kBlockSize, 0, st>>>(loc, inc_ptr, d_cnt4.ptr,
+                                                                out->d_ids.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+
+  // Precompute monster chunks once per level with dynamic chunk size so chunk_cap never overflows.
+  if (out->n_huge > 0 && out->has_monster && tot_mpins > 0ULL) {
+    int n_mon = cnt[3];
+    int chunk_cap = std::max<int>(kJetMaxChunks, n_mon * 2);
+    int max_base = std::max<int>(1, chunk_cap - n_mon);
+    int64_t need_chunk = ((int64_t)tot_mpins + (int64_t)max_base - 1) / (int64_t)max_base;
+    int chunk_sz = (need_chunk > (int64_t)kJetGainChunk) ? (int)need_chunk : kJetGainChunk;
+    ScratchBuf<int> d_flag;
+    if (!d_flag.ensure(2, st) || !out->d_chunk_i.ensure((size_t)chunk_cap, st) ||
+        !out->d_chunk_lo.ensure((size_t)chunk_cap, st) ||
+        !out->d_chunk_hi.ensure((size_t)chunk_cap, st) ||
+        cudaMemsetAsync(d_flag.ptr, 0, 2 * sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_reserve_monster_chunks<<<grid_for(out->n_huge), kBlockSize, 0, st>>>(
+        out->n_huge, out->huge_ptr(), inc_ptr, kJetMonsterDeg, chunk_sz, chunk_cap, d_flag.ptr,
+        d_flag.ptr + 1, out->d_chunk_i.ptr, out->d_chunk_lo.ptr, out->d_chunk_hi.ptr);
+    int hflag[2] = {0, 0};
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(hflag, d_flag.ptr, 2 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (hflag[1] == 0 && hflag[0] > 0 && hflag[0] <= chunk_cap) {
+      out->monster_deg = kJetMonsterDeg;
+      out->n_chunks = hflag[0];
+    } else {
+      out->d_chunk_i.reset();
+      out->d_chunk_lo.reset();
+      out->d_chunk_hi.reset();
+    }
+  }
+  return true;
+}
+
+bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
+                         const int* owned_ext = nullptr,
+                         ScratchBuf<uint32_t>* opt_loc_sig_pk = nullptr,
+                         bool fill_ghosts = true,
+                         ScratchBuf<uint16_t>* opt_loc_sig_pk16 = nullptr);
+
+template <bool kPfanout, bool kUsePk16>
 __global__ void k_jet_eval_gains_chunk(
     int n_chunks, const int* __restrict__ v_list, const int* __restrict__ chunk_i,
     const int64_t* __restrict__ chunk_lo, const int64_t* __restrict__ chunk_hi, int n_loc_nets,
     bool unit_net_w, const int* __restrict__ inc_loc_net, const int* __restrict__ loc_net_w,
-    const uint8_t* __restrict__ g0, const uint8_t* __restrict__ g1, const int* __restrict__ part_loc,
-    PfLut9 lut, int64_t* __restrict__ partial_gain, int* __restrict__ partial_bnd) {
+    const uint8_t* __restrict__ g0, const uint8_t* __restrict__ g1,
+    const uint16_t* __restrict__ loc_sig_pk16, const int* __restrict__ part_loc, PfLut9 lut,
+    int64_t* __restrict__ partial_gain, int* __restrict__ partial_bnd) {
   int c = blockIdx.x;
   if (c >= n_chunks) return;
   int hi = chunk_i[c];
@@ -751,9 +1043,10 @@ __global__ void k_jet_eval_gains_chunk(
   int64_t ne = chunk_hi[c];
   int64_t gain = 0;
   uint32_t bnd = 0u;
+  #pragma unroll 4
   for (int64_t j = nb + threadIdx.x; j < ne; j += blockDim.x) {
-    dev_accum_slot_gain<kPfanout>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0, g1, lut, j,
-                                  gain, bnd);
+    dev_accum_slot_gain<kPfanout, kUsePk16>(p, n_loc_nets, unit_net_w, inc_loc_net, loc_net_w, g0,
+                                            g1, loc_sig_pk16, lut, j, gain, bnd);
   }
   for (int off = 16; off > 0; off >>= 1) {
     gain += __shfl_down_sync(0xffffffffu, gain, off);
@@ -797,63 +1090,47 @@ __global__ void k_jet_store_monster(int n_huge, const int* __restrict__ v_list,
   out_bnd[li] = partial_bnd[i] ? 1 : 0;
 }
 
-template <bool kPfanout>
+template <bool kPfanout, bool kUsePk16>
 bool launch_eval_gains(const gpu::DeviceDistGraph& g, cudaStream_t st, const JetDegBuckets& b,
-                       PfLut9 lut, int* d_gains, uint8_t* d_bnd) {
+                       const uint16_t* loc_sig_pk16, PfLut9 lut, int* d_gains, uint8_t* d_bnd) {
   if (b.n_small > 0) {
-    k_jet_eval_gains_thread<kPfanout><<<grid_for(b.n_small), kBlockSize, 0, st>>>(
+    k_jet_eval_gains_thread<kPfanout, kUsePk16><<<grid_for(b.n_small), kBlockSize, 0, st>>>(
         b.n_small, b.small_ptr(), g.n_loc_nets, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
-        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr, lut, d_gains, d_bnd);
+        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, loc_sig_pk16, g.part.ptr, lut, d_gains,
+        d_bnd);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (b.n_med > 0) {
     int wblocks = (b.n_med + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
-    k_jet_eval_gains_warp<kPfanout><<<wblocks, kEvalWarpThreads, 0, st>>>(
+    k_jet_eval_gains_warp<kPfanout, kUsePk16><<<wblocks, kEvalWarpThreads, 0, st>>>(
         b.n_med, b.med_ptr(), g.n_loc_nets, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
-        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr, lut, d_gains, d_bnd);
+        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, loc_sig_pk16, g.part.ptr, lut, d_gains,
+        d_bnd);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  int monster_deg = 0;
-  int n_chunks = 0;
-  ScratchBuf<int> d_flag, d_chunk_i, d_partial_bnd;
-  ScratchBuf<int64_t> d_chunk_lo, d_chunk_hi, d_partial_gain;
-  if (b.n_huge > 0 && b.has_monster) {
-    if (!d_flag.ensure(2, st) || !d_chunk_i.ensure((size_t)kJetMaxChunks, st) ||
-        !d_chunk_lo.ensure((size_t)kJetMaxChunks, st) ||
-        !d_chunk_hi.ensure((size_t)kJetMaxChunks, st) ||
-        !d_partial_gain.ensure((size_t)b.n_huge, st) ||
-        !d_partial_bnd.ensure((size_t)b.n_huge, st) ||
-        cudaMemsetAsync(d_flag.ptr, 0, 2 * sizeof(int), st) != cudaSuccess) {
-      return false;
-    }
-    k_reserve_monster_chunks<<<grid_for(b.n_huge), kBlockSize, 0, st>>>(
-        b.n_huge, b.huge_ptr(), g.inc_ptr.ptr, kJetMonsterDeg, kJetGainChunk, kJetMaxChunks,
-        d_flag.ptr, d_flag.ptr + 1, d_chunk_i.ptr, d_chunk_lo.ptr, d_chunk_hi.ptr,
-        d_partial_gain.ptr, d_partial_bnd.ptr);
-    int hflag[2] = {0, 0};
-    if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(hflag, d_flag.ptr, 2 * sizeof(int), cudaMemcpyDeviceToHost, st) !=
-            cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-      return false;
-    }
-    if (hflag[1] == 0 && hflag[0] > 0 && hflag[0] <= kJetMaxChunks) {
-      monster_deg = kJetMonsterDeg;
-      n_chunks = hflag[0];
-    }
-  }
+  int monster_deg = b.monster_deg;
+  int n_chunks = b.n_chunks;
   if (b.n_huge > 0) {
-    k_jet_eval_gains_block<kPfanout><<<b.n_huge, kEvalWarpThreads, 0, st>>>(
+    k_jet_eval_gains_block<kPfanout, kUsePk16><<<b.n_huge, kEvalWarpThreads, 0, st>>>(
         b.n_huge, b.huge_ptr(), g.n_loc_nets, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
-        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr, lut, d_gains, d_bnd,
-        monster_deg);
+        g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, loc_sig_pk16, g.part.ptr, lut, d_gains,
+        d_bnd, monster_deg);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  if (n_chunks > 0) {
-    k_jet_eval_gains_chunk<kPfanout><<<n_chunks, kEvalWarpThreads, 0, st>>>(
-        n_chunks, b.huge_ptr(), d_chunk_i.ptr, d_chunk_lo.ptr, d_chunk_hi.ptr, g.n_loc_nets,
-        g.unit_net_w, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr, g.part.ptr,
-        lut, d_partial_gain.ptr, d_partial_bnd.ptr);
+  if (n_chunks > 0 && b.n_huge > 0) {
+    ScratchBuf<int64_t> d_partial_gain;
+    ScratchBuf<int> d_partial_bnd;
+    if (!d_partial_gain.ensure((size_t)b.n_huge, st) ||
+        !d_partial_bnd.ensure((size_t)b.n_huge, st) ||
+        cudaMemsetAsync(d_partial_gain.ptr, 0, (size_t)b.n_huge * sizeof(int64_t), st) !=
+            cudaSuccess ||
+        cudaMemsetAsync(d_partial_bnd.ptr, 0, (size_t)b.n_huge * sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_jet_eval_gains_chunk<kPfanout, kUsePk16><<<n_chunks, kEvalWarpThreads, 0, st>>>(
+        n_chunks, b.huge_ptr(), b.d_chunk_i.ptr, b.d_chunk_lo.ptr, b.d_chunk_hi.ptr, g.n_loc_nets,
+        g.unit_net_w, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.g0_flat.ptr, g.g1_flat.ptr,
+        loc_sig_pk16, g.part.ptr, lut, d_partial_gain.ptr, d_partial_bnd.ptr);
     k_jet_store_monster<<<grid_for(b.n_huge), kBlockSize, 0, st>>>(
         b.n_huge, b.huge_ptr(), g.inc_ptr.ptr, monster_deg, d_partial_gain.ptr, d_partial_bnd.ptr,
         d_gains, d_bnd);
@@ -864,7 +1141,7 @@ bool launch_eval_gains(const gpu::DeviceDistGraph& g, cudaStream_t st, const Jet
 
 bool eval_gains_local(const gpu::DeviceDistGraph& g, cudaStream_t st, int loc, int p_q10,
                       const JetDegBuckets* opt_buckets, ScratchBuf<int>* out_gains,
-                      ScratchBuf<uint8_t>* out_bnd) {
+                      ScratchBuf<uint8_t>* out_bnd, const uint16_t* opt_loc_sig_pk16 = nullptr) {
   if (!out_gains->ensure((size_t)loc, st) || !out_bnd->ensure((size_t)loc, st)) return false;
   if (loc <= 0) return true;
   JetDegBuckets tmp_buckets;
@@ -873,10 +1150,18 @@ bool eval_gains_local(const gpu::DeviceDistGraph& g, cudaStream_t st, int loc, i
     if (!build_jet_deg_buckets(st, loc, g.inc_ptr.ptr, &tmp_buckets)) return false;
     b = &tmp_buckets;
   }
+  const bool use_pk16 = (opt_loc_sig_pk16 != nullptr && g.n_loc_nets > 0);
   if (p_q10 >= 1024 || (g.inc_loc_net.len == 0 && g.inc_data.len == 0)) {
-    return launch_eval_gains<false>(g, st, *b, PfLut9{}, out_gains->ptr, out_bnd->ptr);
+    return use_pk16 ? launch_eval_gains<false, true>(g, st, *b, opt_loc_sig_pk16, PfLut9{},
+                                                     out_gains->ptr, out_bnd->ptr)
+                    : launch_eval_gains<false, false>(g, st, *b, nullptr, PfLut9{}, out_gains->ptr,
+                                                      out_bnd->ptr);
   }
-  return launch_eval_gains<true>(g, st, *b, make_pf_lut(p_q10), out_gains->ptr, out_bnd->ptr);
+  PfLut9 lut = make_pf_lut(p_q10);
+  return use_pk16 ? launch_eval_gains<true, true>(g, st, *b, opt_loc_sig_pk16, lut, out_gains->ptr,
+                                                  out_bnd->ptr)
+                  : launch_eval_gains<true, false>(g, st, *b, nullptr, lut, out_gains->ptr,
+                                                   out_bnd->ptr);
 }
 
 // Owner-routed 2-way hub reduction. Requires g.has_hub_plan.
@@ -884,7 +1169,7 @@ bool eval_gains_local(const gpu::DeviceDistGraph& g, cudaStream_t st, int loc, i
 bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& g, int v_lo,
                           int v_hi, int cap, bool scatter_back, ScratchBuf<int>* out_own_s01,
                           gpu::DevBuf<int>* opt_hub_sig0, gpu::DevBuf<int>* opt_hub_sig1,
-                          uint32_t* opt_loc_sig_pk) {
+                          uint32_t* opt_loc_sig_pk, uint16_t* opt_loc_sig_pk16 = nullptr) {
   cudaStream_t st = dc.stream;
   int n_hubs = (int)g.hub_ids.len;
   if (!g.any_sharded_hubs) {
@@ -904,7 +1189,8 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
     }
     int64_t tot_hp = (int64_t)g.hub_data.len;
     if (tot_hp > 0 && g.n > 0) {
-      k_accum_hub_sig_local<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
+      int n_tiles = (int)((tot_hp + kSigTilePins - 1) / kSigTilePins);
+      k_accum_hub_sig_local<<<n_tiles, kBlockSize, 0, st>>>(
           tot_hp, n_hubs, v_lo, v_hi, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr, d_loc_s0.ptr,
           d_loc_s1.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
@@ -922,7 +1208,7 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
         }
         k_unpack_hub_s01_and_pk<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
             n_hubs, cap, g.hub_send_idx.ptr, g.hub_loc_net.ptr, out_own_s01->ptr,
-            opt_hub_sig0->ptr, opt_hub_sig1->ptr, opt_loc_sig_pk);
+            opt_hub_sig0->ptr, opt_hub_sig1->ptr, opt_loc_sig_pk, opt_loc_sig_pk16);
       }
       if (cudaGetLastError() != cudaSuccess) return false;
     } else {
@@ -986,7 +1272,7 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
       if (n_hubs > 0 && d_back_s01.len == (size_t)n_hubs * 2) {
         k_unpack_hub_s01_and_pk<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
             n_hubs, cap, g.hub_send_idx.ptr, g.hub_loc_net.ptr, d_back_s01.ptr, opt_hub_sig0->ptr,
-            opt_hub_sig1->ptr, opt_loc_sig_pk);
+            opt_hub_sig1->ptr, opt_loc_sig_pk, opt_loc_sig_pk16);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
     }
@@ -999,7 +1285,8 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
 
 bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_gain,
                   uint64_t round_seed, int p_q10, int bins, const JetDegBuckets* buckets,
-                  const int* owned_ext, int* moved_out) {
+                  const int* owned_ext, int* moved_out, ScratchBuf<uint16_t>* opt_pk16 = nullptr,
+                  int* opt_pk16_bins = nullptr) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   if (g->n <= 1) return true;
@@ -1007,7 +1294,15 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   StageClock jet_clk(js.ms, js.n);
 
   int req_bins = std::max(2, bins);
-  if (!(g->has_ghosts && g->ghost_bins >= req_bins)) {
+  if (opt_pk16 && opt_pk16_bins) {
+    if (*opt_pk16_bins < req_bins) {
+      if (!refresh_ghosts_impl(dc, g, req_bins, nullptr, owned_ext, nullptr, /*fill_ghosts=*/false,
+                               opt_pk16)) {
+        return false;
+      }
+      *opt_pk16_bins = req_bins;
+    }
+  } else if (!(g->has_ghosts && g->ghost_bins >= req_bins)) {
     if (!refresh_ghosts_impl(dc, g, req_bins, nullptr, owned_ext)) return false;
   }
   int v_lo = 0, v_hi = 0, loc = 0;
@@ -1015,7 +1310,8 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 
   ScratchBuf<int> d_gains, d_loc_active, d_act_cnt;
   ScratchBuf<uint8_t> d_bnd;
-  if (!eval_gains_local(*g, st, loc, p_q10, buckets, &d_gains, &d_bnd) ||
+  const uint16_t* pk16_ptr = (opt_pk16 && opt_pk16_bins) ? opt_pk16->ptr : nullptr;
+  if (!eval_gains_local(*g, st, loc, p_q10, buckets, &d_gains, &d_bnd, pk16_ptr) ||
       !d_loc_active.ensure((size_t)loc, st) || !d_act_cnt.ensure(1, st) ||
       cudaMemsetAsync(d_act_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
     return false;
@@ -1096,13 +1392,15 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
       cudaStreamSynchronize(st) != cudaSuccess) {
     return false;
   }
-  g->has_ghosts = false;
-  g->ghost_bins = 0;
-
   int glob_moved = loc_moved;
   if (dc.nranks > 1) {
     gpu::ScopedMpiCtrlProf _mp(dc);
     MPI_Allreduce(&loc_moved, &glob_moved, 1, MPI_INT, MPI_SUM, dc.comm);
+  }
+  if (glob_moved > 0) {
+    g->has_ghosts = false;
+    g->ghost_bins = 0;
+    if (opt_pk16_bins) *opt_pk16_bins = 0;
   }
   if (moved_out) *moved_out = glob_moved;
   return true;
@@ -1110,7 +1408,7 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 
 bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
                          const int* owned_ext, ScratchBuf<uint32_t>* opt_loc_sig_pk,
-                         bool fill_ghosts) {
+                         bool fill_ghosts, ScratchBuf<uint16_t>* opt_loc_sig_pk16) {
   StageSlot rs = stage_slot(&StageAcc::refresh_ms, &StageAcc::n_refresh);
   StageClock refresh_clk(rs.ms, rs.n);
   if (!g) return false;
@@ -1139,29 +1437,53 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
     return false;
   }
   if (n_owned > 0 && tot_owned > 0 && g->n > 0) {
-    k_count_owned_sig_pins<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
-        tot_owned, n_owned, g->n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, g->owned_ptr.ptr,
-        g->owned_data.ptr, owned_ext, part_ext_ptr, g->owned_sig0.ptr, g->owned_sig1.ptr);
+    SortedI32Buckets ghost_bkt;
+    if (!owned_ext) {
+      if (!build_sorted_i32_buckets(st, n_ghost, g->n, ghost_gid_ptr, &ghost_bkt)) return false;
+    }
+    int n_tiles = (int)((tot_owned + kSigTilePins - 1) / kSigTilePins);
+    k_count_owned_sig_pins<<<n_tiles, kBlockSize, 0, st>>>(
+        tot_owned, n_owned, g->n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
+        ghost_bkt.bkt_num, ghost_bkt.shift, g->owned_ptr.ptr, g->owned_data.ptr, owned_ext,
+        part_ext_ptr, g->owned_sig0.ptr, g->owned_sig1.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
   int n_loc_nets = g->n_loc_nets;
+  const bool use_pk16 = (!opt_loc_sig_pk && cap <= 254);
   ScratchBuf<uint32_t> local_sig_pk_buf;
+  ScratchBuf<uint16_t> local_sig_pk16_buf;
   ScratchBuf<uint32_t>& d_loc_sig_pk = opt_loc_sig_pk ? *opt_loc_sig_pk : local_sig_pk_buf;
+  ScratchBuf<uint16_t>& d_loc_sig_pk16 = opt_loc_sig_pk16 ? *opt_loc_sig_pk16 : local_sig_pk16_buf;
   if (n_loc_nets > 0) {
-    if (!d_loc_sig_pk.ensure((size_t)n_loc_nets, st) ||
-        cudaMemsetAsync(d_loc_sig_pk.ptr, 0, (size_t)n_loc_nets * sizeof(uint32_t), st) !=
-            cudaSuccess) {
-      return false;
+    if (use_pk16) {
+      if (!d_loc_sig_pk16.ensure((size_t)n_loc_nets, st) ||
+          cudaMemsetAsync(d_loc_sig_pk16.ptr, 0, (size_t)n_loc_nets * sizeof(uint16_t), st) !=
+              cudaSuccess) {
+        return false;
+      }
+      if (n_owned > 0) {
+        k_pack_owned_loc_sigs16<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+            n_owned, cap, g->owned_loc_net.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
+            d_loc_sig_pk16.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    } else {
+      if (!d_loc_sig_pk.ensure((size_t)n_loc_nets, st) ||
+          cudaMemsetAsync(d_loc_sig_pk.ptr, 0, (size_t)n_loc_nets * sizeof(uint32_t), st) !=
+              cudaSuccess) {
+        return false;
+      }
+      if (n_owned > 0) {
+        k_pack_owned_loc_sigs<<<grid_for(n_owned), kBlockSize, 0, st>>>(
+            n_owned, cap, g->owned_loc_net.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
+            d_loc_sig_pk.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
     }
-    if (n_owned > 0) {
-      k_pack_owned_loc_sigs<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-          n_owned, cap, g->owned_loc_net.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
-          d_loc_sig_pk.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-    }
-  } else if (opt_loc_sig_pk) {
-    opt_loc_sig_pk->reset();
+  } else {
+    if (opt_loc_sig_pk) opt_loc_sig_pk->reset();
+    if (opt_loc_sig_pk16) opt_loc_sig_pk16->reset();
   }
 
   // Push boundary owned nets with the precomputed alltoallv plan.
@@ -1181,8 +1503,13 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
     }
     int n_recv = (int)d_recv_pk.len;
     if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
-      k_scatter_boundary_loc_sigs<<<grid_for(n_recv), kBlockSize, 0, st>>>(
-          n_recv, g->net_recv_loc_idx.ptr, d_recv_pk.ptr, d_loc_sig_pk.ptr);
+      if (use_pk16) {
+        k_scatter_boundary_loc_sigs16<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            n_recv, g->net_recv_loc_idx.ptr, d_recv_pk.ptr, d_loc_sig_pk16.ptr);
+      } else {
+        k_scatter_boundary_loc_sigs<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            n_recv, g->net_recv_loc_idx.ptr, d_recv_pk.ptr, d_loc_sig_pk.ptr);
+      }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     if (cudaStreamSynchronize(st) != cudaSuccess) return false;
@@ -1192,7 +1519,8 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
   ScratchBuf<int> d_own_hub_s01;
   if (!reduce_hub_2way_sigs(dc, *g, v_lo, v_hi, cap, /*scatter_back=*/true, &d_own_hub_s01,
                             &g->hub_sig0, &g->hub_sig1,
-                            n_loc_nets > 0 ? d_loc_sig_pk.ptr : nullptr)) {
+                            (!use_pk16 && n_loc_nets > 0) ? d_loc_sig_pk.ptr : nullptr,
+                            (use_pk16 && n_loc_nets > 0) ? d_loc_sig_pk16.ptr : nullptr)) {
     return false;
   }
 
@@ -1223,9 +1551,15 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
     size_t inc_len = (g->inc_loc_net.len > 0) ? g->inc_loc_net.len : g->inc_data.len;
     if (inc_len > 0 && n_loc_nets > 0) {
       if (!g->g0_flat.ensure(inc_len) || !g->g1_flat.ensure(inc_len)) return false;
-      k_fill_ghost_slots<<<grid_for((int64_t)inc_len), kBlockSize, 0, st>>>(
-          (int64_t)inc_len, n_loc_nets, g->inc_loc_net.ptr, d_loc_sig_pk.ptr, g->g0_flat.ptr,
-          g->g1_flat.ptr);
+      if (use_pk16) {
+        k_fill_ghost_slots16<<<grid_for((int64_t)inc_len), kBlockSize, 0, st>>>(
+            (int64_t)inc_len, n_loc_nets, g->inc_loc_net.ptr, d_loc_sig_pk16.ptr,
+            g->g0_flat.ptr, g->g1_flat.ptr);
+      } else {
+        k_fill_ghost_slots<<<grid_for((int64_t)inc_len), kBlockSize, 0, st>>>(
+            (int64_t)inc_len, n_loc_nets, g->inc_loc_net.ptr, d_loc_sig_pk.ptr, g->g0_flat.ptr,
+            g->g1_flat.ptr);
+      }
       if (cudaGetLastError() != cudaSuccess) return false;
     } else {
       g->g0_flat.reset();
@@ -1264,10 +1598,15 @@ bool build_owned_ext_scratch(const DeviceComm& dc, const DeviceDistGraph& g,
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, g, dc.rank, &v_lo, &v_hi, &loc)) return false;
   int64_t tot_pins = (int64_t)g.owned_data.len;
-  if (!d_owned_ext->ensure((size_t)tot_pins, st)) return false;
+  SortedI32Buckets ghost_bkt;
+  if (!build_sorted_i32_buckets(st, g.vtx_halo.n_ghost, g.n, g.vtx_halo.ghost_gid.ptr,
+                                &ghost_bkt) ||
+      !d_owned_ext->ensure((size_t)tot_pins, st)) {
+    return false;
+  }
   k_build_owned_ext<<<grid_for(tot_pins), kBlockSize, 0, st>>>(
-      tot_pins, g.n, v_lo, v_hi, loc, g.vtx_halo.ghost_gid.ptr, g.vtx_halo.n_ghost,
-      g.owned_data.ptr, d_owned_ext->ptr);
+      tot_pins, g.n, v_lo, v_hi, loc, g.vtx_halo.ghost_gid.ptr, g.vtx_halo.n_ghost, ghost_bkt.ptr(),
+      ghost_bkt.bkt_num, ghost_bkt.shift, g.owned_data.ptr, d_owned_ext->ptr);
   return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1423,9 +1762,10 @@ bool apply_bucket_prefix_rebal(const DeviceComm& dc, DeviceDistGraph* g, int v_l
   return true;
 }
 
-bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int over_p,
-                               int64_t excess_w, bool gggp_mode, bool fallback_all,
-                               const JetDegBuckets* buckets, int* moved_out) {
+bool select_bucket_prefix_step_pk16(const DeviceComm& dc, DeviceDistGraph* g, int over_p,
+                                    int64_t excess_w, bool gggp_mode, bool fallback_all,
+                                    const JetDegBuckets* buckets, int* moved_out,
+                                    const uint16_t* opt_pk16_ptr) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   int v_lo = 0, v_hi = 0, loc = 0;
@@ -1434,7 +1774,7 @@ bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int ove
   ScratchBuf<int> d_gains, d_bucket;
   ScratchBuf<uint8_t> d_bnd;
   ScratchBuf<unsigned long long> d_loc_bw;
-  if (!eval_gains_local(*g, st, loc, 1024, buckets, &d_gains, &d_bnd) ||
+  if (!eval_gains_local(*g, st, loc, 1024, buckets, &d_gains, &d_bnd, opt_pk16_ptr) ||
       !d_bucket.ensure((size_t)loc, st) || !d_loc_bw.ensure(64, st) ||
       cudaMemsetAsync(d_loc_bw.ptr, 0, 64 * sizeof(unsigned long long), st) != cudaSuccess) {
     return false;
@@ -1453,6 +1793,13 @@ bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int ove
 
   return apply_bucket_prefix_rebal(dc, g, v_lo, loc, excess_w, d_loc_bw.ptr, d_bucket.ptr,
                                    d_gains.ptr, nullptr, moved_out, !gggp_mode);
+}
+
+bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int over_p,
+                               int64_t excess_w, bool gggp_mode, bool fallback_all,
+                               const JetDegBuckets* buckets, int* moved_out) {
+  return select_bucket_prefix_step_pk16(dc, g, over_p, excess_w, gggp_mode, fallback_all, buckets,
+                                        moved_out, nullptr);
 }
 
 }  // namespace detail
@@ -1519,9 +1866,13 @@ bool device_cut_connectivity(const DeviceComm& dc, const DeviceDistGraph& g, int
         cudaMemsetAsync(d_sig1.ptr, 0, (size_t)n_owned * sizeof(int), st) != cudaSuccess) {
       return false;
     }
-    k_count_owned_sig_pins<<<grid_for(tot_owned), kBlockSize, 0, st>>>(
-        tot_owned, n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, g.owned_ptr.ptr,
-        g.owned_data.ptr, nullptr, part_ext_ptr, d_sig0.ptr, d_sig1.ptr);
+    SortedI32Buckets ghost_bkt;
+    if (!build_sorted_i32_buckets(st, n_ghost, g.n, ghost_gid_ptr, &ghost_bkt)) return false;
+    int n_tiles = (int)((tot_owned + kSigTilePins - 1) / kSigTilePins);
+    k_count_owned_sig_pins<<<n_tiles, kBlockSize, 0, st>>>(
+        tot_owned, n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
+        ghost_bkt.bkt_num, ghost_bkt.shift, g.owned_ptr.ptr, g.owned_data.ptr, nullptr,
+        part_ext_ptr, d_sig0.ptr, d_sig1.ptr);
     k_sum_cut_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
         n_owned, g.unit_net_w, g.owned_w.ptr, d_sig0.ptr, d_sig1.ptr,
         reinterpret_cast<unsigned long long*>(d_cut.ptr));
@@ -1677,7 +2028,9 @@ bool device_refresh_ghosts(const DeviceComm& dc, DeviceDistGraph* g, int bins) {
 }
 
 bool rebalance_with_buckets(const DeviceComm& dc, DeviceDistGraph* g, const RefineParams& params,
-                            const JetDegBuckets* buckets, const int* owned_ext, int* moved_out) {
+                            const JetDegBuckets* buckets, const int* owned_ext, int* moved_out,
+                            ScratchBuf<uint16_t>* opt_pk16 = nullptr,
+                            int* opt_pk16_bins = nullptr) {
   if (!g) return false;
   if (moved_out) *moved_out = 0;
   if (g->n <= 1) return true;
@@ -1695,12 +2048,27 @@ bool rebalance_with_buckets(const DeviceComm& dc, DeviceDistGraph* g, const Refi
     over_p = 1;
   if (over_p < 0) return true;
 
-  if (!(g->has_ghosts && g->ghost_bins >= kDefaultGhostBins)) {
+  if (opt_pk16 && opt_pk16_bins) {
+    if (*opt_pk16_bins < kDefaultGhostBins) {
+      if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, owned_ext, nullptr,
+                               /*fill_ghosts=*/false, opt_pk16)) {
+        return false;
+      }
+      *opt_pk16_bins = kDefaultGhostBins;
+    }
+  } else if (!(g->has_ghosts && g->ghost_bins >= kDefaultGhostBins)) {
     if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, owned_ext)) return false;
   }
   int64_t excess = std::max<int64_t>(1, ((over_p == 0) ? w0 : w1) - (int64_t)std::floor(cap));
-  return select_bucket_prefix_step(dc, g, over_p, excess, /*gggp_mode=*/false,
-                                   /*fallback_all=*/false, buckets, moved_out);
+  int local_mv = 0;
+  const uint16_t* pk16_ptr = (opt_pk16 && opt_pk16_bins) ? opt_pk16->ptr : nullptr;
+  if (!select_bucket_prefix_step_pk16(dc, g, over_p, excess, /*gggp_mode=*/false,
+                                      /*fallback_all=*/false, buckets, &local_mv, pk16_ptr)) {
+    return false;
+  }
+  if (local_mv > 0 && opt_pk16_bins) *opt_pk16_bins = 0;
+  if (moved_out) *moved_out = local_mv;
+  return true;
 }
 
 bool device_rebalance(const DeviceComm& dc, DeviceDistGraph* g, const RefineParams& params,
@@ -1718,15 +2086,21 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
   ScratchBuf<int> d_owned_ext;
   if (!build_owned_ext_scratch(dc, *g, &d_owned_ext)) return false;
 
+  ScratchBuf<uint16_t> d_pk16;
+  int pk16_bins = 0;
   int64_t w0 = 0, w1 = 0, best_cut = 0;
-  if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, &best_cut, d_owned_ext.ptr) ||
+  if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, &best_cut, d_owned_ext.ptr, nullptr,
+                           /*fill_ghosts=*/false, &d_pk16) ||
       !device_part_weights(dc, *g, &w0, &w1)) {
     return false;
   }
+  pk16_bins = kDefaultGhostBins;
+  int64_t cur_cut_known = best_cut;
   int64_t tot = w0 + w1;
   double cap = (1.0 + params.eps) * (double)tot / 2.0;
   bool best_bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
   bool cur_bal = best_bal;
+  bool part_is_best = true;
 
   int loc = 0;
   if (!graph_v_range(st, *g, dc.rank, nullptr, nullptr, &loc)) return false;
@@ -1757,44 +2131,52 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
     }
 
     int round_moved = 0, mv = 0;
-    // Note: when p_q10 < 1024, PfLut9 gains are Q10-scaled (1024x), so unscaled min_gain acts
-    // as a tight Q10 threshold (1 => any strictly positive expected gain; neg_floor => mild explore).
     if (!run_jet_wave(dc, g, explore ? neg_floor : 1, params.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
-                      p_q10, ghost_bins, &deg_buckets, d_owned_ext.ptr, &mv)) {
+                      p_q10, ghost_bins, &deg_buckets, d_owned_ext.ptr, &mv, &d_pk16,
+                      &pk16_bins)) {
       return false;
     }
     round_moved += mv;
     if (mv > 0 || !cur_bal) {
       int rmv = 0;
-      if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv)) {
+      if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv, &d_pk16,
+                                  &pk16_bins)) {
         return false;
       }
       round_moved += rmv;
     }
 
-    // Positive-gain afterburner passes after rebalancing
     for (int ab = 0; ab < 2; ++ab) {
       int am = 0;
       if (!run_jet_wave(dc, g, 1, params.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull), 1024,
-                        kDefaultGhostBins, &deg_buckets, d_owned_ext.ptr, &am)) {
+                        kDefaultGhostBins, &deg_buckets, d_owned_ext.ptr, &am, &d_pk16,
+                        &pk16_bins)) {
         return false;
       }
       round_moved += am;
       if (am == 0) break;
       int rmv = 0;
-      if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv)) {
+      if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv, &d_pk16,
+                                  &pk16_bins)) {
         return false;
       }
       round_moved += rmv;
     }
 
-    int64_t cur_cut = 0;
-    if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, &cur_cut, d_owned_ext.ptr) ||
-        !device_part_weights(dc, *g, &w0, &w1)) {
-      return false;
+    int64_t cur_cut = cur_cut_known;
+    bool bal = cur_bal;
+    if (round_moved > 0) {
+      part_is_best = false;
+      if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, &cur_cut, d_owned_ext.ptr, nullptr,
+                               /*fill_ghosts=*/false, &d_pk16) ||
+          !device_part_weights(dc, *g, &w0, &w1)) {
+        return false;
+      }
+      pk16_bins = kDefaultGhostBins;
+      cur_cut_known = cur_cut;
+      bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
+      cur_bal = bal;
     }
-    bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
-    cur_bal = bal;
     if ((bal && !best_bal) || (bal == best_bal && cur_cut < best_cut)) {
       best_bal = bal;
       best_cut = cur_cut;
@@ -1802,6 +2184,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
         return false;
       }
+      part_is_best = true;
       stale = 0;
     } else {
       if (!explore && cur_cut > best_cut && best_bal) {
@@ -1810,21 +2193,32 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
           return false;
         }
         cur_bal = best_bal;
+        cur_cut_known = best_cut;
+        part_is_best = true;
         g->has_ghosts = false;
         g->ghost_bins = 0;
+        pk16_bins = 0;
       }
       if (!explore || round_moved == 0) ++stale;
     }
     if (params.patience > 0 && stale >= params.patience) break;
   }
 
-  if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)loc * sizeof(int),
-                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
-    return false;
+  if (!part_is_best) {
+    if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_best_part.ptr, (size_t)loc * sizeof(int),
+                                   cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+    g->has_ghosts = false;
+    g->ghost_bins = 0;
+    pk16_bins = 0;
   }
-  g->has_ghosts = false;
-  g->ghost_bins = 0;
-  if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, d_owned_ext.ptr)) return false;
+  if (pk16_bins < kDefaultGhostBins) {
+    if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, d_owned_ext.ptr, nullptr,
+                             /*fill_ghosts=*/false, &d_pk16)) {
+      return false;
+    }
+  }
   if (stage_scope.on) {
     const detail::StageAcc& a = stage_scope.acc;
     std::fprintf(stderr,

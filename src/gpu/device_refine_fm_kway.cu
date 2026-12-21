@@ -23,20 +23,13 @@ namespace {
 
 using detail::build_csr_ptr_from_i32;
 using detail::build_jet_deg_buckets;
-using detail::cub_sort_pairs_u64_i32;
-using detail::cub_sort_u64_endbit;
-using detail::cub_sort_unique_u64;
-using detail::dev_block_find_seg;
 using detail::dev_mix64;
-using detail::fill_const_i32;
 using detail::graph_v_range;
 using detail::grid_for;
 using detail::JetDegBuckets;
 using detail::kBlockSize;
-using detail::kDefaultGhostBins;
 using detail::kway_rebalance_with_state;
 using detail::ScratchBuf;
-using detail::sort_end_bit_hi32;
 using detail::sync_kway_net_masks;
 using detail::sync_kway_pw;
 using namespace fm_internal;

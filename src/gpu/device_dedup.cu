@@ -72,24 +72,30 @@ __global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool 
                                        uint64_t* __restrict__ out_hash, int* __restrict__ out_dest,
                                        int* __restrict__ out_len, int* __restrict__ rank_net_cnt) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_owned) return;
-  int e = owned_ids[i];
-  int64_t b = owned_ptr[i], end = owned_ptr[i + 1];
-  int len = (int)(end - b);
-  if (e < 0 || e >= nnets || len <= 1) {
-    out_dest[i] = -1;
-    out_len[i] = 0;
-    out_hash[i] = 0;
-    return;
-  }
-  const int* pins = owned_data + b;
-  uint64_t h = dev_hash_pins_arr(pins, len);
-  int dest = majority_owner ? dev_majority_owner_sorted(pins, len, nranks, v0, h)
+  int dest = -1;
+  if (i < n_owned) {
+    int e = owned_ids[i];
+    int64_t b = owned_ptr[i], end = owned_ptr[i + 1];
+    int len = (int)(end - b);
+    if (e < 0 || e >= nnets || len <= 1) {
+      out_dest[i] = -1;
+      out_len[i] = 0;
+      out_hash[i] = 0;
+    } else {
+      const int* pins = owned_data + b;
+      uint64_t h = dev_hash_pins_arr(pins, len);
+      dest = majority_owner ? dev_majority_owner_sorted(pins, len, nranks, v0, h)
                             : (int)(h % (uint64_t)nranks);
-  out_hash[i] = h;
-  out_dest[i] = dest;
-  out_len[i] = len;
-  atomicAdd(&rank_net_cnt[dest], 1);
+      out_hash[i] = h;
+      out_dest[i] = dest;
+      out_len[i] = len;
+    }
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, dest);
+  int lane = threadIdx.x & 31;
+  if (dest >= 0 && lane == (__ffs((int)peers) - 1)) {
+    atomicAdd(&rank_net_cnt[dest], __popc(peers));
+  }
 }
 
 __global__ void k_dedup_reclassify_hash(int n_owned, int nranks, const uint64_t* __restrict__ hash,

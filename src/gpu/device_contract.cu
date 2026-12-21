@@ -19,12 +19,16 @@ using detail::count_hi32_and_extract_lo32;
 using detail::cub_sort_pairs_u64_i32;
 using detail::cub_sort_unique_u64;
 using detail::dev_block_find_seg;
+using detail::dev_upper_bound_seg;
 using detail::dev_block_owner;
 using detail::dev_cta_flush_counts;
 using detail::dev_cta_reserve_bases;
 using detail::dev_lookup_u64_hi32;
 using detail::dev_lower_bound_i32;
+using detail::build_sorted_i32_buckets;
 using detail::dev_vtx_to_ext;
+using detail::dev_vtx_to_ext_bkt;
+using detail::SortedI32Buckets;
 using detail::ensure_dyn_smem;
 using detail::extract_hub_runs_from_keys;
 using detail::fetch_v_range;
@@ -42,59 +46,101 @@ using detail::shift_i64_arr;
 using detail::unpack_u64_hi;
 using detail::unpack_u64_lo;
 
+constexpr int kRemapWarpsPerBlock = kBlockSize / 32;
+
 __global__ void k_remap_owned_small(int n_owned, int n, int v_lo, int v_hi, int loc,
-                                    const int* __restrict__ ghost_gid, int n_ghost, int n_new,
+                                    const int* __restrict__ ghost_gid, int n_ghost,
+                                    const int* __restrict__ ghost_bkt, int ghost_bkt_num,
+                                    int ghost_shift, int n_new,
                                     const int* __restrict__ map_ext,
                                     const int64_t* __restrict__ owned_ptr,
                                     const int* __restrict__ owned_data,
                                     int* __restrict__ out_new_len, int* __restrict__ out_tmp_pins,
                                     int* __restrict__ has_overflow) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  __shared__ int sm_buf[kRemapWarpsPerBlock][64];
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int i = blockIdx.x * kRemapWarpsPerBlock + wid;
   if (i >= n_owned) return;
   int64_t b = owned_ptr[i], e = owned_ptr[i + 1];
   int orig_len = (int)(e - b);
   if (orig_len > 64) {
-    out_new_len[i] = -1;
-    atomicExch(has_overflow, 1);
+    if (lane == 0) {
+      out_new_len[i] = -1;
+      atomicExch(has_overflow, 1);
+    }
     return;
   }
   if (orig_len <= 1) {
-    out_new_len[i] = 0;
+    if (lane == 0) out_new_len[i] = 0;
     return;
   }
-  int buf[64];
-  int k = 0;
-  for (int64_t p = b; p < e; ++p) {
-    int v = owned_data[p];
+
+  int* sb = sm_buf[wid];
+  int m0 = -1, m1 = -1;
+  if (lane < orig_len) {
+    int v = owned_data[b + lane];
     if (v >= 0 && v < n) {
-      int ev = dev_vtx_to_ext(v, v_lo, v_hi, loc, ghost_gid, n_ghost);
-      int m = (ev >= 0) ? map_ext[ev] : -1;
-      if (m >= 0 && m < n_new) buf[k++] = m;
+      int ev = dev_vtx_to_ext_bkt(v, v_lo, v_hi, loc, ghost_gid, n_ghost, ghost_bkt, ghost_bkt_num, ghost_shift);
+      int mv = (ev >= 0) ? map_ext[ev] : -1;
+      if (mv >= 0 && mv < n_new) m0 = mv;
     }
   }
+  if (lane + 32 < orig_len) {
+    int v = owned_data[b + lane + 32];
+    if (v >= 0 && v < n) {
+      int ev = dev_vtx_to_ext_bkt(v, v_lo, v_hi, loc, ghost_gid, n_ghost, ghost_bkt, ghost_bkt_num, ghost_shift);
+      int mv = (ev >= 0) ? map_ext[ev] : -1;
+      if (mv >= 0 && mv < n_new) m1 = mv;
+    }
+  }
+  uint32_t vm0 = __ballot_sync(0xffffffffu, m0 >= 0);
+  uint32_t vm1 = __ballot_sync(0xffffffffu, m1 >= 0);
+  int k0 = __popc(vm0);
+  int k1 = __popc(vm1);
+  int k = k0 + k1;
   if (k <= 1) {
-    out_new_len[i] = 0;
+    if (lane == 0) out_new_len[i] = 0;
     return;
   }
-  for (int a = 1; a < k; ++a) {
-    int key = buf[a];
-    int c = a - 1;
-    while (c >= 0 && buf[c] > key) {
-      buf[c + 1] = buf[c];
-      c--;
+  int P = (k <= 2) ? 2 : (k <= 4) ? 4 : (k <= 8) ? 8 : (k <= 16) ? 16 : (k <= 32) ? 32 : 64;
+  if (lane < P) sb[lane] = INT_MAX;
+  if (P == 64) sb[lane + 32] = INT_MAX;
+  __syncwarp();
+  if (m0 >= 0) sb[__popc(vm0 & ((1u << lane) - 1u))] = m0;
+  if (m1 >= 0) sb[k0 + __popc(vm1 & ((1u << lane) - 1u))] = m1;
+  __syncwarp();
+
+  for (int ks = 2; ks <= P; ks <<= 1) {
+    for (int js = ks >> 1; js > 0; js >>= 1) {
+      for (int idx = lane; idx < P; idx += 32) {
+        int ixj = idx ^ js;
+        if (ixj > idx) {
+          int a = sb[idx], bv = sb[ixj];
+          bool asc = ((idx & ks) == 0);
+          if ((asc && a > bv) || (!asc && a < bv)) {
+            sb[idx] = bv;
+            sb[ixj] = a;
+          }
+        }
+      }
+      __syncwarp();
     }
-    buf[c + 1] = key;
   }
-  int u = 1;
-  for (int a = 1; a < k; ++a) {
-    if (buf[a] != buf[u - 1]) buf[u++] = buf[a];
-  }
+
+  bool keep0 = (lane < k) && (lane == 0 || sb[lane] != sb[lane - 1]);
+  bool keep1 = (lane + 32 < k) && (sb[lane + 32] != sb[lane + 31]);
+  uint32_t km0 = __ballot_sync(0xffffffffu, keep0);
+  uint32_t km1 = __ballot_sync(0xffffffffu, keep1);
+  int u0 = __popc(km0);
+  int u = u0 + __popc(km1);
   if (u <= 1) {
-    out_new_len[i] = 0;
+    if (lane == 0) out_new_len[i] = 0;
     return;
   }
-  out_new_len[i] = u;
-  for (int a = 0; a < u; ++a) out_tmp_pins[b + a] = buf[a];
+  if (keep0) out_tmp_pins[b + __popc(km0 & ((1u << lane) - 1u))] = sb[lane];
+  if (keep1) out_tmp_pins[b + u0 + __popc(km1 & ((1u << lane) - 1u))] = sb[lane + 32];
+  if (lane == 0) out_new_len[i] = u;
 }
 
 __global__ void k_map_overflow_owned_pins(int64_t tot_pins, int n_owned, int n, int v_lo, int v_hi,
@@ -161,27 +207,65 @@ __global__ void k_compact_meta(int n_segs, const int* __restrict__ keep,
   out_src_idx[slot] = i;
 }
 
+constexpr int64_t kContractTilePins = 4096;
+
 __global__ void k_map_hub_pins(int64_t tot_pins, int n_hubs, int v_lo, int v_hi, int n_new,
                                const int* __restrict__ map_loc, const int64_t* __restrict__ hub_ptr,
                                const int* __restrict__ hub_data, uint64_t* __restrict__ out_keys) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int fi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
-  if (fi < 0) return;
-  int v = hub_data[p];
-  int m = (v >= v_lo && v < v_hi) ? map_loc[v - v_lo] : -1;
-  // Key layout: (local_hub_frag_idx << 32) | coarse_pin.
-  out_keys[p] = (m >= 0 && m < n_new) ? pack_u64_pair((uint32_t)fi, (uint32_t)m) : kInvalidKey;
+  __shared__ int sm_lo, sm_hi;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kContractTilePins;
+  if (p_lo >= tot_pins || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kContractTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+  __syncthreads();
+  int fi_lo = sm_lo, fi_hi = sm_hi;
+  if (fi_hi - fi_lo < 8) {
+    for (int fi = fi_lo; fi <= fi_hi; ++fi) {
+      int64_t eb = hub_ptr[fi], ee = hub_ptr[fi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        int v = hub_data[p];
+        int m = (v >= v_lo && v < v_hi) ? map_loc[v - v_lo] : -1;
+        out_keys[p] = (m >= 0 && m < n_new) ? pack_u64_pair((uint32_t)fi, (uint32_t)m) : kInvalidKey;
+      }
+    }
+  } else {
+    for (int fi = fi_lo + wid; fi <= fi_hi; fi += nwarps) {
+      int64_t eb = hub_ptr[fi], ee = hub_ptr[fi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int v = hub_data[p];
+        int m = (v >= v_lo && v < v_hi) ? map_loc[v - v_lo] : -1;
+        out_keys[p] = (m >= 0 && m < n_new) ? pack_u64_pair((uint32_t)fi, (uint32_t)m) : kInvalidKey;
+      }
+    }
+  }
 }
 
 __global__ void k_extract_hub_frag_pins(int64_t n_valid, int n_hubs,
                                         const uint64_t* __restrict__ uniq,
                                         int* __restrict__ frag_deg, int* __restrict__ out_pins) {
   int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_valid) return;
-  uint64_t kv = uniq[i];
-  uint32_t fi = unpack_u64_hi(kv);
-  out_pins[i] = (int)unpack_u64_lo(kv);
-  if ((int)fi < n_hubs) atomicAdd(&frag_deg[fi], 1);
+  int fi = -1;
+  if (i < n_valid) {
+    uint64_t kv = uniq[i];
+    uint32_t f = unpack_u64_hi(kv);
+    out_pins[i] = (int)unpack_u64_lo(kv);
+    if ((int)f < n_hubs) fi = (int)f;
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, fi);
+  int lane = threadIdx.x & 31;
+  if (fi >= 0 && lane == (__ffs((int)peers) - 1)) {
+    atomicAdd(&frag_deg[fi], __popc(peers));
+  }
 }
 
 __global__ void k_hub_asm_count_nosmem(int64_t tot_pins, int n_hubs, int rank, int nranks,
@@ -571,18 +655,24 @@ __global__ void k_frag_pack_owner_nosmem(int64_t tot_pins, int n_hubs, int n_new
 __global__ void k_frag_count_owner(int64_t tot_pins, int n_hubs, int n_new, int nranks,
                                    const int* __restrict__ v0, const int64_t* __restrict__ ptr,
                                    const int* __restrict__ data, int64_t* __restrict__ send_cnt) {
+  (void)ptr;
   extern __shared__ int sm[];
   int tid = threadIdx.x;
   for (int r = tid; r < nranks; r += blockDim.x) sm[r] = 0;
   __syncthreads();
   int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
-  int fi = dev_block_find_seg(ptr, n_hubs, tot_pins, p);
-  if (fi >= 0) {
+  int dst = -1;
+  if (n_hubs > 0 && p < tot_pins) {
     int v = data[p];
     if (v >= 0 && v < n_new) {
-      int dst = dev_block_owner(v, nranks, v0);
-      if (dst >= 0 && dst < nranks) atomicAdd(&sm[dst], 2);
+      int d = dev_block_owner(v, nranks, v0);
+      if (d >= 0 && d < nranks) dst = d;
     }
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, dst);
+  int lane = tid & 31;
+  if (dst >= 0 && lane == (__ffs((int)peers) - 1)) {
+    atomicAdd(&sm[dst], 2 * __popc(peers));
   }
   __syncthreads();
   for (int r = tid; r < nranks; r += blockDim.x) {
@@ -593,29 +683,43 @@ __global__ void k_frag_count_owner(int64_t tot_pins, int n_hubs, int n_new, int 
   }
 }
 
+constexpr int64_t kPackOwnerTilePins = 1024;
+
 __global__ void k_frag_pack_owner(int64_t tot_pins, int n_hubs, int n_new, int nranks,
                                   const int* __restrict__ v0, const int* __restrict__ ids,
                                   const int64_t* __restrict__ ptr, const int* __restrict__ data,
                                   int64_t* __restrict__ send_cur, int* __restrict__ send_buf) {
   extern __shared__ int64_t sm_i64[];
+  __shared__ int sm_lo, sm_hi;
   int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kPackOwnerTilePins;
+  if (p_lo >= tot_pins || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kPackOwnerTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
   int64_t* sm_base = sm_i64;
   int* sm_cnt = (int*)(sm_base + nranks);
   for (int r = tid; r < nranks; r += blockDim.x) sm_cnt[r] = 0;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(ptr, n_hubs, p_hi - 1);
   __syncthreads();
+  int fi_lo = sm_lo, fi_hi = sm_hi;
 
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
-  int fi = dev_block_find_seg(ptr, n_hubs, tot_pins, p);
-  int dst = -1, e = -1, v = -1, l_off = 0;
-  if (fi >= 0) {
-    v = data[p];
-    if (v >= 0 && v < n_new) {
-      int d = dev_block_owner(v, nranks, v0);
-      if (d >= 0 && d < nranks) {
-        dst = d;
-        e = ids[fi];
-        l_off = atomicAdd(&sm_cnt[d], 2);
+  int64_t p_hi_al = p_lo + (((p_hi - p_lo) + 31) & ~31LL);
+  for (int64_t p = p_lo + tid; p < p_hi_al; p += blockDim.x) {
+    int dst = -1;
+    if (p < p_hi) {
+      int v = data[p];
+      if (v >= 0 && v < n_new) {
+        int d = dev_block_owner(v, nranks, v0);
+        if (d >= 0 && d < nranks) dst = d;
       }
+    }
+    uint32_t peers = __match_any_sync(0xffffffffu, dst);
+    if (dst >= 0 && lane == (__ffs((int)peers) - 1)) {
+      atomicAdd(&sm_cnt[dst], 2 * __popc(peers));
     }
   }
   __syncthreads();
@@ -624,12 +728,68 @@ __global__ void k_frag_pack_owner(int64_t tot_pins, int n_hubs, int n_new, int n
     sm_base[r] = (c > 0) ? (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(&send_cur[r]),
                                               (unsigned long long)c)
                          : 0LL;
+    sm_cnt[r] = 0;
   }
   __syncthreads();
-  if (dst >= 0) {
-    int64_t pos = sm_base[dst] + (int64_t)l_off;
-    send_buf[pos] = e;
-    send_buf[pos + 1] = v;
+
+  if (fi_hi - fi_lo < 8) {
+    for (int fi = fi_lo; fi <= fi_hi; ++fi) {
+      int64_t eb = ptr[fi], ee = ptr[fi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      if (eb >= ee) continue;
+      int e = ids[fi];
+      int64_t ee_al = eb + (((ee - eb) + 31) & ~31LL);
+      for (int64_t p = eb + tid; p < ee_al; p += blockDim.x) {
+        int dst = -1, v = -1;
+        if (p < ee) {
+          v = data[p];
+          if (v >= 0 && v < n_new) {
+            int d = dev_block_owner(v, nranks, v0);
+            if (d >= 0 && d < nranks) dst = d;
+          }
+        }
+        uint32_t peers = __match_any_sync(0xffffffffu, dst);
+        int leader = __ffs((int)peers) - 1;
+        int w_base = 0;
+        if (dst >= 0 && lane == leader) w_base = atomicAdd(&sm_cnt[dst], 2 * __popc(peers));
+        w_base = __shfl_sync(0xffffffffu, w_base, leader);
+        if (dst >= 0) {
+          int64_t pos = sm_base[dst] + (int64_t)(w_base + 2 * __popc(peers & ((1u << lane) - 1u)));
+          send_buf[pos] = e;
+          send_buf[pos + 1] = v;
+        }
+      }
+    }
+  } else {
+    for (int fi = fi_lo + wid; fi <= fi_hi; fi += nwarps) {
+      int64_t eb = ptr[fi], ee = ptr[fi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      if (eb >= ee) continue;
+      int e = ids[fi];
+      int64_t ee_al = eb + (((ee - eb) + 31) & ~31LL);
+      for (int64_t p = eb + lane; p < ee_al; p += 32) {
+        int dst = -1, v = -1;
+        if (p < ee) {
+          v = data[p];
+          if (v >= 0 && v < n_new) {
+            int d = dev_block_owner(v, nranks, v0);
+            if (d >= 0 && d < nranks) dst = d;
+          }
+        }
+        uint32_t peers = __match_any_sync(0xffffffffu, dst);
+        int leader = __ffs((int)peers) - 1;
+        int w_base = 0;
+        if (dst >= 0 && lane == leader) w_base = atomicAdd(&sm_cnt[dst], 2 * __popc(peers));
+        w_base = __shfl_sync(0xffffffffu, w_base, leader);
+        if (dst >= 0) {
+          int64_t pos = sm_base[dst] + (int64_t)(w_base + 2 * __popc(peers & ((1u << lane) - 1u)));
+          send_buf[pos] = e;
+          send_buf[pos + 1] = v;
+        }
+      }
+    }
   }
 }
 
@@ -812,26 +972,40 @@ __global__ void k_direct_classify(int n, int hub_cap, int nranks, const int* __r
 __global__ void k_copy_span_pins(int64_t tot, int n, const int64_t* __restrict__ dst_ptr,
                                  const int64_t* __restrict__ src_begin, const int* __restrict__ src,
                                  int* __restrict__ out) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int j = dev_block_find_seg(dst_ptr, n, tot, p);
-  if (j < 0) return;
-  out[p] = src[src_begin[j] + (p - dst_ptr[j])];
-}
-
-__global__ void k_unsh_count_owner_nosmem(int64_t tot_pins, int n_hubs, int nranks,
-                                          const int64_t* __restrict__ ptr,
-                                          const int* __restrict__ unsh,
-                                          const int* __restrict__ owner,
-                                          int64_t* __restrict__ send_cnt) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int fi = dev_block_find_seg(ptr, n_hubs, tot_pins, p);
-  if (fi >= 0 && unsh[fi]) {
-    int dst = owner[fi];
-    if (dst >= 0 && dst < nranks) {
-      atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[dst]), 2ULL);
+  __shared__ int sm_lo, sm_hi;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kContractTilePins;
+  if (p_lo >= tot || n <= 0) return;
+  int64_t p_hi = p_lo + kContractTilePins;
+  if (p_hi > tot) p_hi = tot;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(dst_ptr, n, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(dst_ptr, n, p_hi - 1);
+  __syncthreads();
+  int j_lo = sm_lo, j_hi = sm_hi;
+  if (j_hi - j_lo < 8) {
+    for (int j = j_lo; j <= j_hi; ++j) {
+      int64_t db = dst_ptr[j], de = dst_ptr[j + 1];
+      int64_t eb = (db < p_lo) ? p_lo : db;
+      int64_t ee = (de > p_hi) ? p_hi : de;
+      int64_t sb = src_begin[j] - db;
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) out[p] = src[sb + p];
+    }
+  } else {
+    for (int j = j_lo + wid; j <= j_hi; j += nwarps) {
+      int64_t db = dst_ptr[j], de = dst_ptr[j + 1];
+      int64_t eb = (db < p_lo) ? p_lo : db;
+      int64_t ee = (de > p_hi) ? p_hi : de;
+      if (eb >= ee) continue;
+      int64_t sb = src_begin[j] - db;
+      for (int64_t p = eb + lane; p < ee; p += 32) out[p] = src[sb + p];
     }
   }
 }
+
+
 
 __global__ void k_unsh_pack_owner_nosmem(int64_t tot_pins, int n_hubs, int nranks,
                                          const int* __restrict__ ids,
@@ -853,24 +1027,40 @@ __global__ void k_unsh_pack_owner_nosmem(int64_t tot_pins, int n_hubs, int nrank
   }
 }
 
-__global__ void k_unsh_count_owner(int64_t tot_pins, int n_hubs, int nranks,
-                                   const int64_t* __restrict__ ptr, const int* __restrict__ unsh,
-                                   const int* __restrict__ owner, int64_t* __restrict__ send_cnt) {
-  extern __shared__ int sm[];
+__global__ void k_unsh_count_owner(int n_hubs, int nranks, const int64_t* __restrict__ ptr,
+                                   const int* __restrict__ unsh, const int* __restrict__ owner,
+                                   int64_t* __restrict__ send_cnt) {
+  extern __shared__ unsigned long long sm64[];
   int tid = threadIdx.x;
-  for (int r = tid; r < nranks; r += blockDim.x) sm[r] = 0;
+  for (int r = tid; r < nranks; r += blockDim.x) sm64[r] = 0ULL;
   __syncthreads();
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
-  int fi = dev_block_find_seg(ptr, n_hubs, tot_pins, p);
-  if (fi >= 0 && unsh[fi]) {
+  int fi = blockIdx.x * blockDim.x + tid;
+  if (fi < n_hubs && unsh[fi]) {
     int dst = owner[fi];
-    if (dst >= 0 && dst < nranks) atomicAdd(&sm[dst], 2);
+    int64_t len = ptr[fi + 1] - ptr[fi];
+    if (dst >= 0 && dst < nranks && len > 0) {
+      atomicAdd(&sm64[dst], (unsigned long long)(len * 2LL));
+    }
   }
   __syncthreads();
   for (int r = tid; r < nranks; r += blockDim.x) {
-    int c = sm[r];
-    if (c > 0) {
-      atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[r]), (unsigned long long)c);
+    unsigned long long c = sm64[r];
+    if (c > 0ULL) atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[r]), c);
+  }
+}
+
+__global__ void k_unsh_count_owner_by_hub_nosmem(int n_hubs, int nranks,
+                                                 const int64_t* __restrict__ ptr,
+                                                 const int* __restrict__ unsh,
+                                                 const int* __restrict__ owner,
+                                                 int64_t* __restrict__ send_cnt) {
+  int fi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (fi < n_hubs && unsh[fi]) {
+    int dst = owner[fi];
+    int64_t len = ptr[fi + 1] - ptr[fi];
+    if (dst >= 0 && dst < nranks && len > 0) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(&send_cnt[dst]),
+                (unsigned long long)(len * 2LL));
     }
   }
 }
@@ -881,23 +1071,31 @@ __global__ void k_unsh_pack_owner(int64_t tot_pins, int n_hubs, int nranks,
                                   const int* __restrict__ owner, int64_t* __restrict__ send_cur,
                                   int* __restrict__ send_buf) {
   extern __shared__ int64_t sm_i64[];
+  __shared__ int sm_lo, sm_hi, sm_hub_off;
   int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kPackOwnerTilePins;
+  if (p_lo >= tot_pins || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kPackOwnerTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
   int64_t* sm_base = sm_i64;
   int* sm_cnt = (int*)(sm_base + nranks);
   for (int r = tid; r < nranks; r += blockDim.x) sm_cnt[r] = 0;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(ptr, n_hubs, p_hi - 1);
   __syncthreads();
+  int fi_lo = sm_lo, fi_hi = sm_hi;
 
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + tid;
-  int fi = dev_block_find_seg(ptr, n_hubs, tot_pins, p);
-  int dst = -1, e = -1, v = -1, l_off = 0;
-  if (fi >= 0 && unsh[fi]) {
+  for (int fi = fi_lo + tid; fi <= fi_hi; fi += blockDim.x) {
+    if (!unsh[fi]) continue;
     int d = owner[fi];
-    if (d >= 0 && d < nranks) {
-      dst = d;
-      e = ids[fi];
-      v = data[p];
-      l_off = atomicAdd(&sm_cnt[d], 2);
-    }
+    if (d < 0 || d >= nranks) continue;
+    int64_t eb = ptr[fi], ee = ptr[fi + 1];
+    if (eb < p_lo) eb = p_lo;
+    if (ee > p_hi) ee = p_hi;
+    if (ee > eb) atomicAdd(&sm_cnt[d], (int)(2LL * (ee - eb)));
   }
   __syncthreads();
   for (int r = tid; r < nranks; r += blockDim.x) {
@@ -905,12 +1103,50 @@ __global__ void k_unsh_pack_owner(int64_t tot_pins, int n_hubs, int nranks,
     sm_base[r] = (c > 0) ? (int64_t)atomicAdd(reinterpret_cast<unsigned long long*>(&send_cur[r]),
                                               (unsigned long long)c)
                          : 0LL;
+    sm_cnt[r] = 0;
   }
   __syncthreads();
-  if (dst >= 0) {
-    int64_t pos = sm_base[dst] + (int64_t)l_off;
-    send_buf[pos] = e;
-    send_buf[pos + 1] = v;
+
+  if (fi_hi - fi_lo < 8) {
+    for (int fi = fi_lo; fi <= fi_hi; ++fi) {
+      if (!unsh[fi]) continue;
+      int d = owner[fi];
+      if (d < 0 || d >= nranks) continue;
+      int64_t eb = ptr[fi], ee = ptr[fi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      if (eb >= ee) continue;
+      if (tid == 0) sm_hub_off = atomicAdd(&sm_cnt[d], (int)(2LL * (ee - eb)));
+      __syncthreads();
+      int64_t base = sm_base[d] + (int64_t)sm_hub_off;
+      int e = ids[fi];
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        int64_t pos = base + 2LL * (p - eb);
+        send_buf[pos] = e;
+        send_buf[pos + 1] = data[p];
+      }
+      __syncthreads();
+    }
+  } else {
+    for (int fi = fi_lo + wid; fi <= fi_hi; fi += nwarps) {
+      if (!unsh[fi]) continue;
+      int d = owner[fi];
+      if (d < 0 || d >= nranks) continue;
+      int64_t eb = ptr[fi], ee = ptr[fi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      if (eb >= ee) continue;
+      int off = 0;
+      if (lane == 0) off = atomicAdd(&sm_cnt[d], (int)(2LL * (ee - eb)));
+      off = __shfl_sync(0xffffffffu, off, 0);
+      int64_t base = sm_base[d] + (int64_t)off;
+      int e = ids[fi];
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int64_t pos = base + 2LL * (p - eb);
+        send_buf[pos] = e;
+        send_buf[pos + 1] = data[p];
+      }
+    }
   }
 }
 
@@ -1147,7 +1383,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       ScratchBuf<int64_t> d_pcur;
       if (!d_pcur.upload(pdisp, st) || !send_pins.ensure((size_t)tot_send)) return false;
       if (use_smem) {
-        k_frag_pack_owner<<<grid_for(tot_pins), kBlockSize, sm2, st>>>(
+        int n_ftiles = (int)((tot_pins + kPackOwnerTilePins - 1) / kPackOwnerTilePins);
+        k_frag_pack_owner<<<n_ftiles, kBlockSize, sm2, st>>>(
             tot_pins, n_src_hubs, n_new, nranks, o->v0.ptr, rem_ids.ptr, rem_ptr.ptr, rem_data.ptr,
             d_pcur.ptr, send_pins.ptr);
       } else {
@@ -1294,7 +1531,8 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       }
       if (tot_kept > 0) {
         if (!o->hub_data.ensure((size_t)tot_kept)) return false;
-        k_copy_span_pins<<<grid_for(tot_kept), kBlockSize, 0, st>>>(
+        int n_tiles = (int)((tot_kept + kContractTilePins - 1) / kContractTilePins);
+        k_copy_span_pins<<<n_tiles, kBlockSize, 0, st>>>(
             tot_kept, n_kept, o->hub_ptr.ptr, src_begin.ptr, loc_data.ptr, o->hub_data.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
@@ -1307,7 +1545,7 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
   int64_t loc_pins = (n_loc > 0) ? (int64_t)loc_data.len : 0;
   if (n_loc > 0 && loc_pins > 0) {
     const bool use_smem = (nranks <= detail::max_smem_ranks());
-    size_t sm1 = (size_t)nranks * sizeof(int);
+    size_t sm1 = (size_t)nranks * sizeof(unsigned long long);
     size_t sm2 = (size_t)nranks * (sizeof(int64_t) + sizeof(int));
     ScratchBuf<int64_t> d_ucnt;
     if (!d_ucnt.ensure((size_t)nranks, st) ||
@@ -1319,11 +1557,11 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
           !ensure_dyn_smem((const void*)k_unsh_pack_owner, sm2)) {
         return false;
       }
-      k_unsh_count_owner<<<grid_for(loc_pins), kBlockSize, sm1, st>>>(
-          loc_pins, n_loc, nranks, loc_ptr.ptr, unsh.ptr, owner.ptr, d_ucnt.ptr);
+      k_unsh_count_owner<<<grid_for(n_loc), kBlockSize, sm1, st>>>(
+          n_loc, nranks, loc_ptr.ptr, unsh.ptr, owner.ptr, d_ucnt.ptr);
     } else {
-      k_unsh_count_owner_nosmem<<<grid_for(loc_pins), kBlockSize, 0, st>>>(
-          loc_pins, n_loc, nranks, loc_ptr.ptr, unsh.ptr, owner.ptr, d_ucnt.ptr);
+      k_unsh_count_owner_by_hub_nosmem<<<grid_for(n_loc), kBlockSize, 0, st>>>(
+          n_loc, nranks, loc_ptr.ptr, unsh.ptr, owner.ptr, d_ucnt.ptr);
     }
     std::vector<int64_t> h_ucnt;
     if (cudaGetLastError() != cudaSuccess || !d_ucnt.download(h_ucnt)) return false;
@@ -1334,18 +1572,21 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       usc[(size_t)r] = h_ucnt[(size_t)r];
       tot_usend += h_ucnt[(size_t)r];
     }
-    ScratchBuf<int64_t> d_ucur;
-    if (!d_ucur.upload(udisp, st) || !usend.ensure((size_t)tot_usend)) return false;
-    if (use_smem) {
-      k_unsh_pack_owner<<<grid_for(loc_pins), kBlockSize, sm2, st>>>(
-          loc_pins, n_loc, nranks, loc_ids.ptr, loc_ptr.ptr, loc_data.ptr, unsh.ptr, owner.ptr,
-          d_ucur.ptr, usend.ptr);
-    } else {
-      k_unsh_pack_owner_nosmem<<<grid_for(loc_pins), kBlockSize, 0, st>>>(
-          loc_pins, n_loc, nranks, loc_ids.ptr, loc_ptr.ptr, loc_data.ptr, unsh.ptr, owner.ptr,
-          d_ucur.ptr, usend.ptr);
+    if (tot_usend > 0) {
+      ScratchBuf<int64_t> d_ucur;
+      if (!d_ucur.upload(udisp, st) || !usend.ensure((size_t)tot_usend)) return false;
+      if (use_smem) {
+        int n_utiles = (int)((loc_pins + kPackOwnerTilePins - 1) / kPackOwnerTilePins);
+        k_unsh_pack_owner<<<n_utiles, kBlockSize, sm2, st>>>(
+            loc_pins, n_loc, nranks, loc_ids.ptr, loc_ptr.ptr, loc_data.ptr, unsh.ptr, owner.ptr,
+            d_ucur.ptr, usend.ptr);
+      } else {
+        k_unsh_pack_owner_nosmem<<<grid_for(loc_pins), kBlockSize, 0, st>>>(
+            loc_pins, n_loc, nranks, loc_ids.ptr, loc_ptr.ptr, loc_data.ptr, unsh.ptr, owner.ptr,
+            d_ucur.ptr, usend.ptr);
+      }
+      if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (!device_alltoallv(dc, usend, usc, urecv, urc)) return false;
   usend.reset();
@@ -1434,9 +1675,13 @@ bool remap_owned_small_nets(cudaStream_t st, const DeviceDistGraph& g, int v_lo,
       !d_has_ovf.ensure(1, st) || cudaMemsetAsync(d_has_ovf.ptr, 0, sizeof(int), st) != cudaSuccess) {
     return false;
   }
-  k_remap_owned_small<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-      n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, n_new, map_ext_ptr, g.owned_ptr.ptr,
-      g.owned_data.ptr, d_new_len.ptr, d_tmp_pins.ptr, d_has_ovf.ptr);
+  SortedI32Buckets ghost_bkt;
+  if (!build_sorted_i32_buckets(st, n_ghost, g.n, ghost_gid_ptr, &ghost_bkt)) return false;
+  int remap_blocks = (n_owned + kRemapWarpsPerBlock - 1) / kRemapWarpsPerBlock;
+  k_remap_owned_small<<<remap_blocks, kBlockSize, 0, st>>>(
+      n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(), ghost_bkt.bkt_num,
+      ghost_bkt.shift, n_new, map_ext_ptr, g.owned_ptr.ptr, g.owned_data.ptr, d_new_len.ptr,
+      d_tmp_pins.ptr, d_has_ovf.ptr);
   int has_ovf = 0;
   if (cudaGetLastError() != cudaSuccess ||
       cudaMemcpyAsync(&has_ovf, d_has_ovf.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
@@ -1520,9 +1765,10 @@ bool remap_local_hub_fragments(cudaStream_t st, const DeviceDistGraph& g,
 
   ScratchBuf<uint64_t> d_hkeys, d_huniq;
   if (!d_hkeys.ensure((size_t)tot_hp, st)) return false;
-  k_map_hub_pins<<<grid_for(tot_hp), kBlockSize, 0, st>>>(tot_hp, n_hubs, v_lo, v_hi, n_new,
-                                                          d_map_loc.ptr, g.hub_ptr.ptr,
-                                                          g.hub_data.ptr, d_hkeys.ptr);
+  int n_htiles = (int)((tot_hp + kContractTilePins - 1) / kContractTilePins);
+  k_map_hub_pins<<<n_htiles, kBlockSize, 0, st>>>(tot_hp, n_hubs, v_lo, v_hi, n_new,
+                                                  d_map_loc.ptr, g.hub_ptr.ptr,
+                                                  g.hub_data.ptr, d_hkeys.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   int64_t n_huniq = 0;
   if (!cub_sort_unique_u64(st, &d_hkeys, &d_huniq, &n_huniq, /*trim_invalid=*/true)) return false;

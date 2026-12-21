@@ -96,8 +96,8 @@ int choose_cta_hash_slots(const void* kernel_ptr) {
       cudaSuccess) {
     return 2048;
   }
-  // 4096 slots * 16 B (vals+keys+w) = 64 KiB dynamic + ~8 KiB static = 72 KiB total
-  if (max_optin >= 81920) {
+  // 4096 slots * 16 B (vals+keys+w) = 64 KiB dynamic + <512 B static = ~64.5 KiB total
+  if (max_optin >= 73728) {
     if (cudaFuncSetAttribute(kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, 4096 * 16) ==
         cudaSuccess) {
       return 4096;
@@ -424,6 +424,7 @@ __global__ void k_propose_root_warp(int n_act, const int* __restrict__ act_li, C
       int64_t hi = (phase == 0) ? head_end : ne;
       int64_t stp = (phase == 0) ? 1 : tail_step;
       for (int64_t ti = lo; ti < hi; ti += stp) {
+        if (*((volatile int*)&sm_ovf[wid])) break;
         int e = sn.v_nets[ti];
         int64_t add = sn.e_add[e];
         if (add <= 0) continue;
@@ -440,19 +441,32 @@ __global__ void k_propose_root_warp(int n_act, const int* __restrict__ act_li, C
           uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kWarpHashSlots - 1);
           bool stored = false;
           for (int probe = 0; probe < 16; ++probe) {
-            int old = atomicCAS(&sm_keys[wid][slot], -1, c);
-            if (old == -1 || old == c) {
-              if (old == -1) sm_w[wid][slot] = (wc > 1) ? wc : 1;
+            int cur_k = *((volatile int*)&sm_keys[wid][slot]);
+            if (cur_k == c) {
               atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
               stored = true;
               break;
             }
+            if (cur_k == -1) {
+              int old = atomicCAS(&sm_keys[wid][slot], -1, c);
+              if (old == -1 || old == c) {
+                if (old == -1) sm_w[wid][slot] = (wc > 1) ? wc : 1;
+                atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
+                stored = true;
+                break;
+              }
+            }
             slot = (slot + 1u) & (uint32_t)(kWarpHashSlots - 1);
           }
-          if (!stored) sm_ovf[wid] = 1;
+          if (!stored) {
+            sm_ovf[wid] = 1;
+            break;
+          }
         }
       }
+      if (*((volatile int*)&sm_ovf[wid])) break;
     }
+    if (*((volatile int*)&sm_ovf[wid])) break;
   }
   __syncwarp();
 
@@ -546,6 +560,7 @@ __global__ void k_propose_root_cta(int n_ovf, const int* __restrict__ ovf_li, in
       int64_t hi = (phase == 0) ? head_end : ne;
       int64_t stp = (phase == 0) ? 1 : tail_step;
       for (int64_t ti = lo + (int64_t)wid * stp; ti < hi; ti += (int64_t)nwarps * stp) {
+        if (*((volatile int*)&sm_ovf)) break;
         int e = sn.v_nets[ti];
         int64_t add = sn.e_add[e];
         if (add <= 0) continue;
@@ -571,10 +586,15 @@ __global__ void k_propose_root_cta(int n_ovf, const int* __restrict__ ovf_li, in
             }
             slot = (slot + 1u) & slot_mask;
           }
-          if (!stored) sm_ovf = 1;
+          if (!stored) {
+            sm_ovf = 1;
+            break;
+          }
         }
       }
+      if (*((volatile int*)&sm_ovf)) break;
     }
+    if (*((volatile int*)&sm_ovf)) break;
   }
   __syncthreads();
 
@@ -602,46 +622,61 @@ __global__ void k_propose_root_cta(int n_ovf, const int* __restrict__ ovf_li, in
     }
   }
 
-  __shared__ int r_c[kBlockSize];
-  __shared__ int64_t r_sc[kBlockSize];
-  __shared__ int r_wc[kBlockSize];
-  __shared__ int r_ac[kBlockSize];
-  __shared__ int64_t r_asc[kBlockSize];
-  __shared__ int r_awc[kBlockSize];
-  r_c[threadIdx.x] = best_c;
-  r_sc[threadIdx.x] = best_sc;
-  r_wc[threadIdx.x] = best_wc;
-  r_ac[threadIdx.x] = alt_c;
-  r_asc[threadIdx.x] = alt_sc;
-  r_awc[threadIdx.x] = alt_wc;
-  __syncthreads();
-
-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride) {
-      int oc = r_c[threadIdx.x + stride];
-      int64_t osc = r_sc[threadIdx.x + stride];
-      int owc = r_wc[threadIdx.x + stride];
-      int oac = r_ac[threadIdx.x + stride];
-      int64_t oasc = r_asc[threadIdx.x + stride];
-      int oawc = r_awc[threadIdx.x + stride];
-      dev_insert_top2(r, wr, oc, osc, owc, r_c[threadIdx.x], r_sc[threadIdx.x], r_wc[threadIdx.x],
-                      r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x], rv.sink_first,
-                      rv.seed, rv.round_id);
-      dev_insert_top2(r, wr, oac, oasc, oawc, r_c[threadIdx.x], r_sc[threadIdx.x],
-                      r_wc[threadIdx.x], r_ac[threadIdx.x], r_asc[threadIdx.x], r_awc[threadIdx.x],
-                      rv.sink_first, rv.seed, rv.round_id);
-    }
-    __syncthreads();
+  for (int off = 16; off > 0; off >>= 1) {
+    int oc = __shfl_down_sync(0xffffffffu, best_c, off);
+    int64_t osc = __shfl_down_sync(0xffffffffu, best_sc, off);
+    int owc = __shfl_down_sync(0xffffffffu, best_wc, off);
+    int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
+    int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
+    int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
+    dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    rv.sink_first, rv.seed, rv.round_id);
+    dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                    rv.sink_first, rv.seed, rv.round_id);
   }
-  if (threadIdx.x == 0) {
-    int bc = r_c[0];
-    out.target[li] = bc;
-    out.score[li] = (bc >= 0) ? (int64_t)dev_norm_score_u32(r_sc[0], wr, r_wc[0]) : 0LL;
-    int ac = r_ac[0];
-    bool keep_alt = (bc >= 0 && dev_is_sink(bc, rv.seed, rv.round_id) && ac >= 0 &&
-                     dev_alt_passes_floor(wr, r_sc[0], r_wc[0], r_asc[0], r_awc[0]));
-    out.target2[li] = keep_alt ? ac : -1;
-    out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(r_asc[0], wr, r_awc[0]) : 0LL;
+  constexpr int kRedWarps = kBlockSize / 32;
+  __shared__ int r_c[kRedWarps];
+  __shared__ int64_t r_sc[kRedWarps];
+  __shared__ int r_wc[kRedWarps];
+  __shared__ int r_ac[kRedWarps];
+  __shared__ int64_t r_asc[kRedWarps];
+  __shared__ int r_awc[kRedWarps];
+  if (lane == 0) {
+    r_c[wid] = best_c;
+    r_sc[wid] = best_sc;
+    r_wc[wid] = best_wc;
+    r_ac[wid] = alt_c;
+    r_asc[wid] = alt_sc;
+    r_awc[wid] = alt_wc;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    int bc = (lane < nwarps) ? r_c[lane] : -1;
+    int64_t bsc = (lane < nwarps) ? r_sc[lane] : 0LL;
+    int bwc = (lane < nwarps) ? r_wc[lane] : 1;
+    int ac = (lane < nwarps) ? r_ac[lane] : -1;
+    int64_t asc = (lane < nwarps) ? r_asc[lane] : 0LL;
+    int awc = (lane < nwarps) ? r_awc[lane] : 1;
+    for (int off = kRedWarps >> 1; off > 0; off >>= 1) {
+      int oc = __shfl_down_sync(0xffffffffu, bc, off);
+      int64_t osc = __shfl_down_sync(0xffffffffu, bsc, off);
+      int owc = __shfl_down_sync(0xffffffffu, bwc, off);
+      int oac = __shfl_down_sync(0xffffffffu, ac, off);
+      int64_t oasc = __shfl_down_sync(0xffffffffu, asc, off);
+      int oawc = __shfl_down_sync(0xffffffffu, awc, off);
+      dev_insert_top2(r, wr, oc, osc, owc, bc, bsc, bwc, ac, asc, awc, rv.sink_first, rv.seed,
+                      rv.round_id);
+      dev_insert_top2(r, wr, oac, oasc, oawc, bc, bsc, bwc, ac, asc, awc, rv.sink_first, rv.seed,
+                      rv.round_id);
+    }
+    if (lane == 0) {
+      out.target[li] = bc;
+      out.score[li] = (bc >= 0) ? (int64_t)dev_norm_score_u32(bsc, wr, bwc) : 0LL;
+      bool keep_alt = (bc >= 0 && dev_is_sink(bc, rv.seed, rv.round_id) && ac >= 0 &&
+                       dev_alt_passes_floor(wr, bsc, bwc, asc, awc));
+      out.target2[li] = keep_alt ? ac : -1;
+      out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(asc, wr, awc) : 0LL;
+    }
   }
 }
 
@@ -726,20 +761,40 @@ __global__ void k_ovf2_emit_pins(int nb, int b0, const int* __restrict__ ovf2_li
         int64_t add = sn.e_add[e];
         if (add <= 0) continue;
         int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
-        for (int64_t p = pb + lane; p < pe; p += 32) {
-          int eu = sn.e_pins[p];
-          if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
-          int c = ext.parent_ext[eu];
-          if (c < 0 || c == r) continue;
-          int wc = ext.pweight_ext[eu];
-          if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
-          if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
-          int pos = atomicAdd(&bcur[bi], 1);
-          // Key layout: (batch_root_idx << 32) | candidate_root_gid.
-          out_keys[pos] = pack_u64_pair((uint32_t)bi, (uint32_t)c);
-          out_idx[pos] = pos;
-          out_add[pos] = add;
-          out_wc[pos] = (wc > 1) ? wc : 1;
+        if (pe <= pb) continue;
+        int64_t pe_aligned = pb + (((pe - pb) + 31) & ~31LL);
+        for (int64_t p = pb + lane; p < pe_aligned; p += 32) {
+          bool valid = false;
+          int c = -1, wc = 1;
+          if (p < pe) {
+            int eu = sn.e_pins[p];
+            if (eu != m_li && eu >= 0 && eu < sn.ext_len) {
+              int cc = ext.parent_ext[eu];
+              if (cc >= 0 && cc != r) {
+                int wcc = ext.pweight_ext[eu];
+                if ((int64_t)wr + (int64_t)wcc <= (int64_t)rv.c_max &&
+                    (!ext.pcomm_ext || ext.pcomm_ext[eu] == r_comm)) {
+                  valid = true;
+                  c = cc;
+                  wc = (wcc > 1) ? wcc : 1;
+                }
+              }
+            }
+          }
+          uint32_t m = __ballot_sync(0xffffffffu, valid);
+          if (m) {
+            int wbase = 0;
+            if (lane == 0) wbase = atomicAdd(&bcur[bi], __popc(m));
+            wbase = __shfl_sync(0xffffffffu, wbase, 0);
+            if (valid) {
+              int pos = wbase + __popc(m & ((1u << lane) - 1u));
+              // Key layout: (batch_root_idx << 32) | candidate_root_gid.
+              out_keys[pos] = pack_u64_pair((uint32_t)bi, (uint32_t)c);
+              out_idx[pos] = pos;
+              out_add[pos] = add;
+              out_wc[pos] = wc;
+            }
+          }
         }
       }
     }
@@ -892,6 +947,57 @@ __global__ void k_anchor_large_owned(
 
 // ---------- Sharded hub anchor proposal ----------
 
+__device__ __forceinline__ bool dev_better_anchor_cached(int a, int wa, bool sa, uint64_t ha,
+                                                         int b, int wb, bool sb, uint64_t hb) {
+  if (sa != sb) return sa;
+  if (wa != wb) return wa < wb;
+  if (ha != hb) return ha < hb;
+  return a < b;
+}
+
+__device__ __forceinline__ uint32_t dev_pack_anchor_key(bool sr, int wr, uint64_t hr) {
+  uint32_t top = sr ? 0u : 1u;
+  if (wr >= 32767) return (top << 31) | (32767u << 16);
+  uint32_t w15 = (wr <= 0) ? 0u : (uint32_t)wr;
+  return (top << 31) | (w15 << 16) | (uint32_t)(hr >> 48);
+}
+
+__global__ void k_build_hub_anchor_keys(int loc, uint64_t seed, int round_id,
+                                        const int* __restrict__ loc_parent,
+                                        const int* __restrict__ pweight_ext,
+                                        uint32_t* __restrict__ out_keys) {
+  int u_li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (u_li >= loc) return;
+  int r = loc_parent[u_li];
+  if (r < 0) {
+    out_keys[u_li] = 0xffffffffu;
+    return;
+  }
+  bool sr = dev_is_sink(r, seed, round_id);
+  int wr = pweight_ext[u_li];
+  uint64_t hr = (wr >= 32767) ? 0ULL : dev_mix64(r, seed + (uint64_t)round_id);
+  out_keys[u_li] = dev_pack_anchor_key(sr, wr, hr);
+}
+
+__global__ void k_build_hub_apply_eligible(int loc, int v_lo, int v_hi, uint64_t seed, int round_id,
+                                           const int* __restrict__ loc_parent,
+                                           const int* __restrict__ out_target,
+                                           uint32_t* __restrict__ out_bits) {
+  int word_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int base = word_idx << 5;
+  if (base >= loc) return;
+  uint32_t mask = 0u;
+  int lim = (base + 32 <= loc) ? 32 : (loc - base);
+  for (int b = 0; b < lim; ++b) {
+    int r = loc_parent[base + b];
+    if (r >= v_lo && r < v_hi && !dev_is_sink(r, seed, round_id)) {
+      int li = r - v_lo;
+      if (loc_parent[li] == r && out_target[li] < 0) mask |= (1u << b);
+    }
+  }
+  out_bits[word_idx] = mask;
+}
+
 __global__ void k_hub_local_anchors(int n_hubs, int v_lo, int v_hi, uint64_t seed, int round_id,
                                     const int64_t* __restrict__ hub_ptr,
                                     const int* __restrict__ hub_data,
@@ -903,18 +1009,37 @@ __global__ void k_hub_local_anchors(int n_hubs, int v_lo, int v_hi, uint64_t see
   int hi = blockIdx.x * kWarpsPerBlock + wid;
   if (hi >= n_hubs) return;
 
+  const uint64_t hsd = seed + (uint64_t)round_id;
   int a0 = -1, w0 = 0, c0 = 0;
+  bool s0 = false;
+  uint64_t h0 = 0ULL;
   int a1 = -1, w1 = 0, c1 = 0;
+  bool s1 = false;
+  uint64_t h1 = 0ULL;
   int64_t pb = hub_ptr[hi], pe = hub_ptr[hi + 1];
   for (int64_t p = pb + lane; p < pe; p += 32) {
     int u = hub_data[p];
     if (u < v_lo || u >= v_hi) continue;
     int u_li = u - v_lo;
     int r = loc_parent[u_li];
-    if (r >= 0) {
-      int wr = pweight_ext[u_li];
-      int cr = pcomm_ext ? pcomm_ext[u_li] : 0;
-      dev_insert_anchor(r, wr, cr, a0, w0, c0, a1, w1, c1, seed, round_id);
+    if (r < 0 || r == a0 || r == a1) continue;
+    int wr = pweight_ext[u_li];
+    bool sr = dev_is_sink(r, seed, round_id);
+    // Quick prune before computing dev_mix64 when a1 is already strictly better on (sink, weight)
+    if (a1 >= 0) {
+      if (sr != s1) {
+        if (!sr) continue;
+      } else if (wr > w1) {
+        continue;
+      }
+    }
+    uint64_t hr = dev_mix64(r, hsd);
+    int cr = pcomm_ext ? pcomm_ext[u_li] : 0;
+    if (a0 < 0 || dev_better_anchor_cached(r, wr, sr, hr, a0, w0, s0, h0)) {
+      a1 = a0; w1 = w0; c1 = c0; s1 = s0; h1 = h0;
+      a0 = r;  w0 = wr; c0 = cr; s0 = sr; h0 = hr;
+    } else if (a1 < 0 || dev_better_anchor_cached(r, wr, sr, hr, a1, w1, s1, h1)) {
+      a1 = r;  w1 = wr; c1 = cr; s1 = sr; h1 = hr;
     }
   }
   for (int off = 16; off > 0; off >>= 1) {
@@ -937,12 +1062,284 @@ __global__ void k_hub_local_anchors(int n_hubs, int v_lo, int v_hi, uint64_t see
   }
 }
 
+constexpr int64_t kHubLocalAncTilePins = 16384;
+
+__global__ void k_init_anc6_empty(int n_hubs, int* __restrict__ anc6) {
+  int hi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (hi >= n_hubs) return;
+  anc6[hi * 6 + 0] = -1;
+  anc6[hi * 6 + 1] = 0;
+  anc6[hi * 6 + 2] = 0;
+  anc6[hi * 6 + 3] = -1;
+  anc6[hi * 6 + 4] = 0;
+  anc6[hi * 6 + 5] = 0;
+}
+
+__global__ void k_hub_local_anchors_tiled(
+    int64_t tot_hp, int n_hubs, int v_lo, int v_hi, uint64_t seed, int round_id,
+    const int64_t* __restrict__ hub_ptr, const int* __restrict__ hub_data,
+    const uint32_t* __restrict__ anc_keys, const int* __restrict__ loc_parent,
+    const int* __restrict__ pweight_ext, const int* __restrict__ pcomm_ext,
+    int* __restrict__ loc_anc6, int* __restrict__ part_cnt, uint64_t* __restrict__ part_keys,
+    int* __restrict__ part_anc6) {
+  __shared__ int sm_lo, sm_hi;
+  __shared__ int sm_a[kBlockSize / 32][6];
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kHubLocalAncTilePins;
+  if (p_lo >= tot_hp || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kHubLocalAncTilePins;
+  if (p_hi > tot_hp) p_hi = tot_hp;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+  __syncthreads();
+  int hi_lo = sm_lo, hi_hi = sm_hi;
+  const uint64_t hsd = seed + (uint64_t)round_id;
+
+  if (hi_hi - hi_lo < 8) {
+    for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+      int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      if (eb >= ee) continue;
+      int a0 = -1, w0 = 0, c0 = 0, a1 = -1, w1 = 0, c1 = 0;
+      bool s0 = false, s1 = false;
+      uint64_t h0 = 0ULL, h1 = 0ULL;
+      uint32_t k0 = 0xffffffffu, k1 = 0xffffffffu;
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        int u = hub_data[p];
+        if (u < v_lo || u >= v_hi) continue;
+        int u_li = u - v_lo;
+        uint32_t ku = __ldg(&anc_keys[u_li]);
+        if (ku == 0xffffffffu || (a1 >= 0 && ku > k1)) continue;
+        int r = loc_parent[u_li];
+        if (r < 0 || r == a0 || r == a1) continue;
+        int wr = pweight_ext[u_li];
+        bool sr = (ku >> 31) == 0u;
+        uint64_t hr = dev_mix64(r, hsd);
+        int cr = pcomm_ext ? pcomm_ext[u_li] : 0;
+        if (a0 < 0 || dev_better_anchor_cached(r, wr, sr, hr, a0, w0, s0, h0)) {
+          a1 = a0; w1 = w0; c1 = c0; s1 = s0; h1 = h0; k1 = k0;
+          a0 = r;  w0 = wr; c0 = cr; s0 = sr; h0 = hr; k0 = ku;
+        } else if (a1 < 0 || dev_better_anchor_cached(r, wr, sr, hr, a1, w1, s1, h1)) {
+          a1 = r;  w1 = wr; c1 = cr; s1 = sr; h1 = hr; k1 = ku;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        int oa0 = __shfl_down_sync(0xffffffffu, a0, off);
+        int ow0 = __shfl_down_sync(0xffffffffu, w0, off);
+        int oc0 = __shfl_down_sync(0xffffffffu, c0, off);
+        int oa1 = __shfl_down_sync(0xffffffffu, a1, off);
+        int ow1 = __shfl_down_sync(0xffffffffu, w1, off);
+        int oc1 = __shfl_down_sync(0xffffffffu, c1, off);
+        dev_insert_anchor(oa0, ow0, oc0, a0, w0, c0, a1, w1, c1, seed, round_id);
+        dev_insert_anchor(oa1, ow1, oc1, a0, w0, c0, a1, w1, c1, seed, round_id);
+      }
+      if (lane == 0) {
+        sm_a[wid][0] = a0; sm_a[wid][1] = w0; sm_a[wid][2] = c0;
+        sm_a[wid][3] = a1; sm_a[wid][4] = w1; sm_a[wid][5] = c1;
+      }
+      __syncthreads();
+      if (wid == 0) {
+        int ba0 = (lane < nwarps) ? sm_a[lane][0] : -1;
+        int bw0 = (lane < nwarps) ? sm_a[lane][1] : 0;
+        int bc0 = (lane < nwarps) ? sm_a[lane][2] : 0;
+        int ba1 = (lane < nwarps) ? sm_a[lane][3] : -1;
+        int bw1 = (lane < nwarps) ? sm_a[lane][4] : 0;
+        int bc1 = (lane < nwarps) ? sm_a[lane][5] : 0;
+        for (int off = nwarps >> 1; off > 0; off >>= 1) {
+          int oa0 = __shfl_down_sync(0xffffffffu, ba0, off);
+          int ow0 = __shfl_down_sync(0xffffffffu, bw0, off);
+          int oc0 = __shfl_down_sync(0xffffffffu, bc0, off);
+          int oa1 = __shfl_down_sync(0xffffffffu, ba1, off);
+          int ow1 = __shfl_down_sync(0xffffffffu, bw1, off);
+          int oc1 = __shfl_down_sync(0xffffffffu, bc1, off);
+          dev_insert_anchor(oa0, ow0, oc0, ba0, bw0, bc0, ba1, bw1, bc1, seed, round_id);
+          dev_insert_anchor(oa1, ow1, oc1, ba0, bw0, bc0, ba1, bw1, bc1, seed, round_id);
+        }
+        if (lane == 0) {
+          if (eb == hb && ee == he) {
+            loc_anc6[hi * 6 + 0] = ba0; loc_anc6[hi * 6 + 1] = bw0; loc_anc6[hi * 6 + 2] = bc0;
+            loc_anc6[hi * 6 + 3] = ba1; loc_anc6[hi * 6 + 4] = bw1; loc_anc6[hi * 6 + 5] = bc1;
+          } else if (ba0 >= 0) {
+            int slot = atomicAdd(part_cnt, 1);
+            part_keys[slot] = pack_u64_pair((uint32_t)hi, (uint32_t)slot);
+            part_anc6[slot * 6 + 0] = ba0; part_anc6[slot * 6 + 1] = bw0; part_anc6[slot * 6 + 2] = bc0;
+            part_anc6[slot * 6 + 3] = ba1; part_anc6[slot * 6 + 4] = bw1; part_anc6[slot * 6 + 5] = bc1;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  } else {
+    for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+      int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      if (eb >= ee) continue;
+      int a0 = -1, w0 = 0, c0 = 0, a1 = -1, w1 = 0, c1 = 0;
+      bool s0 = false, s1 = false;
+      uint64_t h0 = 0ULL, h1 = 0ULL;
+      uint32_t k0 = 0xffffffffu, k1 = 0xffffffffu;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int u = hub_data[p];
+        if (u < v_lo || u >= v_hi) continue;
+        int u_li = u - v_lo;
+        uint32_t ku = __ldg(&anc_keys[u_li]);
+        if (ku == 0xffffffffu || (a1 >= 0 && ku > k1)) continue;
+        int r = loc_parent[u_li];
+        if (r < 0 || r == a0 || r == a1) continue;
+        int wr = pweight_ext[u_li];
+        bool sr = (ku >> 31) == 0u;
+        uint64_t hr = dev_mix64(r, hsd);
+        int cr = pcomm_ext ? pcomm_ext[u_li] : 0;
+        if (a0 < 0 || dev_better_anchor_cached(r, wr, sr, hr, a0, w0, s0, h0)) {
+          a1 = a0; w1 = w0; c1 = c0; s1 = s0; h1 = h0; k1 = k0;
+          a0 = r;  w0 = wr; c0 = cr; s0 = sr; h0 = hr; k0 = ku;
+        } else if (a1 < 0 || dev_better_anchor_cached(r, wr, sr, hr, a1, w1, s1, h1)) {
+          a1 = r;  w1 = wr; c1 = cr; s1 = sr; h1 = hr; k1 = ku;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        int oa0 = __shfl_down_sync(0xffffffffu, a0, off);
+        int ow0 = __shfl_down_sync(0xffffffffu, w0, off);
+        int oc0 = __shfl_down_sync(0xffffffffu, c0, off);
+        int oa1 = __shfl_down_sync(0xffffffffu, a1, off);
+        int ow1 = __shfl_down_sync(0xffffffffu, w1, off);
+        int oc1 = __shfl_down_sync(0xffffffffu, c1, off);
+        dev_insert_anchor(oa0, ow0, oc0, a0, w0, c0, a1, w1, c1, seed, round_id);
+        dev_insert_anchor(oa1, ow1, oc1, a0, w0, c0, a1, w1, c1, seed, round_id);
+      }
+      if (lane == 0) {
+        if (eb == hb && ee == he) {
+          loc_anc6[hi * 6 + 0] = a0; loc_anc6[hi * 6 + 1] = w0; loc_anc6[hi * 6 + 2] = c0;
+          loc_anc6[hi * 6 + 3] = a1; loc_anc6[hi * 6 + 4] = w1; loc_anc6[hi * 6 + 5] = c1;
+        } else if (a0 >= 0) {
+          int slot = atomicAdd(part_cnt, 1);
+          part_keys[slot] = pack_u64_pair((uint32_t)hi, (uint32_t)slot);
+          part_anc6[slot * 6 + 0] = a0; part_anc6[slot * 6 + 1] = w0; part_anc6[slot * 6 + 2] = c0;
+          part_anc6[slot * 6 + 3] = a1; part_anc6[slot * 6 + 4] = w1; part_anc6[slot * 6 + 5] = c1;
+        }
+      }
+    }
+  }
+}
+
+__global__ void k_mark_anc_part_runs(int n_part, const uint64_t* __restrict__ sorted_keys,
+                                     int* __restrict__ rflag) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_part) return;
+  uint32_t hi = unpack_u64_hi(sorted_keys[i]);
+  rflag[i] = (i == 0 || unpack_u64_hi(sorted_keys[i - 1]) != hi) ? 1 : 0;
+}
+
+__global__ void k_emit_anc_run_ptr(int n_part, const int* __restrict__ rflag,
+                                   const int64_t* __restrict__ rslot, int* __restrict__ run_ptr) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_part || !rflag[i]) return;
+  run_ptr[(int)rslot[i]] = i;
+}
+
+__global__ void k_merge_hub_anchor_partials(int n_runs, uint64_t seed, int round_id,
+                                            const int* __restrict__ run_ptr,
+                                            const uint64_t* __restrict__ sorted_keys,
+                                            const int* __restrict__ part_anc6,
+                                            int* __restrict__ loc_anc6) {
+  __shared__ int sm_a[kBlockSize / 32][6];
+  int r = blockIdx.x;
+  if (r >= n_runs) return;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int rb = run_ptr[r], re = run_ptr[r + 1];
+  int hi = (int)unpack_u64_hi(sorted_keys[rb]);
+  int a0 = -1, w0 = 0, c0 = 0, a1 = -1, w1 = 0, c1 = 0;
+  for (int k = rb + tid; k < re; k += blockDim.x) {
+    int slot = (int)unpack_u64_lo(sorted_keys[k]);
+    dev_insert_anchor(part_anc6[slot * 6 + 0], part_anc6[slot * 6 + 1], part_anc6[slot * 6 + 2],
+                      a0, w0, c0, a1, w1, c1, seed, round_id);
+    dev_insert_anchor(part_anc6[slot * 6 + 3], part_anc6[slot * 6 + 4], part_anc6[slot * 6 + 5],
+                      a0, w0, c0, a1, w1, c1, seed, round_id);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    int oa0 = __shfl_down_sync(0xffffffffu, a0, off);
+    int ow0 = __shfl_down_sync(0xffffffffu, w0, off);
+    int oc0 = __shfl_down_sync(0xffffffffu, c0, off);
+    int oa1 = __shfl_down_sync(0xffffffffu, a1, off);
+    int ow1 = __shfl_down_sync(0xffffffffu, w1, off);
+    int oc1 = __shfl_down_sync(0xffffffffu, c1, off);
+    dev_insert_anchor(oa0, ow0, oc0, a0, w0, c0, a1, w1, c1, seed, round_id);
+    dev_insert_anchor(oa1, ow1, oc1, a0, w0, c0, a1, w1, c1, seed, round_id);
+  }
+  if (lane == 0) {
+    sm_a[wid][0] = a0; sm_a[wid][1] = w0; sm_a[wid][2] = c0;
+    sm_a[wid][3] = a1; sm_a[wid][4] = w1; sm_a[wid][5] = c1;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    int ba0 = (lane < nwarps) ? sm_a[lane][0] : -1;
+    int bw0 = (lane < nwarps) ? sm_a[lane][1] : 0;
+    int bc0 = (lane < nwarps) ? sm_a[lane][2] : 0;
+    int ba1 = (lane < nwarps) ? sm_a[lane][3] : -1;
+    int bw1 = (lane < nwarps) ? sm_a[lane][4] : 0;
+    int bc1 = (lane < nwarps) ? sm_a[lane][5] : 0;
+    for (int off = nwarps >> 1; off > 0; off >>= 1) {
+      int oa0 = __shfl_down_sync(0xffffffffu, ba0, off);
+      int ow0 = __shfl_down_sync(0xffffffffu, bw0, off);
+      int oc0 = __shfl_down_sync(0xffffffffu, bc0, off);
+      int oa1 = __shfl_down_sync(0xffffffffu, ba1, off);
+      int ow1 = __shfl_down_sync(0xffffffffu, bw1, off);
+      int oc1 = __shfl_down_sync(0xffffffffu, bc1, off);
+      dev_insert_anchor(oa0, ow0, oc0, ba0, bw0, bc0, ba1, bw1, bc1, seed, round_id);
+      dev_insert_anchor(oa1, ow1, oc1, ba0, bw0, bc0, ba1, bw1, bc1, seed, round_id);
+    }
+    if (lane == 0) {
+      loc_anc6[hi * 6 + 0] = ba0; loc_anc6[hi * 6 + 1] = bw0; loc_anc6[hi * 6 + 2] = bc0;
+      loc_anc6[hi * 6 + 3] = ba1; loc_anc6[hi * 6 + 4] = bw1; loc_anc6[hi * 6 + 5] = bc1;
+    }
+  }
+}
+
 __global__ void k_hub_count_send(int n_hubs, int nranks, const int* __restrict__ hub_owner,
                                  int* __restrict__ send_cnt) {
   int hi = blockIdx.x * blockDim.x + threadIdx.x;
-  if (hi >= n_hubs) return;
-  int o = hub_owner[hi];
-  if (o >= 0 && o < nranks) atomicAdd(&send_cnt[o], 1);
+  int o = -1;
+  if (hi < n_hubs) {
+    int ow = hub_owner[hi];
+    if (ow >= 0 && ow < nranks) o = ow;
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, o);
+  int lane = threadIdx.x & 31;
+  if (o >= 0 && lane == (__ffs((int)peers) - 1)) {
+    atomicAdd(&send_cnt[o], __popc(peers));
+  }
+}
+
+__global__ void k_hub_count_send_smem(int n_hubs, int nranks, const int* __restrict__ hub_owner,
+                                      int* __restrict__ send_cnt) {
+  extern __shared__ int sm[];
+  int tid = threadIdx.x;
+  for (int r = tid; r < nranks; r += blockDim.x) sm[r] = 0;
+  __syncthreads();
+  int hi = blockIdx.x * blockDim.x + tid;
+  int o = -1;
+  if (hi < n_hubs) {
+    int ow = hub_owner[hi];
+    if (ow >= 0 && ow < nranks) o = ow;
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, o);
+  int lane = tid & 31;
+  if (o >= 0 && lane == (__ffs((int)peers) - 1)) {
+    atomicAdd(&sm[o], __popc(peers));
+  }
+  __syncthreads();
+  for (int r = tid; r < nranks; r += blockDim.x) {
+    int c = sm[r];
+    if (c > 0) atomicAdd(&send_cnt[r], c);
+  }
 }
 
 __global__ void k_hub_pack_send7(int n_hubs, int nranks, const int* __restrict__ hub_ids,
@@ -950,13 +1347,62 @@ __global__ void k_hub_pack_send7(int n_hubs, int nranks, const int* __restrict__
                                  int* __restrict__ send_cur, int* __restrict__ send_order,
                                  int* __restrict__ send_buf) {
   int hi = blockIdx.x * blockDim.x + threadIdx.x;
-  if (hi >= n_hubs) return;
-  int o = hub_owner[hi];
-  if (o < 0 || o >= nranks) return;
-  int slot = atomicAdd(&send_cur[o], 1);
-  send_order[slot] = hi;
-  send_buf[slot * 7 + 0] = hub_ids[hi];
-  for (int j = 0; j < 6; ++j) send_buf[slot * 7 + 1 + j] = loc_anc6[hi * 6 + j];
+  int o = -1;
+  if (hi < n_hubs) {
+    int ow = hub_owner[hi];
+    if (ow >= 0 && ow < nranks) o = ow;
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, o);
+  int lane = threadIdx.x & 31;
+  int leader = __ffs((int)peers) - 1;
+  int r_in_w = __popc(peers & ((1u << lane) - 1u));
+  int w_base = 0;
+  if (o >= 0 && lane == leader) w_base = atomicAdd(&send_cur[o], __popc(peers));
+  w_base = __shfl_sync(0xffffffffu, w_base, leader);
+  if (o >= 0) {
+    int slot = w_base + r_in_w;
+    send_order[slot] = hi;
+    send_buf[slot * 7 + 0] = hub_ids[hi];
+    for (int j = 0; j < 6; ++j) send_buf[slot * 7 + 1 + j] = loc_anc6[hi * 6 + j];
+  }
+}
+
+__global__ void k_hub_pack_send7_smem(int n_hubs, int nranks, const int* __restrict__ hub_ids,
+                                      const int* __restrict__ hub_owner,
+                                      const int* __restrict__ loc_anc6, int* __restrict__ send_cur,
+                                      int* __restrict__ send_order, int* __restrict__ send_buf) {
+  extern __shared__ int sm[];
+  int* sm_cnt = sm;
+  int* sm_base = sm + nranks;
+  int tid = threadIdx.x;
+  for (int r = tid; r < nranks; r += blockDim.x) sm_cnt[r] = 0;
+  __syncthreads();
+  int hi = blockIdx.x * blockDim.x + tid;
+  int o = -1;
+  if (hi < n_hubs) {
+    int ow = hub_owner[hi];
+    if (ow >= 0 && ow < nranks) o = ow;
+  }
+  uint32_t peers = __match_any_sync(0xffffffffu, o);
+  int lane = tid & 31;
+  int leader = __ffs((int)peers) - 1;
+  int r_in_w = __popc(peers & ((1u << lane) - 1u));
+  int w_base = 0;
+  if (o >= 0 && lane == leader) w_base = atomicAdd(&sm_cnt[o], __popc(peers));
+  w_base = __shfl_sync(0xffffffffu, w_base, leader);
+  int l_off = w_base + r_in_w;
+  __syncthreads();
+  for (int r = tid; r < nranks; r += blockDim.x) {
+    int c = sm_cnt[r];
+    sm_base[r] = (c > 0) ? atomicAdd(&send_cur[r], c) : 0;
+  }
+  __syncthreads();
+  if (o >= 0) {
+    int slot = sm_base[o] + l_off;
+    send_order[slot] = hi;
+    send_buf[slot * 7 + 0] = hub_ids[hi];
+    for (int j = 0; j < 6; ++j) send_buf[slot * 7 + 1 + j] = loc_anc6[hi * 6 + j];
+  }
 }
 
 __global__ void k_hub_recv_keys7(int n_in, const int* __restrict__ recv_buf,
@@ -1006,31 +1452,18 @@ __global__ void k_hub_unpack_reply6(int n_send, const int* __restrict__ send_ord
   for (int j = 0; j < 6; ++j) out_anc6[hi * 6 + j] = recv_reply6[k * 6 + j];
 }
 
-__global__ void k_hub_apply_anchors(
-    int64_t tot_pins, int n_hubs, int v_lo, int v_hi, int c_max, uint64_t seed, int round_id,
-    bool unit_net_w, const int* __restrict__ hub_w, const int* __restrict__ hub_size, const int64_t* __restrict__ hub_ptr,
-    const int* __restrict__ hub_data, const int* __restrict__ hub_anc6,
-    const int* __restrict__ loc_parent, const int* __restrict__ loc_weight,
-    const int* __restrict__ loc_comm_id, const int* __restrict__ out_target,
-    unsigned long long* __restrict__ hub_best) {
-  int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int hi = dev_block_find_seg(hub_ptr, n_hubs, tot_pins, p);
-  if (hi < 0) return;
-  int u = hub_data[p];
-  if (u < v_lo || u >= v_hi) return;
-  int r = loc_parent[u - v_lo];
-  if (r < v_lo || r >= v_hi) return;
-  int li = r - v_lo;
-  if (loc_parent[li] != r) return;
-  if (dev_is_sink(r, seed, round_id)) return;
-  if (out_target[li] >= 0) return;
+constexpr int64_t kHubAnchorTilePins = 1024;
 
-  int a0 = hub_anc6[hi * 6 + 0];
-  int w0 = hub_anc6[hi * 6 + 1];
-  int c0 = hub_anc6[hi * 6 + 2];
-  int a1 = hub_anc6[hi * 6 + 3];
-  int w1 = hub_anc6[hi * 6 + 4];
-  int c1 = hub_anc6[hi * 6 + 5];
+__device__ __forceinline__ void dev_apply_hub_pin(
+    int u, int v_lo, int v_hi, int c_max, int a0, int w0, int c0, int a1, int w1, int c1,
+    int64_t add, const uint32_t* __restrict__ elig_bits, const int* __restrict__ loc_parent,
+    const int* __restrict__ loc_weight, const int* __restrict__ loc_comm_id,
+    unsigned long long* __restrict__ hub_best) {
+  if (u < v_lo || u >= v_hi) return;
+  int u_li = u - v_lo;
+  if ((__ldg(&elig_bits[u_li >> 5]) & (1u << (u_li & 31))) == 0u) return;
+  int r = loc_parent[u_li];
+  int li = r - v_lo;
   int t = (r != a0) ? a0 : a1;
   int wt = (r != a0) ? w0 : w1;
   int ct = (r != a0) ? c0 : c1;
@@ -1038,17 +1471,72 @@ __global__ void k_hub_apply_anchors(
   int wr = loc_weight[li];
   if ((int64_t)wr + (int64_t)wt > (int64_t)c_max) return;
   if (loc_comm_id && loc_comm_id[li] != ct) return;
-
-  int w = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
-  if (w < 1) w = 1;
-  int sz = hub_size ? hub_size[hi] : 2;
-  int denom = (sz > 1) ? (sz - 1) : 1;
-  int64_t add = (1024LL * (int64_t)w) / (int64_t)denom;
-  if (add < 1) add = 1;
   uint32_t sc32 = dev_norm_score_u32(add, wr, wt);
-  // Packed (norm_score << 32) | ~target so atomicMax prefers highest score, then lowest target ID.
   unsigned long long cand = (unsigned long long)pack_u64_pair(sc32, ~(uint32_t)t);
   atomicMax(&hub_best[li], cand);
+}
+
+__global__ void k_hub_apply_anchors(
+    int64_t tot_pins, int n_hubs, int v_lo, int v_hi, int c_max, bool unit_net_w,
+    const int* __restrict__ hub_w, const int* __restrict__ hub_size,
+    const int64_t* __restrict__ hub_ptr, const int* __restrict__ hub_data,
+    const int* __restrict__ hub_anc6, const uint32_t* __restrict__ elig_bits,
+    const int* __restrict__ loc_parent, const int* __restrict__ loc_weight,
+    const int* __restrict__ loc_comm_id, unsigned long long* __restrict__ hub_best) {
+  __shared__ int sm_lo, sm_hi;
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kHubAnchorTilePins;
+  if (p_lo >= tot_pins || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kHubAnchorTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+  __syncthreads();
+  int hi_lo = sm_lo, hi_hi = sm_hi;
+  if (hi_hi - hi_lo < 8) {
+    for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+      int a0 = hub_anc6[hi * 6 + 0];
+      if (a0 < 0) continue;
+      int w0 = hub_anc6[hi * 6 + 1], c0 = hub_anc6[hi * 6 + 2];
+      int a1 = hub_anc6[hi * 6 + 3], w1 = hub_anc6[hi * 6 + 4], c1 = hub_anc6[hi * 6 + 5];
+      int w = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+      if (w < 1) w = 1;
+      int sz = hub_size ? hub_size[hi] : 2;
+      int denom = (sz > 1) ? (sz - 1) : 1;
+      int64_t add = (1024LL * (int64_t)w) / (int64_t)denom;
+      if (add < 1) add = 1;
+      int64_t eb = hub_ptr[hi], ee = hub_ptr[hi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        dev_apply_hub_pin(hub_data[p], v_lo, v_hi, c_max, a0, w0, c0, a1, w1, c1, add, elig_bits,
+                          loc_parent, loc_weight, loc_comm_id, hub_best);
+      }
+    }
+  } else {
+    for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+      int a0 = hub_anc6[hi * 6 + 0];
+      if (a0 < 0) continue;
+      int w0 = hub_anc6[hi * 6 + 1], c0 = hub_anc6[hi * 6 + 2];
+      int a1 = hub_anc6[hi * 6 + 3], w1 = hub_anc6[hi * 6 + 4], c1 = hub_anc6[hi * 6 + 5];
+      int w = (unit_net_w || !hub_w) ? 1 : hub_w[hi];
+      if (w < 1) w = 1;
+      int sz = hub_size ? hub_size[hi] : 2;
+      int denom = (sz > 1) ? (sz - 1) : 1;
+      int64_t add = (1024LL * (int64_t)w) / (int64_t)denom;
+      if (add < 1) add = 1;
+      int64_t eb = hub_ptr[hi], ee = hub_ptr[hi + 1];
+      if (eb < p_lo) eb = p_lo;
+      if (ee > p_hi) ee = p_hi;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        dev_apply_hub_pin(hub_data[p], v_lo, v_hi, c_max, a0, w0, c0, a1, w1, c1, add, elig_bits,
+                          loc_parent, loc_weight, loc_comm_id, hub_best);
+      }
+    }
+  }
 }
 
 __global__ void k_commit_hub_anchors(int loc, const unsigned long long* __restrict__ hub_best,
@@ -1323,11 +1811,74 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   ScratchBuf<int> d_loc_anc6;
   if (n_hubs > 0) {
     if (!d_loc_anc6.ensure((size_t)n_hubs * 6, st)) return false;
-    int wblocks = (n_hubs + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    k_hub_local_anchors<<<wblocks, kWarpThreads, 0, st>>>(
-        n_hubs, v_lo, v_hi, seed, round_id, g.hub_ptr.ptr, g.hub_data.ptr, d_loc_parent.ptr,
-        pweight_ext, pcomm_ext, d_loc_anc6.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    int64_t tot_hp_anc = (int64_t)g.hub_data.len;
+    if (tot_hp_anc >= 65536) {
+      int n_tiles = (int)((tot_hp_anc + kHubLocalAncTilePins - 1) / kHubLocalAncTilePins);
+      int max_parts = n_tiles * 2;
+      ScratchBuf<int> d_part_cnt, d_part_anc6;
+      ScratchBuf<uint64_t> d_part_keys, d_part_sorted;
+      if (!d_part_cnt.ensure(1, st) || !d_part_keys.ensure((size_t)max_parts, st) ||
+          !d_part_anc6.ensure((size_t)max_parts * 6, st) ||
+          cudaMemsetAsync(d_part_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+        return false;
+      }
+      ScratchBuf<uint32_t> d_anc_keys;
+      if (loc > 0) {
+        if (!d_anc_keys.ensure((size_t)loc, st)) return false;
+        k_build_hub_anchor_keys<<<grid_for(loc), kBlockSize, 0, st>>>(
+            loc, seed, round_id, d_loc_parent.ptr, pweight_ext, d_anc_keys.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      k_init_anc6_empty<<<grid_for(n_hubs), kBlockSize, 0, st>>>(n_hubs, d_loc_anc6.ptr);
+      k_hub_local_anchors_tiled<<<n_tiles, kBlockSize, 0, st>>>(
+          tot_hp_anc, n_hubs, v_lo, v_hi, seed, round_id, g.hub_ptr.ptr, g.hub_data.ptr,
+          d_anc_keys.ptr, d_loc_parent.ptr, pweight_ext, pcomm_ext, d_loc_anc6.ptr, d_part_cnt.ptr,
+          d_part_keys.ptr, d_part_anc6.ptr);
+      int n_part = 0;
+      if (cudaGetLastError() != cudaSuccess ||
+          cudaMemcpyAsync(&n_part, d_part_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+              cudaSuccess ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
+      if (n_part > 0) {
+        if (!cub_sort_u64_endbit(st, n_part, d_part_keys.ptr, &d_part_sorted,
+                                 sort_end_bit_hi32(n_hubs))) {
+          return false;
+        }
+        ScratchBuf<int> d_rflag, d_run_ptr;
+        ScratchBuf<int64_t> d_rslot;
+        if (!d_rflag.ensure((size_t)n_part, st)) return false;
+        k_mark_anc_part_runs<<<grid_for(n_part), kBlockSize, 0, st>>>(
+            n_part, d_part_sorted.ptr, d_rflag.ptr);
+        int64_t n_runs64 = 0;
+        if (cudaGetLastError() != cudaSuccess ||
+            !build_csr_ptr_from_i32(st, d_rflag.ptr, n_part, &d_rslot, &n_runs64)) {
+          return false;
+        }
+        int n_runs = (int)n_runs64;
+        if (n_runs > 0) {
+          if (!d_run_ptr.ensure((size_t)n_runs + 1, st)) return false;
+          k_emit_anc_run_ptr<<<grid_for(n_part), kBlockSize, 0, st>>>(
+              n_part, d_rflag.ptr, d_rslot.ptr, d_run_ptr.ptr);
+          if (cudaGetLastError() != cudaSuccess ||
+              cudaMemcpyAsync(d_run_ptr.ptr + n_runs, &n_part, sizeof(int), cudaMemcpyHostToDevice,
+                              st) != cudaSuccess) {
+            return false;
+          }
+          k_merge_hub_anchor_partials<<<n_runs, kBlockSize, 0, st>>>(
+              n_runs, seed, round_id, d_run_ptr.ptr, d_part_sorted.ptr, d_part_anc6.ptr,
+              d_loc_anc6.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      }
+    } else {
+      int wblocks = (n_hubs + kWarpsPerBlock - 1) / kWarpsPerBlock;
+      k_hub_local_anchors<<<wblocks, kWarpThreads, 0, st>>>(
+          n_hubs, v_lo, v_hi, seed, round_id, g.hub_ptr.ptr, g.hub_data.ptr, d_loc_parent.ptr,
+          pweight_ext, pcomm_ext, d_loc_anc6.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
   }
 
   ScratchBuf<int> d_hub_anc6;
@@ -1339,9 +1890,17 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
         cudaMemsetAsync(d_scnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess) {
       return false;
     }
+    const bool use_smem_hub = (dc.nranks <= max_smem_ranks());
     if (n_hubs > 0) {
-      k_hub_count_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(n_hubs, dc.nranks, g.hub_owner.ptr,
-                                                                d_scnt.ptr);
+      if (use_smem_hub) {
+        size_t sm1 = (size_t)dc.nranks * sizeof(int);
+        if (!ensure_dyn_smem((const void*)k_hub_count_send_smem, sm1)) return false;
+        k_hub_count_send_smem<<<grid_for(n_hubs), kBlockSize, sm1, st>>>(
+            n_hubs, dc.nranks, g.hub_owner.ptr, d_scnt.ptr);
+      } else {
+        k_hub_count_send<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
+            n_hubs, dc.nranks, g.hub_owner.ptr, d_scnt.ptr);
+      }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     std::vector<int> h_cnt;
@@ -1364,9 +1923,17 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
       return false;
     }
     if (n_hubs > 0 && tot_hubs_send > 0) {
-      k_hub_pack_send7<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
-          n_hubs, dc.nranks, g.hub_ids.ptr, g.hub_owner.ptr, d_loc_anc6.ptr, d_scur.ptr,
-          d_send_order.ptr, d_sbuf.ptr);
+      if (use_smem_hub) {
+        size_t sm2 = (size_t)dc.nranks * 2 * sizeof(int);
+        if (!ensure_dyn_smem((const void*)k_hub_pack_send7_smem, sm2)) return false;
+        k_hub_pack_send7_smem<<<grid_for(n_hubs), kBlockSize, sm2, st>>>(
+            n_hubs, dc.nranks, g.hub_ids.ptr, g.hub_owner.ptr, d_loc_anc6.ptr, d_scur.ptr,
+            d_send_order.ptr, d_sbuf.ptr);
+      } else {
+        k_hub_pack_send7<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
+            n_hubs, dc.nranks, g.hub_ids.ptr, g.hub_owner.ptr, d_loc_anc6.ptr, d_scur.ptr,
+            d_send_order.ptr, d_sbuf.ptr);
+      }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     if (!gpu::device_alltoallv(dc, d_sbuf, send_cnt7, d_rbuf, recv_cnt7)) return false;
@@ -1407,10 +1974,17 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
 
   int64_t tot_hp = (int64_t)g.hub_data.len;
   if (n_hubs > 0 && tot_hp > 0 && loc > 0 && d_hub_anc6.len == (size_t)n_hubs * 6) {
-    k_hub_apply_anchors<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
-        tot_hp, n_hubs, v_lo, v_hi, c_max, seed, round_id, g.unit_net_w, g.hub_w.ptr,
-        g.hub_size.ptr, g.hub_ptr.ptr, g.hub_data.ptr, d_hub_anc6.ptr, d_loc_parent.ptr,
-        d_loc_weight.ptr, loc_comm_ptr, d_target.ptr, d_hub_best->ptr);
+    int n_words = (loc + 31) >> 5;
+    ScratchBuf<uint32_t> d_elig_bits;
+    if (!d_elig_bits.ensure((size_t)n_words, st)) return false;
+    k_build_hub_apply_eligible<<<grid_for(n_words), kBlockSize, 0, st>>>(
+        loc, v_lo, v_hi, seed, round_id, d_loc_parent.ptr, d_target.ptr, d_elig_bits.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    int n_tiles = (int)((tot_hp + kHubAnchorTilePins - 1) / kHubAnchorTilePins);
+    k_hub_apply_anchors<<<n_tiles, kBlockSize, 0, st>>>(
+        tot_hp, n_hubs, v_lo, v_hi, c_max, g.unit_net_w, g.hub_w.ptr, g.hub_size.ptr,
+        g.hub_ptr.ptr, g.hub_data.ptr, d_hub_anc6.ptr, d_elig_bits.ptr, d_loc_parent.ptr,
+        d_loc_weight.ptr, loc_comm_ptr, d_hub_best->ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;
@@ -1854,7 +2428,8 @@ bool propose_small_net_targets(cudaStream_t st, int loc, int n_root_mem, int n_s
                                                   d_bcur.ptr, d_bk0.ptr, d_bi0.ptr, d_badd.ptr,
                                                   d_bwc.ptr);
     if (cudaGetLastError() != cudaSuccess ||
-        !cub_sort_pairs_u64_i32(st, bp, d_bk0.ptr, &d_bk1, d_bi0.ptr, &d_bi1)) {
+        !cub_sort_pairs_u64_i32_endbit(st, bp, d_bk0.ptr, &d_bk1, d_bi0.ptr, &d_bi1,
+                                       sort_end_bit_hi32(nb))) {
       return false;
     }
     k_ovf2_reduce_roots<<<wb, kWarpThreads, 0, st>>>(nb, b0, d_ovf2_li.ptr, rv, d_bptr.ptr,

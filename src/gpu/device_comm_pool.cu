@@ -81,7 +81,7 @@ void trim_all_gpu_pools() {
   for (cudaStream_t st : streams) {
     if (st) cudaStreamSynchronize(st);
   }
-  for (void* p : to_free) cudaFree(p);
+  for (void* p : to_free) cudaFreeAsync(p, 0);
   int dev = 0;
   cudaMemPool_t pool = nullptr;
   if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess &&
@@ -133,26 +133,27 @@ void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_
       }
     }
   }
-  if (evicted) cudaFree(evicted);
+  cudaStream_t alloc_st = (use_pool && dc && dc->stream) ? dc->stream : 0;
+  if (evicted) cudaFreeAsync(evicted, alloc_st);
 
   size_t req_bytes = use_pool ? alloc_bytes : need_bytes;
   void* p = nullptr;
-  cudaError_t err = cudaMalloc(&p, req_bytes);
+  cudaError_t err = cudaMallocAsync(&p, req_bytes, alloc_st);
   if (err != cudaSuccess) {
     cudaGetLastError();
     trim_all_gpu_pools();
-    err = cudaMalloc(&p, req_bytes);
+    err = cudaMallocAsync(&p, req_bytes, alloc_st);
     if (err != cudaSuccess) {
       size_t f_b = 0, t_b = 0;
       cudaMemGetInfo(&f_b, &t_b);
       if (use_pool) {
         std::fprintf(stderr,
-                     "[gpu r%d OOM] cudaMalloc(%.1f MiB) failed (%s), free=%.1f/%.1f MiB\n",
+                     "[gpu r%d OOM] cudaMallocAsync(%.1f MiB) failed (%s), free=%.1f/%.1f MiB\n",
                      rank_tag, (double)req_bytes / (1024.0 * 1024.0), cudaGetErrorString(err),
                      (double)f_b / (1024.0 * 1024.0), (double)t_b / (1024.0 * 1024.0));
       } else {
         std::fprintf(stderr,
-                     "[gpu OOM] cudaMalloc(%.1f MiB) failed (%s), free=%.1f/%.1f MiB\n",
+                     "[gpu OOM] cudaMallocAsync(%.1f MiB) failed (%s), free=%.1f/%.1f MiB\n",
                      (double)req_bytes / (1024.0 * 1024.0), cudaGetErrorString(err),
                      (double)f_b / (1024.0 * 1024.0), (double)t_b / (1024.0 * 1024.0));
       }
@@ -165,8 +166,13 @@ void* dev_pool_acquire(const DeviceComm* dc, size_t need_bytes, size_t* out_cap_
 
 void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes) {
   if (!ptr) return;
+  cudaStream_t free_st = 0;
   if (!dc || cap_bytes > kMaxDevPoolBytes) {
-    cudaFree(ptr);
+    if (dc) {
+      std::lock_guard<std::mutex> lk(active_comms_mu());
+      if (is_registered_locked(dc) && dc->stream) free_st = dc->stream;
+    }
+    cudaFreeAsync(ptr, free_st);
     return;
   }
   std::vector<void*> to_free;
@@ -175,6 +181,7 @@ void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes) {
     if (!is_registered_locked(dc)) {
       to_free.push_back(ptr);
     } else {
+      if (dc->stream) free_st = dc->stream;
       dc->free_pool.emplace_back(ptr, cap_bytes);
       size_t total = 0;
       for (const auto& s : dc->free_pool) total += s.second;
@@ -191,7 +198,7 @@ void dev_pool_release(const DeviceComm* dc, void* ptr, size_t cap_bytes) {
       }
     }
   }
-  for (void* p : to_free) cudaFree(p);
+  for (void* p : to_free) cudaFreeAsync(p, free_st);
 }
 
 }  // namespace detail
