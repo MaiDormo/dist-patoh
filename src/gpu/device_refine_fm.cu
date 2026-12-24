@@ -1606,29 +1606,103 @@ bool device_localized_fm_bisect(const DeviceComm& dc, DeviceDistGraph* g,
                                 const RefineParams& params, const DeviceComm* self_dc_opt) {
   if (!g || g->n <= 1) return true;
 
-  // Regime A: copy the coarse graph onto every rank and run one start per rank.
+  // Regime A: copy the coarse graph onto every rank (or Node 0 only if DIST_PATOH_NODE_COARSEST=1).
   if (dc.nranks > 1 &&
       device_can_replicate_coarsest(dc, *g, kFmReplicateMaxN, kFmReplicateMaxPins)) {
+    const bool node0_only =
+        (dc.num_nodes > 1 && dc.homogeneous_nodes && dc.node_comm != MPI_COMM_NULL &&
+         std::getenv("DIST_PATOH_NODE_COARSEST") != nullptr &&
+         std::atoi(std::getenv("DIST_PATOH_NODE_COARSEST")) != 0);
+    const bool active_solve = (!node0_only || dc.node_id == 0);
     const DeviceComm* sdc = self_dc_opt;
     DeviceComm local_self_dc;
-    if (!sdc) {
+    DeviceComm dummy_self;
+    if (!sdc && active_solve) {
       if (!init_device_comm(MPI_COMM_SELF, &local_self_dc)) return false;
       sdc = &local_self_dc;
     }
+    if (!active_solve && !sdc) sdc = &dummy_self;
     DeviceDistGraph rep;
-    if (!device_replicate_graph(dc, *g, *sdc, &rep)) return false;
+    if (!device_replicate_graph(dc, *g, *sdc, &rep, node0_only)) return false;
 
-    RefineParams rp_r = params;
-    rp_r.seed = params.seed ^ ((uint64_t)(dc.rank + 1) * 0x9e3779b97f4a7c15ULL);
-    bool fm_ok = run_localized_fm_bisect_core(*sdc, &rep, rp_r);
-    int64_t w0 = 0, w1 = 0, cut = 0;
-    if (fm_ok && (!device_part_weights(*sdc, rep, &w0, &w1) || !device_cut_connectivity(*sdc, rep, &cut))) {
-      fm_ok = false;
+    bool fm_ok = true;
+    int64_t w0 = 0, w1 = 0, cut = std::numeric_limits<int64_t>::max();
+    bool best_bal = false;
+    int64_t best_imb = std::numeric_limits<int64_t>::max();
+    if (active_solve) {
+      const int target_streams = node0_only ? std::min(dc.nranks, 16) : (dc.rank + 1);
+      const int step = node0_only ? dc.node_size : 1;
+      const int vr_start = dc.rank;
+      const int n_starts =
+          node0_only ? ((target_streams - 1 - vr_start) / step + 1) : 1;
+
+      DevBuf<int> d_init_part(*sdc), d_best_part(*sdc);
+      if (n_starts > 1 && rep.part.len > 0) {
+        if (!d_init_part.ensure(rep.part.len) ||
+            cudaMemcpyAsync(d_init_part.ptr, rep.part.ptr, rep.part.len * sizeof(int),
+                            cudaMemcpyDeviceToDevice, sdc->stream) != cudaSuccess) {
+          fm_ok = false;
+        }
+      }
+      bool first = true;
+      for (int si = 0; si < n_starts && fm_ok; ++si) {
+        const int vr = vr_start + si * step;
+        if (si > 0 && rep.part.len > 0 && d_init_part.len == rep.part.len) {
+          if (cudaMemcpyAsync(rep.part.ptr, d_init_part.ptr, rep.part.len * sizeof(int),
+                              cudaMemcpyDeviceToDevice, sdc->stream) != cudaSuccess) {
+            fm_ok = false;
+            break;
+          }
+          rep.has_ghosts = false;
+          rep.ghost_bins = 0;
+        }
+        RefineParams rp_r = params;
+        rp_r.seed = params.seed ^ ((uint64_t)(vr + 1) * 0x9e3779b97f4a7c15ULL);
+        int64_t cw0 = 0, cw1 = 0, ccut = 0;
+        if (!run_localized_fm_bisect_core(*sdc, &rep, rp_r) ||
+            !device_part_weights(*sdc, rep, &cw0, &cw1) ||
+            !device_cut_connectivity(*sdc, rep, &ccut)) {
+          fm_ok = false;
+          break;
+        }
+        if (n_starts == 1) {
+          w0 = cw0;
+          w1 = cw1;
+          cut = ccut;
+        } else {
+          double ccap = (1.0 + params.eps) * (double)(cw0 + cw1) / 2.0;
+          bool cbal = ((double)cw0 <= ccap + 1e-6 && (double)cw1 <= ccap + 1e-6);
+          int64_t cimb = std::abs(cw0 - cw1);
+          bool better = first || (cbal && !best_bal) ||
+                        (cbal == best_bal &&
+                         (ccut < cut || (ccut == cut && cimb < best_imb)));
+          if (better) {
+            first = false;
+            best_bal = cbal;
+            best_imb = cimb;
+            w0 = cw0;
+            w1 = cw1;
+            cut = ccut;
+            if (!d_best_part.ensure(rep.part.len) ||
+                cudaMemcpyAsync(d_best_part.ptr, rep.part.ptr, rep.part.len * sizeof(int),
+                                cudaMemcpyDeviceToDevice, sdc->stream) != cudaSuccess) {
+              fm_ok = false;
+              break;
+            }
+          }
+        }
+      }
+      if (fm_ok && n_starts > 1 && d_best_part.len == rep.part.len) {
+        if (cudaMemcpyAsync(rep.part.ptr, d_best_part.ptr, rep.part.len * sizeof(int),
+                            cudaMemcpyDeviceToDevice, sdc->stream) != cudaSuccess) {
+          fm_ok = false;
+        }
+      }
     }
     if (!all_ranks_ok(dc, fm_ok)) return false;
     double cap = (1.0 + params.eps) * (double)(w0 + w1) / 2.0;
-    int64_t bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6) ? 1LL : 0LL;
-    int64_t imb = std::abs(w0 - w1);
+    int64_t bal = (!active_solve) ? -1LL : (((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6) ? 1LL : 0LL);
+    int64_t imb = active_solve ? std::abs(w0 - w1) : std::numeric_limits<int64_t>::max();
 
     int64_t loc_meta[4] = {bal, cut, imb, (int64_t)dc.rank};
     std::vector<int64_t> all_meta((size_t)dc.nranks * 4, 0);

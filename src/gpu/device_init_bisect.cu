@@ -1115,43 +1115,134 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
   DeviceComm local_self_dc;
   DeviceDistGraph rep_storage;
   DeviceDistGraph* target_g = g;
+  const bool node0_only =
+      (dc.nranks > 1 && dc.num_nodes > 1 && dc.homogeneous_nodes &&
+       dc.node_comm != MPI_COMM_NULL && std::getenv("DIST_PATOH_NODE_COARSEST") != nullptr &&
+       std::atoi(std::getenv("DIST_PATOH_NODE_COARSEST")) != 0);
+  const bool active_solve = (!node0_only || dc.node_id == 0);
+
   bool replicated_copy = (dc.nranks > 1 || g->hub_ids.len > 0);
   if (replicated_copy) {
     sdc = self_dc_opt;
-    if (!sdc) {
+    if (!sdc && active_solve) {
       if (!init_device_comm(MPI_COMM_SELF, &local_self_dc)) return false;
       sdc = &local_self_dc;
     }
-    if (!device_replicate_graph(dc, *g, *sdc, &rep_storage)) return false;
+    DeviceComm dummy_self;
+    if (!active_solve && !sdc) sdc = &dummy_self;
+    if (!device_replicate_graph(dc, *g, *sdc, &rep_storage, node0_only)) return false;
     target_g = &rep_storage;
   }
 
-  RefineParams rp_r = params;
-  rp_r.seed = params.seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL);
-
-  int64_t w0 = 0, w1 = 0, cut = 0;
+  int64_t w0 = 0, w1 = 0, cut = std::numeric_limits<int64_t>::max();
   bool have_metrics = false;
   bool solve_ok = true;
+  bool best_bal = false;
+  int64_t best_imb = std::numeric_limits<int64_t>::max();
 
-  if (locked_part) {
-    RefineParams crp = rp_r;
-    if (target_g->n >= 2 && target_g->n <= 2048 && target_g->owned_ids.len <= 2000000) {
-      if (!solve_coarsest_batched_gpu(*sdc, target_g, params.eps, crp.seed, /*locked_part=*/true,
-                                      &w0, &w1, &cut)) {
-        solve_ok = false;
-      } else {
-        have_metrics = true;
-      }
-    } else {
-      if (target_g->nnets > 1000000) crp.rounds = std::min(crp.rounds, 4);
-      if (!device_jet_refine(*sdc, target_g, crp)) solve_ok = false;
-    }
+  if (!active_solve) {
+    have_metrics = true;
   } else {
-    int rank_seeds = std::max(1, nseeds);
-    if (!device_init_bisect_impl(*sdc, target_g, rp_r, rank_seeds, &w0, &w1, &cut)) {
-      solve_ok = false;
-    } else {
-      have_metrics = true;
+    const int target_streams = node0_only ? std::min(dc.nranks, 16) : (dc.rank + 1);
+    const int step = node0_only ? dc.node_size : 1;
+    const int vr_start = dc.rank;
+    const int n_starts =
+        node0_only ? ((target_streams - 1 - vr_start) / step + 1) : 1;
+
+    DevBuf<int> d_init_part(*sdc), d_best_part(*sdc);
+    if (n_starts > 1 && target_g->part.len > 0) {
+      if (!d_init_part.ensure(target_g->part.len) ||
+          cudaMemcpyAsync(d_init_part.ptr, target_g->part.ptr,
+                          target_g->part.len * sizeof(int), cudaMemcpyDeviceToDevice,
+                          sdc->stream) != cudaSuccess) {
+        solve_ok = false;
+      }
+    }
+    bool first = true;
+    for (int si = 0; si < n_starts && solve_ok; ++si) {
+      const int vr = vr_start + si * step;
+      if (si > 0 && target_g->part.len > 0 && d_init_part.len == target_g->part.len) {
+        if (cudaMemcpyAsync(target_g->part.ptr, d_init_part.ptr,
+                            target_g->part.len * sizeof(int), cudaMemcpyDeviceToDevice,
+                            sdc->stream) != cudaSuccess) {
+          solve_ok = false;
+          break;
+        }
+        target_g->has_ghosts = false;
+        target_g->ghost_bins = 0;
+      }
+      RefineParams rp_r = params;
+      rp_r.seed = params.seed ^ ((uint64_t)vr * 0x9e3779b97f4a7c15ULL);
+      int64_t cw0 = 0, cw1 = 0, ccut = 0;
+      bool c_have = false;
+      if (locked_part) {
+        RefineParams crp = rp_r;
+        if (target_g->n >= 2 && target_g->n <= 2048 && target_g->owned_ids.len <= 2000000) {
+          if (!solve_coarsest_batched_gpu(*sdc, target_g, params.eps, crp.seed,
+                                          /*locked_part=*/true, &cw0, &cw1, &ccut)) {
+            solve_ok = false;
+            break;
+          }
+          c_have = true;
+        } else {
+          if (target_g->nnets > 1000000) crp.rounds = std::min(crp.rounds, 4);
+          if (!device_jet_refine(*sdc, target_g, crp)) {
+            solve_ok = false;
+            break;
+          }
+        }
+      } else {
+        int rank_seeds = std::max(1, nseeds);
+        if (!device_init_bisect_impl(*sdc, target_g, rp_r, rank_seeds, &cw0, &cw1, &ccut)) {
+          solve_ok = false;
+          break;
+        }
+        c_have = true;
+      }
+      if (!c_have && n_starts > 1) {
+        if (!device_part_weights(*sdc, *target_g, &cw0, &cw1) ||
+            !device_cut_connectivity(*sdc, *target_g, &ccut)) {
+          solve_ok = false;
+          break;
+        }
+        c_have = true;
+      }
+      if (n_starts == 1) {
+        w0 = cw0;
+        w1 = cw1;
+        cut = ccut;
+        have_metrics = c_have;
+      } else {
+        double ccap = (1.0 + params.eps) * (double)(cw0 + cw1) / 2.0;
+        bool cbal = ((double)cw0 <= ccap + 1e-6 && (double)cw1 <= ccap + 1e-6);
+        int64_t cimb = std::abs(cw0 - cw1);
+        bool better = first || (cbal && !best_bal) ||
+                      (cbal == best_bal &&
+                       (ccut < cut || (ccut == cut && cimb < best_imb)));
+        if (better) {
+          first = false;
+          best_bal = cbal;
+          best_imb = cimb;
+          w0 = cw0;
+          w1 = cw1;
+          cut = ccut;
+          have_metrics = true;
+          if (!d_best_part.ensure(target_g->part.len) ||
+              cudaMemcpyAsync(d_best_part.ptr, target_g->part.ptr,
+                              target_g->part.len * sizeof(int), cudaMemcpyDeviceToDevice,
+                              sdc->stream) != cudaSuccess) {
+            solve_ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (solve_ok && n_starts > 1 && d_best_part.len == target_g->part.len) {
+      if (cudaMemcpyAsync(target_g->part.ptr, d_best_part.ptr,
+                          target_g->part.len * sizeof(int), cudaMemcpyDeviceToDevice,
+                          sdc->stream) != cudaSuccess) {
+        solve_ok = false;
+      }
     }
   }
 
@@ -1179,7 +1270,8 @@ bool device_init_bisect_replicated(const DeviceComm& dc, DeviceDistGraph* g,
   double cap = (1.0 + params.eps) * (double)(w0 + w1) / 2.0;
   bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
 
-  int64_t loc_key[3] = {bal ? 0LL : 1LL, cut, std::abs(w0 - w1)};
+  int64_t loc_key[3] = {(!active_solve) ? 2LL : (bal ? 0LL : 1LL), cut,
+                        active_solve ? std::abs(w0 - w1) : std::numeric_limits<int64_t>::max()};
   std::vector<int64_t> all_keys((size_t)dc.nranks * 3, 0);
   {
     gpu::ScopedMpiCtrlProf _mp(dc);

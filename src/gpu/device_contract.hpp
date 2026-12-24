@@ -85,6 +85,7 @@ bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& 
 // self-contained 1-rank `DeviceDistGraph` (`rank = 0, nranks = 1, loc = g.n`, all nets
 // unified in `out->owned_*`, `out->hub_*` empty) with incidence built on `self_dc`.
 bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
-                            const DeviceComm& self_dc, DeviceDistGraph* out);
+                            const DeviceComm& self_dc, DeviceDistGraph* out,
+                            bool node0_only = false);
 
 }  // namespace gpu

@@ -476,7 +476,11 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
       return false;
     }
 
-    if (tmp.homogeneous_nodes && (tmp.two_tier_mode != 0 || tmp.bridge_mpi)) {
+    const bool want_node_coarsest =
+        (std::getenv("DIST_PATOH_NODE_COARSEST") != nullptr &&
+         std::atoi(std::getenv("DIST_PATOH_NODE_COARSEST")) != 0);
+    if (tmp.homogeneous_nodes &&
+        (tmp.two_tier_mode != 0 || tmp.bridge_mpi || want_node_coarsest)) {
       bool split_ok =
           (MPI_Comm_split(tmp.comm, tmp.node_id, tmp.local_rank, &tmp.node_comm) == MPI_SUCCESS) &&
           (MPI_Comm_split(tmp.comm, tmp.local_rank, tmp.node_id, &tmp.bridge_comm) == MPI_SUCCESS);
@@ -532,6 +536,15 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
                            ensure_devbuf_cb<int64_t>, &recv);
 }
 
+bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint16_t>& send,
+                            const std::vector<int64_t>& send_counts,
+                            const std::vector<int64_t>& recv_counts, DevBuf<uint16_t>& recv,
+                            TwoTierA2APlan* plan_2t, int plan_mult) {
+  std::vector<int64_t> rc_tmp;
+  return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::U16,
+                           ensure_devbuf_cb<uint16_t>, &recv, &recv_counts, plan_2t, plan_mult);
+}
+
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int>& send,
                             const std::vector<int64_t>& send_counts,
                             const std::vector<int64_t>& recv_counts, DevBuf<int>& recv,
@@ -568,6 +581,159 @@ bool device_allgatherv(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int
 
 bool device_allgatherv(const DeviceComm& dc, const DevBuf<int64_t>& send, DevBuf<int64_t>& recv) {
   return allgatherv_raw(dc, send.ptr, send.len, ElemKind::I64, ensure_devbuf_cb<int64_t>, &recv);
+}
+
+namespace {
+
+bool allgatherv_node0_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_count,
+                          ElemKind kind, bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr),
+                          void* recv_ctx) {
+  if (dc.nranks <= 1 || dc.num_nodes <= 1 || !dc.homogeneous_nodes ||
+      dc.node_comm == MPI_COMM_NULL) {
+    return allgatherv_raw(dc, d_send, send_count, kind, ensure_recv, recv_ctx);
+  }
+  const size_t esz = elem_bytes(kind);
+  if (send_count > (size_t)std::numeric_limits<int64_t>::max()) return false;
+  const int64_t sc = (int64_t)send_count;
+  std::vector<int64_t> rc((size_t)(dc.rank == 0 ? dc.nranks : 0), 0);
+  {
+    auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    if (MPI_Gather(&sc, 1, MPI_INT64_T, rc.data(), 1, MPI_INT64_T, 0, dc.comm) != MPI_SUCCESS) {
+      return false;
+    }
+    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
+  }
+  int64_t total = 0;
+  std::vector<int64_t> rdisp;
+  if (dc.rank == 0 && !exclusive_scan_counts_i64(rc, &rdisp, &total)) return false;
+  if (MPI_Bcast(&total, 1, MPI_INT64_T, 0, dc.node_comm) != MPI_SUCCESS) return false;
+
+  void* d_recv = nullptr;
+  if (!ensure_recv(recv_ctx, (dc.node_id == 0) ? (size_t)total : 0, &d_recv)) return false;
+  if (dc.prof_enabled) dc.prof.allgatherv_calls += 1;
+
+  if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
+  if (dc.host_comm) {
+    const int64_t sbytes = sc * (int64_t)esz;
+    std::vector<char> hsend((size_t)sbytes);
+    if (sbytes > 0 && d_send &&
+        cudaMemcpy(hsend.data(), d_send, (size_t)sbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+      return false;
+    }
+    std::vector<char> hrecv;
+    if (dc.rank == 0) {
+      hrecv.resize((size_t)total * esz);
+      if (sbytes > 0) std::memcpy(hrecv.data() + (size_t)rdisp[0] * esz, hsend.data(), (size_t)sbytes);
+      for (int r = 1; r < dc.nranks; ++r) {
+        const int64_t rb = rc[(size_t)r] * (int64_t)esz;
+        if (rb <= 0) continue;
+        char* dst = hrecv.data() + (size_t)rdisp[(size_t)r] * esz;
+        int64_t off = 0;
+        while (off < rb) {
+          const int ch = (int)std::min<int64_t>(1LL << 28, rb - off);
+          if (MPI_Recv(dst + off, ch, MPI_BYTE, r, 731, dc.comm, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+            return false;
+          }
+          off += ch;
+        }
+      }
+      if (total > 0 &&
+          cudaMemcpy(d_recv, hrecv.data(), (size_t)total * esz, cudaMemcpyHostToDevice) !=
+              cudaSuccess) {
+        return false;
+      }
+      const int64_t tb = total * (int64_t)esz;
+      for (int l = 1; l < dc.node_size; ++l) {
+        int64_t off = 0;
+        while (off < tb) {
+          const int ch = (int)std::min<int64_t>(1LL << 28, tb - off);
+          if (MPI_Send(hrecv.data() + off, ch, MPI_BYTE, l, 732, dc.node_comm) != MPI_SUCCESS) {
+            return false;
+          }
+          off += ch;
+        }
+        note_host_peer(dc, l, tb);
+      }
+    } else {
+      if (sbytes > 0) {
+        int64_t off = 0;
+        while (off < sbytes) {
+          const int ch = (int)std::min<int64_t>(1LL << 28, sbytes - off);
+          if (MPI_Send(hsend.data() + off, ch, MPI_BYTE, 0, 731, dc.comm) != MPI_SUCCESS) {
+            return false;
+          }
+          off += ch;
+        }
+        note_host_peer(dc, 0, sbytes);
+      }
+      if (dc.node_id == 0 && total > 0) {
+        const int64_t tb = total * (int64_t)esz;
+        hrecv.resize((size_t)tb);
+        int64_t off = 0;
+        while (off < tb) {
+          const int ch = (int)std::min<int64_t>(1LL << 28, tb - off);
+          if (MPI_Recv(hrecv.data() + off, ch, MPI_BYTE, 0, 732, dc.node_comm,
+                       MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+            return false;
+          }
+          off += ch;
+        }
+        if (cudaMemcpy(d_recv, hrecv.data(), (size_t)tb, cudaMemcpyHostToDevice) != cudaSuccess) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  if (!dc.nccl_comm || !dc.node_nccl) return false;
+  auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+  ncclDataType_t dtype = to_nccl_type(kind);
+  size_t nmult = nccl_elem_mult(kind);
+  if (dc.rank == 0 && sc > 0) {
+    if (cudaMemcpyAsync(static_cast<char*>(d_recv) + (size_t)rdisp[0] * esz, d_send,
+                        (size_t)sc * esz, cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (ncclGroupStart() != ncclSuccess) return false;
+  bool n_ok = true;
+  if (dc.rank == 0) {
+    for (int r = 1; r < dc.nranks; ++r) {
+      if (rc[(size_t)r] > 0) {
+        n_ok = n_ok && (ncclRecv(static_cast<char*>(d_recv) + (size_t)rdisp[(size_t)r] * esz,
+                                 (size_t)rc[(size_t)r] * nmult, dtype, r, dc.nccl_comm,
+                                 dc.stream) == ncclSuccess);
+      }
+    }
+  } else if (sc > 0) {
+    n_ok = n_ok && (ncclSend(d_send, (size_t)sc * nmult, dtype, 0, dc.nccl_comm, dc.stream) ==
+                    ncclSuccess);
+  }
+  if (ncclGroupEnd() != ncclSuccess || !n_ok) return false;
+  if (dc.node_id == 0 && total > 0) {
+    if (ncclBroadcast(d_recv, d_recv, (size_t)total * nmult, dtype, 0, dc.node_nccl, dc.stream) !=
+        ncclSuccess) {
+      return false;
+    }
+  }
+  bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
+  if (dc.prof_enabled) dc.prof.ms_nccl_other += elapsed_ms(tn0);
+  return ok;
+}
+
+}  // namespace
+
+bool device_allgatherv_node0(const DeviceComm& dc, const DevBuf<int>& send, DevBuf<int>& recv) {
+  return allgatherv_node0_raw(dc, send.ptr, send.len, ElemKind::I32, ensure_devbuf_cb<int>, &recv);
+}
+
+bool device_allgatherv_node0(const DeviceComm& dc, const DevBuf<int64_t>& send,
+                             DevBuf<int64_t>& recv) {
+  return allgatherv_node0_raw(dc, send.ptr, send.len, ElemKind::I64, ensure_devbuf_cb<int64_t>,
+                              &recv);
 }
 
 bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root) {

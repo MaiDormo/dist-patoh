@@ -220,6 +220,16 @@ bool launch_gather_chunks(const gpu::DeviceComm& dc, ElemKind kind, int64_t tota
           total_elems, mult, n_chunks, d_dst_ptr, d_src_off, static_cast<const int64_t*>(d_in),
           static_cast<int64_t*>(d_out));
     }
+  } else if (kind == ElemKind::U16) {
+    if (mult == 1) {
+      k_gather_chunks<uint16_t, true><<<grid, 256, 0, dc.stream>>>(
+          total_elems, 1, n_chunks, d_dst_ptr, d_src_off, static_cast<const uint16_t*>(d_in),
+          static_cast<uint16_t*>(d_out));
+    } else {
+      k_gather_chunks<uint16_t, false><<<grid, 256, 0, dc.stream>>>(
+          total_elems, mult, n_chunks, d_dst_ptr, d_src_off, static_cast<const uint16_t*>(d_in),
+          static_cast<uint16_t*>(d_out));
+    }
   } else {
     if (mult == 1) {
       k_gather_chunks<int32_t, true><<<grid, 256, 0, dc.stream>>>(
@@ -242,6 +252,7 @@ bool nccl_p2p_exchange(ncclComm_t comm, cudaStream_t stream, int rank, int nrank
                        const std::vector<int64_t>& rc, const std::vector<int64_t>& rdisp) {
   size_t esz = elem_bytes(kind);
   ncclDataType_t dtype = to_nccl_type(kind);
+  size_t nmult = nccl_elem_mult(kind);
   const char* sbytes = static_cast<const char*>(d_send);
   char* rbytes = static_cast<char*>(d_recv);
 
@@ -259,12 +270,14 @@ bool nccl_p2p_exchange(ncclComm_t comm, cudaStream_t stream, int rank, int nrank
   for (int r = 0; r < nranks; ++r) {
     if (r == rank) continue;
     if (sc[(size_t)r] > 0) {
-      n_ok = n_ok && (ncclSend(sbytes + (size_t)sdisp[(size_t)r] * esz, (size_t)sc[(size_t)r],
-                               dtype, r, comm, stream) == ncclSuccess);
+      n_ok = n_ok && (ncclSend(sbytes + (size_t)sdisp[(size_t)r] * esz,
+                               (size_t)sc[(size_t)r] * nmult, dtype, r, comm, stream) ==
+                      ncclSuccess);
     }
     if (rc[(size_t)r] > 0) {
-      n_ok = n_ok && (ncclRecv(rbytes + (size_t)rdisp[(size_t)r] * esz, (size_t)rc[(size_t)r],
-                               dtype, r, comm, stream) == ncclSuccess);
+      n_ok = n_ok && (ncclRecv(rbytes + (size_t)rdisp[(size_t)r] * esz,
+                               (size_t)rc[(size_t)r] * nmult, dtype, r, comm, stream) ==
+                      ncclSuccess);
     }
   }
   if (ncclGroupEnd() != ncclSuccess || !n_ok) return false;

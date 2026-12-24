@@ -722,8 +722,17 @@ bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& 
 }
 
 bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
-                            const DeviceComm& self_dc, DeviceDistGraph* out) {
+                            const DeviceComm& self_dc, DeviceDistGraph* out, bool node0_only) {
   if (!out || self_dc.nranks != 1) return false;
+  const bool use_n0 = node0_only && dc.nranks > 1 && dc.num_nodes > 1 && dc.homogeneous_nodes &&
+                      dc.node_comm != MPI_COMM_NULL;
+  const bool active_rep = (!use_n0 || dc.node_id == 0);
+  auto rep_gather_i32 = [&](const DevBuf<int>& src, DevBuf<int>& dst) -> bool {
+    return use_n0 ? device_allgatherv_node0(dc, src, dst) : device_allgatherv(dc, src, dst);
+  };
+  auto rep_gather_i64 = [&](const DevBuf<int64_t>& src, DevBuf<int64_t>& dst) -> bool {
+    return use_n0 ? device_allgatherv_node0(dc, src, dst) : device_allgatherv(dc, src, dst);
+  };
   cudaStream_t st = dc.stream;
 
   DeviceDistGraph rep;
@@ -740,7 +749,7 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
   rep.tau_net = g.tau_net;
   rep.unit_net_w = g.unit_net_w;
   rep.has_ghosts = false;
-  if (!rep.v0.upload(std::vector<int>{0, g.n})) return false;
+  if (active_rep && !rep.v0.upload(std::vector<int>{0, g.n})) return false;
 
   auto gather_loc_to_rep = [&](const DevBuf<int>& src, DevBuf<int>* dst) -> bool {
     int loc_has = (src.len > 0) ? 1 : 0;
@@ -760,15 +769,15 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
              (src.len == 0 || cudaMemcpyAsync(dst->ptr, src.ptr, src.len * sizeof(int),
                                               cudaMemcpyDeviceToDevice, st) == cudaSuccess);
     }
-    return device_allgatherv(dc, src, *dst);
+    return rep_gather_i32(src, *dst);
   };
   if (!gather_loc_to_rep(g.vw, &rep.vw) || !gather_loc_to_rep(g.part, &rep.part) ||
       !gather_loc_to_rep(g.comm_id, &rep.comm_id)) {
     return false;
   }
-  rep.has_comm_id = (rep.comm_id.len == (size_t)rep.n && rep.n > 0);
+  rep.has_comm_id = active_rep && (rep.comm_id.len == (size_t)rep.n && rep.n > 0);
 
-  // Step 1: Allgather all owned small nets (+ weights when !unit_net_w)
+  // Step 1: Gather/Allgather all owned small nets (+ weights when !unit_net_w)
   int loc_owned = (int)g.owned_ids.len;
   DevBuf<int> d_loc_olen(dc);
   if (!d_loc_olen.ensure((size_t)loc_owned)) return false;
@@ -780,12 +789,12 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
 
   DevBuf<int> d_all_oids, d_all_odata, d_all_ow;
   DevBuf<int> d_all_olen(dc);
-  if (!device_allgatherv(dc, g.owned_ids, d_all_oids) ||
-      !device_allgatherv(dc, d_loc_olen, d_all_olen) ||
-      !device_allgatherv(dc, g.owned_data, d_all_odata)) {
+  if (!rep_gather_i32(g.owned_ids, d_all_oids) ||
+      !rep_gather_i32(d_loc_olen, d_all_olen) ||
+      !rep_gather_i32(g.owned_data, d_all_odata)) {
     return false;
   }
-  if (!g.unit_net_w && !device_allgatherv(dc, g.owned_w, d_all_ow)) return false;
+  if (!g.unit_net_w && !rep_gather_i32(g.owned_w, d_all_ow)) return false;
   d_loc_olen.reset();
   int n_owned_all = (int)d_all_oids.len;
 
@@ -812,7 +821,7 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
           d_loc_hkeys.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!device_allgatherv(dc, d_loc_hkeys, d_all_hkeys)) return false;
+    if (!rep_gather_i64(d_loc_hkeys, d_all_hkeys)) return false;
     d_loc_hkeys.reset();
 
     ScratchBuf<uint64_t> d_uniq_hw;
@@ -826,8 +835,8 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
                                                                     g.hub_w.ptr, d_loc_hw.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!device_allgatherv(dc, d_loc_hw, d_all_hw)) return false;
-      if (d_all_hw.len > 0) {
+      if (!rep_gather_i64(d_loc_hw, d_all_hw)) return false;
+      if (active_rep && d_all_hw.len > 0) {
         int64_t nu = 0;
         if (!cub_sort_unique_u64(st, (int64_t)d_all_hw.len,
                                  reinterpret_cast<const uint64_t*>(d_all_hw.ptr), &d_uniq_hw,
@@ -836,10 +845,10 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
         }
         n_uniq_hw = (int)nu;
       }
-      if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+      if (active_rep && cudaStreamSynchronize(st) != cudaSuccess) return false;
     }
 
-    if (d_all_hkeys.len > 0) {
+    if (active_rep && d_all_hkeys.len > 0) {
       ScratchBuf<uint64_t> d_uniq_h;
       int64_t n_uniq_h = 0;
       if (!cub_sort_unique_u64(st, (int64_t)d_all_hkeys.len,
@@ -861,6 +870,11 @@ bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,
         }
       }
     }
+  }
+
+  if (!active_rep) {
+    *out = DeviceDistGraph{};
+    return true;
   }
 
   // Step 3: Concatenate owned nets + merged hubs into rep.owned_* (rep.hub_* stays empty)
