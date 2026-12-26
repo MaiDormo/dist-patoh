@@ -4,8 +4,8 @@
 #   sbatch scripts/cluster/eval_gpu.sbatch
 
 #SBATCH --job-name=dist-patoh-gpu
-#SBATCH --account=vella.edu
-#SBATCH --partition=edu-medium
+#SBATCH --account=<YOUR_ACCOUNT>
+#SBATCH --partition=<YOUR_GPU_PARTITION>
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=12
@@ -17,9 +17,8 @@
 set -euo pipefail
 
 module purge
-module load CUDA/12.5.0
-export PATH="/opt/shares/easybuild/software/OpenMPI/4.1.5-GCC-12.3.0/bin:/opt/shares/easybuild/software/GCCcore/13.3.0/bin:${PATH}"
-export LD_LIBRARY_PATH="/opt/shares/easybuild/software/GCCcore/13.3.0/lib64:/opt/shares/easybuild/software/OpenMPI/4.1.5-GCC-12.3.0/lib:${LD_LIBRARY_PATH:-}"
+module load cuda openmpi || true
+# Adjust module names above for your cluster (e.g., CUDA/12.5.0, OpenMPI/4.1.5).
 export OMP_NUM_THREADS=1
 export NCCL_IB_DISABLE=1
 export NCCL_NET_GDR_DISABLE=1

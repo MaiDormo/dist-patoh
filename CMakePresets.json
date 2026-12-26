@@ -3,7 +3,7 @@
   "configurePresets": [
     {
       "name": "local-serial",
-      "displayName": "Local serial tools (no GPU)",
+      "displayName": "CPU-only tools (score_part, no GPU)",
       "binaryDir": "${sourceDir}/build/local-serial",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
