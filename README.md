@@ -8,17 +8,13 @@ GPU-resident distributed-memory multilevel hypergraph partitioner in **C++17, CU
 
 > M.Sc. thesis codebase (University of Trento, expected March 2027). Full benchmarking write-up and blog post will follow submission.
 
-## Key Results (`4x NVIDIA H200 NVL`, $\varepsilon = 0.05$)
+## Results (`4x NVIDIA H200 NVL`, $\varepsilon = 0.05$)
+
+On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, `114.9 s`, `60.7 GB/GPU`) with bitwise-deterministic coarsening, beating `Zoltan PHG` on cut quality (`0.823x` geomean, 6/6 graphs), matching 8-thread `Mt-KaHyPar Default` (`0.981x` geomean), and running `68.5x` faster than 32-core `Mt-KaHyPar-Q` on `sk-2005` (`1.94B` pins, lower cut). Full tables, scaling plots, methodology, and limitations live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+![Cut Quality vs. SOTA Baselines](docs/figures/sota_quality.png)
 
 ![Runtime vs. 32-core CPU baselines](docs/figures/runtime_vs_cpu.png)
-
-- **Quality (`5`-seed mean, `np=4`):** `0.823x` geomean cut vs. `Zoltan PHG` (`-17.7%`, winning `6/6`) and `0.981x` vs. 8-thread `Mt-KaHyPar Default` (`-1.9%`).
-- **`sk-2005` (`1.94B` pins, `k=2`):** **`57.3 s`** (`12.3 GB/GPU`) vs. `1.09 h` (`68.5x` faster) for 32-core `Mt-KaHyPar-Q` and `2.11 h` (`132.4x`) for `Mt-KaHyPar-D`, with a lower cut (`23,122` vs. `27,295` / `45,245`). `Zoltan` (`np=32`) ran out of memory.
-- **`com-Friendster` (`3.60B` pins, `k=2`):** **`114.9 s`** at `60.7 GB/GPU` (`seed 42`); 32-core `Mt-KaHyPar` segfaulted during graph construction.
-- **Scaling (`np=1 -> 4`, `--vcycles 2`):** `1.46x-2.40x` end-to-end speedup and `2.63x-3.88x` lower peak HBM per GPU above `~50M` pins.
-- **Determinism:** bitwise-reproducible cuts and `part_hash` across `np=1, 2, 4, 8`.
-
-Full tables, plots (`sota_quality`, `scaling_4gpu`, `billion_pin_profile`), methodology, and limitations live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Design
 
