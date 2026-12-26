@@ -104,7 +104,7 @@ When the coarse graph fits the GPU coarsest solver guard (`nranks == 1` after re
 - **`FRESHPart-lite` (`device_coarsest_bipartite.cu`):** Two-stage bipartite-Laplacian embedding in `kFreshDim = 8` dimensions (`kFreshProjs = 32` random subspace projections, `kFreshRays = 8` rays), combining geometric feedback (Stage 1) and search feedback (Stage 2).
 - **Hamming-diverse top-$K$ polish (`device_coarsest_polish.cu`):** Selects structurally diverse candidates rather than near-duplicates for deeper local refinement.
 
-For graphs that exceed the guard or remain distributed, `device_init_bisect.cu` runs distributed diffusion / 2-source initialization. For ablation details and the `4D`/`8D`/`16D`/`32D_64` sweep, see [`reports/26-freshpart-lite-ablation.md`](reports/26-freshpart-lite-ablation.md).
+For graphs that exceed the guard or remain distributed, `device_init_bisect.cu` runs distributed diffusion / 2-source initialization. For ablation details and the `4D`/`8D`/`16D`/`32D_64` sweep, see [`reports/freshpart-ablation.md`](reports/freshpart-ablation.md).
 
 ---
 

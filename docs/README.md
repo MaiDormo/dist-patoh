@@ -9,12 +9,12 @@ This directory contains the documentation, figures, raw benchmark data, and pure
 
 ## Recent Technical Reports (Pure-GPU Engine)
 
-- [`reports/26-freshpart-lite-ablation.md`](reports/26-freshpart-lite-ablation.md): `FRESHPart-lite` coarsest solver dimension sweep and winner attribution (`164` runs).
-- [`reports/25-billion-pin-gpu-profiling-and-kernel-optimizations.md`](reports/25-billion-pin-gpu-profiling-and-kernel-optimizations.md): Billion-pin GPU kernel profiling and L2/mempool optimizations (Batches A–C).
-- [`reports/24-vram-spikes-and-billion-pin-upgrades.md`](reports/24-vram-spikes-and-billion-pin-upgrades.md): Eliminating billion-pin VRAM spikes and `> INT_MAX` `alltoallv` deadlock.
-- [`reports/23-quality-determinism-and-billion-pin-upgrades.md`](reports/23-quality-determinism-and-billion-pin-upgrades.md): Quality, determinism, and early `4x H200` verification.
-- [`reports/22-point1-point2-profiling-and-scaling.md`](reports/22-point1-point2-profiling-and-scaling.md): Profiling and scaling analysis.
-- [`reports/21-pure-gpu-upgrades-and-code-pruning.md`](reports/21-pure-gpu-upgrades-and-code-pruning.md): Transition to the pure-GPU engine and dead-code pruning.
+- [`reports/freshpart-ablation.md`](reports/freshpart-ablation.md): `FRESHPart-lite` coarsest solver dimension sweep and winner attribution (`164` runs).
+- [`reports/kernel-optimization-batches.md`](reports/kernel-optimization-batches.md): Billion-pin GPU kernel profiling and L2/mempool optimizations (batches A-C).
+- [`reports/billion-pin-vram-and-mpi-fixes.md`](reports/billion-pin-vram-and-mpi-fixes.md): Eliminating billion-pin VRAM spikes and `> INT_MAX` `alltoallv` deadlock.
+- [`reports/determinism-and-quality.md`](reports/determinism-and-quality.md): Coarsening determinism, localized FM, and `4x H200` scaling runs.
+- [`reports/profiling-and-scaling.md`](reports/profiling-and-scaling.md): Early `nsys` profiling, scaling sweep, and coarsest bottleneck fixes.
+- [`reports/gpu-engine-and-pruning.md`](reports/gpu-engine-and-pruning.md): Transition to the pure-GPU engine and removed legacy code.
 
 ## Raw Data & Figures
 

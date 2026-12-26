@@ -64,7 +64,7 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 ### `FRESHPart-lite` Coarsest Ablation (`164` Runs)
 
-See [`reports/26-freshpart-lite-ablation.md`](reports/26-freshpart-lite-ablation.md) and [`data/freshpart_ab_2026-12-24.jsonl`](data/freshpart_ab_2026-12-24.jsonl). Summary: `8D` default wins `29.1%` of active coarsest solves (`fr1` `16.4%`, `fr2` `12.7%`) for `+2.6%` geomean total runtime (`+46 ms` `ms_init` on `sk-2005`) and prevented a `+64%` (`58.7k -> 96.5k`) regression on `com-Youtube` `seed=3`.
+See [`reports/freshpart-ablation.md`](reports/freshpart-ablation.md) and [`data/freshpart_ab_2026-12-24.jsonl`](data/freshpart_ab_2026-12-24.jsonl). Summary: `8D` default wins `29.1%` of active coarsest solves (`fr1` `16.4%`, `fr2` `12.7%`) for `+2.6%` geomean total runtime (`+46 ms` `ms_init` on `sk-2005`) and prevented a `+64%` (`58.7k -> 96.5k`) regression on `com-Youtube` `seed=3`.
 
 ---
 
