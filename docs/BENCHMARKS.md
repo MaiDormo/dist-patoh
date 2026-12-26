@@ -8,7 +8,7 @@ All headline numbers in the root README come from reproducible runs recorded on 
 
 ## 1. Methodology & Fairness Rules
 
-- **Objective & imbalance:** $\varepsilon = 0.05$ across all runs. At $k = 2$, cut equals `km1`; at $k > 2$, `km1` (connectivity) is reported for `dist-patoh` and `Mt-KaHyPar`. (`Zoltan PHG` reports hyperedge cut, not `km1`.)
+- **Objective & imbalance:** $\varepsilon = 0.05$ across all runs. At $k = 2$, cut equals `km1`; at $k > 2$, `km1` (connectivity) is reported for `GLADIUS` and `Mt-KaHyPar`. (`Zoltan PHG` reports hyperedge cut, not `km1`.)
 - **Timing boundary:** Reported GPU runtime (`ms_total`) and CPU baseline `part_s` exclude MatrixMarket file I/O and hypergraph construction so comparisons isolate partitioning work.
 - **Adaptive V-cycle vs. fixed V-cycle:**
   - Quality, 32-core runtime, and billion-pin runs use the adaptive loop (stops when balanced improvement falls below `1%`, hard cap `--vcycles 12`).
@@ -43,7 +43,7 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 ![Runtime vs. 32-core CPU baselines](figures/runtime_vs_cpu.png)
 
-| Matrix | $k$ | `dist-patoh` (`4x H200`) | `Zoltan` (`np=32`) | `MtK-D` (`32c`) | `MtK-Q` (`32c`) |
+| Matrix | $k$ | `GLADIUS` (`4x H200`) | `Zoltan` (`np=32`) | `MtK-D` (`32c`) | `MtK-Q` (`32c`) |
 |---|---:|---:|---:|---:|---:|
 | `web-Google` | `2` | `2.00 s`, cut `5,479` | `2.60 s`, cut `6,632` | `1.58 s`, cut `5,642` | `11.0 s`, cut `5,690` |
 | `web-Google` | `16` | `2.90 s`, km1 `22,441` | `4.54 s`, cut `36,001` | `1.71 s`, km1 `23,355` | `20.0 s`, km1 `20,611` |

@@ -1,4 +1,4 @@
-# `dist-patoh` Architecture
+# GLADIUS Architecture
 
 This document describes the **current pure-GPU distributed-memory engine** on `main` (`src/gpu/`, `src/mpi/`, `src/io/`).
 
@@ -6,7 +6,7 @@ This document describes the **current pure-GPU distributed-memory engine** on `m
 
 ## 1. Problem Formulation
 
-`dist-patoh` partitions a hypergraph $H = (V, E)$ into $k$ balanced parts using the **row-net model** on MatrixMarket (`.mtx`) inputs:
+GLADIUS partitions a hypergraph $H = (V, E)$ into $k$ balanced parts using the **row-net model** on MatrixMarket (`.mtx`) inputs:
 
 - Each matrix **row** is a vertex $v \in V$ ($n = \text{nrows}$).
 - Each matrix **column** is a hyperedge (net) $e \in E$ ($m = \text{ncols}$).

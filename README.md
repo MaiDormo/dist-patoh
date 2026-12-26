@@ -1,4 +1,4 @@
-# dist-patoh
+# GLADIUS
 
 GPU-resident distributed-memory multilevel hypergraph partitioner written in **C++17, CUDA, NCCL, and MPI**, designed for irregular and billion-pin hypergraphs that exceed single-GPU memory.
 
@@ -181,12 +181,12 @@ Optional environment variables: `DIST_PATOH_MEMPOOL_MB` (override CUDA pool cap)
 If you reference this codebase or benchmark methodology:
 
 ```bibtex
-@mastersthesis{gatti2027distpatoh,
+@mastersthesis{gatti2027gladius,
   author = {Elia Gatti},
-  title  = {dist-patoh: GPU-Resident Distributed-Memory Multilevel Hypergraph Partitioning},
+  title  = {GLADIUS: GPU-Resident Distributed-Memory Multilevel Hypergraph Partitioning},
   school = {University of Trento},
   year   = {2027},
-  note   = {Expected March 2027. Code: https://github.com/MaiDormo/dist-patoh}
+  note   = {Expected March 2027. Code: https://github.com/MaiDormo/gladius}
 }
 ```
 
