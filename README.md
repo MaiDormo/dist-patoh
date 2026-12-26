@@ -6,6 +6,7 @@ GPU-resident distributed-memory multilevel hypergraph partitioner written in **C
 ![CUDA](https://img.shields.io/badge/CUDA-sm__80%20%7C%20sm__89%20%7C%20sm__90-76b900?style=flat-square)
 ![NCCL](https://img.shields.io/badge/NCCL-multi--GPU-76b900?style=flat-square)
 ![MPI](https://img.shields.io/badge/MPI-OpenMPI%20%2F%20HPC--X-orange?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 ![Thesis](https://img.shields.io/badge/M.Sc.%20Thesis-University%20of%20Trento-lightgrey?style=flat-square)
 
 > M.Sc. thesis codebase (University of Trento, expected March 2027). A full benchmarking write-up and blog post covering profiling traces, ablations, and failure cases will follow submission.
@@ -191,4 +192,4 @@ If you reference this codebase or benchmark methodology:
 
 ## License
 
-License pending final thesis submission (contact the author or check back after March 2027 before redistributing).
+This project is licensed under the [MIT License](LICENSE).
