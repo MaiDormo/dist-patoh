@@ -208,9 +208,21 @@ __global__ void k_compact_meta(int n_segs, const int* __restrict__ keep,
   out_src_idx[slot] = i;
 }
 
+inline int bits_needed_u64(int64_t count) {
+  if (count <= 1) return 1;
+  uint64_t m = (uint64_t)(count - 1);
+  int b = 0;
+  while (m > 0) {
+    ++b;
+    m >>= 1;
+  }
+  return (b < 1) ? 1 : ((b > 32) ? 32 : b);
+}
+
 constexpr int64_t kContractTilePins = 4096;
 
 __global__ void k_map_hub_pins(int64_t tot_pins, int n_hubs, int v_lo, int v_hi, int n_new,
+                               int v_bits, uint64_t invalid_key,
                                const int* __restrict__ map_loc, const int64_t* __restrict__ hub_ptr,
                                const int* __restrict__ hub_data, uint64_t* __restrict__ out_keys) {
   __shared__ int sm_lo, sm_hi;
@@ -234,7 +246,8 @@ __global__ void k_map_hub_pins(int64_t tot_pins, int n_hubs, int v_lo, int v_hi,
       for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
         int v = hub_data[p];
         int m = (v >= v_lo && v < v_hi) ? map_loc[v - v_lo] : -1;
-        out_keys[p] = (m >= 0 && m < n_new) ? pack_u64_pair((uint32_t)fi, (uint32_t)m) : kInvalidKey;
+        out_keys[p] = (m >= 0 && m < n_new) ? (((uint64_t)(uint32_t)fi << v_bits) | (uint64_t)(uint32_t)m)
+                                            : invalid_key;
       }
     }
   } else {
@@ -245,21 +258,22 @@ __global__ void k_map_hub_pins(int64_t tot_pins, int n_hubs, int v_lo, int v_hi,
       for (int64_t p = eb + lane; p < ee; p += 32) {
         int v = hub_data[p];
         int m = (v >= v_lo && v < v_hi) ? map_loc[v - v_lo] : -1;
-        out_keys[p] = (m >= 0 && m < n_new) ? pack_u64_pair((uint32_t)fi, (uint32_t)m) : kInvalidKey;
+        out_keys[p] = (m >= 0 && m < n_new) ? (((uint64_t)(uint32_t)fi << v_bits) | (uint64_t)(uint32_t)m)
+                                            : invalid_key;
       }
     }
   }
 }
 
-__global__ void k_extract_hub_frag_pins(int64_t n_valid, int n_hubs,
+__global__ void k_extract_hub_frag_pins(int64_t n_valid, int n_hubs, int v_bits, uint64_t v_mask,
                                         const uint64_t* __restrict__ uniq,
                                         int* __restrict__ frag_deg, int* __restrict__ out_pins) {
   int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   int fi = -1;
   if (i < n_valid) {
     uint64_t kv = uniq[i];
-    uint32_t f = unpack_u64_hi(kv);
-    out_pins[i] = (int)unpack_u64_lo(kv);
+    uint32_t f = (uint32_t)(kv >> v_bits);
+    out_pins[i] = (int)(uint32_t)(kv & v_mask);
     if ((int)f < n_hubs) fi = (int)f;
   }
   uint32_t peers = __match_any_sync(0xffffffffu, fi);
@@ -374,6 +388,26 @@ __global__ void k_unpack_epin_keys(int64_t n_pairs, const int* __restrict__ recv
   int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_pairs) return;
   out_keys[i] = pack_u64_pair((uint32_t)recv_buf[i * 2], (uint32_t)recv_buf[i * 2 + 1]);
+}
+
+__global__ void k_unpack_epin_keys_shifted(int64_t n_pairs, int v_base, int v_bits,
+                                           const int* __restrict__ recv_buf,
+                                           uint64_t* __restrict__ out_keys) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_pairs) return;
+  uint32_t e = (uint32_t)recv_buf[i * 2];
+  uint32_t lv = (uint32_t)(recv_buf[i * 2 + 1] - v_base);
+  out_keys[i] = ((uint64_t)e << v_bits) | (uint64_t)lv;
+}
+
+__global__ void k_repack_shifted_to_pair32(int64_t n, int v_base, int v_bits, uint64_t v_mask,
+                                           uint64_t* __restrict__ keys) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  uint64_t k = keys[i];
+  uint32_t e = (uint32_t)(k >> v_bits);
+  uint32_t v = (uint32_t)(k & v_mask) + (uint32_t)v_base;
+  keys[i] = pack_u64_pair(e, v);
 }
 
 // Pack (net_id, weight) pairs into (net_id << 32) | weight.
@@ -1419,11 +1453,31 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
     if (n_pairs > 0) {
       ScratchBuf<uint64_t> keys, uniq;
       if (!keys.ensure((size_t)n_pairs, st)) return false;
-      k_unpack_epin_keys<<<grid_for(n_pairs), kBlockSize, 0, st>>>(n_pairs, recv_pins.ptr,
-                                                                   keys.ptr);
+      int v_base = o->has_v_range ? o->v_lo : 0;
+      int v_span = o->has_v_range ? o->loc : n_new;
+      int v_bits = bits_needed_u64(v_span);
+      int e_bits = bits_needed_u64(o->nnets);
+      int end_bit = v_bits + e_bits;
       int64_t n_u = 0;
-      if (cudaGetLastError() != cudaSuccess || !cub_sort_unique_u64(st, &keys, &uniq, &n_u)) {
-        return false;
+      if (end_bit <= 56 && v_span > 0 && o->nnets > 0) {
+        k_unpack_epin_keys_shifted<<<grid_for(n_pairs), kBlockSize, 0, st>>>(
+            n_pairs, v_base, v_bits, recv_pins.ptr, keys.ptr);
+        if (cudaGetLastError() != cudaSuccess ||
+            !detail::cub_sort_unique_u64_endbit(st, &keys, &uniq, &n_u, false, end_bit)) {
+          return false;
+        }
+        if (n_u > 0) {
+          uint64_t v_mask = (1ULL << v_bits) - 1ULL;
+          k_repack_shifted_to_pair32<<<grid_for(n_u), kBlockSize, 0, st>>>(n_u, v_base, v_bits,
+                                                                           v_mask, uniq.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      } else {
+        k_unpack_epin_keys<<<grid_for(n_pairs), kBlockSize, 0, st>>>(n_pairs, recv_pins.ptr,
+                                                                     keys.ptr);
+        if (cudaGetLastError() != cudaSuccess || !cub_sort_unique_u64(st, &keys, &uniq, &n_u)) {
+          return false;
+        }
       }
       recv_pins.reset();
       if (n_u > 0 &&
@@ -1783,15 +1837,37 @@ bool remap_local_hub_fragments(cudaStream_t st, const DeviceDistGraph& g,
     return rem_hub_ptr->upload(zeros, st);
   }
 
+  int v_bits = bits_needed_u64(n_new);
+  int h_bits = bits_needed_u64((int64_t)n_hubs + 1);
+  int end_bit = v_bits + h_bits;
+  if (end_bit > 64) {
+    v_bits = 32;
+    end_bit = 64;
+  }
+  uint64_t v_mask = (v_bits >= 32) ? 0xffffffffULL : ((1ULL << v_bits) - 1ULL);
+  uint64_t invalid_key = (end_bit == 64) ? kInvalidKey : ((1ULL << end_bit) - 1ULL);
+
   ScratchBuf<uint64_t> d_hkeys, d_huniq;
   if (!d_hkeys.ensure((size_t)tot_hp, st)) return false;
   int n_htiles = (int)((tot_hp + kContractTilePins - 1) / kContractTilePins);
-  k_map_hub_pins<<<n_htiles, kBlockSize, 0, st>>>(tot_hp, n_hubs, v_lo, v_hi, n_new,
-                                                  d_map_loc.ptr, g.hub_ptr.ptr,
+  k_map_hub_pins<<<n_htiles, kBlockSize, 0, st>>>(tot_hp, n_hubs, v_lo, v_hi, n_new, v_bits,
+                                                  invalid_key, d_map_loc.ptr, g.hub_ptr.ptr,
                                                   g.hub_data.ptr, d_hkeys.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   int64_t n_huniq = 0;
-  if (!cub_sort_unique_u64(st, &d_hkeys, &d_huniq, &n_huniq, /*trim_invalid=*/true)) return false;
+  if (!detail::cub_sort_unique_u64_endbit(st, &d_hkeys, &d_huniq, &n_huniq, /*trim_invalid=*/false,
+                                          end_bit)) {
+    return false;
+  }
+  if (n_huniq > 0) {
+    uint64_t last = 0;
+    if (cudaMemcpyAsync(&last, d_huniq.ptr + (n_huniq - 1), sizeof(uint64_t), cudaMemcpyDeviceToHost,
+                        st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (last == invalid_key) --n_huniq;
+  }
   d_hkeys.reset();
 
   ScratchBuf<int> d_hdeg;
@@ -1802,7 +1878,7 @@ bool remap_local_hub_fragments(cudaStream_t st, const DeviceDistGraph& g,
   if (n_huniq > 0) {
     if (!rem_hub_data->ensure((size_t)n_huniq, st)) return false;
     k_extract_hub_frag_pins<<<grid_for(n_huniq), kBlockSize, 0, st>>>(
-        n_huniq, n_hubs, d_huniq.ptr, d_hdeg.ptr, rem_hub_data->ptr);
+        n_huniq, n_hubs, v_bits, v_mask, d_huniq.ptr, d_hdeg.ptr, rem_hub_data->ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return build_csr_ptr_from_i32(st, d_hdeg.ptr, n_hubs, rem_hub_ptr, nullptr);
