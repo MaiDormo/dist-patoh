@@ -28,15 +28,16 @@ inline double elapsed_ms(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-enum class ElemKind { U16, I32, I64, F64 };
+enum class ElemKind { U8, U16, I32, I64, F64 };
 
 inline size_t elem_bytes(ElemKind k) {
+  if (k == ElemKind::U8) return sizeof(uint8_t);
   if (k == ElemKind::U16) return sizeof(uint16_t);
   return (k == ElemKind::I64 || k == ElemKind::F64) ? sizeof(int64_t) : sizeof(int);
 }
 
 inline ncclDataType_t to_nccl_type(ElemKind k) {
-  if (k == ElemKind::U16) return ncclUint8;
+  if (k == ElemKind::U8 || k == ElemKind::U16) return ncclUint8;
   if (k == ElemKind::I64) return ncclInt64;
   if (k == ElemKind::F64) return ncclFloat64;
   return ncclInt32;
@@ -45,6 +46,7 @@ inline ncclDataType_t to_nccl_type(ElemKind k) {
 inline size_t nccl_elem_mult(ElemKind k) { return (k == ElemKind::U16) ? 2ULL : 1ULL; }
 
 inline MPI_Datatype to_mpi_type(ElemKind k) {
+  if (k == ElemKind::U8) return MPI_UINT8_T;
   if (k == ElemKind::U16) return MPI_UINT16_T;
   if (k == ElemKind::I64) return MPI_INT64_T;
   if (k == ElemKind::F64) return MPI_DOUBLE;

@@ -245,6 +245,11 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
                       std::vector<int64_t>& recv_counts);
 
 // Alltoallv when recv_counts is already known on every rank.
+bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint8_t>& send,
+                            const std::vector<int64_t>& send_counts,
+                            const std::vector<int64_t>& recv_counts, DevBuf<uint8_t>& recv,
+                            TwoTierA2APlan* plan_2t = nullptr, int plan_mult = 1);
+
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint16_t>& send,
                             const std::vector<int64_t>& send_counts,
                             const std::vector<int64_t>& recv_counts, DevBuf<uint16_t>& recv,

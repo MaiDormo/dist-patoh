@@ -577,11 +577,11 @@ __global__ void k_pack_owned_loc_sigs16(int n_owned, int cap, const int* __restr
   loc_sig_pk16[le] = (uint8_t)(((uint32_t)(s0 > 15 ? 15 : s0) << 4) | (uint32_t)(s1 > 15 ? 15 : s1));
 }
 
-__global__ void k_pack_boundary_owned_sigs16(int n_send, int cap,
-                                             const int* __restrict__ send_owned_idx,
-                                             const int* __restrict__ sig0,
-                                             const int* __restrict__ sig1,
-                                             uint16_t* __restrict__ send_pk16) {
+__global__ void k_pack_boundary_owned_sigs8(int n_send, int cap,
+                                            const int* __restrict__ send_owned_idx,
+                                            const int* __restrict__ sig0,
+                                            const int* __restrict__ sig1,
+                                            uint8_t* __restrict__ send_pk8) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_send) return;
   int i = send_owned_idx[k];
@@ -591,23 +591,83 @@ __global__ void k_pack_boundary_owned_sigs16(int n_send, int cap,
   if (s0 > cap) s0 = cap;
   if (s1 < 0) s1 = 0;
   if (s1 > cap) s1 = cap;
-  send_pk16[k] = (uint16_t)(((uint32_t)s0 << 8) | (uint32_t)s1);
+  send_pk8[k] = (uint8_t)(((uint32_t)s0 << 4) | (uint32_t)s1);
 }
 
-__global__ void k_scatter_boundary_loc_sigs16_u16(int n_recv,
-                                                  const int* __restrict__ recv_loc_idx,
-                                                  const uint16_t* __restrict__ recv_pk16,
-                                                  uint8_t* __restrict__ loc_sig_pk16) {
+__global__ void k_scatter_boundary_loc_sigs8_u8(int n_recv,
+                                                const int* __restrict__ recv_loc_idx,
+                                                const uint8_t* __restrict__ recv_pk8,
+                                                uint8_t* __restrict__ loc_sig_pk8) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_recv) return;
   int le = recv_loc_idx[k];
-  if (le >= 0) {
-    uint16_t pk = recv_pk16[k];
-    uint32_t s0 = pk >> 8;
-    uint32_t s1 = pk & 0xffu;
-    if (s0 > 15u) s0 = 15u;
-    if (s1 > 15u) s1 = 15u;
-    loc_sig_pk16[le] = (uint8_t)((s0 << 4) | s1);
+  if (le >= 0) loc_sig_pk8[le] = recv_pk8[k];
+}
+
+__global__ void k_pack_hub_s01_send_u8(int n, int cap, const int* __restrict__ send_idx,
+                                       const int* __restrict__ loc_s0,
+                                       const int* __restrict__ loc_s1,
+                                       uint8_t* __restrict__ out_pk8) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  int hi = send_idx[k];
+  int s0 = loc_s0[hi];
+  int s1 = loc_s1[hi];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  out_pk8[k] = (uint8_t)(((uint32_t)s0 << 4) | (uint32_t)s1);
+}
+
+__global__ void k_accum_own_hub_s01_u8(int n_recv, const int* __restrict__ recv_slot,
+                                       const uint8_t* __restrict__ recv_pk8,
+                                       int* __restrict__ own_s01) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_recv) return;
+  int s = recv_slot[k];
+  if (s >= 0) {
+    uint8_t pk = recv_pk8[k];
+    int c0 = (int)(pk >> 4);
+    int c1 = (int)(pk & 0x0fu);
+    if (c0 > 0) atomicAdd(&own_s01[s * 2 + 0], c0);
+    if (c1 > 0) atomicAdd(&own_s01[s * 2 + 1], c1);
+  }
+}
+
+__global__ void k_gather_own_hub_s01_u8(int n_recv, int cap, const int* __restrict__ recv_slot,
+                                        const int* __restrict__ own_s01,
+                                        uint8_t* __restrict__ reply_pk8) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_recv) return;
+  int s = recv_slot[k];
+  if (s < 0) {
+    reply_pk8[k] = 0;
+    return;
+  }
+  int s0 = own_s01[s * 2 + 0];
+  int s1 = own_s01[s * 2 + 1];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  reply_pk8[k] = (uint8_t)(((uint32_t)s0 << 4) | (uint32_t)s1);
+}
+
+__global__ void k_unpack_hub_s01_and_pk_u8(int n, const int* __restrict__ send_idx,
+                                           const int* __restrict__ hub_loc_net,
+                                           const uint8_t* __restrict__ recv_pk8,
+                                           int* __restrict__ hub_sig0, int* __restrict__ hub_sig1,
+                                           uint8_t* __restrict__ loc_sig_pk8) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  int hi = send_idx[k];
+  uint8_t pk = recv_pk8[k];
+  hub_sig0[hi] = (int)(pk >> 4);
+  hub_sig1[hi] = (int)(pk & 0x0fu);
+  if (loc_sig_pk8 && hub_loc_net) {
+    int le = hub_loc_net[hi];
+    if (le >= 0) loc_sig_pk8[le] = pk;
   }
 }
 
@@ -1426,9 +1486,67 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
     return true;
   }
 
+  const bool use_sig_u8 = (compact_wire && opt_loc_sig_pk16 != nullptr &&
+                           opt_loc_sig_pk == nullptr && cap <= 15);
+  int n_own_h = g.n_owned_hubs;
+  if (use_sig_u8) {
+    int64_t tot_send = 0;
+    for (int r = 0; r < dc.nranks; ++r) tot_send += g.hub_send_cnt[(size_t)r];
+    gpu::DevBuf<uint8_t> d_send_u8(dc), d_recv_u8(dc);
+    if (tot_send > 0) {
+      if (!d_send_u8.ensure((size_t)tot_send)) return false;
+      k_pack_hub_s01_send_u8<<<grid_for(tot_send), kBlockSize, 0, st>>>(
+          (int)tot_send, cap, g.hub_send_idx.ptr, d_loc_s0.ptr, d_loc_s1.ptr, d_send_u8.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (!gpu::device_alltoallv_known(dc, d_send_u8, g.hub_send_cnt, g.hub_recv_cnt, d_recv_u8,
+                                     &g.hub_fwd_2t_plan, 1)) {
+      return false;
+    }
+    int n_recv = (int)d_recv_u8.len;
+    if (n_own_h > 0) {
+      if (!out_own_s01->ensure((size_t)n_own_h * 2, st) ||
+          cudaMemsetAsync(out_own_s01->ptr, 0, (size_t)n_own_h * 2 * sizeof(int), st) !=
+              cudaSuccess) {
+        return false;
+      }
+      if (n_recv > 0) {
+        k_accum_own_hub_s01_u8<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            n_recv, g.hub_recv_slot.ptr, d_recv_u8.ptr, out_own_s01->ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    } else {
+      out_own_s01->reset();
+    }
+    if (scatter_back) {
+      gpu::DevBuf<uint8_t> d_reply_u8(dc), d_back_u8(dc);
+      if (n_recv > 0) {
+        if (!d_reply_u8.ensure((size_t)n_recv)) return false;
+        k_gather_own_hub_s01_u8<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            n_recv, cap, g.hub_recv_slot.ptr, out_own_s01->ptr, d_reply_u8.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      if (!gpu::device_alltoallv_known(dc, d_reply_u8, g.hub_recv_cnt, g.hub_send_cnt, d_back_u8,
+                                       &g.hub_rev_2t_plan, 1)) {
+        return false;
+      }
+      if (opt_hub_sig0 && opt_hub_sig1) {
+        if (!opt_hub_sig0->ensure((size_t)n_hubs) || !opt_hub_sig1->ensure((size_t)n_hubs)) {
+          return false;
+        }
+        if (n_hubs > 0 && d_back_u8.len == (size_t)n_hubs) {
+          k_unpack_hub_s01_and_pk_u8<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
+              n_hubs, g.hub_send_idx.ptr, g.hub_loc_net.ptr, d_back_u8.ptr, opt_hub_sig0->ptr,
+              opt_hub_sig1->ptr, opt_loc_sig_pk16);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      }
+    }
+    return cudaStreamSynchronize(st) == cudaSuccess;
+  }
+
   const bool use_sig_u16 = (compact_wire && opt_loc_sig_pk16 != nullptr &&
                             opt_loc_sig_pk == nullptr && cap <= 254);
-  int n_own_h = g.n_owned_hubs;
   if (use_sig_u16) {
     int64_t tot_send = 0;
     for (int r = 0; r < dc.nranks; ++r) tot_send += g.hub_send_cnt[(size_t)r];
@@ -1757,22 +1875,22 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
   if (dc.nranks > 1) {
     int n_send = (int)g->net_send_owned_idx.len;
     if (use_pk16) {
-      gpu::DevBuf<uint16_t> d_send_u16(dc), d_recv_u16(dc);
+      gpu::DevBuf<uint8_t> d_send_u8(dc), d_recv_u8(dc);
       if (n_send > 0) {
-        if (!d_send_u16.ensure((size_t)n_send)) return false;
-        k_pack_boundary_owned_sigs16<<<grid_for(n_send), kBlockSize, 0, st>>>(
+        if (!d_send_u8.ensure((size_t)n_send)) return false;
+        k_pack_boundary_owned_sigs8<<<grid_for(n_send), kBlockSize, 0, st>>>(
             n_send, cap, g->net_send_owned_idx.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
-            d_send_u16.ptr);
+            d_send_u8.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!gpu::device_alltoallv_known(dc, d_send_u16, g->net_send_cnt, g->net_recv_cnt, d_recv_u16,
+      if (!gpu::device_alltoallv_known(dc, d_send_u8, g->net_send_cnt, g->net_recv_cnt, d_recv_u8,
                                        &g->net_fwd_2t_plan)) {
         return false;
       }
-      int n_recv = (int)d_recv_u16.len;
+      int n_recv = (int)d_recv_u8.len;
       if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
-        k_scatter_boundary_loc_sigs16_u16<<<grid_for(n_recv), kBlockSize, 0, st>>>(
-            n_recv, g->net_recv_loc_idx.ptr, d_recv_u16.ptr, d_loc_sig_pk16.ptr);
+        k_scatter_boundary_loc_sigs8_u8<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            n_recv, g->net_recv_loc_idx.ptr, d_recv_u8.ptr, d_loc_sig_pk16.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
     } else {

@@ -536,6 +536,15 @@ bool device_alltoallv(const DeviceComm& dc, const DevBuf<int64_t>& send,
                            ensure_devbuf_cb<int64_t>, &recv);
 }
 
+bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint8_t>& send,
+                            const std::vector<int64_t>& send_counts,
+                            const std::vector<int64_t>& recv_counts, DevBuf<uint8_t>& recv,
+                            TwoTierA2APlan* plan_2t, int plan_mult) {
+  std::vector<int64_t> rc_tmp;
+  return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::U8,
+                           ensure_devbuf_cb<uint8_t>, &recv, &recv_counts, plan_2t, plan_mult);
+}
+
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint16_t>& send,
                             const std::vector<int64_t>& send_counts,
                             const std::vector<int64_t>& recv_counts, DevBuf<uint16_t>& recv,

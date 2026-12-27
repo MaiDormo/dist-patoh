@@ -220,6 +220,16 @@ bool launch_gather_chunks(const gpu::DeviceComm& dc, ElemKind kind, int64_t tota
           total_elems, mult, n_chunks, d_dst_ptr, d_src_off, static_cast<const int64_t*>(d_in),
           static_cast<int64_t*>(d_out));
     }
+  } else if (kind == ElemKind::U8) {
+    if (mult == 1) {
+      k_gather_chunks<uint8_t, true><<<grid, 256, 0, dc.stream>>>(
+          total_elems, 1, n_chunks, d_dst_ptr, d_src_off, static_cast<const uint8_t*>(d_in),
+          static_cast<uint8_t*>(d_out));
+    } else {
+      k_gather_chunks<uint8_t, false><<<grid, 256, 0, dc.stream>>>(
+          total_elems, mult, n_chunks, d_dst_ptr, d_src_off, static_cast<const uint8_t*>(d_in),
+          static_cast<uint8_t*>(d_out));
+    }
   } else if (kind == ElemKind::U16) {
     if (mult == 1) {
       k_gather_chunks<uint16_t, true><<<grid, 256, 0, dc.stream>>>(
