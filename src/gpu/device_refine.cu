@@ -96,14 +96,16 @@ __global__ void k_build_owned_ext(int64_t tot_pins, int n, int v_lo, int v_hi, i
 
 constexpr int64_t kSigTilePins = 4096;
 
+template <bool kUseBits>
 __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n, int v_lo, int v_hi,
                                        int loc, const int* __restrict__ ghost_gid, int n_ghost,
                                        const int* __restrict__ ghost_bkt, int ghost_bkt_num,
                                        int ghost_shift, const int64_t* __restrict__ owned_ptr,
                                        const int* __restrict__ owned_data,
                                        const int* __restrict__ owned_ext,
-                                       const int* __restrict__ part_ext, int* __restrict__ sig0,
-                                       int* __restrict__ sig1) {
+                                       const int* __restrict__ part_ext,
+                                       const uint32_t* __restrict__ part_ext_bits,
+                                       int* __restrict__ sig0, int* __restrict__ sig1) {
   __shared__ int sm_lo, sm_hi;
   __shared__ int sm_c0[kBlockSize / 32];
   __shared__ int sm_c1[kBlockSize / 32];
@@ -133,7 +135,9 @@ __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n, int
                                                  ghost_bkt, ghost_bkt_num, ghost_shift)
                             : -1);
         if (ev >= 0) {
-          if (part_ext[ev] == 0) ++c0;
+          bool is0 = kUseBits ? (((part_ext_bits[ev >> 5] >> (ev & 31)) & 1u) == 0u)
+                              : (part_ext[ev] == 0);
+          if (is0) ++c0;
           else ++c1;
         }
       }
@@ -177,7 +181,9 @@ __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n, int
                                                  ghost_bkt, ghost_bkt_num, ghost_shift)
                             : -1);
         if (ev >= 0) {
-          if (part_ext[ev] == 0) ++c0;
+          bool is0 = kUseBits ? (((part_ext_bits[ev >> 5] >> (ev & 31)) & 1u) == 0u)
+                              : (part_ext[ev] == 0);
+          if (is0) ++c0;
           else ++c1;
         }
       }
@@ -210,7 +216,9 @@ __global__ void k_count_owned_sig_pins(int64_t tot_pins, int n_owned, int n, int
                                                  ghost_bkt, ghost_bkt_num, ghost_shift)
                             : -1);
         if (ev >= 0) {
-          if (part_ext[ev] == 0) ++c0;
+          bool is0 = kUseBits ? (((part_ext_bits[ev >> 5] >> (ev & 31)) & 1u) == 0u)
+                              : (part_ext[ev] == 0);
+          if (is0) ++c0;
           else ++c1;
         }
       }
@@ -1827,10 +1835,23 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
       if (!build_sorted_i32_buckets(st, n_ghost, g->n, ghost_gid_ptr, &ghost_bkt)) return false;
     }
     int n_tiles = (int)((tot_owned + kSigTilePins - 1) / kSigTilePins);
-    k_count_owned_sig_pins<<<n_tiles, kBlockSize, 0, st>>>(
-        tot_owned, n_owned, g->n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
-        ghost_bkt.bkt_num, ghost_bkt.shift, g->owned_ptr.ptr, g->owned_data.ptr, owned_ext,
-        part_ext_ptr, g->owned_sig0.ptr, g->owned_sig1.ptr);
+    int n_ext = loc + ((dc.nranks > 1) ? n_ghost : 0);
+    if (n_ext > 0 && part_ext_ptr) {
+      int n_words = (n_ext + 31) >> 5;
+      ScratchBuf<uint32_t> d_part_ext_bits;
+      if (!d_part_ext_bits.ensure((size_t)n_words, st)) return false;
+      k_pack_part_bits<<<grid_for(n_ext), kBlockSize, 0, st>>>(n_ext, part_ext_ptr,
+                                                               d_part_ext_bits.ptr);
+      k_count_owned_sig_pins<true><<<n_tiles, kBlockSize, 0, st>>>(
+          tot_owned, n_owned, g->n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
+          ghost_bkt.bkt_num, ghost_bkt.shift, g->owned_ptr.ptr, g->owned_data.ptr, owned_ext,
+          nullptr, d_part_ext_bits.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr);
+    } else {
+      k_count_owned_sig_pins<false><<<n_tiles, kBlockSize, 0, st>>>(
+          tot_owned, n_owned, g->n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
+          ghost_bkt.bkt_num, ghost_bkt.shift, g->owned_ptr.ptr, g->owned_data.ptr, owned_ext,
+          part_ext_ptr, nullptr, g->owned_sig0.ptr, g->owned_sig1.ptr);
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
@@ -2271,10 +2292,23 @@ bool device_cut_connectivity(const DeviceComm& dc, const DeviceDistGraph& g, int
     SortedI32Buckets ghost_bkt;
     if (!build_sorted_i32_buckets(st, n_ghost, g.n, ghost_gid_ptr, &ghost_bkt)) return false;
     int n_tiles = (int)((tot_owned + kSigTilePins - 1) / kSigTilePins);
-    k_count_owned_sig_pins<<<n_tiles, kBlockSize, 0, st>>>(
-        tot_owned, n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
-        ghost_bkt.bkt_num, ghost_bkt.shift, g.owned_ptr.ptr, g.owned_data.ptr, nullptr,
-        part_ext_ptr, d_sig0.ptr, d_sig1.ptr);
+    int n_ext = loc + ((dc.nranks > 1) ? n_ghost : 0);
+    if (n_ext > 0 && part_ext_ptr) {
+      int n_words = (n_ext + 31) >> 5;
+      ScratchBuf<uint32_t> d_part_ext_bits;
+      if (!d_part_ext_bits.ensure((size_t)n_words, st)) return false;
+      k_pack_part_bits<<<grid_for(n_ext), kBlockSize, 0, st>>>(n_ext, part_ext_ptr,
+                                                               d_part_ext_bits.ptr);
+      k_count_owned_sig_pins<true><<<n_tiles, kBlockSize, 0, st>>>(
+          tot_owned, n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
+          ghost_bkt.bkt_num, ghost_bkt.shift, g.owned_ptr.ptr, g.owned_data.ptr, nullptr, nullptr,
+          d_part_ext_bits.ptr, d_sig0.ptr, d_sig1.ptr);
+    } else {
+      k_count_owned_sig_pins<false><<<n_tiles, kBlockSize, 0, st>>>(
+          tot_owned, n_owned, g.n, v_lo, v_hi, loc, ghost_gid_ptr, n_ghost, ghost_bkt.ptr(),
+          ghost_bkt.bkt_num, ghost_bkt.shift, g.owned_ptr.ptr, g.owned_data.ptr, nullptr,
+          part_ext_ptr, nullptr, d_sig0.ptr, d_sig1.ptr);
+    }
     k_sum_cut_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
         n_owned, g.unit_net_w, g.owned_w.ptr, d_sig0.ptr, d_sig1.ptr,
         reinterpret_cast<unsigned long long*>(d_cut.ptr));
