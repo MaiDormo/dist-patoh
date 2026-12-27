@@ -14,6 +14,7 @@ namespace gpu {
 namespace {
 
 using detail::build_csr_ptr_from_i32;
+using detail::build_u64_hi32_run_bounds;
 using detail::compress_net_weights_gpu;
 using detail::count_hi32_and_extract_lo32;
 using detail::cub_sort_pairs_u64_i32;
@@ -387,24 +388,42 @@ __global__ void k_pack_hub_ew_pairs(int n, const int* __restrict__ order,
   out_ew[k] = (int64_t)pack_u64_pair((uint32_t)e, (uint32_t)w);
 }
 
-__global__ void k_asm_classify_runs(int64_t n_uniq, int hub_cap, bool fanout,
-                                    const uint64_t* __restrict__ uniq, int* __restrict__ unsh_flag,
-                                    int* __restrict__ sh_flag, int* __restrict__ run_sz_arr) {
+__global__ void k_asm_classify_from_bounds(int64_t n_uniq, int hub_cap, bool fanout,
+                                           const int* __restrict__ is_start,
+                                           const int64_t* __restrict__ start_slot,
+                                           const int64_t* __restrict__ run_end,
+                                           int* __restrict__ unsh_flag, int* __restrict__ sh_flag,
+                                           int* __restrict__ run_sz_arr) {
   int64_t pos = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (pos >= n_uniq) return;
-  uint32_t e = unpack_u64_hi(uniq[pos]);
-  if (pos > 0 && unpack_u64_hi(uniq[pos - 1]) == e) {
+  if (!is_start[pos]) {
     unsh_flag[pos] = 0;
     sh_flag[pos] = 0;
     return;
   }
-  int64_t end = pos + 1;
-  while (end < n_uniq && unpack_u64_hi(uniq[end]) == e) ++end;
+  int64_t end = run_end[start_slot[pos]];
   int sz = (int)(end - pos);
   bool shard = fanout && (sz > hub_cap);
   run_sz_arr[pos] = sz;
   unsh_flag[pos] = (!shard && sz > 1) ? 1 : 0;
   sh_flag[pos] = (shard && sz > 1) ? 1 : 0;
+}
+
+bool classify_asm_runs_gpu(cudaStream_t st, int64_t n_uniq, int hub_cap, bool fanout,
+                           const uint64_t* d_uniq, int* d_unsh_flag, int* d_sh_flag,
+                           int* d_run_sz) {
+  if (n_uniq <= 0) return true;
+  ScratchBuf<int> d_is_start;
+  ScratchBuf<int64_t> d_start_slot, d_run_end;
+  int64_t n_runs = 0;
+  if (!build_u64_hi32_run_bounds(st, n_uniq, d_uniq, &d_is_start, &d_start_slot, &d_run_end,
+                                 &n_runs)) {
+    return false;
+  }
+  k_asm_classify_from_bounds<<<grid_for(n_uniq), kBlockSize, 0, st>>>(
+      n_uniq, hub_cap, fanout, d_is_start.ptr, d_start_slot.ptr, d_run_end.ptr, d_unsh_flag,
+      d_sh_flag, d_run_sz);
+  return cudaGetLastError() == cudaSuccess;
 }
 
 __global__ void k_emit_unsharded_meta(int64_t n_uniq, const int* __restrict__ unsh_flag,
@@ -1613,11 +1632,12 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
           !run_sz.ensure((size_t)n_u, st)) {
         return false;
       }
-      k_asm_classify_runs<<<grid_for(n_u), kBlockSize, 0, st>>>(
-          n_u, hub_cap, false, uniq.ptr, unsh_flag.ptr, sh_flag.ptr, run_sz.ptr);
+      if (!classify_asm_runs_gpu(st, n_u, hub_cap, false, uniq.ptr, unsh_flag.ptr, sh_flag.ptr,
+                                 run_sz.ptr)) {
+        return false;
+      }
       int64_t n_unsh64 = 0;
-      if (cudaGetLastError() != cudaSuccess ||
-          !build_csr_ptr_from_i32(st, unsh_flag.ptr, n_ui, &unsh_slot, &n_unsh64)) {
+      if (!build_csr_ptr_from_i32(st, unsh_flag.ptr, n_ui, &unsh_slot, &n_unsh64)) {
         return false;
       }
       int n_unsh = (int)n_unsh64;
@@ -1938,9 +1958,10 @@ bool assemble_and_reshard_hubs(const DeviceComm& dc, const DeviceDistGraph& g, i
           !run_sz.ensure((size_t)n_asm_uniq, st)) {
         return false;
       }
-      k_asm_classify_runs<<<grid_for(n_asm_uniq), kBlockSize, 0, st>>>(
-          n_asm_uniq, o->hub_cap, fanout, d_asm_uniq.ptr, unsh_flag.ptr, sh_flag.ptr, run_sz.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (!classify_asm_runs_gpu(st, n_asm_uniq, o->hub_cap, fanout, d_asm_uniq.ptr, unsh_flag.ptr,
+                                 sh_flag.ptr, run_sz.ptr)) {
+        return false;
+      }
 
       int64_t n_unsh64 = 0, n_sh64 = 0;
       if (!build_csr_ptr_from_i32(st, unsh_flag.ptr, n_asm_uniq, &unsh_slot_ptr, &n_unsh64) ||

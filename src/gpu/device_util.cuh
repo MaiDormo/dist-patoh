@@ -341,6 +341,14 @@ bool compress_net_weights_gpu(const DeviceComm& dc, DeviceDistGraph* g);
 bool extract_hub_runs_from_keys(cudaStream_t st, int64_t n_uniq, const uint64_t* d_uniq,
                                 DevBuf<int>* out_ids, DevBuf<int64_t>* out_ptr,
                                 DevBuf<int>* out_data);
+// Exact O(1)-per-element run bounds for sorted uint64_t arrays grouped by hi32.
+// Produces is_start[n] (0/1), start_slot[n+1] (exclusive scan), run_end[n_runs], and n_runs.
+bool build_u64_hi32_run_bounds(cudaStream_t st, int64_t n, const uint64_t* d_keys,
+                               ScratchBuf<int>* out_is_start, ScratchBuf<int64_t>* out_start_slot,
+                               ScratchBuf<int64_t>* out_run_end, int64_t* out_n_runs);
+// Per-run inclusive prefix sum of int64_t values keyed by uint32_t run IDs.
+bool cub_inclusive_sum_by_key_u32_i64(cudaStream_t st, int64_t n, const uint32_t* d_keys,
+                                      const int64_t* d_vals, int64_t* d_out);
 
 // Shared CUDA device / CTA primitives shared across contraction/net-plan modules
 __device__ __forceinline__ int dev_lower_bound_i32(const int* __restrict__ arr, int n, int key) {

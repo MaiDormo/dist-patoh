@@ -1011,5 +1011,56 @@ bool extract_hub_runs_from_keys(cudaStream_t st, int64_t n_uniq, const uint64_t*
          cudaSuccess;
 }
 
+__global__ void k_write_u64_hi32_run_ends_util(int64_t n, const uint64_t* __restrict__ keys,
+                                               const int* __restrict__ is_start,
+                                               const int64_t* __restrict__ start_slot,
+                                               int64_t* __restrict__ run_end) {
+  int64_t pos = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (pos >= n) return;
+  uint32_t e = (uint32_t)(keys[pos] >> 32);
+  if (pos + 1 == n || (uint32_t)(keys[pos + 1] >> 32) != e) {
+    int64_t rid = start_slot[pos] + (int64_t)is_start[pos] - 1;
+    run_end[rid] = pos + 1;
+  }
+}
+
+bool build_u64_hi32_run_bounds(cudaStream_t st, int64_t n, const uint64_t* d_keys,
+                               ScratchBuf<int>* out_is_start, ScratchBuf<int64_t>* out_start_slot,
+                               ScratchBuf<int64_t>* out_run_end, int64_t* out_n_runs) {
+  if (n <= 0) {
+    if (out_n_runs) *out_n_runs = 0;
+    return true;
+  }
+  if (!out_is_start->ensure((size_t)n, st)) return false;
+  k_mark_u64_hi32_runs_util<<<grid_for(n), kBlockSize, 0, st>>>(n, d_keys, out_is_start->ptr);
+  int64_t n_runs = 0;
+  if (cudaGetLastError() != cudaSuccess ||
+      !build_csr_ptr_from_i32(st, out_is_start->ptr, n, out_start_slot, &n_runs)) {
+    return false;
+  }
+  if (n_runs > 0) {
+    if (!out_run_end->ensure((size_t)n_runs, st)) return false;
+    k_write_u64_hi32_run_ends_util<<<grid_for(n), kBlockSize, 0, st>>>(
+        n, d_keys, out_is_start->ptr, out_start_slot->ptr, out_run_end->ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (out_n_runs) *out_n_runs = n_runs;
+  return true;
+}
+
+bool cub_inclusive_sum_by_key_u32_i64(cudaStream_t st, int64_t n, const uint32_t* d_keys,
+                                      const int64_t* d_vals, int64_t* d_out) {
+  if (n <= 0) return true;
+  size_t tmp_bytes = 0;
+  if (cub::DeviceScan::InclusiveSumByKey(nullptr, tmp_bytes, d_keys, d_vals, d_out, n,
+                                         ::cuda::std::equal_to<uint32_t>{}, st) != cudaSuccess) {
+    return false;
+  }
+  ScratchBuf<uint8_t> d_tmp;
+  if (!d_tmp.ensure(std::max<size_t>(1, tmp_bytes), st)) return false;
+  return cub::DeviceScan::InclusiveSumByKey(d_tmp.ptr, tmp_bytes, d_keys, d_vals, d_out, n,
+                                            ::cuda::std::equal_to<uint32_t>{}, st) == cudaSuccess;
+}
+
 }  // namespace detail
 }  // namespace gpu

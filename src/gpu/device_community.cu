@@ -578,13 +578,36 @@ __global__ void k_lp_emit_rem_cvol(int n_rem, const uint64_t* __restrict__ skeys
                                    const int64_t* __restrict__ loc_deg, int* __restrict__ out_c,
                                    int64_t* __restrict__ out_vol) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n_rem || !is_head[i]) return;
-  uint64_t ck = skeys[i];
-  int64_t sum = 0;
-  for (int j = i; j < n_rem && skeys[j] == ck; ++j) sum += loc_deg[sli[j]];
-  int slot = (int)slot_ptr[i];
-  out_c[slot] = (int)(uint32_t)ck;
-  out_vol[slot] = sum;
+  int lane = threadIdx.x & 31;
+  bool valid = (i < n_rem);
+  int slot = -1;
+  int64_t v = 0;
+  if (valid) {
+    int h = is_head[i];
+    slot = (int)(slot_ptr[i] + (int64_t)h - 1);
+    if (h) out_c[slot] = (int)(uint32_t)skeys[i];
+    v = loc_deg[sli[i]];
+  }
+  // Warp run-length reduction on sorted contiguous slots (exact unsigned 64-bit sum).
+  unsigned int active = __ballot_sync(0xffffffffu, valid);
+  if (!active) return;
+  int prev_slot = __shfl_up_sync(0xffffffffu, slot, 1);
+  bool run_start = valid && (lane == 0 || slot != prev_slot);
+  unsigned int starts = __ballot_sync(0xffffffffu, run_start);
+  unsigned int prefix_mask = (lane == 31) ? 0xffffffffu : ((1u << (lane + 1)) - 1u);
+  int run_id = __popc(starts & prefix_mask);
+  // Inclusive warp-segmented sum via log2 steps with leader-lane flush.
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    int p_rid = __shfl_up_sync(0xffffffffu, run_id, off);
+    int64_t p_v = __shfl_up_sync(0xffffffffu, v, off);
+    if (valid && lane >= off && p_rid == run_id) v += p_v;
+  }
+  int next_slot = __shfl_down_sync(0xffffffffu, slot, 1);
+  bool is_run_end = valid && (lane == 31 || ((active & (1u << (lane + 1))) == 0) || slot != next_slot);
+  if (is_run_end && v != 0) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(&out_vol[slot]), (unsigned long long)v);
+  }
 }
 
 __global__ void k_lp_sorted_rank_counts(int nranks, int n_c, const int* __restrict__ v0,
@@ -1271,7 +1294,10 @@ bool device_detect_communities(const DeviceComm& dc, DeviceDistGraph* g, int swe
         }
         int n_uc = (int)n_uc64;
         if (n_uc > 0) {
-          if (!d_send_c.ensure((size_t)n_uc) || !d_send_v.ensure((size_t)n_uc)) return false;
+          if (!d_send_c.ensure((size_t)n_uc) || !d_send_v.ensure((size_t)n_uc) ||
+              cudaMemsetAsync(d_send_v.ptr, 0, (size_t)n_uc * sizeof(int64_t), st) != cudaSuccess) {
+            return false;
+          }
           k_lp_emit_rem_cvol<<<grid_for(n_rem), kBlockSize, 0, st>>>(
               n_rem, d_rk1.ptr, d_rli1.ptr, d_head.ptr, d_slot.ptr, d_loc_deg.ptr, d_send_c.ptr,
               d_send_v.ptr);

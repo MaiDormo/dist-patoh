@@ -1616,58 +1616,147 @@ __global__ void k_arb_recv_keys_ordered(int n_in, const int* __restrict__ order_
   out_idx[pos] = ri;
 }
 
-__global__ void k_arb_accept_count(int n_in, int v_lo, int v_hi, int nranks, int c_max,
-                                   const int* __restrict__ v0,
-                                   const uint64_t* __restrict__ sorted_keys,
-                                   const int* __restrict__ sorted_idx,
-                                   const int* __restrict__ recv_buf,
-                                   const int* __restrict__ loc_parent,
-                                   const int* __restrict__ target,
-                                   const int* __restrict__ loc_weight, int* __restrict__ acc_flag,
-                                   int64_t* __restrict__ conf_cnt) {
+struct ArbOverflowRun {
+  int start;
+  int end;
+  int64_t rem;
+};
+
+__global__ void k_arb_prep_ws_and_mutual(int n_in, int v_lo, int v_hi, int nranks, int c_max,
+                                         const int* __restrict__ v0,
+                                         const uint64_t* __restrict__ sorted_keys,
+                                         const int* __restrict__ sorted_idx,
+                                         const int* __restrict__ recv_buf,
+                                         const int* __restrict__ loc_parent,
+                                         const int* __restrict__ target,
+                                         const int* __restrict__ loc_weight,
+                                         uint32_t* __restrict__ keys_hi,
+                                         int* __restrict__ src_arr, int64_t* __restrict__ ws_arr,
+                                         int* __restrict__ has_nonpos_ws,
+                                         int* __restrict__ acc_flag,
+                                         int64_t* __restrict__ conf_cnt) {
   int pos = blockIdx.x * blockDim.x + threadIdx.x;
   if (pos >= n_in) return;
-  int d = (int)unpack_u64_hi(sorted_keys[pos]);
-  if (pos > 0 && (int)unpack_u64_hi(sorted_keys[pos - 1]) == d) return;
+  uint32_t du = unpack_u64_hi(sorted_keys[pos]);
+  int ri = sorted_idx[pos];
+  int64_t base = (int64_t)ri * 5;
+  int s = recv_buf[base + 0];
+  int ws = recv_buf[base + 4];
+  keys_hi[pos] = du;
+  src_arr[pos] = s;
+  ws_arr[pos] = (int64_t)ws;
+  if (ws <= 0) atomicExch(has_nonpos_ws, 1);
 
-  int end = pos + 1;
-  while (end < n_in && (int)unpack_u64_hi(sorted_keys[end]) == d) ++end;
-
+  int d = (int)du;
   if (d < v_lo || d >= v_hi) return;
   int d_li = d - v_lo;
   if (loc_parent[d_li] != d) return;
-
   int d_tgt = target[d_li];
-  int64_t cap_w = loc_weight[d_li];
-  if (d_tgt >= 0) {
-    // Allow exact mutual heavy-edge pair (s -> d and d -> s) with deterministic d < s tie-break.
-    for (int k = pos; k < end; ++k) {
-      int ri = sorted_idx[k];
-      int64_t base = (int64_t)ri * 5;
-      int s = recv_buf[base + 0];
-      if (s == d_tgt && d < s) {
-        int ws = recv_buf[base + 4];
-        if (cap_w + (int64_t)ws <= (int64_t)c_max) {
-          acc_flag[ri] = 1;
-          int dest = dev_block_owner(s, nranks, v0);
-          atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]), 2ULL);
+  if (d_tgt >= 0 && s == d_tgt && d < s) {
+    if ((int64_t)loc_weight[d_li] + (int64_t)ws <= (int64_t)c_max) {
+      acc_flag[ri] = 1;
+      int dest = dev_block_owner(s, nranks, v0);
+      atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]), 2ULL);
+    }
+  }
+}
+
+__global__ void k_arb_accept_parallel(int n_in, int v_lo, int v_hi, int nranks, int c_max,
+                                      const int* __restrict__ v0,
+                                      const uint32_t* __restrict__ keys_hi,
+                                      const int* __restrict__ sorted_idx,
+                                      const int* __restrict__ src_arr,
+                                      const int64_t* __restrict__ pref_w,
+                                      const int* __restrict__ is_start,
+                                      const int64_t* __restrict__ start_slot,
+                                      const int64_t* __restrict__ run_end,
+                                      const int* __restrict__ loc_parent,
+                                      const int* __restrict__ target,
+                                      const int* __restrict__ loc_weight,
+                                      const int* __restrict__ has_nonpos_ws_ptr,
+                                      int* __restrict__ acc_flag,
+                                      int64_t* __restrict__ conf_cnt,
+                                      int* __restrict__ ovf_cnt,
+                                      ArbOverflowRun* __restrict__ ovf_runs) {
+  int pos = blockIdx.x * blockDim.x + threadIdx.x;
+  int lane = threadIdx.x & 31;
+  bool accepted = false;
+  int dest = -1;
+  if (pos < n_in) {
+    int d = (int)keys_hi[pos];
+    if (d >= v_lo && d < v_hi) {
+      int d_li = d - v_lo;
+      if (loc_parent[d_li] == d && target[d_li] < 0) {
+        int64_t w0 = (int64_t)loc_weight[d_li];
+        int64_t pw = pref_w[pos];
+        if (w0 + pw <= (int64_t)c_max) {
+          acc_flag[sorted_idx[pos]] = 1;
+          accepted = true;
+          dest = dev_block_owner(src_arr[pos], nranks, v0);
+        } else {
+          int st_f = is_start[pos];
+          int64_t prev_pw = st_f ? 0LL : pref_w[pos - 1];
+          if (st_f || (w0 + prev_pw <= (int64_t)c_max)) {
+            int64_t rem = (int64_t)c_max - (w0 + prev_pw);
+            int64_t rid = start_slot[pos] + (int64_t)st_f - 1;
+            int end = (int)run_end[rid];
+            if ((rem > 0 || *has_nonpos_ws_ptr != 0) && pos + 1 < end) {
+              int idx = atomicAdd(ovf_cnt, 1);
+              ovf_runs[idx] = {pos + 1, end, rem};
+            }
+          }
         }
-        break;
       }
     }
-    return;
   }
+  unsigned int amask = __ballot_sync(0xffffffffu, accepted);
+  if (accepted) {
+    unsigned int m = __match_any_sync(amask, dest);
+    if (lane == (__ffs(m) - 1)) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]),
+                (unsigned long long)(2 * __popc(m)));
+    }
+  }
+}
 
-  for (int k = pos; k < end; ++k) {
-    int ri = sorted_idx[k];
-    int64_t base = (int64_t)ri * 5;
-    int s = recv_buf[base + 0];
-    int ws = recv_buf[base + 4];
-    if (cap_w + (int64_t)ws > (int64_t)c_max) continue;
-    acc_flag[ri] = 1;
-    cap_w += (int64_t)ws;
-    int dest = dev_block_owner(s, nranks, v0);
-    atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]), 2ULL);
+__global__ void k_arb_accept_overflow_warp(int n_ovf, int nranks, const int* __restrict__ v0,
+                                           const int* __restrict__ sorted_idx,
+                                           const int* __restrict__ src_arr,
+                                           const int64_t* __restrict__ ws_arr,
+                                           const int* __restrict__ has_nonpos_ws_ptr,
+                                           const ArbOverflowRun* __restrict__ ovf_runs,
+                                           int* __restrict__ acc_flag,
+                                           int64_t* __restrict__ conf_cnt) {
+  int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (wid >= n_ovf) return;
+  ArbOverflowRun run = ovf_runs[wid];
+  int base = run.start;
+  int end = run.end;
+  int64_t rem = run.rem;
+  bool allow_zero = (*has_nonpos_ws_ptr != 0);
+  while (base < end && (rem > 0 || allow_zero)) {
+    int pos = base + lane;
+    int64_t w_l = (pos < end) ? ws_arr[pos] : 0;
+    bool ok_l = (pos < end) && (w_l <= rem);
+    unsigned int m = __ballot_sync(0xffffffffu, ok_l);
+    while (m != 0 && (rem > 0 || allow_zero)) {
+      int bit = __ffs(m) - 1;
+      int p_acc = base + bit;
+      int64_t wa = __shfl_sync(0xffffffffu, w_l, bit);
+      if (wa <= rem) {
+        if (lane == 0) {
+          acc_flag[sorted_idx[p_acc]] = 1;
+          int dest = dev_block_owner(src_arr[p_acc], nranks, v0);
+          atomicAdd(reinterpret_cast<unsigned long long*>(&conf_cnt[dest]), 2ULL);
+        }
+        rem -= wa;
+      }
+      unsigned int clear_mask = (bit == 31) ? 0xffffffffu : ((1u << (bit + 1)) - 1u);
+      m &= ~clear_mask;
+      if (m != 0) m &= __ballot_sync(0xffffffffu, (pos < end) && (w_l <= rem));
+    }
+    base += 32;
   }
 }
 
@@ -2065,10 +2154,49 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
         !cub_sort_pairs_u64_i32(st, n_in, d_k0.ptr, &d_k1, d_i0.ptr, &d_i1)) {
       return false;
     }
-    k_arb_accept_count<<<grid_for(n_in), kBlockSize, 0, st>>>(
+    ScratchBuf<int> d_is_start, d_src_arr, d_has_nonpos_ws, d_ovf_cnt;
+    ScratchBuf<uint32_t> d_keys_hi;
+    ScratchBuf<int64_t> d_start_slot, d_run_end, d_ws_arr, d_pref_w;
+    ScratchBuf<ArbOverflowRun> d_ovf_runs;
+    int64_t n_runs = 0;
+    if (!build_u64_hi32_run_bounds(st, n_in, d_k1.ptr, &d_is_start, &d_start_slot, &d_run_end,
+                                   &n_runs) ||
+        !d_keys_hi.ensure((size_t)n_in, st) || !d_src_arr.ensure((size_t)n_in, st) ||
+        !d_ws_arr.ensure((size_t)n_in, st) || !d_pref_w.ensure((size_t)n_in, st) ||
+        !d_has_nonpos_ws.ensure(1, st) || !d_ovf_cnt.ensure(1, st) ||
+        !d_ovf_runs.ensure((size_t)std::max<int64_t>(1, n_runs), st) ||
+        cudaMemsetAsync(d_has_nonpos_ws.ptr, 0, sizeof(int), st) != cudaSuccess ||
+        cudaMemsetAsync(d_ovf_cnt.ptr, 0, sizeof(int), st) != cudaSuccess) {
+      return false;
+    }
+    k_arb_prep_ws_and_mutual<<<grid_for(n_in), kBlockSize, 0, st>>>(
         n_in, v_lo, v_hi, dc.nranks, c_max, g.v0.ptr, d_k1.ptr, d_i1.ptr, d_recv_buf.ptr,
-        d_loc_parent->ptr, d_target.ptr, d_loc_weight->ptr, d_acc_flag.ptr, d_conf_cnt.ptr);
-    if (cudaGetLastError() != cudaSuccess) return false;
+        d_loc_parent->ptr, d_target.ptr, d_loc_weight->ptr, d_keys_hi.ptr, d_src_arr.ptr,
+        d_ws_arr.ptr, d_has_nonpos_ws.ptr, d_acc_flag.ptr, d_conf_cnt.ptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        !cub_inclusive_sum_by_key_u32_i64(st, n_in, d_keys_hi.ptr, d_ws_arr.ptr, d_pref_w.ptr)) {
+      return false;
+    }
+    k_arb_accept_parallel<<<grid_for(n_in), kBlockSize, 0, st>>>(
+        n_in, v_lo, v_hi, dc.nranks, c_max, g.v0.ptr, d_keys_hi.ptr, d_i1.ptr, d_src_arr.ptr,
+        d_pref_w.ptr, d_is_start.ptr, d_start_slot.ptr, d_run_end.ptr, d_loc_parent->ptr,
+        d_target.ptr, d_loc_weight->ptr, d_has_nonpos_ws.ptr, d_acc_flag.ptr, d_conf_cnt.ptr,
+        d_ovf_cnt.ptr, d_ovf_runs.ptr);
+    int n_ovf = 0;
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(&n_ovf, d_ovf_cnt.ptr, sizeof(int), cudaMemcpyDeviceToHost, st) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    if (n_ovf > 0) {
+      int warps_per_blk = kBlockSize / 32;
+      int n_blk = (n_ovf + warps_per_blk - 1) / warps_per_blk;
+      k_arb_accept_overflow_warp<<<n_blk, kBlockSize, 0, st>>>(
+          n_ovf, dc.nranks, g.v0.ptr, d_i1.ptr, d_src_arr.ptr, d_ws_arr.ptr, d_has_nonpos_ws.ptr,
+          d_ovf_runs.ptr, d_acc_flag.ptr, d_conf_cnt.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
   }
 
   std::vector<int64_t> conf_cnt;

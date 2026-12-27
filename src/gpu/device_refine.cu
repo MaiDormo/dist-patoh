@@ -2070,7 +2070,8 @@ bool device_cut_connectivity(const DeviceComm& dc, const DeviceDistGraph& g, int
         }
         int64_t tot_hp = (int64_t)g.hub_data.len;
         if (tot_hp > 0 && g.n > 0) {
-          k_accum_hub_sig_local<<<grid_for(tot_hp), kBlockSize, 0, st>>>(
+          int n_tiles = (int)((tot_hp + kSigTilePins - 1) / kSigTilePins);
+          k_accum_hub_sig_local<<<n_tiles, kBlockSize, 0, st>>>(
               tot_hp, n_hubs, v_lo, v_hi, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr, d_loc_s0.ptr,
               d_loc_s1.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
