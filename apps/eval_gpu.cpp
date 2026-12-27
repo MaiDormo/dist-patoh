@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -81,6 +82,7 @@ struct BenchCfg {
   std::string mtx;
   std::string name;
   std::string part_out;
+  std::string cache_dir;
   int synth_scale = 0;
   int synth_avg = 12;
   int k = 2;
@@ -110,14 +112,234 @@ std::string stem(const std::string& p) {
   return b;
 }
 
+constexpr uint64_t kCsrCacheMagic = 0x474C41445F435352ULL;  // "GLAD_CSR"
+constexpr uint32_t kCsrCacheVersion = 1;
+
+struct CsrCacheHeader {
+  uint64_t magic;
+  uint32_t version;
+  uint32_t hub_cap;
+  int32_t rank;
+  int32_t nranks;
+  int32_t n;
+  int32_t n_orig;
+  int32_t nnets;
+  int32_t tau_net;
+  int32_t flags;  // bit0=fanout, bit1=unit_net_w
+  int32_t pad;
+  int64_t src_size;
+  int64_t src_mtime_ns;
+  uint64_t path_hash;
+  int64_t total_pins_cached;
+};
+
+uint64_t fnv1a_str(const std::string& s) {
+  uint64_t h = 1469598103934665603ULL;
+  for (unsigned char c : s) {
+    h ^= (uint64_t)c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+bool cache_write_all(std::FILE* f, const void* ptr, size_t bytes) {
+  const uint8_t* p = (const uint8_t*)ptr;
+  size_t off = 0;
+  while (off < bytes) {
+    size_t chunk = std::min<size_t>(bytes - off, 1u << 28);
+    if (std::fwrite(p + off, 1, chunk, f) != chunk) return false;
+    off += chunk;
+  }
+  return true;
+}
+
+bool cache_read_all(std::FILE* f, void* ptr, size_t bytes) {
+  uint8_t* p = (uint8_t*)ptr;
+  size_t off = 0;
+  while (off < bytes) {
+    size_t chunk = std::min<size_t>(bytes - off, 1u << 28);
+    if (std::fread(p + off, 1, chunk, f) != chunk) return false;
+    off += chunk;
+  }
+  return true;
+}
+
+template <typename T>
+bool cache_write_vec(std::FILE* f, const std::vector<T>& v) {
+  uint64_t len = (uint64_t)v.size();
+  if (!cache_write_all(f, &len, sizeof(len))) return false;
+  if (len == 0) return true;
+  return cache_write_all(f, v.data(), (size_t)len * sizeof(T));
+}
+
+template <typename T>
+bool cache_read_vec(std::FILE* f, std::vector<T>* v) {
+  uint64_t len = 0;
+  if (!cache_read_all(f, &len, sizeof(len))) return false;
+  v->resize((size_t)len);
+  if (len == 0) return true;
+  return cache_read_all(f, v->data(), (size_t)len * sizeof(T));
+}
+
+bool mtx_cache_key(const std::string& mtx, const std::string& cache_dir, int rank, int nranks,
+                   int hub_cap, std::string* path_out, CsrCacheHeader* key_out) {
+  std::error_code ec;
+  auto canon = std::filesystem::weakly_canonical(mtx, ec);
+  std::string pstr = ec ? mtx : canon.string();
+  auto fsz = std::filesystem::file_size(pstr, ec);
+  if (ec) return false;
+  auto ft = std::filesystem::last_write_time(pstr, ec);
+  if (ec) return false;
+  int64_t mt = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   ft.time_since_epoch())
+                   .count();
+  uint64_t ph = fnv1a_str(pstr);
+  char fname[256];
+  std::snprintf(fname, sizeof(fname), "%s_%016llx_np%d_r%d_h%d.glcsr", stem(pstr).c_str(),
+                (unsigned long long)ph, nranks, rank, hub_cap);
+  *path_out = (std::filesystem::path(cache_dir) / fname).string();
+  *key_out = CsrCacheHeader{};
+  key_out->magic = kCsrCacheMagic;
+  key_out->version = kCsrCacheVersion;
+  key_out->hub_cap = (uint32_t)hub_cap;
+  key_out->rank = rank;
+  key_out->nranks = nranks;
+  key_out->src_size = (int64_t)fsz;
+  key_out->src_mtime_ns = mt;
+  key_out->path_hash = ph;
+  return true;
+}
+
+bool try_load_csr_cache(const std::string& cpath, const CsrCacheHeader& key, MPI_Comm comm,
+                        DistGraph* g_out) {
+  std::FILE* f = std::fopen(cpath.c_str(), "rb");
+  if (!f) return false;
+  CsrCacheHeader hdr{};
+  bool ok = cache_read_all(f, &hdr, sizeof(hdr)) && hdr.magic == key.magic &&
+            hdr.version == key.version && hdr.hub_cap == key.hub_cap && hdr.rank == key.rank &&
+            hdr.nranks == key.nranks && hdr.src_size == key.src_size &&
+            hdr.src_mtime_ns == key.src_mtime_ns && hdr.path_hash == key.path_hash;
+  DistGraph g;
+  if (ok) {
+    g.n = hdr.n;
+    g.n_orig = hdr.n_orig;
+    g.nnets = hdr.nnets;
+    g.rank = hdr.rank;
+    g.nranks = hdr.nranks;
+    g.comm = comm;
+    g.tau_net = hdr.tau_net;
+    g.hub_cap = (int)hdr.hub_cap;
+    g.fanout = (hdr.flags & 1) != 0;
+    g.unit_net_w = (hdr.flags & 2) != 0;
+    g.total_pins_cached = hdr.total_pins_cached;
+    ok = cache_read_vec(f, &g.v0) && cache_read_vec(f, &g.vw) && cache_read_vec(f, &g.comm_id) &&
+         cache_read_vec(f, &g.part) && cache_read_vec(f, &g.net_w) &&
+         cache_read_vec(f, &g.net_size_sharded) && cache_read_vec(f, &g.net_owner16) &&
+         cache_read_vec(f, &g.net_owner32) && cache_read_vec(f, &g.owned_ids) &&
+         cache_read_vec(f, &g.owned_ptr) && cache_read_vec(f, &g.owned_data) &&
+         cache_read_vec(f, &g.hub_ids) && cache_read_vec(f, &g.hub_size_loc) &&
+         cache_read_vec(f, &g.hub_owner_loc) && cache_read_vec(f, &g.inc_ptr) &&
+         cache_read_vec(f, &g.inc_data);
+  }
+  if (ok) {
+    std::vector<int64_t> hub_ptr;
+    std::vector<int> hub_data;
+    ok = cache_read_vec(f, &hub_ptr) && cache_read_vec(f, &hub_data);
+    if (ok && !hub_ptr.empty()) {
+      size_t nh = hub_ptr.size() - 1;
+      if (nh != g.hub_ids.size() || hub_ptr.back() != (int64_t)hub_data.size()) {
+        ok = false;
+      } else {
+        g.hub_pins.resize(nh);
+        for (size_t i = 0; i < nh; ++i) {
+          int64_t b = hub_ptr[i], e = hub_ptr[i + 1];
+          if (b < 0 || e < b || e > (int64_t)hub_data.size()) {
+            ok = false;
+            break;
+          }
+          g.hub_pins[i].assign(hub_data.begin() + b, hub_data.begin() + e);
+        }
+      }
+    }
+  }
+  std::fclose(f);
+  if (!ok) return false;
+  *g_out = std::move(g);
+  return true;
+}
+
+bool save_csr_cache(const std::string& cache_dir, const std::string& cpath,
+                    const CsrCacheHeader& key, const DistGraph& g) {
+  std::error_code ec;
+  std::filesystem::create_directories(cache_dir, ec);
+  std::string tmp_path = cpath + ".tmp." + std::to_string((unsigned long long)::getpid());
+  std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+  if (!f) return false;
+  CsrCacheHeader hdr = key;
+  hdr.n = g.n;
+  hdr.n_orig = g.n_orig;
+  hdr.nnets = g.nnets;
+  hdr.tau_net = g.tau_net;
+  hdr.flags = (g.fanout ? 1 : 0) | (g.unit_net_w ? 2 : 0);
+  hdr.total_pins_cached = g.total_pins_cached;
+  std::vector<int64_t> hub_ptr;
+  std::vector<int> hub_data;
+  if (!g.hub_pins.empty()) {
+    hub_ptr.resize(g.hub_pins.size() + 1, 0);
+    int64_t tot = 0;
+    for (const auto& hp : g.hub_pins) tot += (int64_t)hp.size();
+    hub_data.reserve((size_t)tot);
+    for (size_t i = 0; i < g.hub_pins.size(); ++i) {
+      hub_data.insert(hub_data.end(), g.hub_pins[i].begin(), g.hub_pins[i].end());
+      hub_ptr[i + 1] = (int64_t)hub_data.size();
+    }
+  }
+  bool ok = cache_write_all(f, &hdr, sizeof(hdr)) && cache_write_vec(f, g.v0) &&
+            cache_write_vec(f, g.vw) && cache_write_vec(f, g.comm_id) &&
+            cache_write_vec(f, g.part) && cache_write_vec(f, g.net_w) &&
+            cache_write_vec(f, g.net_size_sharded) && cache_write_vec(f, g.net_owner16) &&
+            cache_write_vec(f, g.net_owner32) && cache_write_vec(f, g.owned_ids) &&
+            cache_write_vec(f, g.owned_ptr) && cache_write_vec(f, g.owned_data) &&
+            cache_write_vec(f, g.hub_ids) && cache_write_vec(f, g.hub_size_loc) &&
+            cache_write_vec(f, g.hub_owner_loc) && cache_write_vec(f, g.inc_ptr) &&
+            cache_write_vec(f, g.inc_data) && cache_write_vec(f, hub_ptr) &&
+            cache_write_vec(f, hub_data);
+  if (std::fflush(f) != 0) ok = false;
+  if (std::fclose(f) != 0) ok = false;
+  if (!ok) {
+    std::remove(tmp_path.c_str());
+    return false;
+  }
+  if (std::rename(tmp_path.c_str(), cpath.c_str()) != 0) {
+    std::remove(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
 int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int nranks) {
   auto t_load0 = std::chrono::steady_clock::now();
   DistGraph g;
   int fit = 1;
   std::string tag = cfg.name;
   if (!cfg.mtx.empty()) {
-    g = load_and_slice_mtx_parallel(cfg.mtx, rank, nranks, true, 64, MPI_COMM_WORLD,
-                                    /*compact_gpu_meta=*/true);
+    bool cache_hit = false;
+    std::string cpath;
+    CsrCacheHeader ckey{};
+    bool use_cache = !cfg.cache_dir.empty() &&
+                     mtx_cache_key(cfg.mtx, cfg.cache_dir, rank, nranks, 64, &cpath, &ckey);
+    if (use_cache) {
+      int loc_hit = try_load_csr_cache(cpath, ckey, MPI_COMM_WORLD, &g) ? 1 : 0;
+      int all_hit = loc_hit;
+      if (nranks > 1) MPI_Allreduce(&loc_hit, &all_hit, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+      cache_hit = (all_hit != 0);
+      if (!cache_hit && loc_hit) g = DistGraph{};
+    }
+    if (!cache_hit) {
+      g = load_and_slice_mtx_parallel(cfg.mtx, rank, nranks, true, 64, MPI_COMM_WORLD,
+                                      /*compact_gpu_meta=*/true);
+      if (use_cache) save_csr_cache(cfg.cache_dir, cpath, ckey, g);
+    }
     apply_weights(g, cfg.seed, false);
     if (tag.empty()) tag = stem(cfg.mtx);
   } else {
@@ -349,6 +571,9 @@ int main(int argc, char** argv) {
   if (const char* bm = std::getenv("DIST_PATOH_BRIDGE_MPI"); bm && std::atoi(bm) != 0) {
     cfg.bridge_mpi = true;
   }
+  if (const char* cd = std::getenv("DIST_PATOH_CSR_CACHE"); cd && cd[0]) {
+    cfg.cache_dir = cd;
+  }
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next_s = [&](const char* flag) -> std::string {
@@ -367,7 +592,7 @@ int main(int argc, char** argv) {
             "                [--fold-at <n>] [--stack-stride <f>] [--pfanout 0|1] [--comm 0|1]\n"
             "                [--loc-fm 0|1]\n"
             "                [--vcycles <n>] [--rec 0|1] [--deep-mgp 0|1] [--prof 0|1]\n"
-            "                [--part-out <path>] [--name <tag>]\n"
+            "                [--part-out <path>] [--name <tag>] [--cache-dir <dir>]\n"
             "Note: GPU self-checks and determinism suites live in the separate `test_gpu` binary.\n");
       }
       MPI_Finalize();
@@ -378,6 +603,8 @@ int main(int argc, char** argv) {
       cfg.name = next_s("--name");
     else if (a == "--part-out")
       cfg.part_out = next_s("--part-out");
+    else if (a == "--cache-dir")
+      cfg.cache_dir = next_s("--cache-dir");
     else if (a == "--rmat")
       cfg.synth_scale = std::atoi(next_s("--rmat").c_str());
     else if (a == "--avg")
