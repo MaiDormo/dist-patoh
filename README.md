@@ -10,7 +10,7 @@ GPU-resident distributed-memory multilevel hypergraph partitioner in **C++17, CU
 
 ## Results (`4x NVIDIA H200 NVL`, $\varepsilon = 0.05$)
 
-On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, `114.9 s`, `60.7 GB/GPU`) with bitwise-deterministic coarsening, beating `Zoltan PHG` on cut quality (`0.823x` geomean, 6/6 graphs), matching 8-thread `Mt-KaHyPar Default` (`0.981x` geomean), and running `68.5x` faster than 32-core `Mt-KaHyPar-Q` on `sk-2005` (`1.94B` pins, lower cut). Full tables, scaling plots, methodology, and limitations live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, `101.3 s`, `60.7 GB/GPU`) with bitwise-deterministic coarsening, beating `Zoltan PHG` on cut quality (`0.823x` geomean, 6/6 graphs), matching 8-thread `Mt-KaHyPar Default` (`0.981x` geomean), and running `104.7x` faster than 32-core `Mt-KaHyPar-Q` on `sk-2005` (`1.94B` pins, lower cut). Full tables, scaling plots, methodology, and limitations live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ![Cut Quality vs. SOTA Baselines](docs/figures/sota_quality.png)
 
