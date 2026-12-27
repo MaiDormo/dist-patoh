@@ -248,6 +248,108 @@ __global__ void k_sum_cut_owned(int n_owned, bool unit_net_w, const int* __restr
   }
 }
 
+__global__ void k_pack_part_bits(int loc, const int* __restrict__ part_loc,
+                                 uint32_t* __restrict__ part_bits) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int lane = threadIdx.x & 31;
+  bool p1 = (i < loc) && (part_loc[i] != 0);
+  unsigned int mask = __ballot_sync(0xffffffffu, p1);
+  if (lane == 0 && (i - lane) < loc) {
+    part_bits[i >> 5] = mask;
+  }
+}
+
+__global__ void k_accum_hub_sig_local_bits(int64_t tot_pins, int n_hubs, int v_lo, int v_hi,
+                                           const int64_t* __restrict__ hub_ptr,
+                                           const int* __restrict__ hub_data,
+                                           const uint32_t* __restrict__ part_bits,
+                                           int* __restrict__ loc_s0, int* __restrict__ loc_s1) {
+  __shared__ int sm_lo, sm_hi;
+  __shared__ int sm_c0[kBlockSize / 32];
+  __shared__ int sm_c1[kBlockSize / 32];
+  int tid = threadIdx.x;
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  int nwarps = blockDim.x >> 5;
+  int64_t p_lo = (int64_t)blockIdx.x * kSigTilePins;
+  if (p_lo >= tot_pins || n_hubs <= 0) return;
+  int64_t p_hi = p_lo + kSigTilePins;
+  if (p_hi > tot_pins) p_hi = tot_pins;
+  if (tid == 0) sm_lo = dev_upper_bound_seg(hub_ptr, n_hubs, p_lo);
+  if (tid == 1) sm_hi = dev_upper_bound_seg(hub_ptr, n_hubs, p_hi - 1);
+  __syncthreads();
+  int hi_lo = sm_lo, hi_hi = sm_hi;
+  if (hi_hi - hi_lo < 8) {
+    for (int hi = hi_lo; hi <= hi_hi; ++hi) {
+      int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      int c0 = 0, c1 = 0;
+#pragma unroll 4
+      for (int64_t p = eb + tid; p < ee; p += blockDim.x) {
+        int v = hub_data[p];
+        if (v >= v_lo && v < v_hi) {
+          int li = v - v_lo;
+          if ((__ldg(&part_bits[li >> 5]) >> (li & 31)) & 1u) ++c1;
+          else ++c0;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        c0 += __shfl_down_sync(0xffffffffu, c0, off);
+        c1 += __shfl_down_sync(0xffffffffu, c1, off);
+      }
+      if (lane == 0) { sm_c0[wid] = c0; sm_c1[wid] = c1; }
+      __syncthreads();
+      if (wid == 0) {
+        int s0 = (lane < nwarps) ? sm_c0[lane] : 0;
+        int s1 = (lane < nwarps) ? sm_c1[lane] : 0;
+        for (int off = nwarps >> 1; off > 0; off >>= 1) {
+          s0 += __shfl_down_sync(0xffffffffu, s0, off);
+          s1 += __shfl_down_sync(0xffffffffu, s1, off);
+        }
+        if (lane == 0) {
+          if (eb == hb && ee == he) {
+            if (s0) loc_s0[hi] = s0;
+            if (s1) loc_s1[hi] = s1;
+          } else {
+            if (s0) atomicAdd(&loc_s0[hi], s0);
+            if (s1) atomicAdd(&loc_s1[hi], s1);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  } else {
+    for (int hi = hi_lo + wid; hi <= hi_hi; hi += nwarps) {
+      int64_t hb = hub_ptr[hi], he = hub_ptr[hi + 1];
+      int64_t eb = (hb < p_lo) ? p_lo : hb;
+      int64_t ee = (he > p_hi) ? p_hi : he;
+      int c0 = 0, c1 = 0;
+      for (int64_t p = eb + lane; p < ee; p += 32) {
+        int v = hub_data[p];
+        if (v >= v_lo && v < v_hi) {
+          int li = v - v_lo;
+          if ((__ldg(&part_bits[li >> 5]) >> (li & 31)) & 1u) ++c1;
+          else ++c0;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        c0 += __shfl_down_sync(0xffffffffu, c0, off);
+        c1 += __shfl_down_sync(0xffffffffu, c1, off);
+      }
+      if (lane == 0) {
+        if (eb == hb && ee == he) {
+          if (c0) loc_s0[hi] = c0;
+          if (c1) loc_s1[hi] = c1;
+        } else {
+          if (c0) atomicAdd(&loc_s0[hi], c0);
+          if (c1) atomicAdd(&loc_s1[hi], c1);
+        }
+      }
+    }
+  }
+}
+
 __global__ void k_accum_hub_sig_local(int64_t tot_pins, int n_hubs, int v_lo, int v_hi,
                                       const int64_t* __restrict__ hub_ptr,
                                       const int* __restrict__ hub_data,
@@ -1273,9 +1375,20 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
     int64_t tot_hp = (int64_t)g.hub_data.len;
     if (tot_hp > 0 && g.n > 0) {
       int n_tiles = (int)((tot_hp + kSigTilePins - 1) / kSigTilePins);
-      k_accum_hub_sig_local<<<n_tiles, kBlockSize, 0, st>>>(
-          tot_hp, n_hubs, v_lo, v_hi, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr, d_loc_s0.ptr,
-          d_loc_s1.ptr);
+      int loc_n = v_hi - v_lo;
+      if (loc_n >= 65536 && tot_hp >= 262144) {
+        ScratchBuf<uint32_t> d_part_bits;
+        int n_words = (loc_n + 31) >> 5;
+        if (!d_part_bits.ensure((size_t)n_words, st)) return false;
+        k_pack_part_bits<<<grid_for(loc_n), kBlockSize, 0, st>>>(loc_n, g.part.ptr, d_part_bits.ptr);
+        k_accum_hub_sig_local_bits<<<n_tiles, kBlockSize, 0, st>>>(
+            tot_hp, n_hubs, v_lo, v_hi, g.hub_ptr.ptr, g.hub_data.ptr, d_part_bits.ptr,
+            d_loc_s0.ptr, d_loc_s1.ptr);
+      } else {
+        k_accum_hub_sig_local<<<n_tiles, kBlockSize, 0, st>>>(
+            tot_hp, n_hubs, v_lo, v_hi, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr, d_loc_s0.ptr,
+            d_loc_s1.ptr);
+      }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
   }
