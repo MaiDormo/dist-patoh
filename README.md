@@ -10,7 +10,7 @@ GPU-resident distributed-memory multilevel hypergraph partitioner in **C++17, CU
 
 ## Results (`4x NVIDIA H200 NVL`, $\varepsilon = 0.05$)
 
-On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, `101.3 s`, `60.7 GB/GPU`) with bitwise-deterministic coarsening, beating `Zoltan PHG` on cut quality (`0.823x` geomean, 6/6 graphs), matching 8-thread `Mt-KaHyPar Default` (`0.981x` geomean), and running `104.7x` faster than 32-core `Mt-KaHyPar-Q` on `sk-2005` (`1.94B` pins, lower cut). Full tables, scaling plots, methodology, and limitations live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, `100.3 s`, `60.7 GB/GPU`) with bitwise-deterministic coarsening, beating `Zoltan PHG` on cut quality (`0.822x` geomean, 5/6 wins and tied within `0.1%` on `nlpkkt120`), matching 8-thread `Mt-KaHyPar Default` (`0.980x` geomean), and running `102.6x` faster than 32-core `Mt-KaHyPar-Q` on `sk-2005` (`1.94B` pins, lower cut). Full tables, scaling plots, methodology, and limitations live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ![Cut Quality vs. SOTA Baselines](docs/figures/sota_quality.png)
 
@@ -19,7 +19,7 @@ On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, 
 ## Design
 
 - **Zero-`[n]` / zero-`[nnets]` layout:** 1D vertex blocks, majority-owner small nets ($\le 64$ pins), sharded hub nets ($> 64$ pins), sparse vertex halos, and a grow-only device memory pool.
-- **GPU multilevel pipeline:** 3-tier heavy-edge coarsening (`256`-slot warp hash, `2048`/`4096`-slot CTA fallback, exact `k_ovf2` overflow), batched `FRESHPart-lite` (`8D`) coarsest solver, `uint16_t` Jet refinement, gain-per-weight rebalancing, and colored multi-pocket FM up to `k=64`.
+- **GPU multilevel pipeline:** 3-tier heavy-edge coarsening (`256`-slot persistent 4-warp hash, `2048`/`4096`-slot CTA fallback, exact `k_ovf2` overflow), batched 1D spectral + GGGP + deep-FM coarsest solver, 1-byte `loc_sig_pk8` Jet refinement, gain-per-weight rebalancing, and colored multi-pocket FM up to `k=64`.
 - **Multi-node transport:** NCCL `alltoallv`, MPI-3 RMA count exchange (`P >= 32`), two-tier hierarchical collectives, and `--bridge-mpi 1` for non-RDMA clusters. *(Physical multi-node IB runs not yet executed; emulated lanes tested in `test_gpu`.)*
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for diagrams and the source module map.
