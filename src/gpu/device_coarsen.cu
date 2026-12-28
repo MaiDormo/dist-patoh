@@ -362,36 +362,125 @@ __global__ void k_scatter_active_list(int loc, const int* __restrict__ active_fl
   if (li < loc && active_flag[li]) active_li[(int)active_slot[li]] = li;
 }
 
-// Tier 1: Warp shared-memory 2-hop rating for active local roots.
+// Tier 1: Persistent warp-level shared-memory 2-hop rating with dynamic work stealing.
+// 4 warps/CTA (16.4 KB SMEM) eliminates intra-CTA sibling tail stalls on power-law roots
+// while keeping full theoretical occupancy via cudaOccupancyMaxActiveBlocksPerMultiprocessor.
 // High-degree roots or hash-table overflows are appended to ovf_li for Tier 2 (CTA).
+constexpr int kProposeWarpsPerBlock = 4;
+constexpr int kProposeWarpThreads = kProposeWarpsPerBlock * 32;
+
 __global__ void k_propose_root_warp(int n_act, const int* __restrict__ act_li, CoarsenRootView rv,
                                     SmallNetsView sn, CoarsenExtView ext, CoarsenProposalOut out,
-                                    int* __restrict__ ovf_cnt, int* __restrict__ ovf_li) {
-  __shared__ int sm_keys[kWarpsPerBlock][kWarpHashSlots];
-  __shared__ unsigned long long sm_vals[kWarpsPerBlock][kWarpHashSlots];
-  __shared__ int sm_w[kWarpsPerBlock][kWarpHashSlots];
-  __shared__ int sm_ovf[kWarpsPerBlock];
+                                    int* __restrict__ ovf_cnt, int* __restrict__ ovf_li,
+                                    int* __restrict__ work_cursor) {
+  __shared__ int sm_keys[kProposeWarpsPerBlock][kWarpHashSlots];
+  __shared__ unsigned long long sm_vals[kProposeWarpsPerBlock][kWarpHashSlots];
+  __shared__ int sm_w[kProposeWarpsPerBlock][kWarpHashSlots];
+  __shared__ int sm_ovf[kProposeWarpsPerBlock];
 
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int idx = blockIdx.x * kWarpsPerBlock + wid;
-  if (idx >= n_act) return;
 
-  int li = act_li[idx];
-  int r = rv.v_lo + li;
-  int wr = rv.loc_weight[li];
-  int r_comm = rv.loc_comm_id ? rv.loc_comm_id[li] : 0;
+  for (;;) {
+    int idx = 0;
+    if (lane == 0) idx = atomicAdd(work_cursor, 1);
+    idx = __shfl_sync(0xffffffffu, idx, 0);
+    if (idx >= n_act) return;
 
-  int64_t mb = rv.root_ptr[li], me = rv.root_ptr[li + 1];
-  // Degree above 96, with no community ids, goes straight to the 4096-slot block kernel.
-  if (!ext.pcomm_ext) {
-    int64_t tot_deg = 0;
+    int li = act_li[idx];
+    int r = rv.v_lo + li;
+    int wr = rv.loc_weight[li];
+    int r_comm = rv.loc_comm_id ? rv.loc_comm_id[li] : 0;
+
+    int64_t mb = rv.root_ptr[li], me = rv.root_ptr[li + 1];
+    // Degree above 96, with no community ids, goes straight to the 4096-slot block kernel.
+    if (!ext.pcomm_ext) {
+      int64_t tot_deg = 0;
+      for (int64_t mi = mb; mi < me; ++mi) {
+        int m_li = rv.root_members[mi];
+        tot_deg += (sn.v_ptr[m_li + 1] - sn.v_ptr[m_li]);
+        if (tot_deg > 96) break;
+      }
+      if (tot_deg > 96) {
+        if (lane == 0) {
+          out.target[li] = -1;
+          out.score[li] = 0;
+          if (out.target2) out.target2[li] = -1;
+          if (out.score2) out.score2[li] = 0;
+          ovf_li[atomicAdd(ovf_cnt, 1)] = li;
+        }
+        continue;
+      }
+    }
+
+    for (int s = lane; s < kWarpHashSlots; s += 32) {
+      sm_keys[wid][s] = -1;
+      sm_vals[wid][s] = 0ULL;
+      sm_w[wid][s] = 1;
+    }
+    if (lane == 0) sm_ovf[wid] = 0;
+    __syncwarp();
+
+    int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
     for (int64_t mi = mb; mi < me; ++mi) {
       int m_li = rv.root_members[mi];
-      tot_deg += (sn.v_ptr[m_li + 1] - sn.v_ptr[m_li]);
-      if (tot_deg > 96) break;
+      int gv = rv.v_lo + m_li;
+      int64_t nb = sn.v_ptr[m_li], ne = sn.v_ptr[m_li + 1];
+      int64_t head_end = ne, tail_beg = ne, tail_step = 1;
+      dev_net_iter_bounds(nb, ne, net_cap, sn.top_nets, gv, rv.seed, rv.round_id, head_end,
+                          tail_beg, tail_step);
+      for (int phase = 0; phase < 2; ++phase) {
+        int64_t lo = (phase == 0) ? nb : tail_beg;
+        int64_t hi = (phase == 0) ? head_end : ne;
+        int64_t stp = (phase == 0) ? 1 : tail_step;
+        for (int64_t ti = lo; ti < hi; ti += stp) {
+          if (*((volatile int*)&sm_ovf[wid])) break;
+          int e = sn.v_nets[ti];
+          int64_t add = sn.e_add[e];
+          if (add <= 0) continue;
+          int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
+          for (int64_t p = pb + lane; p < pe; p += 32) {
+            int eu = sn.e_pins[p];
+            if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
+            int c = ext.parent_ext[eu];
+            if (c < 0 || c == r) continue;
+            int wc = ext.pweight_ext[eu];
+            if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
+            if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
+
+            uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kWarpHashSlots - 1);
+            bool stored = false;
+            for (int probe = 0; probe < 16; ++probe) {
+              int cur_k = *((volatile int*)&sm_keys[wid][slot]);
+              if (cur_k == c) {
+                atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
+                stored = true;
+                break;
+              }
+              if (cur_k == -1) {
+                int old = atomicCAS(&sm_keys[wid][slot], -1, c);
+                if (old == -1 || old == c) {
+                  if (old == -1) sm_w[wid][slot] = (wc > 1) ? wc : 1;
+                  atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
+                  stored = true;
+                  break;
+                }
+              }
+              slot = (slot + 1u) & (uint32_t)(kWarpHashSlots - 1);
+            }
+            if (!stored) {
+              sm_ovf[wid] = 1;
+              break;
+            }
+          }
+        }
+        if (*((volatile int*)&sm_ovf[wid])) break;
+      }
+      if (*((volatile int*)&sm_ovf[wid])) break;
     }
-    if (tot_deg > 96) {
+    __syncwarp();
+
+    if (sm_ovf[wid]) {
       if (lane == 0) {
         out.target[li] = -1;
         out.score[li] = 0;
@@ -399,119 +488,41 @@ __global__ void k_propose_root_warp(int n_act, const int* __restrict__ act_li, C
         if (out.score2) out.score2[li] = 0;
         ovf_li[atomicAdd(ovf_cnt, 1)] = li;
       }
-      return;
+      continue;
     }
-  }
 
-  for (int s = lane; s < kWarpHashSlots; s += 32) {
-    sm_keys[wid][s] = -1;
-    sm_vals[wid][s] = 0ULL;
-    sm_w[wid][s] = 1;
-  }
-  if (lane == 0) sm_ovf[wid] = 0;
-  __syncwarp();
-
-  int64_t net_cap = (me - mb > 4) ? (kMaxNetsPerMember / 2) : kMaxNetsPerMember;
-  for (int64_t mi = mb; mi < me; ++mi) {
-    int m_li = rv.root_members[mi];
-    int gv = rv.v_lo + m_li;
-    int64_t nb = sn.v_ptr[m_li], ne = sn.v_ptr[m_li + 1];
-    int64_t head_end = ne, tail_beg = ne, tail_step = 1;
-    dev_net_iter_bounds(nb, ne, net_cap, sn.top_nets, gv, rv.seed, rv.round_id, head_end, tail_beg,
-                        tail_step);
-    for (int phase = 0; phase < 2; ++phase) {
-      int64_t lo = (phase == 0) ? nb : tail_beg;
-      int64_t hi = (phase == 0) ? head_end : ne;
-      int64_t stp = (phase == 0) ? 1 : tail_step;
-      for (int64_t ti = lo; ti < hi; ti += stp) {
-        if (*((volatile int*)&sm_ovf[wid])) break;
-        int e = sn.v_nets[ti];
-        int64_t add = sn.e_add[e];
-        if (add <= 0) continue;
-        int64_t pb = sn.e_ptr[e], pe = sn.e_ptr[e + 1];
-        for (int64_t p = pb + lane; p < pe; p += 32) {
-          int eu = sn.e_pins[p];
-          if (eu == m_li || eu < 0 || eu >= sn.ext_len) continue;
-          int c = ext.parent_ext[eu];
-          if (c < 0 || c == r) continue;
-          int wc = ext.pweight_ext[eu];
-          if ((int64_t)wr + (int64_t)wc > (int64_t)rv.c_max) continue;
-          if (ext.pcomm_ext && ext.pcomm_ext[eu] != r_comm) continue;
-
-          uint32_t slot = ((uint32_t)c * 2654435761u) & (uint32_t)(kWarpHashSlots - 1);
-          bool stored = false;
-          for (int probe = 0; probe < 16; ++probe) {
-            int cur_k = *((volatile int*)&sm_keys[wid][slot]);
-            if (cur_k == c) {
-              atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
-              stored = true;
-              break;
-            }
-            if (cur_k == -1) {
-              int old = atomicCAS(&sm_keys[wid][slot], -1, c);
-              if (old == -1 || old == c) {
-                if (old == -1) sm_w[wid][slot] = (wc > 1) ? wc : 1;
-                atomicAdd(&sm_vals[wid][slot], (unsigned long long)add);
-                stored = true;
-                break;
-              }
-            }
-            slot = (slot + 1u) & (uint32_t)(kWarpHashSlots - 1);
-          }
-          if (!stored) {
-            sm_ovf[wid] = 1;
-            break;
-          }
-        }
+    int best_c = -1, alt_c = -1;
+    int64_t best_sc = 0, alt_sc = 0;
+    int best_wc = 1, alt_wc = 1;
+    for (int s = lane; s < kWarpHashSlots; s += 32) {
+      int c = sm_keys[wid][s];
+      if (c >= 0) {
+        int64_t sc = (int64_t)sm_vals[wid][s];
+        int wc = sm_w[wid][s];
+        dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                        rv.sink_first, rv.seed, rv.round_id);
       }
-      if (*((volatile int*)&sm_ovf[wid])) break;
     }
-    if (*((volatile int*)&sm_ovf[wid])) break;
-  }
-  __syncwarp();
-
-  if (sm_ovf[wid]) {
-    if (lane == 0) {
-      out.target[li] = -1;
-      out.score[li] = 0;
-      if (out.target2) out.target2[li] = -1;
-      if (out.score2) out.score2[li] = 0;
-      ovf_li[atomicAdd(ovf_cnt, 1)] = li;
-    }
-    return;
-  }
-
-  int best_c = -1, alt_c = -1;
-  int64_t best_sc = 0, alt_sc = 0;
-  int best_wc = 1, alt_wc = 1;
-  for (int s = lane; s < kWarpHashSlots; s += 32) {
-    int c = sm_keys[wid][s];
-    if (c >= 0) {
-      int64_t sc = (int64_t)sm_vals[wid][s];
-      int wc = sm_w[wid][s];
-      dev_insert_top2(r, wr, c, sc, wc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+    for (int off = 16; off > 0; off >>= 1) {
+      int oc = __shfl_down_sync(0xffffffffu, best_c, off);
+      int64_t osc = __shfl_down_sync(0xffffffffu, best_sc, off);
+      int owc = __shfl_down_sync(0xffffffffu, best_wc, off);
+      int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
+      int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
+      int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
+      dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
+                      rv.sink_first, rv.seed, rv.round_id);
+      dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
                       rv.sink_first, rv.seed, rv.round_id);
     }
-  }
-  for (int off = 16; off > 0; off >>= 1) {
-    int oc = __shfl_down_sync(0xffffffffu, best_c, off);
-    int64_t osc = __shfl_down_sync(0xffffffffu, best_sc, off);
-    int owc = __shfl_down_sync(0xffffffffu, best_wc, off);
-    int oac = __shfl_down_sync(0xffffffffu, alt_c, off);
-    int64_t oasc = __shfl_down_sync(0xffffffffu, alt_sc, off);
-    int oawc = __shfl_down_sync(0xffffffffu, alt_wc, off);
-    dev_insert_top2(r, wr, oc, osc, owc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                    rv.sink_first, rv.seed, rv.round_id);
-    dev_insert_top2(r, wr, oac, oasc, oawc, best_c, best_sc, best_wc, alt_c, alt_sc, alt_wc,
-                    rv.sink_first, rv.seed, rv.round_id);
-  }
-  if (lane == 0) {
-    out.target[li] = best_c;
-    out.score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
-    bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, rv.seed, rv.round_id) && alt_c >= 0 &&
-                     dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc));
-    out.target2[li] = keep_alt ? alt_c : -1;
-    out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
+    if (lane == 0) {
+      out.target[li] = best_c;
+      out.score[li] = (best_c >= 0) ? (int64_t)dev_norm_score_u32(best_sc, wr, best_wc) : 0LL;
+      bool keep_alt = (best_c >= 0 && dev_is_sink(best_c, rv.seed, rv.round_id) && alt_c >= 0 &&
+                       dev_alt_passes_floor(wr, best_sc, best_wc, alt_sc, alt_wc));
+      out.target2[li] = keep_alt ? alt_c : -1;
+      out.score2[li] = keep_alt ? (int64_t)dev_norm_score_u32(alt_sc, wr, alt_wc) : 0LL;
+    }
   }
 }
 
@@ -2475,9 +2486,26 @@ bool propose_small_net_targets(cudaStream_t st, int loc, int n_root_mem, int n_s
   }
   k_scatter_active_list<<<grid_for(loc), kBlockSize, 0, st>>>(loc, d_act_flag.ptr, d_act_slot.ptr,
                                                               d_act_li.ptr);
-  int wblocks = (n_act + kWarpsPerBlock - 1) / kWarpsPerBlock;
-  k_propose_root_warp<<<wblocks, kWarpThreads, 0, st>>>(
-      n_act, d_act_li.ptr, rv, sn_view, ext_view, prop_out, d_ovf_cnt.ptr, d_ovf_li.ptr);
+  ScratchBuf<int> d_cursor;
+  if (!d_cursor.ensure(1, st) || cudaMemsetAsync(d_cursor.ptr, 0, sizeof(int), st) != cudaSuccess) {
+    return false;
+  }
+  static int cached_dev = -1;
+  static int cached_max_blocks = 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (dev != cached_dev || cached_max_blocks <= 0) {
+    int sm_cnt = 108, bpsm = 8;
+    cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_propose_root_warp, kProposeWarpThreads,
+                                                  0);
+    cached_dev = dev;
+    cached_max_blocks = std::max(1, sm_cnt * std::max(1, bpsm));
+  }
+  int wblocks = std::min(cached_max_blocks, (n_act + kProposeWarpsPerBlock - 1) / kProposeWarpsPerBlock);
+  k_propose_root_warp<<<wblocks, kProposeWarpThreads, 0, st>>>(
+      n_act, d_act_li.ptr, rv, sn_view, ext_view, prop_out, d_ovf_cnt.ptr, d_ovf_li.ptr,
+      d_cursor.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
 
   int n_ovf = 0;
