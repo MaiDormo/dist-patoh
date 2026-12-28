@@ -59,6 +59,13 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 *Notes:* `com-Friendster` (`3.60B` pins, past signed 32-bit pin count) ran with `seed 42`; both `Mt-KaHyPar` presets segfaulted inside `mtkahypar.so` during hypergraph construction (signal 11). After `sk-2005` OOM, 32-rank `Zoltan` was intentionally skipped on `GAP-twitter` and `com-Friendster`.
 
+### Speed vs. Cut Quality Pareto Frontier
+
+![Speed vs. Cut Quality Pareto Frontier](figures/pareto_frontier.png)
+
+- **5 common $k=2$ graphs (all 4 solvers):** `GLADIUS` (`1.00x` rel. time, `1.09x` rel. cut) and `Mt-KaHyPar-Q` (`11.4x`, `1.04x`) form the Pareto frontier; both `Mt-KaHyPar-D` (`2.57x`, `1.11x`) and `Zoltan` (`3.70x`, `1.32x`) are strictly dominated.
+- **All 9 completed graphs (incl. billion-pin & high-$k$):** `GLADIUS` (`1.05x` rel. time, `1.06x` rel. cut) is the sole Pareto-optimal solver, dominating both `Mt-KaHyPar-D` (`4.87x`, `1.22x`) and `Mt-KaHyPar-Q` (`15.7x`, `1.10x`), and sits on the per-graph Pareto frontier on `9/9` graphs (`3x` sole winner: `web-Google k=2`, `sk-2005`, `GAP-twitter`).
+
 ### Billion-Pin Runtime Breakdown & Memory Footprint
 
 ![Billion-Pin Runtime Breakdown and Memory Footprint](figures/billion_pin_profile.png)
@@ -82,6 +89,7 @@ cmake --build build -j 16
 
 # 3. Regenerate README plots from archived logs/data
 python3 scripts/analysis/plot_readme_figures.py
+python3 scripts/analysis/plot_pareto_frontier.py
 python3 scripts/analysis/plot_freshpart_ablation.py
 ```
 

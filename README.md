@@ -16,6 +16,8 @@ On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, 
 
 ![Runtime vs. 32-core CPU baselines](docs/figures/runtime_vs_cpu.png)
 
+![Speed vs. Cut Quality Pareto Frontier](docs/figures/pareto_frontier.png)
+
 ## Design
 
 - **Zero-`[n]` / zero-`[nnets]` layout:** 1D vertex blocks, majority-owner small nets ($\le 64$ pins), sharded hub nets ($> 64$ pins), sparse vertex halos, lazy per-level incidence materialization during uncoarsening, and a grow-only device memory pool.
