@@ -318,6 +318,248 @@ bool coarsest_kway_init_rec(const gpu::DeviceComm& sdc, const gpu::DeviceComm* s
   return true;
 }
 
+// Level-synchronous parallel coarsest k-way initialization across P replicated ranks.
+// Splits the top L = floor(log2(min(P, k/2))) recursion levels breadth-first so each
+// group of ranks races seeds on its assigned subgraph, then solves the 2^L leaf subtrees
+// in parallel and merges labels via a single O(N) MPI_Allreduce (<= 16 KiB).
+bool coarsest_kway_init_parallel_rep(const gpu::DeviceComm& dc, const gpu::DeviceComm& sdc,
+                                     gpu::DeviceDistGraph* target_g, int k,
+                                     const gpu::RefineParams& rp, int init_seeds,
+                                     double max_leaf_w) {
+  int P = dc.nranks;
+  int N = target_g->n;
+  int L = 0;
+  while ((1 << (L + 1)) <= P && k >= 2 * (1 << (L + 1))) ++L;
+  if (L <= 0 || N <= k) {
+    gpu::RefineParams rp_r = rp;
+    rp_r.seed = rp.seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL);
+    return coarsest_kway_init_rec(sdc, &sdc, target_g, k, 0, rp_r, init_seeds, max_leaf_w);
+  }
+
+  cudaStream_t st = sdc.stream;
+  gpu::DeviceDistGraph cur_owned;
+  gpu::DeviceDistGraph* cur_g = target_g;
+  std::vector<int> cur_orig_v((size_t)N);
+  for (int i = 0; i < N; ++i) cur_orig_v[(size_t)i] = i;
+
+  int cur_k = k;
+  int cur_shift = 0;
+  int grp_lo = 0, grp_hi = P;
+
+  for (int d = 0; d < L; ++d) {
+    int cur_n = cur_g->n;
+    int kl = cur_k / 2;
+    int kr = cur_k - kl;
+    int64_t loc_key[3] = {1LL, std::numeric_limits<int64_t>::max(),
+                          std::numeric_limits<int64_t>::max()};
+    bool step_ok = true;
+    if (cur_n > 0) {
+      int64_t w_cur = 0;
+      if (!compute_total_vertex_weight(sdc, *cur_g, &w_cur)) {
+        step_ok = false;
+      } else {
+        double mu = (w_cur > 0) ? ((double)w_cur / (double)cur_k) : 1.0;
+        double rem_slack = (mu > 0.0) ? std::max(0.0, max_leaf_w / mu - 1.0) : rp.eps;
+        double d_rem = std::max(1.0, std::ceil(std::log2((double)cur_k)));
+        double split_eps =
+            std::max(0.0005, (std::pow(1.0 + rem_slack, 1.0 / d_rem) - 1.0) * 0.85);
+        gpu::RefineParams bp = rp;
+        bp.eps = split_eps;
+        bp.seed = rp.seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL) ^
+                  ((uint64_t)(cur_shift + 1) * 0xbf58476d1ce4e5b9ULL);
+        int64_t bw0 = 0, bw1 = 0, bcut = 0;
+        if (!gpu::device_init_bisect(sdc, cur_g, bp, init_seeds)) {
+          step_ok = false;
+        } else if (!gpu::device_part_weights(sdc, *cur_g, &bw0, &bw1) ||
+                   !gpu::device_cut_connectivity(sdc, *cur_g, &bcut)) {
+          step_ok = false;
+        } else {
+          if (kl < kr && bw0 > bw1) {
+            k_flip_binary_part<<<grid_for(cur_n), kBlockSize, 0, st>>>(cur_n, cur_g->part.ptr);
+            if (cudaGetLastError() != cudaSuccess) step_ok = false;
+            std::swap(bw0, bw1);
+            cur_g->has_ghosts = false;
+            cur_g->ghost_bins = 0;
+          }
+          double cap = (1.0 + split_eps) * (double)(bw0 + bw1) / 2.0;
+          bool bal = ((double)bw0 <= cap + 1e-6 && (double)bw1 <= cap + 1e-6);
+          loc_key[0] = bal ? 0LL : 1LL;
+          loc_key[1] = bcut;
+          loc_key[2] = std::abs(bw0 - bw1);
+        }
+      }
+    } else {
+      loc_key[0] = 0LL;
+      loc_key[1] = 0LL;
+      loc_key[2] = 0LL;
+    }
+    if (!gpu::all_ranks_ok(dc, step_ok)) return false;
+
+    std::vector<int64_t> all_keys((size_t)P * 3, 0);
+    {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allgather(loc_key, 3, MPI_LONG_LONG, all_keys.data(), 3, MPI_LONG_LONG, dc.comm) !=
+          MPI_SUCCESS) {
+        return false;
+      }
+    }
+    int best_r = grp_lo;
+    for (int r = grp_lo + 1; r < grp_hi; ++r) {
+      const int64_t* a = &all_keys[(size_t)r * 3];
+      const int64_t* b = &all_keys[(size_t)best_r * 3];
+      if (a[0] < b[0] || (a[0] == b[0] && (a[1] < b[1] || (a[1] == b[1] && a[2] < b[2])))) {
+        best_r = r;
+      }
+    }
+
+    std::vector<int> bi_glob((size_t)N, 0);
+    if (dc.rank == best_r && cur_n > 0) {
+      std::vector<int> h_part((size_t)cur_n, 0);
+      if (cudaMemcpyAsync(h_part.data(), cur_g->part.ptr, (size_t)cur_n * sizeof(int),
+                          cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
+      for (int i = 0; i < cur_n; ++i) bi_glob[(size_t)cur_orig_v[(size_t)i]] = h_part[(size_t)i];
+    }
+    {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allreduce(MPI_IN_PLACE, bi_glob.data(), N, MPI_INT, MPI_SUM, dc.comm) !=
+          MPI_SUCCESS) {
+        return false;
+      }
+    }
+
+    if (dc.rank != best_r && cur_n > 0) {
+      std::vector<int> h_part((size_t)cur_n, 0);
+      for (int i = 0; i < cur_n; ++i) h_part[(size_t)i] = bi_glob[(size_t)cur_orig_v[(size_t)i]];
+      if (!cur_g->part.ensure((size_t)cur_n) ||
+          cudaMemcpyAsync(cur_g->part.ptr, h_part.data(), (size_t)cur_n * sizeof(int),
+                          cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return false;
+      }
+      cur_g->has_ghosts = false;
+      cur_g->ghost_bins = 0;
+    }
+
+    int mid = grp_lo + (grp_hi - grp_lo) / 2;
+    int keep_side = (dc.rank < mid) ? 0 : 1;
+    if (keep_side == 0) {
+      grp_hi = mid;
+      cur_k = kl;
+    } else {
+      grp_lo = mid;
+      cur_k = kr;
+      cur_shift += kl;
+    }
+
+    gpu::DevBuf<int> d_smap;
+    gpu::DeviceDistGraph next_g;
+    std::vector<int> next_orig_v;
+    if (cur_n > 0) {
+      if (!extract_replicated_side_subgraph(sdc, *cur_g, keep_side, &d_smap, &next_g)) {
+        return false;
+      }
+      std::vector<int> h_smap((size_t)cur_n, -1);
+      if (cudaMemcpyAsync(h_smap.data(), d_smap.ptr, (size_t)cur_n * sizeof(int),
+                          cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
+      next_orig_v.assign((size_t)next_g.n, 0);
+      for (int i = 0; i < cur_n; ++i) {
+        int sv = h_smap[(size_t)i];
+        if (sv >= 0 && sv < next_g.n) next_orig_v[(size_t)sv] = cur_orig_v[(size_t)i];
+      }
+    }
+    cur_owned = std::move(next_g);
+    cur_g = &cur_owned;
+    cur_orig_v = std::move(next_orig_v);
+  }
+
+  // Leaf phase: all 2^L subtrees solve independently in parallel on their assigned ranks.
+  int cur_n = cur_g->n;
+  bool leaf_ok = true;
+  int64_t leaf_key[3] = {1LL, std::numeric_limits<int64_t>::max(),
+                         std::numeric_limits<int64_t>::max()};
+  if (cur_n > 0) {
+    gpu::RefineParams leaf_rp = rp;
+    leaf_rp.seed = rp.seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL) ^
+                   ((uint64_t)(cur_shift + 1) * 0x94d049bb133111ebULL);
+    if (!coarsest_kway_init_rec(sdc, &sdc, cur_g, cur_k, 0, leaf_rp, init_seeds, max_leaf_w)) {
+      leaf_ok = false;
+    } else if (grp_hi - grp_lo > 1) {
+      int64_t lcut = 0, lkm1 = 0;
+      double limb = 0.0;
+      bool lbal = false;
+      if (!gpu::device_kway_metrics(sdc, *cur_g, cur_k, &lcut, &lkm1, &limb, &lbal, rp.eps)) {
+        leaf_ok = false;
+      } else {
+        leaf_key[0] = lbal ? 0LL : 1LL;
+        leaf_key[1] = lkm1;
+        leaf_key[2] = (int64_t)(limb * 1e9);
+      }
+    } else {
+      leaf_key[0] = 0LL;
+      leaf_key[1] = 0LL;
+      leaf_key[2] = 0LL;
+    }
+  } else {
+    leaf_key[0] = 0LL;
+    leaf_key[1] = 0LL;
+    leaf_key[2] = 0LL;
+  }
+  if (!gpu::all_ranks_ok(dc, leaf_ok)) return false;
+
+  int best_leaf_r = grp_lo;
+  if (P > 1) {
+    std::vector<int64_t> all_lkeys((size_t)P * 3, 0);
+    {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      if (MPI_Allgather(leaf_key, 3, MPI_LONG_LONG, all_lkeys.data(), 3, MPI_LONG_LONG,
+                        dc.comm) != MPI_SUCCESS) {
+        return false;
+      }
+    }
+    for (int r = grp_lo + 1; r < grp_hi; ++r) {
+      const int64_t* a = &all_lkeys[(size_t)r * 3];
+      const int64_t* b = &all_lkeys[(size_t)best_leaf_r * 3];
+      if (a[0] < b[0] || (a[0] == b[0] && (a[1] < b[1] || (a[1] == b[1] && a[2] < b[2])))) {
+        best_leaf_r = r;
+      }
+    }
+  }
+
+  std::vector<int> merged_part((size_t)N, 0);
+  if (dc.rank == best_leaf_r && cur_n > 0) {
+    std::vector<int> h_lpart((size_t)cur_n, 0);
+    if (cudaMemcpyAsync(h_lpart.data(), cur_g->part.ptr, (size_t)cur_n * sizeof(int),
+                        cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return false;
+    }
+    for (int i = 0; i < cur_n; ++i) {
+      merged_part[(size_t)cur_orig_v[(size_t)i]] = cur_shift + h_lpart[(size_t)i];
+    }
+  }
+  {
+    gpu::ScopedMpiCtrlProf _mp(dc);
+    if (MPI_Allreduce(MPI_IN_PLACE, merged_part.data(), N, MPI_INT, MPI_SUM, dc.comm) !=
+        MPI_SUCCESS) {
+      return false;
+    }
+  }
+  if (!target_g->part.ensure((size_t)N) ||
+      cudaMemcpyAsync(target_g->part.ptr, merged_part.data(), (size_t)N * sizeof(int),
+                      cudaMemcpyHostToDevice, st) != cudaSuccess ||
+      cudaStreamSynchronize(st) != cudaSuccess) {
+    return false;
+  }
+  target_g->has_ghosts = false;
+  target_g->ghost_bins = 0;
+  return true;
+}
+
 bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
                                          const gpu::DeviceComm* self_dc_opt,
                                          gpu::DeviceDistGraph* g, int k, int shift,
@@ -353,7 +595,11 @@ bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
 
   bool solve_ok = true;
   if (!locked_part) {
-    if (!coarsest_kway_init_rec(*sdc, sdc, target_g, k, 0, rp_r, init_seeds, max_leaf_w)) {
+    if (dc.nranks > 1 && k >= 4 && target_g->hub_ids.len == 0) {
+      if (!coarsest_kway_init_parallel_rep(dc, *sdc, target_g, k, rp, init_seeds, max_leaf_w)) {
+        solve_ok = false;
+      }
+    } else if (!coarsest_kway_init_rec(*sdc, sdc, target_g, k, 0, rp_r, init_seeds, max_leaf_w)) {
       solve_ok = false;
     }
   }
