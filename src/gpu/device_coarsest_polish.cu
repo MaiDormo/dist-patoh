@@ -12,11 +12,11 @@ namespace coarsest_internal {
 // ---------- Kernel 2: Batched GPU GGGP + Exact Sequential 2-Way FM ----------
 
 __global__ void k_batched_coarsest_solve(
-    int n, int m, int K_spec, int B_base, int fm_passes_gggp, int64_t tot_w, int64_t tot_pins,
+    int n, int m, int K_spec, int fm_passes_gggp, int64_t tot_w, int64_t tot_pins,
     const int* __restrict__ vw, const int* __restrict__ e_w, const int64_t* __restrict__ e_ptr,
     const int* __restrict__ e_pins, const int64_t* __restrict__ v_ptr,
     const int* __restrict__ v_nets, const double* __restrict__ w_pow4,
-    const double* __restrict__ inv_w_pow4, double eps, uint64_t base_seed, uint64_t fresh_seed,
+    const double* __restrict__ inv_w_pow4, double eps, uint64_t base_seed,
     unsigned int* __restrict__ bfs_seen, uint32_t* __restrict__ d_s01,
     int64_t* __restrict__ d_conn_w, uint8_t* __restrict__ block_parts,
     int64_t* __restrict__ block_cut, int64_t* __restrict__ block_w0,
@@ -44,10 +44,8 @@ __global__ void k_batched_coarsest_solve(
   uint32_t* s01 = d_s01 + (size_t)b * (size_t)((m > 0) ? m : 1);
   uint8_t* b_part = block_parts + (size_t)b * (size_t)n;
 
-  bool is_preinit = (b < K_spec || b >= B_base);
-  uint64_t bseed = (b < B_base)
-                       ? (base_seed ^ ((uint64_t)(b + 101) * 0xbf58476d1ce4e5b9ULL))
-                       : (fresh_seed ^ ((uint64_t)(b - B_base + 101) * 0xbf58476d1ce4e5b9ULL));
+  bool is_preinit = (b < K_spec);
+  uint64_t bseed = base_seed ^ ((uint64_t)(b + 101) * 0xbf58476d1ce4e5b9ULL);
 
   if (is_preinit) {
     for (int v = tid; v < n; v += kCtaThreads) sm_part[v] = b_part[v];
@@ -605,16 +603,15 @@ __global__ void k_pick_best_block(int n, int K_top, int64_t tot_w, double eps,
 }
 
 void launch_batched_coarsest_solve(
-    cudaStream_t st, int grid_blocks, int n, int m, int K_spec, int B_base, int fm_passes_gggp,
-    int64_t tot_w, int64_t tot_pins, const int* vw, const int* e_w, const int64_t* e_ptr,
-    const int* e_pins, const int64_t* v_ptr, const int* v_nets, const double* w_pow4,
-    const double* inv_w_pow4, double eps, uint64_t base_seed, uint64_t fresh_seed,
-    unsigned int* bfs_seen, uint32_t* d_s01, int64_t* d_conn_w, uint8_t* block_parts,
-    int64_t* block_cut, int64_t* block_w0, int64_t* block_w1) {
+    cudaStream_t st, int grid_blocks, int n, int m, int K_spec, int fm_passes_gggp, int64_t tot_w,
+    int64_t tot_pins, const int* vw, const int* e_w, const int64_t* e_ptr, const int* e_pins,
+    const int64_t* v_ptr, const int* v_nets, const double* w_pow4, const double* inv_w_pow4,
+    double eps, uint64_t base_seed, unsigned int* bfs_seen, uint32_t* d_s01, int64_t* d_conn_w,
+    uint8_t* block_parts, int64_t* block_cut, int64_t* block_w0, int64_t* block_w1) {
   k_batched_coarsest_solve<<<grid_blocks, kCtaThreads, 0, st>>>(
-      n, m, K_spec, B_base, fm_passes_gggp, tot_w, tot_pins, vw, e_w, e_ptr, e_pins, v_ptr, v_nets,
-      w_pow4, inv_w_pow4, eps, base_seed, fresh_seed, bfs_seen, d_s01, d_conn_w, block_parts,
-      block_cut, block_w0, block_w1);
+      n, m, K_spec, fm_passes_gggp, tot_w, tot_pins, vw, e_w, e_ptr, e_pins, v_ptr, v_nets, w_pow4,
+      inv_w_pow4, eps, base_seed, bfs_seen, d_s01, d_conn_w, block_parts, block_cut, block_w0,
+      block_w1);
 }
 
 void launch_select_topk_blocks(cudaStream_t st, int n, int B, int K_top, int64_t tot_w, double eps,

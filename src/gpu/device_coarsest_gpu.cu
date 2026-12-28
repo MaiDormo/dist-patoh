@@ -370,16 +370,12 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
                                           const int64_t* __restrict__ e_ptr,
                                           const int* __restrict__ e_pins,
                                           const float* __restrict__ spec_x, double eps,
-                                          uint8_t* __restrict__ block_parts,
-                                          int64_t* __restrict__ opt_cut = nullptr,
-                                          int64_t* __restrict__ opt_w0 = nullptr,
-                                          int64_t* __restrict__ opt_w1 = nullptr) {
+                                          uint8_t* __restrict__ block_parts) {
   __shared__ float sm_num[kMaxCoarseN];
   __shared__ int64_t sm_diff[kMaxCoarseN];
   __shared__ int16_t sm_ord[kMaxCoarseN];
   __shared__ int16_t sm_pos[kMaxCoarseN];
   __shared__ int sm_split;
-  __shared__ int64_t sm_out_cut, sm_out_w0, sm_out_w1;
 
   int b = blockIdx.x;
   int tid = threadIdx.x;
@@ -452,7 +448,6 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
     int64_t w0 = 0, cut = 0;
     int best_idx = -1, closest_idx = 0;
     int64_t best_sw_cut = INT64_MAX, best_sw_imb = INT64_MAX;
-    int64_t best_sw_w0 = 0, closest_w0 = 0, closest_cut = INT64_MAX;
     int64_t closest_imb = tot_w;
     for (int i = 0; i < n - 1; ++i) {
       int u = (int)sm_ord[i];
@@ -463,22 +458,16 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
       if (imb < closest_imb) {
         closest_imb = imb;
         closest_idx = i;
-        closest_w0 = w0;
-        closest_cut = cut;
       }
       if ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6) {
         if (best_idx < 0 || cut < best_sw_cut || (cut == best_sw_cut && imb < best_sw_imb)) {
           best_idx = i;
           best_sw_cut = cut;
           best_sw_imb = imb;
-          best_sw_w0 = w0;
         }
       }
     }
     sm_split = (best_idx >= 0) ? best_idx : closest_idx;
-    sm_out_cut = (best_idx >= 0) ? best_sw_cut : closest_cut;
-    sm_out_w0 = (best_idx >= 0) ? best_sw_w0 : closest_w0;
-    sm_out_w1 = tot_w - sm_out_w0;
   }
   __syncthreads();
 
@@ -487,14 +476,9 @@ __global__ void k_batched_spectral_finish(int n, int m, int64_t tot_w, const int
   for (int i = tid; i < n; i += kCtaThreads) {
     out_p[(int)sm_ord[i]] = (i <= split_idx) ? 0u : 1u;
   }
-  if (tid == 0) {
-    if (opt_cut) opt_cut[b] = sm_out_cut;
-    if (opt_w0) opt_w0[b] = sm_out_w0;
-    if (opt_w1) opt_w1[b] = sm_out_w1;
-  }
 }
 
-constexpr int kCoarseMarks = 13;
+constexpr int kCoarseMarks = 7;
 
 bool coarse_stage_prof() {
   static int on = -1;
@@ -646,15 +630,12 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
   int pair_iters = (tot_pins > 500000) ? 12 : 32;
   int ktop_cap = (tot_pins > 500000) ? 2 : ((tot_pins > 100000) ? 4 : 8);
   int K_top = locked_part ? std::min(ktop_cap * 2, B) : std::min(ktop_cap, B);
-  int prof_kspec = 0, prof_kfresh = 0, prof_ksf = 0;
+  int prof_kspec = 0;
 
   int K_spec = std::min(16, std::max(2, B / 4));
   if (K_spec & 1) ++K_spec;
   if (K_spec > B) K_spec = B;
-  const bool use_freshpart = !locked_part && (n >= 64 && m > 0);
-  int K_fresh = use_freshpart ? std::max(1, std::min(K_spec / 2, 4)) : 0;
-  int K_sf = use_freshpart ? std::min(4, B) : 0;
-  int s_blocks = locked_part ? K_top : (B + K_fresh);
+  int s_blocks = locked_part ? K_top : B;
 
   ScratchBuf<uint32_t> d_s01;
   ScratchBuf<uint8_t> d_polish_parts;
@@ -674,17 +655,14 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     int sweeps = (tot_pins <= 200000) ? 120 : ((tot_pins <= 1000000) ? 60 : 32);
 
     prof_kspec = K_spec;
-    prof_kfresh = K_fresh;
-    prof_ksf = K_sf;
-    int B_tot = B + K_fresh + K_sf;
 
     ScratchBuf<int64_t> d_conn_w, d_block_cut, d_block_w0, d_block_w1, d_spec_part_num;
     ScratchBuf<float> d_spec_x;
     ScratchBuf<int> d_spec_pins;
     if (!d_conn_w.ensure((size_t)B * (size_t)n, st) ||
-        !d_block_parts.ensure((size_t)B_tot * (size_t)n, st) ||
-        !d_block_cut.ensure((size_t)B_tot, st) || !d_block_w0.ensure((size_t)B_tot, st) ||
-        !d_block_w1.ensure((size_t)B_tot, st) || !d_top_idx.ensure((size_t)K_top, st) ||
+        !d_block_parts.ensure((size_t)B * (size_t)n, st) ||
+        !d_block_cut.ensure((size_t)B, st) || !d_block_w0.ensure((size_t)B, st) ||
+        !d_block_w1.ensure((size_t)B, st) || !d_top_idx.ensure((size_t)K_top, st) ||
         !d_spec_x.ensure((size_t)K_spec * (size_t)n, st) ||
         (!use_fused_spec &&
          !d_spec_part_num.ensure((size_t)K_spec * (size_t)G_spec * (size_t)n, st)) ||
@@ -729,144 +707,33 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     if (cudaGetLastError() != cudaSuccess) return false;
     stage.mark();
 
-    // GPU FRESHPart-lite Stage 1: Base + Geometry-Feedback Bipartite Laplacian Embeddings
-    // Append fresh starts at slots [B, B + K_fresh). Existing starts stay in [0, B).
-    ScratchBuf<uint8_t> d_net_ray_span, d_ray;
-    ScratchBuf<float> d_fresh_cent, d_xhat;
-    int fresh_iters = (tot_pins > 1000000) ? 18 : ((tot_pins > 200000) ? 26 : 36);
-    if (use_freshpart && (K_fresh > 0 || K_sf > 0)) {
-      if (!d_xhat.ensure((size_t)n * kFreshDim, st) || !d_ray.ensure((size_t)n, st) ||
-          !d_fresh_cent.ensure((size_t)kFreshRays * kFreshDim, st) ||
-          !d_net_ray_span.ensure((size_t)m, st)) {
-        return false;
-      }
-    }
-    if (use_freshpart && K_fresh > 0) {
-      ScratchBuf<float> d_ew_eff, d_raw_w, d_X_base, d_X_geo, d_proj_x;
-      ScratchBuf<uint8_t> d_proj_parts;
-      ScratchBuf<int64_t> d_proj_cut, d_proj_w0, d_proj_w1;
-      ScratchBuf<int> d_proj_sel;
-      if (!d_ew_eff.ensure((size_t)m, st) || !d_raw_w.ensure((size_t)m, st) ||
-          !d_X_base.ensure((size_t)n * kFreshDim, st) ||
-          !d_X_geo.ensure((size_t)n * kFreshDim, st) ||
-          !d_proj_x.ensure((size_t)kFreshProjs * (size_t)n, st) ||
-          !d_proj_parts.ensure((size_t)kFreshProjs * (size_t)n, st) ||
-          !d_proj_cut.ensure((size_t)kFreshProjs, st) ||
-          !d_proj_w0.ensure((size_t)kFreshProjs, st) ||
-          !d_proj_w1.ensure((size_t)kFreshProjs, st) || !d_proj_sel.ensure((size_t)K_fresh, st)) {
-        return false;
-      }
-
-      // Base normalized bipartite Laplacian embedding (8 dims)
-      launch_fresh_init_ew(st, m, d_ew.ptr, d_ew_eff.ptr);
-      if (cudaGetLastError() != cudaSuccess ||
-          !compute_bipartite_embedding_gpu(st, n, m, tot_pins, n_small_nets, d_small_nets.ptr,
-                                           n_heavy_nets, d_heavy_nets.ptr, fresh_iters,
-                                           seed ^ 0x1111ULL, rep->owned_ptr.ptr,
-                                           rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr,
-                                           d_ew_eff.ptr, d_X_base.ptr)) {
-        return false;
-      }
-
-      // Spherical K-Means ray discovery + Geometry Feedback reweighting w_g(e) = b(e) * R(e)^{-1}
-      launch_fresh_spherical_kmeans(st, n, seed ^ 0x2222ULL, d_X_base.ptr, d_xhat.ptr, d_ray.ptr, d_fresh_cent.ptr);
-      launch_fresh_geo_weights(st, n, m, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_ray.ptr, d_net_ray_span.ptr, d_raw_w.ptr);
-      if (cudaGetLastError() != cudaSuccess ||
-          !normalize_and_apply_weights_gpu(st, m, d_ew.ptr, d_raw_w.ptr, d_ew_eff.ptr) ||
-          !compute_bipartite_embedding_gpu(st, n, m, tot_pins, n_small_nets, d_small_nets.ptr,
-                                           n_heavy_nets, d_heavy_nets.ptr, fresh_iters,
-                                           seed ^ 0x3333ULL, rep->owned_ptr.ptr,
-                                           rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr,
-                                           d_ew_eff.ptr, d_X_geo.ptr)) {
-        return false;
-      }
-      stage.mark();
-
-      // Batched 32-direction projection sweep (16 from Base + 16 from Geometry Feedback)
-      int half_p = kFreshProjs / 2;
-      launch_fresh_make_projs(st, half_p, n, half_p, 0, seed ^ 0x4444ULL, d_X_base.ptr, d_fresh_cent.ptr, d_proj_x.ptr);
-      launch_fresh_spherical_kmeans(st, n, seed ^ 0x2223ULL, d_X_geo.ptr, d_xhat.ptr, d_ray.ptr, d_fresh_cent.ptr);
-      launch_fresh_make_projs(st, half_p, n, half_p, half_p, seed ^ 0x5555ULL, d_X_geo.ptr, d_fresh_cent.ptr, d_proj_x.ptr);
-      k_batched_spectral_finish<<<kFreshProjs, kCtaThreads, 0, st>>>(
-          n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_proj_x.ptr,
-          eps, d_proj_parts.ptr, d_proj_cut.ptr, d_proj_w0.ptr, d_proj_w1.ptr);
-      launch_select_topk_blocks(st, n, kFreshProjs, K_fresh, tot_w, eps, d_proj_parts.ptr, d_proj_cut.ptr, d_proj_w0.ptr, d_proj_w1.ptr, d_proj_sel.ptr);
-      launch_copy_selected_parts(st, K_fresh, n, B, d_proj_sel.ptr, d_proj_parts.ptr, d_block_parts.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-      stage.mark();
-    } else {
-      stage.mark();
-      stage.mark();
-    }
-
-    // Fused launch: B base (spectral + GGGP) starts AND K_fresh starts execute in parallel!
-    int B_r1 = B + K_fresh;
-    launch_batched_coarsest_solve(st, B_r1, n, m, K_spec, B, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps, seed, seed ^ 0x44448888ULL, d_bfs_seen.ptr, d_s01.ptr, d_conn_w.ptr, d_block_parts.ptr, d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr);
+    launch_batched_coarsest_solve(st, B, n, m, K_spec, fm_passes_gggp, tot_w, tot_pins,
+                                  rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr,
+                                  rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr,
+                                  eps, seed, d_bfs_seen.ptr, d_s01.ptr, d_conn_w.ptr,
+                                  d_block_parts.ptr, d_block_cut.ptr, d_block_w0.ptr,
+                                  d_block_w1.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
     stage.mark();
-    stage.mark();  // fr_fm fused into base_fm
 
-    // GPU FRESHPart-lite Stage 2: Search Feedback from diverse Round-1 partitions (all B + K_fresh)
-    if (use_freshpart && K_sf > 0) {
-      ScratchBuf<int> d_div_idx, d_div_cnt, d_sf_sel;
-      ScratchBuf<float> d_raw_ws, d_ew_sf, d_X_sf, d_sf_proj_x;
-      ScratchBuf<uint8_t> d_sf_proj_parts;
-      ScratchBuf<int64_t> d_sf_proj_cut, d_sf_proj_w0, d_sf_proj_w1;
-      int max_div = std::min(8, B_r1);
-      if (!d_div_idx.ensure((size_t)max_div, st) || !d_div_cnt.ensure(1, st) ||
-          !d_raw_ws.ensure((size_t)m, st) || !d_ew_sf.ensure((size_t)m, st) ||
-          !d_X_sf.ensure((size_t)n * kFreshDim, st) ||
-          !d_sf_proj_x.ensure((size_t)kFreshProjs * (size_t)n, st) ||
-          !d_sf_proj_parts.ensure((size_t)kFreshProjs * (size_t)n, st) ||
-          !d_sf_proj_cut.ensure((size_t)kFreshProjs, st) ||
-          !d_sf_proj_w0.ensure((size_t)kFreshProjs, st) ||
-          !d_sf_proj_w1.ensure((size_t)kFreshProjs, st) || !d_sf_sel.ensure((size_t)K_sf, st)) {
-        return false;
-      }
-
-      launch_fresh_select_diverse(st, n, B_r1, max_div, tot_w, eps, d_block_parts.ptr, d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr, d_div_idx.ptr, d_div_cnt.ptr);
-      launch_fresh_search_weights(st, n, m, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, d_net_ray_span.ptr, d_block_parts.ptr, d_div_idx.ptr, d_div_cnt.ptr, d_raw_ws.ptr);
-      if (cudaGetLastError() != cudaSuccess ||
-          !normalize_and_apply_weights_gpu(st, m, d_ew.ptr, d_raw_ws.ptr, d_ew_sf.ptr) ||
-          !compute_bipartite_embedding_gpu(st, n, m, tot_pins, n_small_nets, d_small_nets.ptr,
-                                           n_heavy_nets, d_heavy_nets.ptr, fresh_iters,
-                                           seed ^ 0x6666ULL, rep->owned_ptr.ptr,
-                                           rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr,
-                                           d_ew_sf.ptr, d_X_sf.ptr)) {
-        return false;
-      }
-      stage.mark();
-
-      launch_fresh_spherical_kmeans(st, n, seed ^ 0x6667ULL, d_X_sf.ptr, d_xhat.ptr, d_ray.ptr, d_fresh_cent.ptr);
-      launch_fresh_make_projs(st, kFreshProjs, n, kFreshProjs, 0, seed ^ 0x7777ULL, d_X_sf.ptr, d_fresh_cent.ptr, d_sf_proj_x.ptr);
-      k_batched_spectral_finish<<<kFreshProjs, kCtaThreads, 0, st>>>(
-          n, m, tot_w, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr,
-          d_sf_proj_x.ptr, eps, d_sf_proj_parts.ptr, d_sf_proj_cut.ptr, d_sf_proj_w0.ptr,
-          d_sf_proj_w1.ptr);
-      launch_select_topk_blocks(st, n, kFreshProjs, K_sf, tot_w, eps, d_sf_proj_parts.ptr, d_sf_proj_cut.ptr, d_sf_proj_w0.ptr, d_sf_proj_w1.ptr, d_sf_sel.ptr);
-      launch_copy_selected_parts(st, K_sf, n, B_r1, d_sf_sel.ptr, d_sf_proj_parts.ptr, d_block_parts.ptr);
-      stage.mark();
-      // Run FM polish on the K_sf Search-Feedback projections (appended at slots B_r1..B_tot-1)
-      launch_batched_coarsest_solve(st, K_sf, n, m, K_sf, K_sf, fm_passes_gggp, tot_w, tot_pins, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, d_w_pow4.ptr, d_inv_w_pow4.ptr, eps, seed ^ 0x8888ULL, seed ^ 0x8888ULL, nullptr, d_s01.ptr, d_conn_w.ptr, d_block_parts.ptr + (size_t)B_r1 * (size_t)n, d_block_cut.ptr + B_r1, d_block_w0.ptr + B_r1, d_block_w1.ptr + B_r1);
-      if (cudaGetLastError() != cudaSuccess) return false;
-      stage.mark();
-    } else {
-      stage.mark();
-      stage.mark();
-      stage.mark();
-    }
-
-    launch_select_topk_blocks(st, n, B_tot, K_top, tot_w, eps, d_block_parts.ptr, d_block_cut.ptr, d_block_w0.ptr, d_block_w1.ptr, d_top_idx.ptr);
+    launch_select_topk_blocks(st, n, B, K_top, tot_w, eps, d_block_parts.ptr, d_block_cut.ptr,
+                              d_block_w0.ptr, d_block_w1.ptr, d_top_idx.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   } else {
-    for (int i = 0; i < 9; ++i) stage.mark();
+    for (int i = 0; i < 3; ++i) stage.mark();
   }
 
-  launch_batched_deep_polish(st, K_top, n, m, tot_w, tot_pins, deep_fm_passes, n_kicks, pair_iters, locked_part, rep->part.ptr, d_top_idx.ptr, d_block_parts.ptr, rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr, rep->inc_ptr.ptr, d_v_nets.ptr, eps, seed, d_s01.ptr, d_polish_parts.ptr, d_polish_cut.ptr, d_polish_w0.ptr, d_polish_w1.ptr);
+  launch_batched_deep_polish(st, K_top, n, m, tot_w, tot_pins, deep_fm_passes, n_kicks, pair_iters,
+                             locked_part, rep->part.ptr, d_top_idx.ptr, d_block_parts.ptr,
+                             rep->vw.ptr, d_ew.ptr, rep->owned_ptr.ptr, rep->owned_data.ptr,
+                             rep->inc_ptr.ptr, d_v_nets.ptr, eps, seed, d_s01.ptr,
+                             d_polish_parts.ptr, d_polish_cut.ptr, d_polish_w0.ptr,
+                             d_polish_w1.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   stage.mark();
 
-  launch_pick_best_block(st, n, K_top, tot_w, eps, d_polish_parts.ptr, d_polish_cut.ptr, d_polish_w0.ptr, d_polish_w1.ptr, rep->part.ptr, d_out_meta.ptr);
+  launch_pick_best_block(st, n, K_top, tot_w, eps, d_polish_parts.ptr, d_polish_cut.ptr,
+                         d_polish_w0.ptr, d_polish_w1.ptr, rep->part.ptr, d_out_meta.ptr);
   if (cudaGetLastError() != cudaSuccess) return false;
   stage.mark();
 
@@ -883,14 +750,11 @@ bool solve_coarsest_batched_gpu(const DeviceComm& self_dc, DeviceDistGraph* rep,
     int world_rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
     std::fprintf(stderr,
-                 "[STAGE_COARSE] rank=%d locked=%d n=%d m=%d pins=%lld B=%d Kspec=%d Kfresh=%d "
-                 "Ksf=%d Ktop=%d prep=%.1f spec_jac=%.1f spec_fin=%.1f fr_emb=%.1f fr_fin=%.1f "
-                 "base_fm=%.1f fr_fm=%.1f sf_emb=%.1f sf_fin=%.1f sf_fm=%.1f deep=%.1f pick=%.1f "
-                 "cut=%lld\n",
-                 world_rank, (int)locked_part, n, m, (long long)tot_pins, B, prof_kspec, prof_kfresh,
-                 prof_ksf, K_top, stage.ms(0, 1), stage.ms(1, 2), stage.ms(2, 3), stage.ms(3, 4),
-                 stage.ms(4, 5), stage.ms(5, 6), stage.ms(6, 7), stage.ms(7, 8), stage.ms(8, 9),
-                 stage.ms(9, 10), stage.ms(10, 11), stage.ms(11, 12), (long long)meta[2]);
+                 "[STAGE_COARSE] rank=%d locked=%d n=%d m=%d pins=%lld B=%d Kspec=%d Ktop=%d "
+                 "prep=%.1f spec_jac=%.1f spec_fin=%.1f base_fm=%.1f deep=%.1f pick=%.1f cut=%lld\n",
+                 world_rank, (int)locked_part, n, m, (long long)tot_pins, B, prof_kspec, K_top,
+                 stage.ms(0, 1), stage.ms(1, 2), stage.ms(2, 3), stage.ms(3, 4), stage.ms(4, 5),
+                 stage.ms(5, 6), (long long)meta[2]);
     std::fflush(stderr);
   }
   rep->has_ghosts = false;

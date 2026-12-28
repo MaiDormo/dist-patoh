@@ -1,6 +1,6 @@
 #pragma once
 // Shared coarsest-solver constants, CTA hypergraph primitives, and cross-TU launchers
-// used by device_coarsest_gpu.cu, device_coarsest_bipartite.cu, and device_coarsest_polish.cu.
+// used by device_coarsest_gpu.cu and device_coarsest_polish.cu.
 
 #include <cuda_runtime.h>
 
@@ -19,9 +19,6 @@ constexpr int kMaxCoarseN = 2048;
 constexpr int kMaxCoarseM = 2000000;
 constexpr int kCtaThreads = 256;
 constexpr int kTopPairSide = 24;
-constexpr int kFreshDim = 8;
-constexpr int kFreshRays = 8;
-constexpr int kFreshProjs = 32;
 
 __device__ __forceinline__ int64_t dev_abs64(int64_t x) { return (x < 0) ? -x : x; }
 
@@ -573,51 +570,13 @@ inline __device__ void dev_cta_fm_polish(int n, int m, int64_t tot_w, int64_t to
 }
 
 
-// --- Bipartite-Laplacian (FRESHPart-lite) launchers (device_coarsest_bipartite.cu) ---
-void launch_fresh_init_ew(cudaStream_t st, int m, const int* e_w, float* ew_eff);
-
-bool compute_bipartite_embedding_gpu(cudaStream_t st, int n, int m, int64_t tot_pins, int n_small,
-                                     const int* d_small, int n_heavy, const int* d_heavy,
-                                     int n_iters, uint64_t seed, const int64_t* e_ptr,
-                                     const int* e_pins, const int64_t* v_ptr, const int* v_nets,
-                                     const float* ew_eff, float* d_X_out);
-
-bool normalize_and_apply_weights_gpu(cudaStream_t st, int m, const int* d_ew,
-                                     const float* d_raw_w, float* d_ew_out);
-
-void launch_fresh_spherical_kmeans(cudaStream_t st, int n, uint64_t seed, const float* X,
-                                   float* xhat_buf, uint8_t* ray_out, float* centers_out);
-
-void launch_fresh_geo_weights(cudaStream_t st, int n, int m, const int* e_w, const int64_t* e_ptr,
-                              const int* e_pins, const uint8_t* ray, uint8_t* net_ray_span,
-                              float* raw_wg);
-
-void launch_fresh_make_projs(cudaStream_t st, int grid_p, int n, int n_projs, int offset_p,
-                             uint64_t seed, const float* X, const float* centers,
-                             float* proj_x_out);
-
-void launch_copy_selected_parts(cudaStream_t st, int K_sel, int n, int dst_off,
-                                const int* sel_idx, const uint8_t* src_parts,
-                                uint8_t* dst_parts);
-
-void launch_fresh_select_diverse(cudaStream_t st, int n, int B, int max_div, int64_t tot_w,
-                                 double eps, const uint8_t* parts, const int64_t* cuts,
-                                 const int64_t* w0s, const int64_t* w1s, int* out_idx,
-                                 int* out_cnt);
-
-void launch_fresh_search_weights(cudaStream_t st, int n, int m, const int* e_w,
-                                 const int64_t* e_ptr, const int* e_pins,
-                                 const uint8_t* net_ray_span, const uint8_t* parts,
-                                 const int* div_idx, const int* div_cnt_ptr, float* raw_ws);
-
 // --- Batched GGGP, Top-K Selection & Deep Polish launchers (device_coarsest_polish.cu) ---
 void launch_batched_coarsest_solve(
-    cudaStream_t st, int grid_blocks, int n, int m, int K_spec, int B_base, int fm_passes_gggp,
-    int64_t tot_w, int64_t tot_pins, const int* vw, const int* e_w, const int64_t* e_ptr,
-    const int* e_pins, const int64_t* v_ptr, const int* v_nets, const double* w_pow4,
-    const double* inv_w_pow4, double eps, uint64_t base_seed, uint64_t fresh_seed,
-    unsigned int* bfs_seen, uint32_t* d_s01, int64_t* d_conn_w, uint8_t* block_parts,
-    int64_t* block_cut, int64_t* block_w0, int64_t* block_w1);
+    cudaStream_t st, int grid_blocks, int n, int m, int K_spec, int fm_passes_gggp, int64_t tot_w,
+    int64_t tot_pins, const int* vw, const int* e_w, const int64_t* e_ptr, const int* e_pins,
+    const int64_t* v_ptr, const int* v_nets, const double* w_pow4, const double* inv_w_pow4,
+    double eps, uint64_t base_seed, unsigned int* bfs_seen, uint32_t* d_s01, int64_t* d_conn_w,
+    uint8_t* block_parts, int64_t* block_cut, int64_t* block_w0, int64_t* block_w1);
 
 void launch_select_topk_blocks(cudaStream_t st, int n, int B, int K_top, int64_t tot_w, double eps,
                                const uint8_t* parts, const int64_t* block_cut,

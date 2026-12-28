@@ -157,7 +157,6 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
     src/gpu/device_community.cu
     src/gpu/device_coarsen.cu
     src/gpu/device_coarsest_gpu.cu
-    src/gpu/device_coarsest_bipartite.cu
     src/gpu/device_coarsest_polish.cu
     src/gpu/device_refine.cu
     src/gpu/device_refine_fm.cu
