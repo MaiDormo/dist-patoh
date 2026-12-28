@@ -14,8 +14,6 @@ On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, 
 
 ![Cut Quality vs. SOTA Baselines](docs/figures/sota_quality.png)
 
-![Runtime vs. 32-core CPU baselines](docs/figures/runtime_vs_cpu.png)
-
 ![Speed vs. Cut Quality Pareto Frontier](docs/figures/pareto_frontier.png)
 
 ## Design
