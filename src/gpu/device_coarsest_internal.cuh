@@ -72,23 +72,6 @@ __device__ __forceinline__ float dev_block_sum_f32(float val, float* sm_w) {
   return sm_w[0];
 }
 
-__device__ __forceinline__ double dev_block_sum_f64(double val, double* sm_w) {
-  int tid = threadIdx.x;
-  int wid = tid >> 5;
-  int lane = tid & 31;
-  for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
-  if (lane == 0) sm_w[wid] = val;
-  __syncthreads();
-  if (wid == 0) {
-    constexpr int kW = kCtaThreads >> 5;
-    double s = (lane < kW) ? sm_w[lane] : 0.0;
-    for (int off = kW >> 1; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
-    if (lane == 0) sm_w[0] = s;
-  }
-  __syncthreads();
-  return sm_w[0];
-}
-
 constexpr float kSpecQ = 1048576.0f;
 constexpr float kInvSpecQ = 1.0f / 1048576.0f;
 constexpr int kHeavyNetThresh = 64;

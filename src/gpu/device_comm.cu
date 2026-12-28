@@ -545,15 +545,6 @@ bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint8_t>& send,
                            ensure_devbuf_cb<uint8_t>, &recv, &recv_counts, plan_2t, plan_mult);
 }
 
-bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<uint16_t>& send,
-                            const std::vector<int64_t>& send_counts,
-                            const std::vector<int64_t>& recv_counts, DevBuf<uint16_t>& recv,
-                            TwoTierA2APlan* plan_2t, int plan_mult) {
-  std::vector<int64_t> rc_tmp;
-  return alltoallv_raw_i64(dc, send.ptr, send_counts, rc_tmp, ElemKind::U16,
-                           ensure_devbuf_cb<uint16_t>, &recv, &recv_counts, plan_2t, plan_mult);
-}
-
 bool device_alltoallv_known(const DeviceComm& dc, const DevBuf<int>& send,
                             const std::vector<int64_t>& send_counts,
                             const std::vector<int64_t>& recv_counts, DevBuf<int>& recv,
@@ -700,7 +691,6 @@ bool allgatherv_node0_raw(const gpu::DeviceComm& dc, const void* d_send, size_t 
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
   ncclDataType_t dtype = to_nccl_type(kind);
-  size_t nmult = nccl_elem_mult(kind);
   if (dc.rank == 0 && sc > 0) {
     if (cudaMemcpyAsync(static_cast<char*>(d_recv) + (size_t)rdisp[0] * esz, d_send,
                         (size_t)sc * esz, cudaMemcpyDeviceToDevice, dc.stream) != cudaSuccess) {
@@ -713,17 +703,17 @@ bool allgatherv_node0_raw(const gpu::DeviceComm& dc, const void* d_send, size_t 
     for (int r = 1; r < dc.nranks; ++r) {
       if (rc[(size_t)r] > 0) {
         n_ok = n_ok && (ncclRecv(static_cast<char*>(d_recv) + (size_t)rdisp[(size_t)r] * esz,
-                                 (size_t)rc[(size_t)r] * nmult, dtype, r, dc.nccl_comm,
+                                 (size_t)rc[(size_t)r], dtype, r, dc.nccl_comm,
                                  dc.stream) == ncclSuccess);
       }
     }
   } else if (sc > 0) {
-    n_ok = n_ok && (ncclSend(d_send, (size_t)sc * nmult, dtype, 0, dc.nccl_comm, dc.stream) ==
+    n_ok = n_ok && (ncclSend(d_send, (size_t)sc, dtype, 0, dc.nccl_comm, dc.stream) ==
                     ncclSuccess);
   }
   if (ncclGroupEnd() != ncclSuccess || !n_ok) return false;
   if (dc.node_id == 0 && total > 0) {
-    if (ncclBroadcast(d_recv, d_recv, (size_t)total * nmult, dtype, 0, dc.node_nccl, dc.stream) !=
+    if (ncclBroadcast(d_recv, d_recv, (size_t)total, dtype, 0, dc.node_nccl, dc.stream) !=
         ncclSuccess) {
       return false;
     }
