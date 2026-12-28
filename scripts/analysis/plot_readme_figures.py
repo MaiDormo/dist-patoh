@@ -2,7 +2,7 @@
 """Generate the README figures.
 
 All GPU measurements (quality, strong scaling, runtime, speed/quality, and
-billion-pin bars) were remeasured on 2026-12-28 (commit 5ca1619, 4x H200 NVL,
+billion-pin bars) were remeasured on 2026-12-28 (commit 562e4b4, 4x H200 NVL,
 eps=0.05). Quality, runtime, speed/quality, and billion-pin bars use the
 adaptive V-cycle loop (balanced gain under 1% stops the loop; hard cap 12,
 np=4); strong scaling uses controlled two-cycle runs (--vcycles 2, np=1..4)
@@ -59,13 +59,13 @@ C_LIGHT = "#94a3b8"
 
 
 def plot_sota_quality():
-    # Verified 5-seed SOTA data (np=4, eps=0.05, 4x H200 NVL, 2026-12-28, commit 5ca1619) vs Zoltan PHG (np=4) & Mt-KaHyPar (8t)
+    # Verified 5-seed SOTA data (np=4, eps=0.05, 4x H200 NVL, 2026-12-28, commit 562e4b4) vs Zoltan PHG (np=4) & Mt-KaHyPar (8t)
     graphs = [
-        ("web-Google\n(k=2)", [5479, 5084, 5325, 5196, 5441], 6431, 6547, 4884),
-        ("web-Google\n(k=16, km1)", [22452, 22336, 22468, 22283, 22080], 34234, 23020, 21679),
-        ("as-Skitter\n(k=2)", [134353, 133249, 128512, 122939, 133078], 147037, 129886, 121123),
-        ("delaunay_n23\n(k=2)", [5456, 5434, 5578, 5692, 5450], 6113, 5617, 5532),
-        ("nlpkkt120\n(k=2)", [72479, 73821, 73562, 73673, 76683], 73939, 60566, 58560),
+        ("web-Google\n(k=2)", [4856, 5416, 5088, 5305, 5237], 6431, 6547, 4884),
+        ("web-Google\n(k=16, km1)", [22502, 22006, 22299, 22459, 22177], 34234, 23020, 21679),
+        ("as-Skitter\n(k=2)", [128620, 122960, 118313, 124223, 120718], 147037, 129886, 121123),
+        ("delaunay_n23\n(k=2)", [5529, 5706, 5556, 5493, 5564], 6113, 5617, 5532),
+        ("nlpkkt120\n(k=2)", [74866, 69668, 72130, 71640, 78399], 73939, 60566, 58560),
         ("soc-LiveJournal1\n(k=2)", [647365, 647694, 647058, 654273, 655310], 907248, 694900, 688002),
     ]
 
@@ -129,15 +129,15 @@ def plot_sota_quality():
 
 
 def plot_scaling_4gpu():
-    # np=1, 2, 4 on 2026-12-28 (commit 5ca1619, 4x H200 NVL, seed=1, eps=0.05, vcycles=2)
-    # on four large real graphs (com-Friendster 3.60B OOMs at np=1 and scales 1.44x total / 1.92x coarsen from np=2->4).
+    # np=1, 2, 4 on 2026-12-28 (commit 562e4b4, 4x H200 NVL, seed=1, eps=0.05, vcycles=2)
+    # on four large real graphs (com-Friendster 3.60B OOMs at np=1 and scales 1.49x total / 1.96x coarsen from np=2->4).
     # Tuple: label, np1 total, np4 total, np1 coarsen, np4 coarsen, np1 refine, np4 refine,
     # peak HBM GB (MiB/1024) at np=1, 2, 4.
     graphs = [
-        ("kmer_V2a\n(k=64, 117M)", 12253.3, 7029.8, 3395.1, 1145.1, 6921.4, 3778.0, 6.867, 3.852, 2.022),
-        ("GAP-twitter\n(1.46B)", 52510.4, 21325.0, 38551.3, 11971.0, 8241.6, 5887.5, 61.272, 57.578, 34.729),
-        ("sk-2005\n(1.94B)", 19234.8, 8611.0, 8472.5, 3686.5, 8604.5, 3618.7, 40.551, 22.131, 12.266),
-        ("mycielskian20\n(2.71B)", 14724.1, 5451.8, 8664.8, 2983.2, 4613.8, 1651.1, 67.075, 33.919, 16.487),
+        ("kmer_V2a\n(k=64, 117M)", 12561.4, 6597.9, 3852.9, 1138.7, 6819.7, 4303.0, 5.529, 3.143, 1.635),
+        ("GAP-twitter\n(1.46B)", 51238.9, 21520.2, 37686.3, 12261.5, 9709.7, 7358.6, 39.399, 32.950, 20.851),
+        ("sk-2005\n(1.94B)", 19142.6, 8853.6, 8312.7, 3550.4, 9198.3, 4403.1, 30.149, 16.176, 8.757),
+        ("mycielskian20\n(2.71B)", 15134.5, 5464.1, 9075.1, 3091.5, 5634.0, 2077.4, 46.249, 23.545, 11.513),
     ]
 
     labels = [g[0] for g in graphs]
@@ -185,13 +185,13 @@ def plot_scaling_4gpu():
 
     for i, (b, red, g1, g4) in enumerate(zip(b4, hbm_red, h1, h4)):
         top = max(g1, g4)
-        ax2.text(x2[i], top + 2.0, f"{red:.2f}× less\n({g4:.1f} GB)",
+        ax2.text(x2[i], top + 1.5, f"{red:.2f}× less\n({g4:.1f} GB)",
                  ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=C_NAVY)
 
     ax2.set_xticks(x2)
     ax2.set_xticklabels(labels, fontsize=8.8)
     ax2.set_ylabel("Peak Device HBM per GPU (GB)")
-    ax2.set_ylim(0, 84)
+    ax2.set_ylim(0, 60)
     ax2.grid(axis="y", zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -200,7 +200,7 @@ def plot_scaling_4gpu():
 
     fig.text(
         0.5, 0.008,
-        "Controlled --vcycles 2, seed=1, ε=0.05.  com-Friendster (3.60B pins) OOMs on np=1 (>141 GB H200) and scales 1.44× total (1.92× coarsen) from np=2→4.",
+        "Controlled --vcycles 2, seed=1, ε=0.05.  com-Friendster (3.60B pins) OOMs on np=1 (>141 GB H200) and scales 1.49× total (1.96× coarsen) from np=2→4.",
         ha="center", fontsize=8.0, color="#64748b",
     )
     fig.tight_layout(rect=[0, 0.04, 1, 1])
@@ -209,13 +209,13 @@ def plot_scaling_4gpu():
 
 
 def plot_billion_pin_profile():
-    # Adaptive loop, np=4, eps=0.05, 2026-12-28 (commit 5ca1619). Friendster is seed 42.
+    # Adaptive loop, np=4, eps=0.05, 2026-12-28 (commit 562e4b4). Friendster is seed 42.
     # Phases and peak HBM come from that run's GPU_BENCH line. HBM is MiB/1024.
     items = [
-        ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 2.828, 2.034, 11.002, 16.080, 2.02, "km1 = 654,189"),
-        ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 18.478, 0.389, 16.508, 38.268, 12.33, "cut = 23,122"),
-        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 30.299, 1.468, 22.566, 59.076, 34.73, "cut = 439,426"),
-        ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 53.018, 4.151, 37.017, 100.277, 60.68, "cut = 11,892,417"),
+        ("kmer_V2a (k=64)\n55.0M vtx · 117M pins", 2.775, 1.138, 11.750, 15.698, 1.64, "km1 = 654,532"),
+        ("sk-2005 (k=2)\n50.6M vtx · 1.94B pins", 19.450, 0.436, 22.009, 42.901, 8.78, "cut = 21,471"),
+        ("GAP-twitter (k=2)\n61.6M vtx · 1.46B pins", 34.142, 1.325, 27.678, 64.141, 20.85, "cut = 439,426"),
+        ("com-Friendster (k=2)\n65.6M vtx · 3.60B pins", 53.834, 4.149, 42.106, 101.671, 36.63, "cut = 11,892,417"),
     ]
 
     labels = [it[0] for it in items]
@@ -276,15 +276,15 @@ def plot_cpu_runtime():
     # CPU rows to refresh this figure. A string is a missing-run label, not a time.
     # sk-2005 Zoltan was OOM-killed. Quality finished at cut 27295 in 3928 s.
     rows = [
-        ("web-Google", "k = 2", 2.0327, 2.603, 1.580, 10.972),
-        ("web-Google", "k = 16", 2.8272, 4.539, 1.711, 20.005),
-        ("as-Skitter", "k = 2", 1.8235, 5.263, 5.473, 54.405),
-        ("delaunay_n23", "k = 2", 0.7192, 9.908, 4.027, 6.314),
-        ("nlpkkt120", "k = 2", 1.5612, 7.997, 3.816, 33.427),
-        ("soc-LiveJournal1", "k = 2", 7.5087, 28.648, 38.237, 68.158),
-        ("kmer_V2a", "k = 64", 16.0797, 111.473, 31.405, 96.683),
-        ("sk-2005", "k = 2", 38.2676, "OOM", 7593.197, 3927.840),
-        ("GAP-twitter", "k = 2", 59.0763, "skipped", 2462.066, 2931.637),
+        ("web-Google", "k = 2", 1.5676, 2.603, 1.580, 10.972),
+        ("web-Google", "k = 16", 2.5648, 4.539, 1.711, 20.005),
+        ("as-Skitter", "k = 2", 2.9726, 5.263, 5.473, 54.405),
+        ("delaunay_n23", "k = 2", 0.9374, 9.908, 4.027, 6.314),
+        ("nlpkkt120", "k = 2", 1.4052, 7.997, 3.816, 33.427),
+        ("soc-LiveJournal1", "k = 2", 7.3423, 28.648, 38.237, 68.158),
+        ("kmer_V2a", "k = 64", 15.6975, 111.473, 31.405, 96.683),
+        ("sk-2005", "k = 2", 42.9007, "OOM", 7593.197, 3927.840),
+        ("GAP-twitter", "k = 2", 64.1407, "skipped", 2462.066, 2931.637),
     ]
     # Top-to-bottom within a group matches this legend order.
     series = [
@@ -413,15 +413,15 @@ def plot_tradeoff_quadrant():
     # (name, gpu_t, gpu_q, z_t, z_q, d_t, d_q, q_t, q_q)
     # k>2 quality is km1. Zoltan does not report km1.
     rows = [
-        ("web-Google k=2", 2.0327, 5479, 2.60297, 6632, 1.5801, 5642, 10.9716, 5690),
-        ("web-Google k=16", 2.8272, 22452, None, None, 1.7110, 23355, 20.0049, 20611),
-        ("as-Skitter", 1.8235, 134353, 5.26292, 171001, 5.4729, 124407, 54.4050, 127059),
-        ("delaunay_n23", 0.7192, 5456, 9.90839, 6856, 4.0267, 5462, 6.3144, 4904),
-        ("nlpkkt120", 1.5612, 72479, 7.99653, 66269, 3.8164, 68306, 33.4270, 58560),
-        ("soc-LiveJournal1", 7.5087, 647365, 28.648, 859435, 38.2367, 711221, 68.1576, 639582),
-        ("kmer_V2a k=64", 16.0797, 654189, None, None, 31.4050, 636491, 96.6832, 616218),
-        ("sk-2005", 38.2676, 23122, None, None, 7593.1969, 45245, 3927.8397, 27295),
-        ("GAP-twitter", 59.0763, 439426, None, None, 2462.0661, 637726, 2931.637, 660425),
+        ("web-Google k=2", 1.5676, 4856, 2.60297, 6632, 1.5801, 5642, 10.9716, 5690),
+        ("web-Google k=16", 2.5648, 22502, None, None, 1.7110, 23355, 20.0049, 20611),
+        ("as-Skitter", 2.9726, 128620, 5.26292, 171001, 5.4729, 124407, 54.4050, 127059),
+        ("delaunay_n23", 0.9374, 5529, 9.90839, 6856, 4.0267, 5462, 6.3144, 4904),
+        ("nlpkkt120", 1.4052, 74866, 7.99653, 66269, 3.8164, 68306, 33.4270, 58560),
+        ("soc-LiveJournal1", 7.3423, 647365, 28.648, 859435, 38.2367, 711221, 68.1576, 639582),
+        ("kmer_V2a k=64", 15.6975, 654532, None, None, 31.4050, 636491, 96.6832, 616218),
+        ("sk-2005", 42.9007, 21471, None, None, 7593.1969, 45245, 3927.8397, 27295),
+        ("GAP-twitter", 64.1407, 439426, None, None, 2462.0661, 637726, 2931.637, 660425),
     ]
     four = [
         ("GLADIUS", 1, 2, C_NAVY, "o"),

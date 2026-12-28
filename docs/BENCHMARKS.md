@@ -17,7 +17,7 @@ All headline numbers in the root README come from reproducible runs recorded on 
 - **Baseline versions:**
   - `Mt-KaHyPar 1.7.1` (`Default` and `Quality` presets, `km1`, configs under `third_party/kahypar_config/`).
   - `Zoltan PHG` (`apps/zoltan_part.cpp`, `PHG_CUT_OBJECTIVE=HYPEREDGES`).
-- **Commit pinned for `4x H200` README figures:** `5ca1619` (2026-12-28; Batches A–K optimizations and `FRESHPart-lite` removal; raw data in [`data/readme_refresh_2026-12-28.txt`](data/readme_refresh_2026-12-28.txt)).
+- **Commit pinned for `4x H200` README figures:** `562e4b4` (2026-12-28; Batches A–K optimizations, `FRESHPart-lite` removal, lazy per-level incidence, parallel `k`-way coarsest tree, early single-GPU `k=2` fold, and dead-code cleanup; raw data in [`data/readme_refresh_2026-12-28.txt`](data/readme_refresh_2026-12-28.txt)).
 
 ---
 
@@ -27,16 +27,16 @@ All headline numbers in the root README come from reproducible runs recorded on 
 
 ![Cut Quality vs. SOTA Baselines](figures/sota_quality.png)
 
-- **vs. `Zoltan PHG` (`np=4`):** `0.822x` geomean (`-17.8%`), winning `5/6` graphs and tied within `0.1%` on `nlpkkt120` (`74,044` vs. `73,939`).
-- **vs. `Mt-KaHyPar Default` (`8t` CPU):** `0.980x` geomean (`-2.0%`) overall; `0.938x` (`-6.2%`) excluding `nlpkkt120` (seed CV `0.6%-3.3%`).
+- **vs. `Zoltan PHG` (`np=4`):** `0.811x` geomean (`-18.9%`), winning `6/6` graphs (including `nlpkkt120` at `73,341` vs. `73,939`).
+- **vs. `Mt-KaHyPar Default` (`8t` CPU):** `0.966x` geomean (`-3.4%`) overall, winning `5/6` graphs; `0.924x` (`-7.6%`) excluding `nlpkkt120` (seed CV `0.6%-4.1%`).
 
 ### Strong Scaling & Peak HBM (`np = 1 -> 4`, `--vcycles 2`, Large Real Graphs)
 
 ![Multi-GPU Strong Scaling and HBM Capacity](figures/scaling_4gpu.png)
 
-- On four large real graphs (`kmer_V2a k=64`, `GAP-twitter 1.46B`, `sk-2005 1.94B`, `mycielskian20 2.71B`): `1.74x-2.70x` end-to-end speedup (`2.30x-3.22x` coarsening, `1.40x-2.79x` refinement; `1.39x-1.99x` pure distributed scaling from `np=2 -> 4`).
-- Peak HBM per GPU drops `1.76x-4.07x` (`67.1 GB -> 16.5 GB` on `mycielskian20`, `40.6 GB -> 12.3 GB` on `sk-2005`, `6.87 GB -> 2.02 GB` on `kmer_V2a`).
-- **Capacity scaling:** `com-Friendster` (`3.60B` pins) OOMs on `np=1` (`>141 GB` H200), fits on `np=2` (`75.1 s`, `62.7 GB/GPU`), and scales `1.44x` total / `1.92x` coarsening to `np=4` (`52.0 s`, `61.1 GB/GPU`).
+- On four large real graphs (`kmer_V2a k=64`, `GAP-twitter 1.46B`, `sk-2005 1.94B`, `mycielskian20 2.71B`): `1.90x-2.77x` end-to-end speedup (`2.34x-3.38x` coarsening, `1.32x-2.71x` refinement; `1.37x-2.21x` pure distributed scaling from `np=2 -> 4`).
+- Peak live device HBM per GPU drops `1.89x-4.02x` (`46.2 GB -> 11.5 GB` on `mycielskian20`, `30.1 GB -> 8.8 GB` on `sk-2005`, `5.53 GB -> 1.64 GB` on `kmer_V2a`).
+- **Capacity scaling:** `com-Friendster` (`3.60B` pins) OOMs on `np=1` (`>141 GB` H200), fits on `np=2` (`76.2 s`, `41.4 GB/GPU`), and scales `1.49x` total / `1.96x` coarsening to `np=4` (`51.0 s`, `36.8 GB/GPU`).
 
 ### Runtime vs. 32-Core CPU (`seed 1`)
 
@@ -46,16 +46,16 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 | Matrix | $k$ | `GLADIUS` (`4x H200`) | `Zoltan` (`np=32`) | `MtK-D` (`32c`) | `MtK-Q` (`32c`) |
 |---|---:|---:|---:|---:|---:|
-| `web-Google` | `2` | `2.03 s`, cut `5,479` | `2.60 s`, cut `6,632` | `1.58 s`, cut `5,642` | `11.0 s`, cut `5,690` |
-| `web-Google` | `16` | `2.83 s`, km1 `22,452` | `4.54 s`, cut `36,001` | `1.71 s`, km1 `23,355` | `20.0 s`, km1 `20,611` |
-| `as-Skitter` | `2` | `1.82 s`, cut `134,353` | `5.26 s`, cut `171,001` | `5.47 s`, cut `124,407` | `54.4 s`, cut `127,059` |
-| `delaunay_n23` | `2` | `0.72 s`, cut `5,456` | `9.91 s`, cut `6,856` | `4.03 s`, cut `5,462` | `6.31 s`, cut `4,904` |
-| `nlpkkt120` | `2` | `1.56 s`, cut `72,479` | `8.00 s`, cut `66,269` | `3.82 s`, cut `68,306` | `33.4 s`, cut `58,560` |
-| `soc-LiveJournal1` | `2` | `7.51 s`, cut `647,365` | `28.6 s`, cut `859,435` | `38.2 s`, cut `711,221` | `68.2 s`, cut `639,582` |
-| `kmer_V2a` | `64` | `16.1 s`, km1 `654,189` | `111 s`, cut `337,388` | `31.4 s`, km1 `636,491` | `96.7 s`, km1 `616,218` |
-| `sk-2005` | `2` | `38.3 s`, cut `23,122` | OOM (signal 9) | `2.11 h`, cut `45,245` | `1.09 h`, cut `27,295` |
-| `GAP-twitter` | `2` | `59.1 s`, cut `439,426` | skipped | `41.0 min`, cut `637,726` | `48.9 min`, cut `660,425` |
-| `com-Friendster` | `2` | `100.3 s`, cut `11,892,417` | skipped | segfault | segfault |
+| `web-Google` | `2` | `1.57 s`, cut `4,856` | `2.60 s`, cut `6,632` | `1.58 s`, cut `5,642` | `11.0 s`, cut `5,690` |
+| `web-Google` | `16` | `2.56 s`, km1 `22,502` | `4.54 s`, cut `36,001` | `1.71 s`, km1 `23,355` | `20.0 s`, km1 `20,611` |
+| `as-Skitter` | `2` | `2.97 s`, cut `128,620` | `5.26 s`, cut `171,001` | `5.47 s`, cut `124,407` | `54.4 s`, cut `127,059` |
+| `delaunay_n23` | `2` | `0.94 s`, cut `5,529` | `9.91 s`, cut `6,856` | `4.03 s`, cut `5,462` | `6.31 s`, cut `4,904` |
+| `nlpkkt120` | `2` | `1.41 s`, cut `74,866` | `8.00 s`, cut `66,269` | `3.82 s`, cut `68,306` | `33.4 s`, cut `58,560` |
+| `soc-LiveJournal1` | `2` | `7.34 s`, cut `647,365` | `28.6 s`, cut `859,435` | `38.2 s`, cut `711,221` | `68.2 s`, cut `639,582` |
+| `kmer_V2a` | `64` | `15.7 s`, km1 `654,532` | `111 s`, cut `337,388` | `31.4 s`, km1 `636,491` | `96.7 s`, km1 `616,218` |
+| `sk-2005` | `2` | `42.9 s`, cut `21,471` | OOM (signal 9) | `2.11 h`, cut `45,245` | `1.09 h`, cut `27,295` |
+| `GAP-twitter` | `2` | `64.1 s`, cut `439,426` | skipped | `41.0 min`, cut `637,726` | `48.9 min`, cut `660,425` |
+| `com-Friendster` | `2` | `101.7 s`, cut `11,892,417` | skipped | segfault | segfault |
 
 *Notes:* `com-Friendster` (`3.60B` pins, past signed 32-bit pin count) ran with `seed 42`; both `Mt-KaHyPar` presets segfaulted inside `mtkahypar.so` during hypergraph construction (signal 11). After `sk-2005` OOM, 32-rank `Zoltan` was intentionally skipped on `GAP-twitter` and `com-Friendster`.
 
