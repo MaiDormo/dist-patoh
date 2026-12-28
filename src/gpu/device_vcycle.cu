@@ -1219,7 +1219,97 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   int stall_levels = 0;
   int pin_stall_levels = 0;
   int64_t prev_pins = locked_part ? compute_global_inc_pins(dc, stack.back().g) : 0;
+  bool early_folded = false;
+  int early_coarse_n = 0;
+  constexpr int kEarlyFoldMaxN = 65536;
+  constexpr int kEarlyFoldMaxNets = 500000;
+  constexpr int64_t kEarlyFoldMaxPins = 4000000LL;
   while (stack.back().g.n > fold_target && levels < params.max_levels) {
+    if (dc.nranks > 1 && self_dc && k == 2 && levels >= 1 &&
+        stack.back().g.n <= kEarlyFoldMaxN && stack.back().g.nnets <= kEarlyFoldMaxNets &&
+        gpu::device_can_replicate_coarsest(dc, stack.back().g, kEarlyFoldMaxN,
+                                           kEarlyFoldMaxPins)) {
+      gpu::DeviceDistGraph rep_g;
+      if (!gpu::device_replicate_graph(dc, stack.back().g, *self_dc, &rep_g)) return false;
+      gpu::VCycleParams sub_p = params;
+      sub_p.community_coarsen = false;
+      sub_p.max_levels = std::max(1, params.max_levels - levels);
+      uint64_t sub_seed = vc_seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL);
+      gpu::VCycleStats sub_st{};
+      bool sub_ok = run_single_vcycle(*self_dc, self_dc, &rep_g, k, sub_p, tot_w, glob_cap,
+                                      locked_part, sub_seed, vc_idx, &sub_st);
+      int64_t loc_key[3] = {1LL, std::numeric_limits<int64_t>::max(),
+                            std::numeric_limits<int64_t>::max()};
+      if (sub_ok) {
+        int64_t w0 = 0, w1 = 0, cut = 0;
+        if (!gpu::device_part_weights(*self_dc, rep_g, &w0, &w1) ||
+            !gpu::device_cut_connectivity(*self_dc, rep_g, &cut)) {
+          sub_ok = false;
+        } else {
+          double cap = (1.0 + params.eps) * (double)(w0 + w1) / 2.0;
+          bool bal = ((double)w0 <= cap + 1e-6 && (double)w1 <= cap + 1e-6);
+          loc_key[0] = bal ? 0LL : 1LL;
+          loc_key[1] = cut;
+          loc_key[2] = std::abs(w0 - w1);
+        }
+      }
+      if (!gpu::all_ranks_ok(dc, sub_ok)) return false;
+
+      std::vector<int64_t> all_keys((size_t)dc.nranks * 3, 0);
+      {
+        gpu::ScopedMpiCtrlProf _mp(dc);
+        if (MPI_Allgather(loc_key, 3, MPI_LONG_LONG, all_keys.data(), 3, MPI_LONG_LONG,
+                          dc.comm) != MPI_SUCCESS) {
+          return false;
+        }
+      }
+      int best_rank = 0;
+      for (int r = 1; r < dc.nranks; ++r) {
+        const int64_t* a = &all_keys[(size_t)r * 3];
+        const int64_t* b = &all_keys[(size_t)best_rank * 3];
+        if (a[0] < b[0] || (a[0] == b[0] && (a[1] < b[1] || (a[1] == b[1] && a[2] < b[2])))) {
+          best_rank = r;
+        }
+      }
+
+      gpu::DeviceDistGraph& cur_g = stack.back().g;
+      int v_lo = 0, loc = 0;
+      if (!graph_v_range(st, cur_g, dc.rank, &v_lo, nullptr, &loc)) return false;
+      gpu::DevBuf<int> d_bcast_part(dc);
+      if (!d_bcast_part.ensure((size_t)cur_g.n)) return false;
+      if (dc.rank == best_rank && cur_g.n > 0) {
+        if (cudaStreamSynchronize(self_dc->stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_bcast_part.ptr, rep_g.part.ptr, (size_t)cur_g.n * sizeof(int),
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+          return false;
+        }
+      }
+      if (!gpu::device_broadcast(dc, d_bcast_part, best_rank) ||
+          !cur_g.part.ensure((size_t)loc) ||
+          (loc > 0 && cudaMemcpyAsync(cur_g.part.ptr, d_bcast_part.ptr + v_lo,
+                                      (size_t)loc * sizeof(int), cudaMemcpyDeviceToDevice,
+                                      st) != cudaSuccess) ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
+      cur_g.has_ghosts = false;
+      cur_g.ghost_bins = 0;
+      cur_g.comm_id.reset();
+      cur_g.has_comm_id = false;
+
+      ms_coarsen += sub_st.ms_coarsen;
+      ms_init += sub_st.ms_init;
+      ms_refine += sub_st.ms_refine;
+      peak_bytes = std::max(peak_bytes, alloc_live_bytes + sub_st.peak_device_bytes);
+      for (auto ls : sub_st.level_stats) {
+        ls.level += levels;
+        lstats.push_back(ls);
+      }
+      levels += sub_st.levels;
+      early_coarse_n = (sub_st.coarse_n > 0) ? sub_st.coarse_n : cur_g.n;
+      early_folded = true;
+      break;
+    }
     int prev_n = stack.back().g.n;
     int prev_nnets = stack.back().g.nnets;
     int denom = std::max(prev_n / 2, std::max(1, fold_target));
@@ -1413,9 +1503,9 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
   }
 
-  int coarse_n = stack.back().g.n;
+  int coarse_n = early_folded ? early_coarse_n : stack.back().g.n;
   int kept_frames = (int)stack.size();
-  {
+  if (!early_folded) {
     int64_t before_b = alloc_bytes(stack.back().g);
     if (!gpu::device_materialize_incidence(dc, &stack.back().g)) return false;
     alloc_live_bytes += alloc_bytes(stack.back().g) - before_b;
@@ -1430,36 +1520,38 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   rp.seed = vc_seed;
   rp.pfanout = params.pfanout;
 
-  auto ti0 = std::chrono::steady_clock::now();
-  gpu::DeviceDistGraph& coarse_g = stack.back().g;
-  bool do_locked = (locked_part && coarse_g.has_comm_id);
-  if (do_locked) {
-    int c_loc = coarse_g.loc;
-    if (!coarse_g.part.ensure((size_t)c_loc) ||
-        (c_loc > 0 && cudaMemcpyAsync(coarse_g.part.ptr, coarse_g.comm_id.ptr,
-                                      (size_t)c_loc * sizeof(int), cudaMemcpyDeviceToDevice,
-                                      st) != cudaSuccess) ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-      return false;
+  if (!early_folded) {
+    auto ti0 = std::chrono::steady_clock::now();
+    gpu::DeviceDistGraph& coarse_g = stack.back().g;
+    bool do_locked = (locked_part && coarse_g.has_comm_id);
+    if (do_locked) {
+      int c_loc = coarse_g.loc;
+      if (!coarse_g.part.ensure((size_t)c_loc) ||
+          (c_loc > 0 && cudaMemcpyAsync(coarse_g.part.ptr, coarse_g.comm_id.ptr,
+                                        (size_t)c_loc * sizeof(int), cudaMemcpyDeviceToDevice,
+                                        st) != cudaSuccess) ||
+          cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+      }
     }
-  }
-  coarse_g.comm_id.reset();
-  coarse_g.has_comm_id = false;
-  if (k == 2) {
-    if (!gpu::device_init_bisect_replicated(dc, &coarse_g, rp, params.init_seeds, do_locked,
-                                            self_dc)) {
-      return false;
+    coarse_g.comm_id.reset();
+    coarse_g.has_comm_id = false;
+    if (k == 2) {
+      if (!gpu::device_init_bisect_replicated(dc, &coarse_g, rp, params.init_seeds, do_locked,
+                                              self_dc)) {
+        return false;
+      }
+    } else {
+      if (!device_init_kway_replicated(dc, self_dc, &coarse_g, k, rp, params.init_seeds, tot_w,
+                                       do_locked)) {
+        return false;
+      }
     }
-  } else {
-    if (!device_init_kway_replicated(dc, self_dc, &coarse_g, k, rp, params.init_seeds, tot_w,
-                                     do_locked)) {
-      return false;
+    if (do_locked) {
+      ms_refine += ms_since(ti0);
+    } else {
+      ms_init = ms_since(ti0);
     }
-  }
-  if (do_locked) {
-    ms_refine += ms_since(ti0);
-  } else {
-    ms_init = ms_since(ti0);
   }
   // --- Phase 3: GPU-Resident Uncoarsening & Jet Refinement ---
   for (int l = (int)stack.size() - 2; l >= 0; --l) {
