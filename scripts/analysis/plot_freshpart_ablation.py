@@ -9,6 +9,7 @@ docs/figures/ and SVG mirrors to typst-doc/figures/ (when present).
 import json
 import math
 import os
+import re
 from collections import Counter, defaultdict
 
 import matplotlib
@@ -18,6 +19,7 @@ import numpy as np
 
 REPO_ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 DATA_PATH = os.path.join(REPO_ROOT, "docs", "data", "freshpart_ab_2026-12-24.jsonl")
+ADAPTIVE_DATA_PATH = os.path.join(REPO_ROOT, "docs", "data", "fresh_adaptive_ab_2026-12-28.txt")
 OUT_DIR = os.path.join(REPO_ROOT, "docs", "figures")
 SVG_DIR = os.path.join(REPO_ROOT, "typst-doc", "figures")
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -418,10 +420,129 @@ def plot_per_graph(rows, by_key, graphs):
     plt.close(fig)
 
 
+def load_adaptive_data():
+    by_key = defaultdict(dict)
+    order = []
+    cur = None
+    with open(ADAPTIVE_DATA_PATH, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            m = re.match(r"^\[(\S+)\s+s=(\d+)\s+fresh=(ON|OFF)\]$", line)
+            if m:
+                cur = (m.group(1), int(m.group(2)), m.group(3))
+                continue
+            if cur and line.startswith("GPU_BENCH "):
+                kv = dict(re.findall(r"(\w+)=([^\s]+)", line))
+                glabel, s, mode = cur
+                k = int(kv["k"])
+                gk = (glabel, k)
+                if gk not in order:
+                    order.append(gk)
+                by_key[(glabel, k, s)][mode] = kv
+    return order, by_key
+
+
+def plot_adaptive_ab():
+    if not os.path.exists(ADAPTIVE_DATA_PATH):
+        return
+    order, by_key = load_adaptive_data()
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(13.6, 5.2), gridspec_kw={"width_ratios": [1.0, 1.48]}
+    )
+    fig.subplots_adjust(wspace=0.40, top=0.84, bottom=0.14)
+    fig.suptitle(
+        "FRESHPart-lite Under Adaptive V-Cycles (92 Runs, --vcycles 12, 4× H200 NVL, eps=0.05)",
+        fontsize=12.5, fontweight="bold", y=0.97,
+    )
+
+    # --- Panel A: Fixed (--vcycles 2) vs Adaptive (--vcycles 12) W/T/L & geomeans ---
+    regimes = ["Fixed\n--vcycles 2\n(33 pairs)", "Adaptive\n--vcycles 12\n(46 pairs)"]
+    # Counts: ON better, Tie, OFF better
+    w_pct = np.array([100.0 * 5 / 33, 100.0 * 6 / 46])
+    t_pct = np.array([100.0 * 25 / 33, 100.0 * 29 / 46])
+    l_pct = np.array([100.0 * 3 / 33, 100.0 * 11 / 46])
+    w_cnt = [5, 6]
+    t_cnt = [25, 29]
+    l_cnt = [3, 11]
+
+    x = np.arange(len(regimes))
+    width = 0.46
+    b1 = ax1.bar(x, w_pct, width, color=C_TEAL, label="ON better", zorder=3)
+    b2 = ax1.bar(x, t_pct, width, bottom=w_pct, color="#cbd5e1", label="Exact tie", zorder=3)
+    b3 = ax1.bar(x, l_pct, width, bottom=w_pct + t_pct, color=C_ROSE, label="OFF better", zorder=3)
+
+    for i in range(len(regimes)):
+        ax1.text(x[i], w_pct[i] / 2, f"{w_cnt[i]} ({w_pct[i]:.0f}%)",
+                 ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff")
+        ax1.text(x[i], w_pct[i] + t_pct[i] / 2, f"{t_cnt[i]} ({t_pct[i]:.0f}%)",
+                 ha="center", va="center", fontsize=8.5, fontweight="bold", color="#334155")
+        ax1.text(x[i], w_pct[i] + t_pct[i] + l_pct[i] / 2, f"{l_cnt[i]} ({l_pct[i]:.0f}%)",
+                 ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff")
+
+    annots = [
+        "All: 0.982× (-1.85%)\nNo YT s=3: 1.000×\nms_init: 1.27×",
+        "All: 0.996× (-0.45%)\nNo YT s=3: 1.007× (+0.70%)\nms_init: 1.37×",
+    ]
+    for i, txt in enumerate(annots):
+        ax1.text(x[i], 103.5, txt, ha="center", va="bottom", fontsize=7.9, color="#0f172a",
+                 bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", lw=0.8))
+
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(regimes, fontsize=9)
+    ax1.set_ylim(0, 128)
+    ax1.set_ylabel("Share of Paired Runs (%)")
+    ax1.set_title("A. Fixed vs. Adaptive V-Cycle Outcome")
+    ax1.grid(axis="y", zorder=0)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, -0.25), ncol=3, fontsize=8.2)
+
+    # --- Panel B: Per-graph mean cut/km1 % delta (ON vs OFF) + ms_init ratio ---
+    g_labels, pct_deltas, wtl_strs, init_ratios = [], [], [], []
+    for glabel, k in order:
+        seeds = sorted(s for (g, kk, s) in by_key if g == glabel and kk == k)
+        obj_key = "km1" if k > 2 else "cut"
+        on_o = [float(by_key[(glabel, k, s)]["ON"][obj_key]) for s in seeds]
+        off_o = [float(by_key[(glabel, k, s)]["OFF"][obj_key]) for s in seeds]
+        on_i = [float(by_key[(glabel, k, s)]["ON"]["ms_init"]) for s in seeds]
+        off_i = [float(by_key[(glabel, k, s)]["OFF"]["ms_init"]) for s in seeds]
+        w = sum(1 for a, b in zip(on_o, off_o) if a < b)
+        t = sum(1 for a, b in zip(on_o, off_o) if a == b)
+        l = sum(1 for a, b in zip(on_o, off_o) if a > b)
+        g_labels.append(glabel.replace("_k2", " (k=2)").replace("_k16", " (k=16)"))
+        pct_deltas.append(100.0 * (np.mean(on_o) / np.mean(off_o) - 1.0))
+        wtl_strs.append(f"{w}/{t}/{l}")
+        init_ratios.append(np.mean(on_i) / np.mean(off_i))
+
+    y = np.arange(len(g_labels))
+    cols = [C_TEAL if d < -0.005 else (C_ROSE if d > 0.005 else C_SLATE) for d in pct_deltas]
+    ax2.barh(y, pct_deltas, height=0.62, color=cols, alpha=0.9, zorder=3)
+    ax2.axvline(0.0, color="#334155", linewidth=1.0, zorder=4)
+
+    for yi, d, wtl, ir in zip(y, pct_deltas, wtl_strs, init_ratios):
+        lbl = f"{d:+.2f}%  [{wtl}]  init {ir:.2f}×"
+        ax2.text(max(d, 0.0) + 0.45, yi, lbl, va="center", ha="left", fontsize=8.0, color="#0f172a")
+
+    ax2.set_yticks(y)
+    ax2.set_yticklabels(g_labels, fontsize=8.8)
+    ax2.invert_yaxis()
+    ax2.set_xlim(-13.5, 24.5)
+    ax2.set_xlabel("Mean Cut / km1 Change: ON vs. OFF (%)   (negative = ON better)")
+    ax2.set_title("B. Per-Graph Mean Delta, [W/T/L], and ms_init Overhead")
+    ax2.grid(axis="x", zorder=0)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    save_fig(fig, "freshpart_adaptive_ab")
+    plt.close(fig)
+
+
 def main():
     rows, by_key, graphs = load_data()
     plot_overview(rows, by_key, graphs)
     plot_per_graph(rows, by_key, graphs)
+    plot_adaptive_ab()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,280 @@
+=== SANITY CHECK: ON matches stock 8fcff48 (web-Google k=2 s=1 cut=5479 hash=4d18e97049c753ad) ===
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=4.3 upload_ms=447.0 ms_total=1857.0 ms_coarsen=642.5 ms_init=85.2 ms_refine=1072.2 coarse_n=629 cut=5479 km1=5479 imb=0.05000 balanced=1 peak_dev_mb=46.17 ok=1 part_hash=4d18e97049c753ad
+=== ADAPTIVE V-CYCLE A/B (default --vcycles 12, np=4, eps=0.05) ===
+[com-DBLP s=1 fresh=ON]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=161.0 upload_ms=435.1 ms_total=1610.5 ms_coarsen=282.6 ms_init=152.7 ms_refine=1142.7 coarse_n=615 cut=35567 km1=35567 imb=0.05000 balanced=1 peak_dev_mb=31.75 ok=1 part_hash=733f52fe32a9e12b
+  GPU_COMM (max) nccl_a2a=189.1 nccl_other=29.3 mpi_cnts=30.4 mpi_ctrl=72.9 a2a_pack=0.0 a2a=9920(known=8718) ar=1380 agv=213 bc=25 mpi_calls=4463 sent_mb=588.78 recv_mb=592.22
+[com-DBLP s=1 fresh=OFF]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.8 upload_ms=449.9 ms_total=1600.3 ms_coarsen=282.8 ms_init=113.1 ms_refine=1174.0 coarse_n=615 cut=35567 km1=35567 imb=0.05000 balanced=1 peak_dev_mb=31.75 ok=1 part_hash=733f52fe32a9e12b
+  GPU_COMM (max) nccl_a2a=187.9 nccl_other=30.0 mpi_cnts=29.2 mpi_ctrl=98.8 a2a_pack=0.0 a2a=9920(known=8718) ar=1380 agv=213 bc=25 mpi_calls=4463 sent_mb=588.78 recv_mb=592.22
+[com-DBLP s=2 fresh=ON]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.8 upload_ms=449.2 ms_total=1617.4 ms_coarsen=277.7 ms_init=161.3 ms_refine=1146.0 coarse_n=616 cut=35640 km1=35640 imb=0.05000 balanced=1 peak_dev_mb=31.74 ok=1 part_hash=17d6addf372d93df
+  GPU_COMM (max) nccl_a2a=182.7 nccl_other=27.8 mpi_cnts=27.5 mpi_ctrl=84.4 a2a_pack=0.0 a2a=9661(known=8478) ar=1340 agv=213 bc=25 mpi_calls=4337 sent_mb=556.96 recv_mb=561.36
+[com-DBLP s=2 fresh=OFF]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.9 upload_ms=447.9 ms_total=1587.1 ms_coarsen=280.5 ms_init=125.8 ms_refine=1150.4 coarse_n=616 cut=35640 km1=35640 imb=0.05000 balanced=1 peak_dev_mb=31.74 ok=1 part_hash=17d6addf372d93df
+  GPU_COMM (max) nccl_a2a=182.8 nccl_other=27.7 mpi_cnts=29.3 mpi_ctrl=82.0 a2a_pack=0.0 a2a=9661(known=8478) ar=1340 agv=213 bc=25 mpi_calls=4337 sent_mb=556.96 recv_mb=561.36
+[com-DBLP s=3 fresh=ON]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=1.1 upload_ms=444.3 ms_total=1592.2 ms_coarsen=279.3 ms_init=148.2 ms_refine=1134.5 coarse_n=610 cut=35595 km1=35595 imb=0.05000 balanced=1 peak_dev_mb=31.49 ok=1 part_hash=282ac8c965fb406e
+  GPU_COMM (max) nccl_a2a=188.1 nccl_other=27.8 mpi_cnts=26.9 mpi_ctrl=79.6 a2a_pack=0.0 a2a=9739(known=8552) ar=1326 agv=213 bc=25 mpi_calls=4374 sent_mb=568.13 recv_mb=566.95
+[com-DBLP s=3 fresh=OFF]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.8 upload_ms=442.2 ms_total=1558.1 ms_coarsen=277.2 ms_init=113.9 ms_refine=1137.2 coarse_n=610 cut=35595 km1=35595 imb=0.05000 balanced=1 peak_dev_mb=31.49 ok=1 part_hash=282ac8c965fb406e
+  GPU_COMM (max) nccl_a2a=183.2 nccl_other=27.3 mpi_cnts=26.3 mpi_ctrl=80.1 a2a_pack=0.0 a2a=9739(known=8552) ar=1326 agv=213 bc=25 mpi_calls=4374 sent_mb=568.13 recv_mb=566.95
+[com-DBLP s=4 fresh=ON]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.9 upload_ms=455.8 ms_total=1598.8 ms_coarsen=275.4 ms_init=162.4 ms_refine=1130.6 coarse_n=621 cut=35764 km1=35764 imb=0.05000 balanced=1 peak_dev_mb=31.47 ok=1 part_hash=709ad1ee0591e828
+  GPU_COMM (max) nccl_a2a=189.0 nccl_other=28.1 mpi_cnts=26.2 mpi_ctrl=85.4 a2a_pack=0.0 a2a=9852(known=8673) ar=1372 agv=213 bc=25 mpi_calls=4426 sent_mb=579.96 recv_mb=579.62
+[com-DBLP s=4 fresh=OFF]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.9 upload_ms=445.4 ms_total=1577.9 ms_coarsen=278.6 ms_init=121.9 ms_refine=1146.6 coarse_n=623 cut=35764 km1=35764 imb=0.05000 balanced=1 peak_dev_mb=31.47 ok=1 part_hash=413239f50fade515
+  GPU_COMM (max) nccl_a2a=186.5 nccl_other=28.0 mpi_cnts=23.3 mpi_ctrl=86.0 a2a_pack=0.0 a2a=9852(known=8673) ar=1372 agv=213 bc=25 mpi_calls=4426 sent_mb=579.95 recv_mb=579.62
+[com-DBLP s=5 fresh=ON]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.9 upload_ms=453.0 ms_total=1616.6 ms_coarsen=276.4 ms_init=165.7 ms_refine=1142.4 coarse_n=613 cut=35831 km1=35831 imb=0.05000 balanced=1 peak_dev_mb=31.47 ok=1 part_hash=177073894226165f
+  GPU_COMM (max) nccl_a2a=189.3 nccl_other=29.1 mpi_cnts=30.9 mpi_ctrl=90.2 a2a_pack=0.0 a2a=9859(known=8691) ar=1404 agv=213 bc=25 mpi_calls=4410 sent_mb=582.81 recv_mb=582.20
+[com-DBLP s=5 fresh=OFF]
+GPU_BENCH name=com-DBLP ranks=4 k=2 n=317080 nnets=317080 pins=2056551 load_ms=0.9 upload_ms=455.4 ms_total=1576.2 ms_coarsen=283.2 ms_init=124.1 ms_refine=1138.5 coarse_n=616 cut=35787 km1=35787 imb=0.05000 balanced=1 peak_dev_mb=31.99 ok=1 part_hash=e0fd034f0d0eac30
+  GPU_COMM (max) nccl_a2a=188.9 nccl_other=28.6 mpi_cnts=27.7 mpi_ctrl=86.6 a2a_pack=0.0 a2a=9926(known=8729) ar=1389 agv=213 bc=25 mpi_calls=4446 sent_mb=572.60 recv_mb=573.93
+[com-Youtube s=1 fresh=ON]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=234.3 upload_ms=390.4 ms_total=5371.3 ms_coarsen=1283.7 ms_init=479.0 ms_refine=3518.3 coarse_n=605 cut=56776 km1=56776 imb=0.05000 balanced=1 peak_dev_mb=159.66 ok=1 part_hash=40f9c5ac5c755dca
+  GPU_COMM (max) nccl_a2a=593.2 nccl_other=92.8 mpi_cnts=113.9 mpi_ctrl=308.0 a2a_pack=0.0 a2a=24542(known=20823) ar=3900 agv=382 bc=44 mpi_calls=10493 sent_mb=4229.41 recv_mb=4040.63
+[com-Youtube s=1 fresh=OFF]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.4 upload_ms=449.6 ms_total=5222.5 ms_coarsen=1286.0 ms_init=396.7 ms_refine=3445.3 coarse_n=605 cut=56776 km1=56776 imb=0.05000 balanced=1 peak_dev_mb=159.66 ok=1 part_hash=40f9c5ac5c755dca
+  GPU_COMM (max) nccl_a2a=595.9 nccl_other=78.6 mpi_cnts=115.3 mpi_ctrl=309.7 a2a_pack=0.0 a2a=24542(known=20823) ar=3900 agv=382 bc=44 mpi_calls=10493 sent_mb=4229.41 recv_mb=4040.63
+[com-Youtube s=2 fresh=ON]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.6 upload_ms=452.6 ms_total=4239.1 ms_coarsen=1022.7 ms_init=478.7 ms_refine=2666.7 coarse_n=595 cut=57050 km1=57050 imb=0.05000 balanced=1 peak_dev_mb=153.42 ok=1 part_hash=42160a0c4a8ea8bd
+  GPU_COMM (max) nccl_a2a=468.9 nccl_other=61.3 mpi_cnts=90.1 mpi_ctrl=243.3 a2a_pack=0.0 a2a=19023(known=16090) ar=3021 agv=285 bc=33 mpi_calls=8128 sent_mb=3365.58 recv_mb=3196.33
+[com-Youtube s=2 fresh=OFF]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.2 upload_ms=453.3 ms_total=4213.4 ms_coarsen=1027.1 ms_init=398.5 ms_refine=2716.2 coarse_n=595 cut=57145 km1=57145 imb=0.05000 balanced=1 peak_dev_mb=160.82 ok=1 part_hash=ac40e9f0965a4f0c
+  GPU_COMM (max) nccl_a2a=475.6 nccl_other=63.0 mpi_cnts=92.5 mpi_ctrl=241.1 a2a_pack=0.0 a2a=19486(known=16527) ar=3073 agv=294 bc=34 mpi_calls=8344 sent_mb=3361.92 recv_mb=3204.40
+[com-Youtube s=3 fresh=ON]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=4.4 upload_ms=458.0 ms_total=4346.4 ms_coarsen=1011.3 ms_init=439.4 ms_refine=2824.6 coarse_n=600 cut=57206 km1=57206 imb=0.05000 balanced=1 peak_dev_mb=159.90 ok=1 part_hash=1bfc6c0b1960e3da
+  GPU_COMM (max) nccl_a2a=477.1 nccl_other=64.8 mpi_cnts=88.6 mpi_ctrl=250.2 a2a_pack=0.0 a2a=19390(known=16482) ar=3083 agv=293 bc=34 mpi_calls=8297 sent_mb=3384.70 recv_mb=3213.61
+[com-Youtube s=3 fresh=OFF]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=3.2 upload_ms=451.2 ms_total=2889.1 ms_coarsen=741.8 ms_init=376.1 ms_refine=1717.2 coarse_n=600 cut=96070 km1=96070 imb=0.05000 balanced=1 peak_dev_mb=165.22 ok=1 part_hash=ddd0ee84970e6249
+  GPU_COMM (max) nccl_a2a=318.9 nccl_other=39.6 mpi_cnts=66.7 mpi_ctrl=202.3 a2a_pack=0.0 a2a=12678(known=10553) ar=1812 agv=222 bc=26 mpi_calls=5482 sent_mb=2337.27 recv_mb=2239.49
+[com-Youtube s=4 fresh=ON]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.3 upload_ms=568.5 ms_total=3008.5 ms_coarsen=775.2 ms_init=436.2 ms_refine=1742.9 coarse_n=598 cut=96268 km1=96268 imb=0.05000 balanced=1 peak_dev_mb=154.74 ok=1 part_hash=1dd4722a35f9e7cd
+  GPU_COMM (max) nccl_a2a=318.7 nccl_other=39.9 mpi_cnts=73.0 mpi_ctrl=227.2 a2a_pack=0.0 a2a=12952(known=10741) ar=1823 agv=213 bc=25 mpi_calls=5594 sent_mb=2398.77 recv_mb=2286.13
+[com-Youtube s=4 fresh=OFF]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.4 upload_ms=578.3 ms_total=3003.9 ms_coarsen=772.5 ms_init=397.9 ms_refine=1778.9 coarse_n=598 cut=96268 km1=96268 imb=0.05000 balanced=1 peak_dev_mb=154.74 ok=1 part_hash=1dd4722a35f9e7cd
+  GPU_COMM (max) nccl_a2a=317.9 nccl_other=39.1 mpi_cnts=73.6 mpi_ctrl=227.4 a2a_pack=0.0 a2a=12952(known=10741) ar=1823 agv=213 bc=25 mpi_calls=5594 sent_mb=2398.77 recv_mb=2286.13
+[com-Youtube s=5 fresh=ON]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.4 upload_ms=566.7 ms_total=4379.7 ms_coarsen=1029.6 ms_init=431.5 ms_refine=2846.7 coarse_n=605 cut=56951 km1=56951 imb=0.05000 balanced=1 peak_dev_mb=155.02 ok=1 part_hash=86dda4c83d198bf0
+  GPU_COMM (max) nccl_a2a=462.1 nccl_other=62.8 mpi_cnts=90.7 mpi_ctrl=281.3 a2a_pack=0.0 a2a=19023(known=16111) ar=3052 agv=285 bc=33 mpi_calls=8122 sent_mb=3360.35 recv_mb=3211.68
+[com-Youtube s=5 fresh=OFF]
+GPU_BENCH name=com-Youtube ranks=4 k=2 n=1134890 nnets=1134890 pins=5372709 load_ms=2.4 upload_ms=566.9 ms_total=4282.4 ms_coarsen=1021.4 ms_init=341.1 ms_refine=2818.4 coarse_n=605 cut=56382 km1=56382 imb=0.05000 balanced=1 peak_dev_mb=154.67 ok=1 part_hash=e05ced0f8e7b1f52
+  GPU_COMM (max) nccl_a2a=481.8 nccl_other=62.5 mpi_cnts=93.4 mpi_ctrl=268.9 a2a_pack=0.0 a2a=19368(known=16440) ar=3149 agv=276 bc=32 mpi_calls=8251 sent_mb=3434.38 recv_mb=3274.12
+[web-Google_k2 s=1 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=2.1 upload_ms=566.0 ms_total=2111.3 ms_coarsen=695.7 ms_init=83.9 ms_refine=1255.9 coarse_n=629 cut=5479 km1=5479 imb=0.05000 balanced=1 peak_dev_mb=46.17 ok=1 part_hash=4d18e97049c753ad
+  GPU_COMM (max) nccl_a2a=248.8 nccl_other=34.8 mpi_cnts=72.4 mpi_ctrl=158.8 a2a_pack=0.0 a2a=13112(known=10343) ar=1550 agv=339 bc=39 mpi_calls=5401 sent_mb=1224.74 recv_mb=1227.31
+[web-Google_k2 s=1 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=3.5 upload_ms=580.9 ms_total=2100.1 ms_coarsen=716.2 ms_init=61.2 ms_refine=1233.4 coarse_n=629 cut=5479 km1=5479 imb=0.05000 balanced=1 peak_dev_mb=46.17 ok=1 part_hash=4d18e97049c753ad
+  GPU_COMM (max) nccl_a2a=254.2 nccl_other=34.6 mpi_cnts=85.7 mpi_ctrl=147.9 a2a_pack=0.0 a2a=13112(known=10343) ar=1550 agv=339 bc=39 mpi_calls=5401 sent_mb=1224.74 recv_mb=1227.31
+[web-Google_k2 s=2 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=2.0 upload_ms=557.2 ms_total=1868.6 ms_coarsen=572.8 ms_init=83.4 ms_refine=1140.4 coarse_n=627 cut=5084 km1=5084 imb=0.05000 balanced=1 peak_dev_mb=46.11 ok=1 part_hash=f2fba2f9e471e6b4
+  GPU_COMM (max) nccl_a2a=231.2 nccl_other=29.8 mpi_cnts=64.0 mpi_ctrl=119.7 a2a_pack=0.0 a2a=11792(known=9559) ar=1375 agv=268 bc=31 mpi_calls=5070 sent_mb=1033.49 recv_mb=1034.02
+[web-Google_k2 s=2 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=2.0 upload_ms=568.8 ms_total=1871.1 ms_coarsen=603.1 ms_init=60.7 ms_refine=1145.5 coarse_n=627 cut=5084 km1=5084 imb=0.05000 balanced=1 peak_dev_mb=46.11 ok=1 part_hash=f2fba2f9e471e6b4
+  GPU_COMM (max) nccl_a2a=229.7 nccl_other=30.3 mpi_cnts=64.8 mpi_ctrl=122.0 a2a_pack=0.0 a2a=11792(known=9559) ar=1375 agv=268 bc=31 mpi_calls=5070 sent_mb=1033.49 recv_mb=1034.02
+[web-Google_k2 s=3 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=1.9 upload_ms=565.7 ms_total=1808.0 ms_coarsen=555.6 ms_init=81.2 ms_refine=1095.1 coarse_n=631 cut=5544 km1=5544 imb=0.05000 balanced=1 peak_dev_mb=46.41 ok=1 part_hash=899e6315a6247ad4
+  GPU_COMM (max) nccl_a2a=227.0 nccl_other=31.3 mpi_cnts=52.0 mpi_ctrl=133.5 a2a_pack=0.0 a2a=11862(known=9627) ar=1396 agv=268 bc=31 mpi_calls=5074 sent_mb=1063.18 recv_mb=1064.89
+[web-Google_k2 s=3 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=2.0 upload_ms=555.0 ms_total=2147.5 ms_coarsen=680.5 ms_init=57.3 ms_refine=1326.6 coarse_n=627 cut=5325 km1=5325 imb=0.05000 balanced=1 peak_dev_mb=46.24 ok=1 part_hash=335b5b60070e5729
+  GPU_COMM (max) nccl_a2a=264.2 nccl_other=35.6 mpi_cnts=54.1 mpi_ctrl=138.1 a2a_pack=0.0 a2a=13936(known=11168) ar=1632 agv=339 bc=39 mpi_calls=5916 sent_mb=1310.31 recv_mb=1312.28
+[web-Google_k2 s=4 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=2.0 upload_ms=558.8 ms_total=1839.4 ms_coarsen=546.9 ms_init=93.2 ms_refine=1124.3 coarse_n=630 cut=5196 km1=5196 imb=0.05000 balanced=1 peak_dev_mb=46.04 ok=1 part_hash=8f5b16a5c50d0230
+  GPU_COMM (max) nccl_a2a=220.8 nccl_other=29.3 mpi_cnts=39.7 mpi_ctrl=109.6 a2a_pack=0.0 a2a=11758(known=9528) ar=1366 agv=268 bc=31 mpi_calls=5046 sent_mb=1040.76 recv_mb=1041.73
+[web-Google_k2 s=4 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=2.0 upload_ms=572.6 ms_total=1842.9 ms_coarsen=571.4 ms_init=68.6 ms_refine=1133.3 coarse_n=630 cut=5196 km1=5196 imb=0.05000 balanced=1 peak_dev_mb=46.04 ok=1 part_hash=8f5b16a5c50d0230
+  GPU_COMM (max) nccl_a2a=220.2 nccl_other=31.7 mpi_cnts=66.0 mpi_ctrl=121.3 a2a_pack=0.0 a2a=11758(known=9528) ar=1366 agv=268 bc=31 mpi_calls=5046 sent_mb=1040.76 recv_mb=1041.73
+[web-Google_k2 s=5 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=1.9 upload_ms=555.3 ms_total=2233.9 ms_coarsen=687.0 ms_init=87.0 ms_refine=1379.5 coarse_n=636 cut=5441 km1=5441 imb=0.05000 balanced=1 peak_dev_mb=46.06 ok=1 part_hash=62c883700252f617
+  GPU_COMM (max) nccl_a2a=273.1 nccl_other=38.5 mpi_cnts=61.5 mpi_ctrl=145.6 a2a_pack=0.0 a2a=14366(known=11592) ar=1674 agv=339 bc=39 mpi_calls=6164 sent_mb=1284.17 recv_mb=1284.27
+[web-Google_k2 s=5 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=2 n=916428 nnets=916428 pins=4818144 load_ms=1.9 upload_ms=573.6 ms_total=2251.3 ms_coarsen=685.2 ms_init=65.2 ms_refine=1376.1 coarse_n=636 cut=5441 km1=5441 imb=0.05000 balanced=1 peak_dev_mb=46.06 ok=1 part_hash=62c883700252f617
+  GPU_COMM (max) nccl_a2a=272.7 nccl_other=36.6 mpi_cnts=60.4 mpi_ctrl=173.2 a2a_pack=0.0 a2a=14366(known=11592) ar=1674 agv=339 bc=39 mpi_calls=6164 sent_mb=1284.17 recv_mb=1284.27
+[web-Google_k16 s=1 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=16 n=916428 nnets=916428 pins=4818144 load_ms=2.2 upload_ms=581.3 ms_total=2981.9 ms_coarsen=666.4 ms_init=516.5 ms_refine=1728.6 coarse_n=658 cut=13935 km1=22441 imb=0.04262 balanced=1 peak_dev_mb=43.37 ok=1 part_hash=b54c6bad1f5f0fa0
+  GPU_COMM (max) nccl_a2a=281.7 nccl_other=46.8 mpi_cnts=47.1 mpi_ctrl=138.2 a2a_pack=0.0 a2a=13947(known=11150) ar=2235 agv=348 bc=40 mpi_calls=5882 sent_mb=3106.18 recv_mb=3182.04
+[web-Google_k16 s=1 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=16 n=916428 nnets=916428 pins=4818144 load_ms=2.4 upload_ms=579.9 ms_total=3011.5 ms_coarsen=668.1 ms_init=442.1 ms_refine=1837.7 coarse_n=658 cut=14062 km1=22452 imb=0.04913 balanced=1 peak_dev_mb=43.16 ok=1 part_hash=b9d344986a8f7387
+  GPU_COMM (max) nccl_a2a=302.8 nccl_other=49.9 mpi_cnts=45.8 mpi_ctrl=208.4 a2a_pack=0.0 a2a=14820(known=12013) ar=2446 agv=339 bc=39 mpi_calls=6522 sent_mb=3360.75 recv_mb=3458.15
+[web-Google_k16 s=2 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=16 n=916428 nnets=916428 pins=4818144 load_ms=2.0 upload_ms=528.8 ms_total=3437.9 ms_coarsen=671.3 ms_init=527.4 ms_refine=2177.3 coarse_n=661 cut=14046 km1=22489 imb=0.04997 balanced=1 peak_dev_mb=43.37 ok=1 part_hash=7a0f3d6b098cb590
+  GPU_COMM (max) nccl_a2a=342.9 nccl_other=59.2 mpi_cnts=47.9 mpi_ctrl=258.0 a2a_pack=0.0 a2a=17069(known=14230) ar=2969 agv=348 bc=40 mpi_calls=7851 sent_mb=3393.96 recv_mb=3558.51
+[web-Google_k16 s=2 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=16 n=916428 nnets=916428 pins=4818144 load_ms=2.3 upload_ms=565.7 ms_total=3266.4 ms_coarsen=673.7 ms_init=399.3 ms_refine=2131.1 coarse_n=661 cut=14018 km1=22336 imb=0.04997 balanced=1 peak_dev_mb=43.53 ok=1 part_hash=12e86f270e5c1ca4
+  GPU_COMM (max) nccl_a2a=333.5 nccl_other=58.0 mpi_cnts=46.1 mpi_ctrl=230.4 a2a_pack=0.0 a2a=16738(known=13900) ar=2888 agv=348 bc=40 mpi_calls=7619 sent_mb=3662.73 recv_mb=3784.32
+[web-Google_k16 s=3 fresh=ON]
+GPU_BENCH name=web-Google ranks=4 k=16 n=916428 nnets=916428 pins=4818144 load_ms=3.1 upload_ms=567.2 ms_total=3585.8 ms_coarsen=656.3 ms_init=519.5 ms_refine=2332.9 coarse_n=658 cut=14208 km1=22547 imb=0.04982 balanced=1 peak_dev_mb=43.23 ok=1 part_hash=7ab06a1106b84202
+  GPU_COMM (max) nccl_a2a=381.2 nccl_other=67.2 mpi_cnts=41.9 mpi_ctrl=244.6 a2a_pack=0.0 a2a=19425(known=16646) ar=3587 agv=339 bc=39 mpi_calls=9815 sent_mb=3926.89 recv_mb=4150.70
+[web-Google_k16 s=3 fresh=OFF]
+GPU_BENCH name=web-Google ranks=4 k=16 n=916428 nnets=916428 pins=4818144 load_ms=2.1 upload_ms=584.8 ms_total=3091.8 ms_coarsen=659.3 ms_init=423.3 ms_refine=1937.4 coarse_n=658 cut=14149 km1=22468 imb=0.04966 balanced=1 peak_dev_mb=43.26 ok=1 part_hash=8e7594c446bd0e9b
+  GPU_COMM (max) nccl_a2a=295.6 nccl_other=50.8 mpi_cnts=44.1 mpi_ctrl=163.1 a2a_pack=0.0 a2a=14984(known=12225) ar=2512 agv=339 bc=39 mpi_calls=6453 sent_mb=3237.47 recv_mb=3335.94
+[as-Skitter s=1 fresh=ON]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=10.4 upload_ms=580.9 ms_total=1909.2 ms_coarsen=442.1 ms_init=436.9 ms_refine=969.7 coarse_n=628 cut=134353 km1=134353 imb=0.04618 balanced=1 peak_dev_mb=344.48 ok=1 part_hash=a379baf6f5bfa1a3
+  GPU_COMM (max) nccl_a2a=200.8 nccl_other=25.7 mpi_cnts=36.0 mpi_ctrl=123.9 a2a_pack=0.0 a2a=7120(known=6027) ar=1024 agv=151 bc=18 mpi_calls=2957 sent_mb=2856.80 recv_mb=2493.09
+[as-Skitter s=1 fresh=OFF]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=9.3 upload_ms=582.3 ms_total=1907.1 ms_coarsen=442.6 ms_init=379.4 ms_refine=1024.3 coarse_n=628 cut=134353 km1=134353 imb=0.04618 balanced=1 peak_dev_mb=344.48 ok=1 part_hash=a379baf6f5bfa1a3
+  GPU_COMM (max) nccl_a2a=221.6 nccl_other=26.1 mpi_cnts=36.4 mpi_ctrl=153.1 a2a_pack=0.0 a2a=7120(known=6027) ar=1024 agv=151 bc=18 mpi_calls=2957 sent_mb=2856.80 recv_mb=2493.09
+[as-Skitter s=2 fresh=ON]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=8.9 upload_ms=562.4 ms_total=1737.5 ms_coarsen=431.3 ms_init=455.9 ms_refine=789.9 coarse_n=624 cut=133814 km1=133814 imb=0.02174 balanced=1 peak_dev_mb=341.04 ok=1 part_hash=5d70115fcb7420f9
+  GPU_COMM (max) nccl_a2a=166.6 nccl_other=24.6 mpi_cnts=37.7 mpi_ctrl=85.1 a2a_pack=0.0 a2a=5836(known=4789) ar=1001 agv=142 bc=17 mpi_calls=2095 sent_mb=2532.22 recv_mb=2248.01
+[as-Skitter s=2 fresh=OFF]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=7.1 upload_ms=606.9 ms_total=2128.5 ms_coarsen=430.7 ms_init=363.6 ms_refine=1282.3 coarse_n=624 cut=133249 km1=133249 imb=0.05000 balanced=1 peak_dev_mb=343.16 ok=1 part_hash=84fe42dff0b3ca7b
+  GPU_COMM (max) nccl_a2a=233.5 nccl_other=27.9 mpi_cnts=38.4 mpi_ctrl=180.0 a2a_pack=0.0 a2a=8224(known=7177) ar=1150 agv=142 bc=17 mpi_calls=3667 sent_mb=3062.59 recv_mb=2689.93
+[as-Skitter s=3 fresh=ON]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=12.0 upload_ms=588.6 ms_total=3356.9 ms_coarsen=626.9 ms_init=485.3 ms_refine=2164.1 coarse_n=615 cut=128512 km1=128512 imb=0.05000 balanced=1 peak_dev_mb=350.22 ok=1 part_hash=1d6586da21214f68
+  GPU_COMM (max) nccl_a2a=377.3 nccl_other=43.6 mpi_cnts=56.5 mpi_ctrl=270.2 a2a_pack=0.0 a2a=13249(known=11694) ar=1959 agv=223 bc=26 mpi_calls=5902 sent_mb=4712.20 recv_mb=4171.33
+[as-Skitter s=3 fresh=OFF]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=7.0 upload_ms=577.3 ms_total=3346.2 ms_coarsen=627.1 ms_init=383.6 ms_refine=2257.3 coarse_n=615 cut=128512 km1=128512 imb=0.05000 balanced=1 peak_dev_mb=350.22 ok=1 part_hash=1d6586da21214f68
+  GPU_COMM (max) nccl_a2a=379.8 nccl_other=44.0 mpi_cnts=53.5 mpi_ctrl=315.5 a2a_pack=0.0 a2a=13249(known=11694) ar=1959 agv=223 bc=26 mpi_calls=5902 sent_mb=4712.20 recv_mb=4171.33
+[as-Skitter s=4 fresh=ON]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=9.2 upload_ms=579.6 ms_total=3403.1 ms_coarsen=646.1 ms_init=447.6 ms_refine=2230.9 coarse_n=603 cut=122939 km1=122939 imb=0.05000 balanced=1 peak_dev_mb=351.55 ok=1 part_hash=5b3e7b4ebd4c59e1
+  GPU_COMM (max) nccl_a2a=398.1 nccl_other=45.4 mpi_cnts=56.8 mpi_ctrl=281.5 a2a_pack=0.0 a2a=13412(known=11834) ar=2064 agv=214 bc=25 mpi_calls=5951 sent_mb=4806.77 recv_mb=4258.90
+[as-Skitter s=4 fresh=OFF]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=6.9 upload_ms=579.0 ms_total=3391.1 ms_coarsen=639.8 ms_init=365.4 ms_refine=2308.4 coarse_n=603 cut=122939 km1=122939 imb=0.05000 balanced=1 peak_dev_mb=351.55 ok=1 part_hash=5b3e7b4ebd4c59e1
+  GPU_COMM (max) nccl_a2a=425.9 nccl_other=45.5 mpi_cnts=54.7 mpi_ctrl=285.8 a2a_pack=0.0 a2a=13412(known=11834) ar=2064 agv=214 bc=25 mpi_calls=5951 sent_mb=4806.77 recv_mb=4258.90
+[as-Skitter s=5 fresh=ON]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=7.5 upload_ms=584.0 ms_total=1928.8 ms_coarsen=437.6 ms_init=437.9 ms_refine=996.5 coarse_n=605 cut=133247 km1=133247 imb=0.05000 balanced=1 peak_dev_mb=341.24 ok=1 part_hash=0d903c63babab35e
+  GPU_COMM (max) nccl_a2a=206.1 nccl_other=23.8 mpi_cnts=38.1 mpi_ctrl=126.8 a2a_pack=0.0 a2a=6941(known=5889) ar=982 agv=143 bc=17 mpi_calls=2934 sent_mb=2906.14 recv_mb=2519.76
+[as-Skitter s=5 fresh=OFF]
+GPU_BENCH name=as-Skitter ranks=4 k=2 n=1696415 nnets=1696415 pins=21972197 load_ms=7.2 upload_ms=578.4 ms_total=1882.4 ms_coarsen=428.6 ms_init=352.9 ms_refine=1045.8 coarse_n=605 cut=133078 km1=133078 imb=0.04998 balanced=1 peak_dev_mb=345.46 ok=1 part_hash=6e14fa8a9764ab14
+  GPU_COMM (max) nccl_a2a=208.2 nccl_other=24.1 mpi_cnts=33.5 mpi_ctrl=128.5 a2a_pack=0.0 a2a=6911(known=5867) ar=995 agv=134 bc=16 mpi_calls=2959 sent_mb=2920.90 recv_mb=2533.71
+[cit-Patents s=1 fresh=ON]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=403.3 upload_ms=422.6 ms_total=4620.3 ms_coarsen=769.2 ms_init=908.9 ms_refine=2844.4 coarse_n=663 cut=21841 km1=21841 imb=0.05000 balanced=1 peak_dev_mb=373.44 ok=1 part_hash=1712a0dda3a33b71
+  GPU_COMM (max) nccl_a2a=416.6 nccl_other=57.8 mpi_cnts=66.4 mpi_ctrl=208.2 a2a_pack=0.0 a2a=14978(known=12970) ar=2534 agv=284 bc=33 mpi_calls=6409 sent_mb=9297.66 recv_mb=8916.67
+[cit-Patents s=1 fresh=OFF]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.2 upload_ms=575.8 ms_total=4461.8 ms_coarsen=771.5 ms_init=684.2 ms_refine=2891.4 coarse_n=663 cut=21841 km1=21841 imb=0.05000 balanced=1 peak_dev_mb=373.44 ok=1 part_hash=1712a0dda3a33b71
+  GPU_COMM (max) nccl_a2a=405.5 nccl_other=56.9 mpi_cnts=70.1 mpi_ctrl=203.5 a2a_pack=0.0 a2a=14978(known=12970) ar=2534 agv=284 bc=33 mpi_calls=6409 sent_mb=9297.66 recv_mb=8916.67
+[cit-Patents s=2 fresh=ON]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.5 upload_ms=588.0 ms_total=4669.3 ms_coarsen=765.3 ms_init=870.9 ms_refine=2927.6 coarse_n=695 cut=21558 km1=21558 imb=0.05000 balanced=1 peak_dev_mb=387.55 ok=1 part_hash=b2ce681b4babd6a7
+  GPU_COMM (max) nccl_a2a=417.0 nccl_other=56.2 mpi_cnts=65.3 mpi_ctrl=222.1 a2a_pack=0.0 a2a=14851(known=12847) ar=2465 agv=285 bc=33 mpi_calls=6365 sent_mb=9330.03 recv_mb=8955.10
+[cit-Patents s=2 fresh=OFF]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.6 upload_ms=591.0 ms_total=4547.9 ms_coarsen=770.4 ms_init=730.5 ms_refine=2925.2 coarse_n=662 cut=21582 km1=21582 imb=0.05000 balanced=1 peak_dev_mb=386.93 ok=1 part_hash=0fd33d33c6ae10b5
+  GPU_COMM (max) nccl_a2a=408.3 nccl_other=56.9 mpi_cnts=64.4 mpi_ctrl=214.2 a2a_pack=0.0 a2a=14822(known=12814) ar=2512 agv=285 bc=33 mpi_calls=6348 sent_mb=9369.97 recv_mb=9024.91
+[cit-Patents s=3 fresh=ON]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.1 upload_ms=574.4 ms_total=4547.7 ms_coarsen=781.5 ms_init=851.7 ms_refine=2810.8 coarse_n=661 cut=21528 km1=21528 imb=0.05000 balanced=1 peak_dev_mb=388.68 ok=1 part_hash=a1f562f97a743206
+  GPU_COMM (max) nccl_a2a=419.2 nccl_other=56.9 mpi_cnts=67.8 mpi_ctrl=205.6 a2a_pack=0.0 a2a=15159(known=13119) ar=2529 agv=293 bc=34 mpi_calls=6501 sent_mb=9440.55 recv_mb=9086.12
+[cit-Patents s=3 fresh=OFF]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=4.9 upload_ms=569.2 ms_total=4424.4 ms_coarsen=779.2 ms_init=698.3 ms_refine=2816.3 coarse_n=661 cut=21528 km1=21528 imb=0.05000 balanced=1 peak_dev_mb=388.68 ok=1 part_hash=a1f562f97a743206
+  GPU_COMM (max) nccl_a2a=413.7 nccl_other=57.2 mpi_cnts=72.3 mpi_ctrl=250.8 a2a_pack=0.0 a2a=15159(known=13119) ar=2529 agv=293 bc=34 mpi_calls=6501 sent_mb=9440.55 recv_mb=9086.12
+[cit-Patents s=4 fresh=ON]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=6.3 upload_ms=554.7 ms_total=4631.0 ms_coarsen=778.5 ms_init=979.8 ms_refine=2772.3 coarse_n=657 cut=21760 km1=21760 imb=0.05000 balanced=1 peak_dev_mb=388.07 ok=1 part_hash=23a14a68b4aebe00
+  GPU_COMM (max) nccl_a2a=415.3 nccl_other=57.2 mpi_cnts=64.8 mpi_ctrl=231.6 a2a_pack=0.0 a2a=15007(known=12970) ar=2513 agv=293 bc=34 mpi_calls=6426 sent_mb=9219.82 recv_mb=8878.25
+[cit-Patents s=4 fresh=OFF]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.0 upload_ms=598.5 ms_total=4333.9 ms_coarsen=773.9 ms_init=667.6 ms_refine=2795.1 coarse_n=657 cut=21760 km1=21760 imb=0.05000 balanced=1 peak_dev_mb=388.07 ok=1 part_hash=23a14a68b4aebe00
+  GPU_COMM (max) nccl_a2a=414.4 nccl_other=57.4 mpi_cnts=65.0 mpi_ctrl=225.4 a2a_pack=0.0 a2a=15007(known=12970) ar=2513 agv=293 bc=34 mpi_calls=6426 sent_mb=9219.82 recv_mb=8878.25
+[cit-Patents s=5 fresh=ON]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.2 upload_ms=583.1 ms_total=4526.1 ms_coarsen=770.0 ms_init=859.0 ms_refine=2786.8 coarse_n=656 cut=21580 km1=21580 imb=0.05000 balanced=1 peak_dev_mb=388.76 ok=1 part_hash=4858256977514977
+  GPU_COMM (max) nccl_a2a=408.7 nccl_other=55.2 mpi_cnts=63.5 mpi_ctrl=256.6 a2a_pack=0.0 a2a=14663(known=12622) ar=2405 agv=293 bc=34 mpi_calls=6293 sent_mb=9109.45 recv_mb=8792.65
+[cit-Patents s=5 fresh=OFF]
+GPU_BENCH name=cit-Patents ranks=4 k=2 n=3774768 nnets=3774768 pins=15597709 load_ms=5.0 upload_ms=563.4 ms_total=4403.7 ms_coarsen=774.0 ms_init=693.3 ms_refine=2836.0 coarse_n=656 cut=21580 km1=21580 imb=0.05000 balanced=1 peak_dev_mb=388.76 ok=1 part_hash=4858256977514977
+  GPU_COMM (max) nccl_a2a=413.1 nccl_other=55.8 mpi_cnts=66.0 mpi_ctrl=257.3 a2a_pack=0.0 a2a=14663(known=12622) ar=2405 agv=293 bc=34 mpi_calls=6293 sent_mb=9109.45 recv_mb=8792.65
+[delaunay_n23 s=1 fresh=ON]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=15.2 upload_ms=598.4 ms_total=791.9 ms_coarsen=363.7 ms_init=40.9 ms_refine=327.7 coarse_n=673 cut=5456 km1=5456 imb=0.00398 balanced=1 peak_dev_mb=521.72 ok=1 part_hash=b07d1adf53990569
+  GPU_COMM (max) nccl_a2a=93.6 nccl_other=16.3 mpi_cnts=33.8 mpi_ctrl=94.9 a2a_pack=0.0 a2a=2637(known=1895) ar=558 agv=102 bc=16 mpi_calls=1601 sent_mb=4282.30 recv_mb=6058.42
+[delaunay_n23 s=1 fresh=OFF]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=11.4 upload_ms=597.1 ms_total=799.1 ms_coarsen=359.7 ms_init=24.7 ms_refine=339.9 coarse_n=673 cut=5456 km1=5456 imb=0.00398 balanced=1 peak_dev_mb=521.72 ok=1 part_hash=b07d1adf53990569
+  GPU_COMM (max) nccl_a2a=93.2 nccl_other=16.2 mpi_cnts=31.5 mpi_ctrl=132.7 a2a_pack=0.0 a2a=2637(known=1895) ar=558 agv=102 bc=16 mpi_calls=1601 sent_mb=4282.30 recv_mb=6058.42
+[delaunay_n23 s=2 fresh=ON]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=12.6 upload_ms=598.9 ms_total=789.3 ms_coarsen=368.0 ms_init=43.3 ms_refine=313.6 coarse_n=683 cut=5434 km1=5434 imb=0.04962 balanced=1 peak_dev_mb=521.80 ok=1 part_hash=ef84ea9885691e2e
+  GPU_COMM (max) nccl_a2a=91.7 nccl_other=15.8 mpi_cnts=30.2 mpi_ctrl=89.8 a2a_pack=0.0 a2a=2607(known=1865) ar=539 agv=102 bc=16 mpi_calls=1593 sent_mb=4005.07 recv_mb=5741.69
+[delaunay_n23 s=2 fresh=OFF]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=11.4 upload_ms=586.9 ms_total=786.4 ms_coarsen=359.5 ms_init=26.1 ms_refine=319.8 coarse_n=683 cut=5434 km1=5434 imb=0.04962 balanced=1 peak_dev_mb=521.80 ok=1 part_hash=ef84ea9885691e2e
+  GPU_COMM (max) nccl_a2a=91.8 nccl_other=15.7 mpi_cnts=31.3 mpi_ctrl=92.9 a2a_pack=0.0 a2a=2607(known=1865) ar=539 agv=102 bc=16 mpi_calls=1593 sent_mb=4005.07 recv_mb=5741.69
+[delaunay_n23 s=3 fresh=ON]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=13.4 upload_ms=613.3 ms_total=788.6 ms_coarsen=361.7 ms_init=41.8 ms_refine=326.5 coarse_n=671 cut=5578 km1=5578 imb=0.03857 balanced=1 peak_dev_mb=521.78 ok=1 part_hash=715c80fb286bac23
+  GPU_COMM (max) nccl_a2a=94.0 nccl_other=16.3 mpi_cnts=31.0 mpi_ctrl=85.4 a2a_pack=0.0 a2a=2647(known=1904) ar=561 agv=102 bc=16 mpi_calls=1599 sent_mb=4201.88 recv_mb=5971.89
+[delaunay_n23 s=3 fresh=OFF]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=12.2 upload_ms=574.8 ms_total=811.0 ms_coarsen=366.5 ms_init=24.6 ms_refine=341.2 coarse_n=671 cut=5578 km1=5578 imb=0.03857 balanced=1 peak_dev_mb=521.78 ok=1 part_hash=715c80fb286bac23
+  GPU_COMM (max) nccl_a2a=93.5 nccl_other=16.4 mpi_cnts=29.7 mpi_ctrl=94.0 a2a_pack=0.0 a2a=2647(known=1904) ar=561 agv=102 bc=16 mpi_calls=1599 sent_mb=4201.88 recv_mb=5971.89
+[delaunay_n23 s=4 fresh=ON]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=12.5 upload_ms=589.2 ms_total=1083.5 ms_coarsen=518.1 ms_init=45.5 ms_refine=450.4 coarse_n=674 cut=5692 km1=5692 imb=0.03014 balanced=1 peak_dev_mb=521.68 ok=1 part_hash=b7f0642325bcd64f
+  GPU_COMM (max) nccl_a2a=130.1 nccl_other=22.3 mpi_cnts=43.6 mpi_ctrl=100.7 a2a_pack=0.0 a2a=3676(known=2571) ar=746 agv=157 bc=24 mpi_calls=2283 sent_mb=5997.03 recv_mb=8564.62
+[delaunay_n23 s=4 fresh=OFF]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=12.9 upload_ms=587.4 ms_total=1084.4 ms_coarsen=526.9 ms_init=29.1 ms_refine=442.3 coarse_n=674 cut=5692 km1=5692 imb=0.03014 balanced=1 peak_dev_mb=521.68 ok=1 part_hash=b7f0642325bcd64f
+  GPU_COMM (max) nccl_a2a=133.4 nccl_other=23.7 mpi_cnts=45.8 mpi_ctrl=144.7 a2a_pack=0.0 a2a=3676(known=2571) ar=746 agv=157 bc=24 mpi_calls=2283 sent_mb=5997.03 recv_mb=8564.62
+[delaunay_n23 s=5 fresh=ON]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=11.3 upload_ms=602.5 ms_total=1090.8 ms_coarsen=520.9 ms_init=42.2 ms_refine=456.5 coarse_n=675 cut=5478 km1=5478 imb=0.00169 balanced=1 peak_dev_mb=521.69 ok=1 part_hash=e75d05472e2bc2eb
+  GPU_COMM (max) nccl_a2a=132.4 nccl_other=24.3 mpi_cnts=46.3 mpi_ctrl=128.8 a2a_pack=0.0 a2a=3716(known=2614) ar=762 agv=157 bc=24 mpi_calls=2317 sent_mb=6098.82 recv_mb=8679.70
+[delaunay_n23 s=5 fresh=OFF]
+GPU_BENCH name=delaunay_n23 ranks=4 k=2 n=8388608 nnets=8388608 pins=50331568 load_ms=12.2 upload_ms=598.7 ms_total=1068.6 ms_coarsen=519.0 ms_init=24.0 ms_refine=436.4 coarse_n=675 cut=5450 km1=5450 imb=0.02287 balanced=1 peak_dev_mb=521.62 ok=1 part_hash=6ee6ca7064d8efe2
+  GPU_COMM (max) nccl_a2a=126.6 nccl_other=21.8 mpi_cnts=43.2 mpi_ctrl=131.8 a2a_pack=0.0 a2a=3602(known=2497) ar=715 agv=157 bc=24 mpi_calls=2262 sent_mb=5761.31 recv_mb=8281.52
+[nlpkkt120 s=1 fresh=ON]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=15.8 upload_ms=536.2 ms_total=1603.0 ms_coarsen=598.7 ms_init=71.0 ms_refine=836.1 coarse_n=627 cut=72479 km1=72479 imb=0.04984 balanced=1 peak_dev_mb=735.61 ok=1 part_hash=808c5e630f193410
+  GPU_COMM (max) nccl_a2a=206.8 nccl_other=25.6 mpi_cnts=21.4 mpi_ctrl=96.9 a2a_pack=0.0 a2a=4229(known=3242) ar=1019 agv=157 bc=24 mpi_calls=2777 sent_mb=4180.43 recv_mb=4181.65
+[nlpkkt120 s=1 fresh=OFF]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=15.8 upload_ms=523.3 ms_total=1621.8 ms_coarsen=597.8 ms_init=45.4 ms_refine=841.7 coarse_n=627 cut=72479 km1=72479 imb=0.04984 balanced=1 peak_dev_mb=735.61 ok=1 part_hash=808c5e630f193410
+  GPU_COMM (max) nccl_a2a=211.8 nccl_other=28.3 mpi_cnts=20.4 mpi_ctrl=133.2 a2a_pack=0.0 a2a=4229(known=3242) ar=1019 agv=157 bc=24 mpi_calls=2777 sent_mb=4180.43 recv_mb=4181.65
+[nlpkkt120 s=2 fresh=ON]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=18.0 upload_ms=526.6 ms_total=2153.9 ms_coarsen=899.3 ms_init=75.2 ms_refine=1082.3 coarse_n=625 cut=69916 km1=69916 imb=0.04057 balanced=1 peak_dev_mb=735.93 ok=1 part_hash=841064fd43a6d18c
+  GPU_COMM (max) nccl_a2a=245.4 nccl_other=34.0 mpi_cnts=140.7 mpi_ctrl=118.0 a2a_pack=0.0 a2a=5107(known=3808) ar=1248 agv=212 bc=32 mpi_calls=3096 sent_mb=5287.21 recv_mb=5287.38
+[nlpkkt120 s=2 fresh=OFF]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=17.7 upload_ms=537.5 ms_total=2004.9 ms_coarsen=781.9 ms_init=51.5 ms_refine=1053.4 coarse_n=621 cut=73821 km1=73821 imb=0.03987 balanced=1 peak_dev_mb=736.06 ok=1 part_hash=ece5e02787137a94
+  GPU_COMM (max) nccl_a2a=241.6 nccl_other=33.5 mpi_cnts=50.6 mpi_ctrl=107.6 a2a_pack=0.0 a2a=5335(known=4019) ar=1293 agv=212 bc=32 mpi_calls=3222 sent_mb=5190.95 recv_mb=5190.37
+[nlpkkt120 s=3 fresh=ON]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=17.0 upload_ms=552.7 ms_total=2002.1 ms_coarsen=759.2 ms_init=81.4 ms_refine=1033.5 coarse_n=626 cut=73562 km1=73562 imb=0.00629 balanced=1 peak_dev_mb=735.39 ok=1 part_hash=6d2e03079d9447db
+  GPU_COMM (max) nccl_a2a=240.0 nccl_other=31.9 mpi_cnts=27.1 mpi_ctrl=76.2 a2a_pack=0.0 a2a=5143(known=3841) ar=1254 agv=212 bc=32 mpi_calls=3102 sent_mb=5146.93 recv_mb=5145.49
+[nlpkkt120 s=3 fresh=OFF]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=16.2 upload_ms=539.3 ms_total=1977.8 ms_coarsen=799.9 ms_init=57.8 ms_refine=988.9 coarse_n=626 cut=73562 km1=73562 imb=0.00629 balanced=1 peak_dev_mb=735.39 ok=1 part_hash=6d2e03079d9447db
+  GPU_COMM (max) nccl_a2a=241.6 nccl_other=35.1 mpi_cnts=25.7 mpi_ctrl=69.9 a2a_pack=0.0 a2a=5143(known=3841) ar=1254 agv=212 bc=32 mpi_calls=3102 sent_mb=5146.93 recv_mb=5145.49
+[nlpkkt120 s=4 fresh=ON]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=18.2 upload_ms=536.3 ms_total=2019.2 ms_coarsen=803.3 ms_init=78.6 ms_refine=1010.1 coarse_n=620 cut=73673 km1=73673 imb=0.04457 balanced=1 peak_dev_mb=735.51 ok=1 part_hash=57293def02c1f2de
+  GPU_COMM (max) nccl_a2a=241.3 nccl_other=32.2 mpi_cnts=37.6 mpi_ctrl=78.8 a2a_pack=0.0 a2a=5092(known=3779) ar=1237 agv=212 bc=32 mpi_calls=3072 sent_mb=5202.66 recv_mb=5204.83
+[nlpkkt120 s=4 fresh=OFF]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=19.0 upload_ms=532.7 ms_total=2022.7 ms_coarsen=848.6 ms_init=54.5 ms_refine=1027.9 coarse_n=620 cut=73673 km1=73673 imb=0.04457 balanced=1 peak_dev_mb=735.51 ok=1 part_hash=57293def02c1f2de
+  GPU_COMM (max) nccl_a2a=242.0 nccl_other=32.0 mpi_cnts=113.1 mpi_ctrl=85.9 a2a_pack=0.0 a2a=5092(known=3779) ar=1237 agv=212 bc=32 mpi_calls=3072 sent_mb=5202.66 recv_mb=5204.83
+[nlpkkt120 s=5 fresh=ON]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=16.1 upload_ms=555.8 ms_total=1557.2 ms_coarsen=601.7 ms_init=73.6 ms_refine=754.1 coarse_n=623 cut=76683 km1=76683 imb=0.04865 balanced=1 peak_dev_mb=735.60 ok=1 part_hash=16cbc3f6cf4746da
+  GPU_COMM (max) nccl_a2a=195.5 nccl_other=26.0 mpi_cnts=19.6 mpi_ctrl=103.9 a2a_pack=0.0 a2a=3972(known=2995) ar=998 agv=157 bc=24 mpi_calls=2370 sent_mb=3911.70 recv_mb=3912.24
+[nlpkkt120 s=5 fresh=OFF]
+GPU_BENCH name=nlpkkt120 ranks=4 k=2 n=3542400 nnets=3542400 pins=96845792 load_ms=16.6 upload_ms=551.3 ms_total=1560.7 ms_coarsen=659.9 ms_init=48.4 ms_refine=784.1 coarse_n=623 cut=76683 km1=76683 imb=0.04865 balanced=1 peak_dev_mb=735.60 ok=1 part_hash=16cbc3f6cf4746da
+  GPU_COMM (max) nccl_a2a=194.9 nccl_other=25.2 mpi_cnts=20.3 mpi_ctrl=135.4 a2a_pack=0.0 a2a=3972(known=2995) ar=998 agv=157 bc=24 mpi_calls=2370 sent_mb=3911.70 recv_mb=3912.24
+[rgg_n_2_22_s0 s=1 fresh=ON]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=796.7 upload_ms=574.7 ms_total=859.2 ms_coarsen=410.6 ms_init=34.4 ms_refine=376.0 coarse_n=658 cut=4641 km1=4641 imb=0.01893 balanced=1 peak_dev_mb=387.13 ok=1 part_hash=e453075486bfd34f
+  GPU_COMM (max) nccl_a2a=98.5 nccl_other=17.5 mpi_cnts=14.0 mpi_ctrl=66.2 a2a_pack=0.0 a2a=3487(known=2456) ar=716 agv=157 bc=24 mpi_calls=2179 sent_mb=136.45 recv_mb=136.53
+[rgg_n_2_22_s0 s=1 fresh=OFF]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=14.1 upload_ms=546.8 ms_total=837.5 ms_coarsen=450.4 ms_init=17.6 ms_refine=325.6 coarse_n=658 cut=4641 km1=4641 imb=0.01893 balanced=1 peak_dev_mb=387.13 ok=1 part_hash=e453075486bfd34f
+  GPU_COMM (max) nccl_a2a=99.4 nccl_other=16.0 mpi_cnts=53.5 mpi_ctrl=58.8 a2a_pack=0.0 a2a=3487(known=2456) ar=716 agv=157 bc=24 mpi_calls=2179 sent_mb=136.45 recv_mb=136.53
+[rgg_n_2_22_s0 s=2 fresh=ON]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=12.7 upload_ms=535.9 ms_total=854.1 ms_coarsen=438.9 ms_init=39.7 ms_refine=314.0 coarse_n=665 cut=4829 km1=4829 imb=0.02366 balanced=1 peak_dev_mb=386.86 ok=1 part_hash=18c9b2eee31ffb0f
+  GPU_COMM (max) nccl_a2a=97.7 nccl_other=16.3 mpi_cnts=41.6 mpi_ctrl=82.4 a2a_pack=0.0 a2a=3387(known=2351) ar=669 agv=157 bc=24 mpi_calls=2103 sent_mb=135.70 recv_mb=135.70
+[rgg_n_2_22_s0 s=2 fresh=OFF]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=10.7 upload_ms=545.2 ms_total=848.1 ms_coarsen=455.1 ms_init=23.8 ms_refine=311.3 coarse_n=662 cut=4829 km1=4829 imb=0.02366 balanced=1 peak_dev_mb=386.86 ok=1 part_hash=bf65ee7a3495d758
+  GPU_COMM (max) nccl_a2a=96.9 nccl_other=17.9 mpi_cnts=53.4 mpi_ctrl=83.1 a2a_pack=0.0 a2a=3387(known=2351) ar=669 agv=157 bc=24 mpi_calls=2103 sent_mb=135.70 recv_mb=135.70
+[rgg_n_2_22_s0 s=3 fresh=ON]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=10.1 upload_ms=524.1 ms_total=855.1 ms_coarsen=440.5 ms_init=38.4 ms_refine=318.7 coarse_n=665 cut=4716 km1=4716 imb=0.04893 balanced=1 peak_dev_mb=386.97 ok=1 part_hash=e05fe89ee8a20bb8
+  GPU_COMM (max) nccl_a2a=100.3 nccl_other=17.1 mpi_cnts=42.3 mpi_ctrl=63.3 a2a_pack=0.0 a2a=3507(known=2473) ar=722 agv=157 bc=24 mpi_calls=2151 sent_mb=136.33 recv_mb=136.38
+[rgg_n_2_22_s0 s=3 fresh=OFF]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=13.4 upload_ms=524.6 ms_total=855.0 ms_coarsen=439.1 ms_init=22.1 ms_refine=331.8 coarse_n=658 cut=4728 km1=4728 imb=0.04238 balanced=1 peak_dev_mb=386.97 ok=1 part_hash=37ce9f617385953c
+  GPU_COMM (max) nccl_a2a=99.7 nccl_other=19.3 mpi_cnts=39.7 mpi_ctrl=98.6 a2a_pack=0.0 a2a=3507(known=2476) ar=734 agv=157 bc=24 mpi_calls=2175 sent_mb=136.44 recv_mb=136.47
+[rgg_n_2_22_s0 s=4 fresh=ON]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=11.1 upload_ms=530.2 ms_total=844.9 ms_coarsen=450.1 ms_init=41.1 ms_refine=309.2 coarse_n=666 cut=4825 km1=4825 imb=0.03910 balanced=1 peak_dev_mb=386.89 ok=1 part_hash=a7f3c6d3700d7ae6
+  GPU_COMM (max) nccl_a2a=98.4 nccl_other=16.9 mpi_cnts=53.4 mpi_ctrl=78.5 a2a_pack=0.0 a2a=3475(known=2442) ar=709 agv=157 bc=24 mpi_calls=2146 sent_mb=136.17 recv_mb=136.24
+[rgg_n_2_22_s0 s=4 fresh=OFF]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=10.7 upload_ms=521.6 ms_total=557.8 ms_coarsen=301.4 ms_init=25.9 ms_refine=204.7 coarse_n=666 cut=4773 km1=4773 imb=0.01854 balanced=1 peak_dev_mb=386.83 ok=1 part_hash=3bb8239b63406d72
+  GPU_COMM (max) nccl_a2a=83.6 nccl_other=13.5 mpi_cnts=7.9 mpi_ctrl=22.0 a2a_pack=0.0 a2a=2439(known=1744) ar=523 agv=102 bc=16 mpi_calls=1491 sent_mb=91.27 recv_mb=91.29
+[rgg_n_2_22_s0 s=5 fresh=ON]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=13.3 upload_ms=556.0 ms_total=837.8 ms_coarsen=454.8 ms_init=38.0 ms_refine=303.2 coarse_n=663 cut=4655 km1=4655 imb=0.04007 balanced=1 peak_dev_mb=386.93 ok=1 part_hash=a35a88f08057d452
+  GPU_COMM (max) nccl_a2a=97.7 nccl_other=16.7 mpi_cnts=56.1 mpi_ctrl=43.2 a2a_pack=0.0 a2a=3397(known=2365) ar=685 agv=157 bc=24 mpi_calls=2097 sent_mb=136.50 recv_mb=136.55
+[rgg_n_2_22_s0 s=5 fresh=OFF]
+GPU_BENCH name=rgg_n_2_22_s0 ranks=4 k=2 n=4194304 nnets=4194304 pins=60718342 load_ms=10.6 upload_ms=534.6 ms_total=856.7 ms_coarsen=443.5 ms_init=25.3 ms_refine=323.6 coarse_n=651 cut=4633 km1=4633 imb=0.00416 balanced=1 peak_dev_mb=386.97 ok=1 part_hash=7732697b2659a31d
+  GPU_COMM (max) nccl_a2a=103.0 nccl_other=17.3 mpi_cnts=40.3 mpi_ctrl=46.0 a2a_pack=0.0 a2a=3477(known=2443) ar=717 agv=157 bc=24 mpi_calls=2147 sent_mb=137.10 recv_mb=137.07
+[sk-2005 s=1 fresh=ON]
+GPU_BENCH name=sk-2005 ranks=4 k=2 n=50636154 nnets=50636154 pins=1935066653 load_ms=495.1 upload_ms=918.4 ms_total=38691.3 ms_coarsen=18843.3 ms_init=474.9 ms_refine=16850.6 coarse_n=610 cut=23122 km1=23122 imb=0.05000 balanced=1 peak_dev_mb=12623.54 ok=1 part_hash=2d26b64723eb11c6
+  GPU_COMM (max) nccl_a2a=3210.7 nccl_other=149.5 mpi_cnts=3041.4 mpi_ctrl=4855.3 a2a_pack=0.0 a2a=52195(known=38811) ar=5659 agv=603 bc=69 mpi_calls=22412 sent_mb=152852.91 recv_mb=166076.11
+[sk-2005 s=1 fresh=OFF]
+GPU_BENCH name=sk-2005 ranks=4 k=2 n=50636154 nnets=50636154 pins=1935066653 load_ms=491.8 upload_ms=914.0 ms_total=39491.1 ms_coarsen=19318.0 ms_init=381.3 ms_refine=16616.5 coarse_n=610 cut=23122 km1=23122 imb=0.05000 balanced=1 peak_dev_mb=12623.54 ok=1 part_hash=2d26b64723eb11c6
+  GPU_COMM (max) nccl_a2a=3309.5 nccl_other=149.0 mpi_cnts=3517.1 mpi_ctrl=5227.4 a2a_pack=0.0 a2a=52195(known=38811) ar=5659 agv=603 bc=69 mpi_calls=22412 sent_mb=152852.91 recv_mb=166076.11
+[sk-2005 s=2 fresh=ON]
+GPU_BENCH name=sk-2005 ranks=4 k=2 n=50636154 nnets=50636154 pins=1935066653 load_ms=489.2 upload_ms=897.4 ms_total=43554.5 ms_coarsen=21308.4 ms_init=500.9 ms_refine=18999.9 coarse_n=620 cut=21345 km1=21345 imb=0.05000 balanced=1 peak_dev_mb=12653.26 ok=1 part_hash=177382c14bc830ad
+  GPU_COMM (max) nccl_a2a=3621.7 nccl_other=159.6 mpi_cnts=4007.1 mpi_ctrl=5319.1 a2a_pack=0.0 a2a=56702(known=41836) ar=5889 agv=764 bc=87 mpi_calls=24492 sent_mb=165735.09 recv_mb=180160.13
+[sk-2005 s=2 fresh=OFF]
+GPU_BENCH name=sk-2005 ranks=4 k=2 n=50636154 nnets=50636154 pins=1935066653 load_ms=494.4 upload_ms=872.4 ms_total=42910.9 ms_coarsen=20481.3 ms_init=435.1 ms_refine=18840.4 coarse_n=620 cut=21345 km1=21345 imb=0.05000 balanced=1 peak_dev_mb=12653.26 ok=1 part_hash=177382c14bc830ad
+  GPU_COMM (max) nccl_a2a=3548.2 nccl_other=159.0 mpi_cnts=3416.3 mpi_ctrl=5531.0 a2a_pack=0.0 a2a=56702(known=41836) ar=5889 agv=764 bc=87 mpi_calls=24492 sent_mb=165735.09 recv_mb=180160.13
+[sk-2005 s=3 fresh=ON]
+GPU_BENCH name=sk-2005 ranks=4 k=2 n=50636154 nnets=50636154 pins=1935066653 load_ms=487.8 upload_ms=915.3 ms_total=35583.4 ms_coarsen=17444.6 ms_init=506.0 ms_refine=14869.1 coarse_n=619 cut=22821 km1=22821 imb=0.05000 balanced=1 peak_dev_mb=12601.14 ok=1 part_hash=37829507a96641d6
+  GPU_COMM (max) nccl_a2a=2879.6 nccl_other=129.0 mpi_cnts=3332.9 mpi_ctrl=4465.2 a2a_pack=0.0 a2a=46138(known=34049) ar=4810 agv=550 bc=63 mpi_calls=19982 sent_mb=138943.79 recv_mb=150645.40
+[sk-2005 s=3 fresh=OFF]
+GPU_BENCH name=sk-2005 ranks=4 k=2 n=50636154 nnets=50636154 pins=1935066653 load_ms=493.1 upload_ms=893.2 ms_total=41951.5 ms_coarsen=21000.8 ms_init=418.1 ms_refine=17684.0 coarse_n=606 cut=17177 km1=17177 imb=0.05000 balanced=1 peak_dev_mb=12647.08 ok=1 part_hash=3fe053fb509d0062
+  GPU_COMM (max) nccl_a2a=3438.8 nccl_other=158.9 mpi_cnts=3585.5 mpi_ctrl=5179.2 a2a_pack=0.0 a2a=55399(known=40814) ar=5824 agv=683 bc=78 mpi_calls=23741 sent_mb=165263.32 recv_mb=179527.32
+FRESH ADAPTIVE AB DONE

@@ -36,8 +36,8 @@ flowchart LR
         INC["device_build_incidence"]
         VC["device_partition_kway\n(direct k<=64 or deep_mgp)"]
         C["Coarsen\n(community + heavy-edge + 3-tier hash)"]
-        CS["Coarsest Solver\n(spectral + FRESHPart-lite 8D)"]
-        R["Uncoarsen + Refine\n(Jet uint16 + rebal + multi-pocket FM)"]
+        CS["Coarsest Solver\n(1D spectral + GGGP + deep FM)"]
+        R["Uncoarsen + Refine\n(Jet 1-byte sig + rebal + multi-pocket FM)"]
     end
     L --> U --> INC --> VC
     VC --> C --> CS --> R
@@ -87,7 +87,7 @@ Coarsening shrinks the hypergraph level by level while preserving balance and mi
 1. **Optional community pre-grouping (`--comm 1`):** Label-based GPU community detection (`device_community.cu`) runs on graphs with `n >= 4096` to guide heavy-edge merging away from unrelated communities.
 2. **Weight-normalized heavy-edge affinity:** Scores candidate neighbor pairs by $\text{score} / (w_r + w_c)$ using per-net inverse-size contributions (`e_add = max(1, 1024 * w_e / (sz - 1))`).
 3. **3-tier hash aggregation for 2-hop rating:**
-   - **Tier 1 (Warp):** `256`-slot per-warp shared-memory hash table (`kCoarsenWarpHashSlots = 256`, 8 warps/CTA).
+   - **Tier 1 (Warp):** `256`-slot per-warp shared-memory hash table (`kCoarsenWarpHashSlots = 256`, 4 warps/CTA persistent work-stealing).
    - **Tier 2 (CTA):** `2048`/`4096`-slot dynamic shared-memory hash table per block (`4096 * 16 B = 64 KiB`). Roots with degree `> 96` and no community IDs route directly to the 4096-slot CTA kernel.
    - **Tier 3 (Exact overflow):** Deterministic sort-and-reduce overflow kernels (`k_ovf2_count_pins`, `k_ovf2_emit_pins`, `k_ovf2_reduce_roots`).
 4. **Deterministic pairing & hub anchors:** Mutual heavy-edge pairing with pair-symmetric tie-breaking, deterministic 64-bit `atomicMax` hub anchors, and Top-2 sink retry.
@@ -95,16 +95,15 @@ Coarsening shrinks the hypergraph level by level while preserving balance and mi
 
 ---
 
-## 5. Coarsest Solver & `FRESHPart-lite` (`device_coarsest_*.cu`)
+## 5. Coarsest Solver (`device_coarsest_*.cu`)
 
-When the coarse graph fits the GPU coarsest solver guard (`nranks == 1` after replication, `hub_ids.len == 0`, `2 <= n <= 2048`, `m <= 2,000,000`), `solve_coarsest_batched_gpu` evaluates a diverse candidate portfolio in parallel:
+When the coarse graph fits the GPU coarsest replication and solver guards (`device_can_replicate_coarsest`: `nnets <= 2.5M`, `pins <= 16M`; solver guard: `nranks == 1`, `hub_ids.len == 0`, `2 <= n <= 2048`, `m <= 2,000,000`), `solve_coarsest_batched_gpu` evaluates a diverse candidate portfolio in parallel across up to `B = 128` CTAs:
 
-- **1D Spectral (`spec`):** Normalized hypergraph Laplacian power-iteration embedding.
-- **Greedy Graph Growing (`gggp`):** Multi-start BFS-like growing from diverse seeds.
-- **`FRESHPart-lite` (`device_coarsest_bipartite.cu`):** Two-stage bipartite-Laplacian embedding in `kFreshDim = 8` dimensions (`kFreshProjs = 32` random subspace projections, `kFreshRays = 8` rays), combining geometric feedback (Stage 1) and search feedback (Stage 2).
-- **Hamming-diverse top-$K$ polish (`device_coarsest_polish.cu`):** Selects structurally diverse candidates rather than near-duplicates for deeper local refinement.
+- **1D Spectral (`spec`):** Batched Dipole + Fiedler normalized hypergraph Laplacian Jacobi iteration with exact parallel difference-array prefix sweeps.
+- **Greedy Graph Growing (`gggp`):** Multi-start BFS-farthest growing with exact sequential 2-way FM in shared memory.
+- **Hamming-diverse top-$K$ deep polish (`device_coarsest_polish.cu`):** Selects structurally diverse candidates rather than near-duplicates for deeper FM, 1-for-1 2-opt swaps, and relaxed-cap escape kicks.
 
-For graphs that exceed the guard or remain distributed, `device_init_bisect.cu` runs distributed diffusion / 2-source initialization. For ablation details and the `4D`/`8D`/`16D`/`32D_64` sweep, see [`reports/freshpart-ablation.md`](reports/freshpart-ablation.md).
+For graphs that exceed the `16M`-pin replication guard or remain distributed, `device_init_bisect.cu` runs distributed diffusion / 2-source initialization. An earlier two-stage bipartite-Laplacian stage (`FRESHPart-lite`, `8D`) was evaluated across `256` runs (`164` fixed + `92` adaptive V-cycle) and removed in commit `5ca1619` (`6/29/11` W/T/L under adaptive V-cycles, `+36.7%` `ms_init` overhead); see [`reports/freshpart-ablation.md`](reports/freshpart-ablation.md).
 
 ---
 
@@ -112,7 +111,7 @@ For graphs that exceed the guard or remain distributed, `device_init_bisect.cu` 
 
 Each uncoarsening step projects coarse labels to fine vertices and runs three coordinated refinement mechanisms:
 
-1. **Jet parallel refinement (`device_refine.cu`, `device_refine_kway.cu`):** Degree-bucketed parallel move evaluation using compact **`uint16_t` packed net signatures** (`loc_sig_pk16`) to cut bandwidth and fit more net state in L2.
+1. **Jet parallel refinement (`device_refine.cu`, `device_refine_kway.cu`):** Degree-bucketed parallel move evaluation using compact **1-byte packed net signatures** (`loc_sig_pk8`, 4+4-bit counts) and L2-resident 1-bit partition bitsets (`part_ext_bits`) to minimize HBM traffic and halve boundary/hub signature exchange (`ElemKind::U8`).
 2. **Gain-per-weight rebalancing (`device_refine_internal.cuh`):** 64-bucket priority mapping (`0..15` positive gain/weight, `16` zero gain, `17..63` negative loss/weight) repairs imbalance with minimal cut degradation.
 3. **Multi-pocket localized FM (`device_refine_fm.cu`, `device_refine_fm_kway.cu`):** Builds bounded boundary pockets (`kFmMaxPocketV = 255`, up to `2048` pockets/rank for `k=2` and `1024` for `k>2`), schedules conflict-free color waves (up to `8` waves), and executes exact move-gain sequences in shared memory. Below `n <= 65,536` and `pins <= 16M` (Regime A), the coarse graph can replicate for global visibility (or stay restricted to Node 0 via `DIST_PATOH_NODE_COARSEST=1`).
 
@@ -140,8 +139,8 @@ Each uncoarsening step projects coarse labels to fine vertices and runs three co
 | `src/gpu/device_comm.{hpp,cu}`, `device_comm_pool.cu`, `device_comm_twotier.cu` | NCCL/MPI communicator management, mempool, RMA counts, two-tier & `--bridge-mpi` routing |
 | `src/gpu/device_halo.cu`, `device_net_plan.cu` | Sparse vertex halo exchange and net communication plans |
 | `src/gpu/device_community.cu`, `device_coarsen.cu`, `device_contract.cu`, `device_dedup.cu` | Community pre-grouping, 3-tier heavy-edge rating, hub anchors, contraction, deduplication |
-| `src/gpu/device_init_bisect.cu`, `device_coarsest_{gpu,bipartite,polish}.cu` | Distributed initial bisection and batched GPU coarsest solver (`spec`, `gggp`, `FRESHPart-lite`) |
-| `src/gpu/device_refine{,_kway,_fm,_fm_kway}.cu` | Jet refinement (`uint16_t` signatures), 64-bucket rebalance, multi-pocket FM |
+| `src/gpu/device_init_bisect.cu`, `device_coarsest_{gpu,polish}.cu` | Distributed initial bisection and batched GPU coarsest solver (`spec`, `gggp`, top-$K$ deep FM/2-opt) |
+| `src/gpu/device_refine{,_kway,_fm,_fm_kway}.cu` | Jet refinement (1-byte `loc_sig_pk8` signatures), 64-bucket rebalance, multi-pocket FM |
 | `src/gpu/device_vcycle{,_extract,_metrics}.cu` | Multilevel V-cycle driver, recursive bisection (`deep_mgp`), GPU cut/`km1`/imbalance metrics |
 | `src/io/{csr,mm_loader,hypergraph,generators,score}.{hpp,cpp}` | Standalone CPU MatrixMarket/CSR helpers and `score_part` metrics |
 | `apps/eval_gpu.cpp`, `apps/score_part.cpp`, `apps/zoltan_part.cpp` | Multi-GPU CLI, baseline-agnostic scorer, optional Zoltan wrapper |
@@ -152,5 +151,5 @@ Each uncoarsening step projects coarse labels to fine vertices and runs three co
 ## 9. Known Limitations & Open Work
 
 - **Multi-node hardware validation:** Two-tier collectives and `--bridge-mpi` are verified in single-node emulated lanes (`test_gpu`). Physical multi-node InfiniBand + GPUDirect RDMA runs (e.g., Leonardo Booster, `scripts/cluster/leonardo_scale.sbatch`) are prepared but not yet executed.
-- **Coarsest solver bypass on two graphs:** In the `FRESHPart-lite` ablation, `sx-stackoverflow` and `soc-LiveJournal1` hit the fallback guard at `src/gpu/device_coarsest_gpu.cu` (`nranks != 1 || hub_ids.len != 0 || n < 2 || n > kMaxCoarseN || owned_ids.len > kMaxCoarseM`) and bypassed the batched GPU coarsest solver.
+- **Coarsest replication cap on dense coarse graphs:** `device_can_replicate_coarsest` (`src/gpu/device_dedup.cu:700`) caps coarsest replication at `tot_pins <= 16M` (and `nnets <= 2.5M`), so graphs with dense coarse representations (`soc-LiveJournal1` at `21.2M` coarse pins, `sx-stackoverflow` at `25.6M`, `GAP-twitter`, `com-Friendster`, `MOLIERE_2016`) use distributed `device_init_bisect.cu` rather than `solve_coarsest_batched_gpu`. Raising the cap to `64M` slowed `soc-LiveJournal1` and `sx-stackoverflow` by `2.0x-2.3x` for `-0.28% / +0.62%` cut.
 - **Single-GPU / small-graph overhead:** Very small graphs (`web-Google` at `5.1M` pins) are still slightly faster on 32-core `Mt-KaHyPar Default` (`1.58 s` vs. `2.00 s`) because kernel/collective launch overhead dominates.
