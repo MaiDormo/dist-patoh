@@ -936,8 +936,12 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   stack.push_back(Frame{std::move(*g), {}});
   frame_lstat_idx.push_back(-1);
 
+  auto alloc_bytes = [](const gpu::DeviceDistGraph& dg) {
+    return dg.device_bytes() - dg.inc_byte_shadow;
+  };
   int64_t live_bytes = stack.back().g.device_bytes();
-  int64_t peak_bytes = live_bytes;
+  int64_t alloc_live_bytes = alloc_bytes(stack.back().g);
+  int64_t peak_bytes = alloc_live_bytes;
   int64_t dev_total_bytes = 0;
   {
     size_t f_b = 0, t_b = 0;
@@ -996,8 +1000,8 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       break;
     }
 
-    int64_t nxt_bytes = cout.coarse.device_bytes() + cout.coarse_of.bytes();
-    peak_bytes = std::max(peak_bytes, live_bytes + nxt_bytes);
+    int64_t nxt_alloc_bytes = alloc_bytes(cout.coarse) + cout.coarse_of.bytes();
+    peak_bytes = std::max(peak_bytes, alloc_live_bytes + nxt_alloc_bytes);
 
     bool drop_mid = false;
     if (params.stack_stride > 1.0 && stack.size() >= 2) {
@@ -1033,13 +1037,17 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       }
       prev_up = std::move(new_up);
       live_bytes -= stack.back().g.device_bytes();
+      alloc_live_bytes -= alloc_bytes(stack.back().g);
       stack.back() = Frame{std::move(cout.coarse), {}};
       live_bytes += stack.back().g.device_bytes();
+      alloc_live_bytes += alloc_bytes(stack.back().g);
     } else {
       stack.back().up = std::move(cout.coarse_of);
       live_bytes += stack.back().up.bytes();
+      alloc_live_bytes += stack.back().up.bytes();
       stack.push_back(Frame{std::move(cout.coarse), {}});
       live_bytes += stack.back().g.device_bytes();
+      alloc_live_bytes += alloc_bytes(stack.back().g);
     }
 
     gpu::LevelStat ls;
@@ -1161,8 +1169,11 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
 
   int coarse_n = stack.back().g.n;
   int kept_frames = (int)stack.size();
-  for (auto& fr : stack) {
-    if (!gpu::device_materialize_incidence(dc, &fr.g)) return false;
+  {
+    int64_t before_b = alloc_bytes(stack.back().g);
+    if (!gpu::device_materialize_incidence(dc, &stack.back().g)) return false;
+    alloc_live_bytes += alloc_bytes(stack.back().g) - before_b;
+    peak_bytes = std::max(peak_bytes, alloc_live_bytes);
   }
 
   // --- Phase 2: Coarsest Initial Partitioning (or Exact Locked Projection in V-Cycle 2+) ---
@@ -1217,8 +1228,16 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
     fine.has_ghosts = false;
     fine.ghost_bins = 0;
+    alloc_live_bytes -= stack[(size_t)l].up.bytes();
+    alloc_live_bytes -= alloc_bytes(coarse);
     stack[(size_t)l].up.reset();
     stack.pop_back();
+    {
+      int64_t before_b = alloc_bytes(fine);
+      if (!gpu::device_materialize_incidence(dc, &fine)) return false;
+      alloc_live_bytes += alloc_bytes(fine) - before_b;
+      peak_bytes = std::max(peak_bytes, alloc_live_bytes);
+    }
 
     gpu::RefineParams lrp = rp;
     lrp.seed = vc_seed ^ ((uint64_t)(l + 1) * 0x9e3779b97f4a7c15ull);
