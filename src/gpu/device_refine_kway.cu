@@ -103,6 +103,111 @@ __global__ void k_kway_owned_has_two(int n_owned, int n, int v_lo, int v_hi, int
   }
 }
 
+__device__ __forceinline__ int dev_find_seg_i64(const int64_t* __restrict__ disp, int nranks,
+                                                  int64_t idx) {
+  int lo = 0, hi = nranks;
+  while (lo + 1 < hi) {
+    int mid = (lo + hi) >> 1;
+    if (disp[mid] <= idx)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+__global__ void k_kway_dirty_count(int n_send, int nranks, const int64_t* __restrict__ sdisp,
+                                   const int* __restrict__ send_owned_idx,
+                                   const int64_t* __restrict__ owned_has,
+                                   const int64_t* __restrict__ owned_two,
+                                   const int64_t* __restrict__ prev_send_ht,
+                                   uint8_t* __restrict__ dirty_flag,
+                                   int* __restrict__ dirty_cnt) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send) return;
+  int i = send_owned_idx[k];
+  int64_t h = owned_has[i];
+  int64_t t = owned_two[i];
+  uint8_t d = (h != prev_send_ht[(int64_t)k * 2] || t != prev_send_ht[(int64_t)k * 2 + 1]) ? 1 : 0;
+  dirty_flag[k] = d;
+  if (d) {
+    int r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
+    atomicAdd(&dirty_cnt[r], 1);
+  }
+}
+
+__global__ void k_kway_dirty_pack(int n_send, int nranks, const int64_t* __restrict__ sdisp,
+                                  const int* __restrict__ send_owned_idx,
+                                  const int64_t* __restrict__ owned_has,
+                                  const int64_t* __restrict__ owned_two,
+                                  const uint8_t* __restrict__ dirty_flag,
+                                  int* __restrict__ dirty_cur,
+                                  int64_t* __restrict__ prev_send_ht,
+                                  int* __restrict__ dirty_slot,
+                                  int64_t* __restrict__ dirty_ht) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send || !dirty_flag[k]) return;
+  int r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
+  int pos = atomicAdd(&dirty_cur[r], 1);
+  int i = send_owned_idx[k];
+  int64_t h = owned_has[i];
+  int64_t t = owned_two[i];
+  dirty_slot[pos] = k - (int)sdisp[r];
+  dirty_ht[(int64_t)pos * 2 + 0] = h;
+  dirty_ht[(int64_t)pos * 2 + 1] = t;
+  prev_send_ht[(int64_t)k * 2 + 0] = h;
+  prev_send_ht[(int64_t)k * 2 + 1] = t;
+}
+
+__global__ void k_scatter_dirty_kway_masks(int n_recv, int nranks,
+                                           const int64_t* __restrict__ dirty_rdisp,
+                                           const int64_t* __restrict__ orig_rdisp,
+                                           const int* __restrict__ recv_slot,
+                                           const int64_t* __restrict__ recv_ht,
+                                           const int* __restrict__ recv_loc_idx,
+                                           int64_t* __restrict__ loc_net_has,
+                                           int64_t* __restrict__ loc_net_two) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n_recv) return;
+  int src = dev_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
+  int64_t k = orig_rdisp[src] + (int64_t)recv_slot[j];
+  int le = recv_loc_idx[k];
+  if (le >= 0) {
+    loc_net_has[le] = recv_ht[(int64_t)j * 2 + 0];
+    loc_net_two[le] = recv_ht[(int64_t)j * 2 + 1];
+  }
+}
+
+__global__ void k_trace_mask_ht_stats(int n_send, const int64_t* __restrict__ send_ht,
+                                      unsigned long long* __restrict__ out5) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned long long c0 = 0, c1 = 0, c2 = 0, ct0 = 0, ctnz = 0;
+  if (i < n_send) {
+    uint64_t h = (uint64_t)send_ht[i * 2 + 0];
+    uint64_t t = (uint64_t)send_ht[i * 2 + 1];
+    int ph = __popcll(h);
+    if (h == 0ULL) c0 = 1;
+    else if (ph == 1 && t == 0ULL) c1 = 1;
+    else if (ph == 2 && t == 0ULL) c2 = 1;
+    if (t == 0ULL) ct0 = 1;
+    else ctnz = 1;
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    c0 += __shfl_down_sync(0xffffffffu, c0, off);
+    c1 += __shfl_down_sync(0xffffffffu, c1, off);
+    c2 += __shfl_down_sync(0xffffffffu, c2, off);
+    ct0 += __shfl_down_sync(0xffffffffu, ct0, off);
+    ctnz += __shfl_down_sync(0xffffffffu, ctnz, off);
+  }
+  if ((threadIdx.x & 31) == 0) {
+    if (c0) atomicAdd(&out5[0], c0);
+    if (c1) atomicAdd(&out5[1], c1);
+    if (c2) atomicAdd(&out5[2], c2);
+    if (ct0) atomicAdd(&out5[3], ct0);
+    if (ctnz) atomicAdd(&out5[4], ctnz);
+  }
+}
+
 __global__ void k_pack_boundary_kway_masks(int n_send, const int* __restrict__ send_owned_idx,
                                            const int64_t* __restrict__ owned_has,
                                            const int64_t* __restrict__ owned_two,
@@ -1270,6 +1375,15 @@ struct KWayWork {
   ScratchBuf<uint8_t> d_bnd, d_cand_chosen, d_sel_mask;
   ScratchBuf<unsigned long long> d_loc_bw;
   ScratchBuf<int64_t> d_crit_budget;
+  // Dirty-only boundary mask delta cache (reduces kway_net_masks_push wire bytes).
+  ScratchBuf<int64_t> d_prev_send_ht, d_orig_sdisp, d_orig_rdisp;
+  ScratchBuf<uint8_t> d_dirty_flag;
+  bool mask_cache_valid = false;
+  int mask_cache_n_send = 0;
+  int mask_cache_n_loc = 0;
+  int mask_cache_n_owned = 0;
+  const int64_t* mask_cache_has_ptr = nullptr;
+  const int64_t* mask_cache_two_ptr = nullptr;
 };
 
 bool compute_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
@@ -1300,7 +1414,8 @@ bool compute_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevB
 
 bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
                             DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
-                            int64_t* opt_km1_out, const int* owned_ext = nullptr) {
+                            int64_t* opt_km1_out, const int* owned_ext = nullptr,
+                            KWayWork* work = nullptr) {
   cudaStream_t st = dc.stream;
   int n_loc_nets = g.n_loc_nets;
   if (g.nnets <= 0) {
@@ -1315,25 +1430,41 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
   const int* part_ext_ptr = nullptr;
   const int* ghost_gid_ptr = nullptr;
   int n_ghost = 0;
-  if (!pull_part_ext(dc, g, v_lo, v_hi, loc, &d_part_ext, &tmp_halo, &part_ext_ptr, &ghost_gid_ptr,
-                     &n_ghost)) {
-    return false;
+  {
+    ScopedCommTag _ct("kway_part_pull");
+    if (!pull_part_ext(dc, g, v_lo, v_hi, loc, &d_part_ext, &tmp_halo, &part_ext_ptr,
+                       &ghost_gid_ptr, &n_ghost)) {
+      return false;
+    }
   }
 
+  int n_owned = (int)g.owned_ids.len;
+  int n_send = (int)g.net_send_owned_idx.len;
+  const bool use_dirty =
+      (dc.nranks > 1 && work && work->mask_cache_valid && work->mask_cache_n_send == n_send &&
+       work->mask_cache_n_loc == n_loc_nets && work->mask_cache_n_owned == n_owned &&
+       n_loc_nets > 0 && d_net_has->len == (size_t)n_loc_nets &&
+       d_net_two->len == (size_t)n_loc_nets && work->mask_cache_has_ptr == d_net_has->ptr &&
+       work->mask_cache_two_ptr == d_net_two->ptr &&
+       work->d_prev_send_ht.len == (size_t)n_send * 2);
+
   if (n_loc_nets > 0) {
-    if (!d_net_has->ensure((size_t)n_loc_nets) || !d_net_two->ensure((size_t)n_loc_nets) ||
-        cudaMemsetAsync(d_net_has->ptr, 0, (size_t)n_loc_nets * sizeof(int64_t), st) !=
-            cudaSuccess ||
-        cudaMemsetAsync(d_net_two->ptr, 0, (size_t)n_loc_nets * sizeof(int64_t), st) !=
-            cudaSuccess) {
+    if (!d_net_has->ensure((size_t)n_loc_nets) || !d_net_two->ensure((size_t)n_loc_nets)) {
       return false;
+    }
+    if (!use_dirty) {
+      if (cudaMemsetAsync(d_net_has->ptr, 0, (size_t)n_loc_nets * sizeof(int64_t), st) !=
+              cudaSuccess ||
+          cudaMemsetAsync(d_net_two->ptr, 0, (size_t)n_loc_nets * sizeof(int64_t), st) !=
+              cudaSuccess) {
+        return false;
+      }
     }
   } else {
     d_net_has->reset();
     d_net_two->reset();
   }
 
-  int n_owned = (int)g.owned_ids.len;
   ScratchBuf<int64_t> d_owned_has, d_owned_two;
   if (n_owned > 0 && g.n > 0) {
     if (!d_owned_has.ensure((size_t)n_owned, st) || !d_owned_two.ensure((size_t)n_owned, st)) {
@@ -1346,31 +1477,134 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
-  // Push one 2-word mask per boundary owned net.
+  // Push boundary owned-net (has, two) masks (dirty-only delta after first dense push).
   if (dc.nranks > 1) {
-    int n_send = (int)g.net_send_owned_idx.len;
-    std::vector<int64_t> sc2((size_t)dc.nranks, 0), rc2((size_t)dc.nranks, 0);
-    for (int r = 0; r < dc.nranks; ++r) {
-      sc2[(size_t)r] = g.net_send_cnt[(size_t)r] * 2;
-      rc2[(size_t)r] = g.net_recv_cnt[(size_t)r] * 2;
+    if (use_dirty) {
+      std::vector<int64_t> dirty_sc((size_t)dc.nranks, 0), dirty_rc;
+      DevBuf<int> d_dirty_slot(dc), d_recv_slot(dc);
+      DevBuf<int64_t> d_dirty_ht(dc), d_recv_ht(dc);
+      if (n_send > 0) {
+        ScratchBuf<int> d_dcnt, d_dcur;
+        if (!d_dcnt.ensure((size_t)dc.nranks, st) ||
+            cudaMemsetAsync(d_dcnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
+            !work->d_dirty_flag.ensure((size_t)n_send, st)) {
+          return false;
+        }
+        k_kway_dirty_count<<<grid_for(n_send), kBlockSize, 0, st>>>(
+            n_send, dc.nranks, work->d_orig_sdisp.ptr, g.net_send_owned_idx.ptr, d_owned_has.ptr,
+            d_owned_two.ptr, work->d_prev_send_ht.ptr, work->d_dirty_flag.ptr, d_dcnt.ptr);
+        std::vector<int> h_dcnt;
+        if (cudaGetLastError() != cudaSuccess || !d_dcnt.download(h_dcnt)) return false;
+        std::vector<int> h_ddisp((size_t)dc.nranks, 0);
+        int tot_dirty = 0;
+        for (int r = 0; r < dc.nranks; ++r) {
+          h_ddisp[(size_t)r] = tot_dirty;
+          dirty_sc[(size_t)r] = (int64_t)h_dcnt[(size_t)r];
+          tot_dirty += h_dcnt[(size_t)r];
+        }
+        if (tot_dirty > 0) {
+          if (!d_dcur.upload(h_ddisp, st) || !d_dirty_slot.ensure((size_t)tot_dirty) ||
+              !d_dirty_ht.ensure((size_t)tot_dirty * 2)) {
+            return false;
+          }
+          k_kway_dirty_pack<<<grid_for(n_send), kBlockSize, 0, st>>>(
+              n_send, dc.nranks, work->d_orig_sdisp.ptr, g.net_send_owned_idx.ptr, d_owned_has.ptr,
+              d_owned_two.ptr, work->d_dirty_flag.ptr, d_dcur.ptr, work->d_prev_send_ht.ptr,
+              d_dirty_slot.ptr, d_dirty_ht.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      }
+      {
+        ScopedCommTag _ct("kway_net_masks_delta_slot");
+        if (!device_alltoallv(dc, d_dirty_slot, dirty_sc, d_recv_slot, dirty_rc)) return false;
+      }
+      std::vector<int64_t> dirty_sc2((size_t)dc.nranks, 0), dirty_rc2((size_t)dc.nranks, 0);
+      std::vector<int64_t> h_drdisp((size_t)dc.nranks + 1, 0);
+      int64_t tot_rdirty = 0;
+      for (int r = 0; r < dc.nranks; ++r) {
+        h_drdisp[(size_t)r] = tot_rdirty;
+        dirty_sc2[(size_t)r] = dirty_sc[(size_t)r] * 2;
+        dirty_rc2[(size_t)r] = dirty_rc[(size_t)r] * 2;
+        tot_rdirty += dirty_rc[(size_t)r];
+      }
+      h_drdisp[(size_t)dc.nranks] = tot_rdirty;
+      {
+        ScopedCommTag _ct("kway_net_masks_delta_ht");
+        if (!device_alltoallv_known(dc, d_dirty_ht, dirty_sc2, dirty_rc2, d_recv_ht)) {
+          return false;
+        }
+      }
+      if (tot_rdirty > 0) {
+        ScratchBuf<int64_t> d_drdisp;
+        if (!d_drdisp.upload(h_drdisp, st)) return false;
+        k_scatter_dirty_kway_masks<<<grid_for(tot_rdirty), kBlockSize, 0, st>>>(
+            (int)tot_rdirty, dc.nranks, d_drdisp.ptr, work->d_orig_rdisp.ptr, d_recv_slot.ptr,
+            d_recv_ht.ptr, g.net_recv_loc_idx.ptr, d_net_has->ptr, d_net_two->ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    } else {
+      std::vector<int64_t> sc2((size_t)dc.nranks, 0), rc2((size_t)dc.nranks, 0);
+      for (int r = 0; r < dc.nranks; ++r) {
+        sc2[(size_t)r] = g.net_send_cnt[(size_t)r] * 2;
+        rc2[(size_t)r] = g.net_recv_cnt[(size_t)r] * 2;
+      }
+      DevBuf<int64_t> d_send_ht(dc), d_recv_ht(dc);
+      if (n_send > 0) {
+        if (!d_send_ht.ensure((size_t)n_send * 2)) return false;
+        k_pack_boundary_kway_masks<<<grid_for(n_send), kBlockSize, 0, st>>>(
+            n_send, g.net_send_owned_idx.ptr, d_owned_has.ptr, d_owned_two.ptr, d_send_ht.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      if (n_send > 0 && comm_trace_enabled()) {
+        ScratchBuf<unsigned long long> d_ms;
+        if (d_ms.ensure(5, st) &&
+            cudaMemsetAsync(d_ms.ptr, 0, 5 * sizeof(unsigned long long), st) == cudaSuccess) {
+          k_trace_mask_ht_stats<<<grid_for(n_send), kBlockSize, 0, st>>>(n_send, d_send_ht.ptr,
+                                                                         d_ms.ptr);
+          unsigned long long h_ms[5] = {0, 0, 0, 0, 0};
+          if (cudaMemcpyAsync(h_ms, d_ms.ptr, sizeof(h_ms), cudaMemcpyDeviceToHost, st) ==
+                  cudaSuccess &&
+              cudaStreamSynchronize(st) == cudaSuccess) {
+            comm_trace_record_mask_stats((int64_t)n_send, (int64_t)h_ms[0], (int64_t)h_ms[1],
+                                         (int64_t)h_ms[2], (int64_t)h_ms[3], (int64_t)h_ms[4]);
+          }
+        }
+      }
+      {
+        ScopedCommTag _ct("kway_net_masks_push");
+        if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht, &g.net_fwd_2t_plan, 2)) {
+          return false;
+        }
+      }
+      int n_recv = (int)(d_recv_ht.len / 2);
+      if (n_recv > 0 && n_loc_nets > 0 && g.net_recv_loc_idx.len == (size_t)n_recv) {
+        k_scatter_boundary_kway_masks<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+            n_recv, g.net_recv_loc_idx.ptr, d_recv_ht.ptr, d_net_has->ptr, d_net_two->ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      if (work && n_loc_nets > 0) {
+        std::vector<int64_t> hs((size_t)dc.nranks + 1, 0), hr((size_t)dc.nranks + 1, 0);
+        for (int r = 0; r < dc.nranks; ++r) {
+          hs[(size_t)r + 1] = hs[(size_t)r] + g.net_send_cnt[(size_t)r];
+          hr[(size_t)r + 1] = hr[(size_t)r] + g.net_recv_cnt[(size_t)r];
+        }
+        if (work->d_orig_sdisp.upload(hs, st) && work->d_orig_rdisp.upload(hr, st) &&
+            work->d_prev_send_ht.ensure((size_t)n_send * 2, st) &&
+            (n_send == 0 ||
+             cudaMemcpyAsync(work->d_prev_send_ht.ptr, d_send_ht.ptr,
+                             (size_t)n_send * 2 * sizeof(int64_t), cudaMemcpyDeviceToDevice,
+                             st) == cudaSuccess)) {
+          work->mask_cache_valid = true;
+          work->mask_cache_n_send = n_send;
+          work->mask_cache_n_loc = n_loc_nets;
+          work->mask_cache_n_owned = n_owned;
+          work->mask_cache_has_ptr = d_net_has->ptr;
+          work->mask_cache_two_ptr = d_net_two->ptr;
+        }
+      }
+      if (cudaStreamSynchronize(st) != cudaSuccess) return false;
     }
-    DevBuf<int64_t> d_send_ht(dc), d_recv_ht(dc);
-    if (n_send > 0) {
-      if (!d_send_ht.ensure((size_t)n_send * 2)) return false;
-      k_pack_boundary_kway_masks<<<grid_for(n_send), kBlockSize, 0, st>>>(
-          n_send, g.net_send_owned_idx.ptr, d_owned_has.ptr, d_owned_two.ptr, d_send_ht.ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-    }
-    if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht, &g.net_fwd_2t_plan, 2)) {
-      return false;
-    }
-    int n_recv = (int)(d_recv_ht.len / 2);
-    if (n_recv > 0 && n_loc_nets > 0 && g.net_recv_loc_idx.len == (size_t)n_recv) {
-      k_scatter_boundary_kway_masks<<<grid_for(n_recv), kBlockSize, 0, st>>>(
-          n_recv, g.net_recv_loc_idx.ptr, d_recv_ht.ptr, d_net_has->ptr, d_net_two->ptr);
-      if (cudaGetLastError() != cudaSuccess) return false;
-    }
-    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
   }
 
   // Sparse owner-routed sharded hub (has, two) bitmask reduction
@@ -1431,8 +1665,11 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
             (int)tot_send, g.hub_send_idx.ptr, d_loc_h.ptr, d_loc_t.ptr, d_send_ht.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht, &g.hub_fwd_2t_plan, 2)) {
-        return false;
+      {
+        ScopedCommTag _ct("kway_hub_masks_fwd");
+        if (!device_alltoallv_known(dc, d_send_ht, sc2, rc2, d_recv_ht, &g.hub_fwd_2t_plan, 2)) {
+          return false;
+        }
       }
 
       int n_own_h = g.n_owned_hubs;
@@ -1456,9 +1693,12 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
         k_gather_own_hub_ht<<<grid_for(n_recv), kBlockSize, 0, st>>>(
             n_recv, g.hub_recv_slot.ptr, d_own_hub_has.ptr, d_own_hub_two.ptr, d_reply_ht.ptr);
       }
-      if (cudaGetLastError() != cudaSuccess ||
-          !device_alltoallv_known(dc, d_reply_ht, rc2, sc2, d_back_ht, &g.hub_rev_2t_plan, 2)) {
-        return false;
+      if (cudaGetLastError() != cudaSuccess) return false;
+      {
+        ScopedCommTag _ct("kway_hub_masks_rev");
+        if (!device_alltoallv_known(dc, d_reply_ht, rc2, sc2, d_back_ht, &g.hub_rev_2t_plan, 2)) {
+          return false;
+        }
       }
       if (n_hubs > 0 && n_loc_nets > 0 && d_back_ht.len == (size_t)n_hubs * 2) {
         k_unpack_hub_ht_to_loc<<<grid_for(n_hubs), kBlockSize, 0, st>>>(
@@ -1685,7 +1925,7 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
     }
 
     if (!(*masks_valid)) {
-      if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext)) {
+      if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext, work)) {
         return false;
       }
       *masks_valid = true;
@@ -1980,7 +2220,9 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, *g, dc.rank, &v_lo, &v_hi, &loc)) return false;
   if (!(*masks_valid)) {
-    if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext)) return false;
+    if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext, work)) {
+      return false;
+    }
     *masks_valid = true;
   }
 
@@ -2018,9 +2260,12 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
   const int* ghost_gid_ptr = nullptr;
   int n_ghost = 0;
   if (dc.nranks > 1) {
-    if (!device_halo_pull_cgp(dc, g->vtx_halo, v_lo, round_seed, work->d_loc_active.ptr,
-                              work->d_gains.ptr, &d_cgp_ext)) {
-      return false;
+    {
+      ScopedCommTag _ct("kway_cgp_pull");
+      if (!device_halo_pull_cgp(dc, g->vtx_halo, v_lo, round_seed, work->d_loc_active.ptr,
+                                work->d_gains.ptr, &d_cgp_ext)) {
+        return false;
+      }
     }
     cgp_ptr = d_cgp_ext.ptr;
     ghost_gid_ptr = g->vtx_halo.ghost_gid.ptr;
@@ -2052,7 +2297,10 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
 
   const uint32_t* loc_sup_ptr = d_sup_ext.ptr;
   if (dc.nranks > 1) {
-    if (!device_halo_push_bool_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
+    {
+      ScopedCommTag _ct("kway_sup_push");
+      if (!device_halo_push_bool_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
+    }
     loc_sup_ptr = d_loc_sup.ptr;
   }
 
@@ -2154,7 +2402,8 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
   DevBuf<int64_t> d_net_has(dc), d_net_two(dc), d_pw(dc);
   std::vector<int64_t> h_pw;
   int64_t best_km1 = 0;
-  if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &best_km1, d_owned_ext.ptr) ||
+  if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &best_km1, d_owned_ext.ptr,
+                              &work) ||
       !compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) {
     return false;
   }
@@ -2232,7 +2481,8 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
     if (!masks_valid || round_moved > 0) {
       cur_km1 = 0;
-      if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr)) {
+      if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr,
+                                  &work)) {
         return false;
       }
       masks_valid = true;

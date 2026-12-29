@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,67 @@
 namespace {
 
 using namespace gpu::comm_internal;
+
+struct CommTraceEntry {
+  int64_t calls = 0;
+  int64_t known = 0;
+  int64_t sent_b = 0;
+  int64_t recv_b = 0;
+  double ms_a2a = 0.0;
+  double ms_cnts = 0.0;
+  double ms_ctrl = 0.0;
+  double ms_other = 0.0;
+  int64_t ctrl_calls = 0;
+  int64_t other_calls = 0;
+  int64_t a2a_hist[7] = {0, 0, 0, 0, 0, 0, 0};
+};
+
+struct CommTraceLvl {
+  std::string kind;
+  int lvl = 0;
+  int n = 0;
+  double ms = 0.0;
+};
+
+struct CommTraceState {
+  std::mutex mu;
+  std::map<std::pair<std::string, std::string>, CommTraceEntry> entries;
+  std::map<std::string, double> phase_ms;
+  std::vector<CommTraceLvl> lvls;
+  int64_t mask_sent = 0;
+  int64_t mask_zero = 0;
+  int64_t mask_one = 0;
+  int64_t mask_two_p_t0 = 0;
+  int64_t mask_t0 = 0;
+  int64_t mask_tnz = 0;
+};
+
+CommTraceState& trace_state() {
+  static CommTraceState st;
+  return st;
+}
+
+thread_local const char* g_trace_phase = "root";
+thread_local const char* g_trace_tag = "untagged";
+
+void note_hist_b(int64_t h[7], int64_t bytes) {
+  int b = 0;
+  if (bytes <= 0)
+    b = 0;
+  else if (bytes <= 4096LL)
+    b = 1;
+  else if (bytes <= 65536LL)
+    b = 2;
+  else if (bytes <= 262144LL)
+    b = 3;
+  else if (bytes <= 1048576LL)
+    b = 4;
+  else if (bytes <= 4194304LL)
+    b = 5;
+  else
+    b = 6;
+  h[b] += 1;
+}
 
 template <typename T>
 bool ensure_devbuf_cb(void* ctx, size_t n, void** out_ptr) {
@@ -75,7 +138,9 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
       }
     }
   }
-  if (known_recv_counts && (int)known_recv_counts->size() == dc.nranks) {
+  bool is_known = (known_recv_counts && (int)known_recv_counts->size() == dc.nranks);
+  double ms_cnts_here = 0.0;
+  if (is_known) {
     recv_counts = *known_recv_counts;
   } else {
     recv_counts.assign((size_t)dc.nranks, 0);
@@ -86,7 +151,10 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
                                    recv_counts.data())) {
       return false;
     }
-    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
+    if (dc.prof_enabled) {
+      ms_cnts_here = elapsed_ms(tc0);
+      dc.prof.ms_mpi_counts += ms_cnts_here;
+    }
   }
 
   int64_t total_send = 0, total_recv = 0;
@@ -100,14 +168,17 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
   if (!ensure_recv(recv_ctx, (size_t)total_recv, &d_recv)) return false;
   if (dc.prof_enabled) {
     dc.prof.a2a_calls += 1;
-    if (known_recv_counts && (int)known_recv_counts->size() == dc.nranks) {
-      dc.prof.a2a_known_calls += 1;
-    }
+    if (is_known) dc.prof.a2a_known_calls += 1;
     dc.prof.a2a_bytes_sent += total_send * (int64_t)esz;
     dc.prof.a2a_bytes_recv += total_recv * (int64_t)esz;
     dc.prof.note_a2a_bytes(total_send * (int64_t)esz);
   }
-  if (total_send == 0 && total_recv == 0) return true;
+  if (total_send == 0 && total_recv == 0) {
+    if (dc.prof_enabled && gpu::comm_trace_enabled()) {
+      gpu::comm_trace_record_a2a(0, 0, 0.0, ms_cnts_here, is_known);
+    }
+    return true;
+  }
 
   if (dc.nranks == 1) {
     return cudaMemcpyAsync(d_recv, d_send, (size_t)total_recv * esz, cudaMemcpyDeviceToDevice,
@@ -128,7 +199,14 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
     return false;
   }
   bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
-  if (dc.prof_enabled) dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
+  if (dc.prof_enabled) {
+    double ms_a2a_here = elapsed_ms(tn0);
+    dc.prof.ms_nccl_a2a += ms_a2a_here;
+    if (gpu::comm_trace_enabled()) {
+      gpu::comm_trace_record_a2a(total_send * (int64_t)esz, total_recv * (int64_t)esz, ms_a2a_here,
+                                 ms_cnts_here, is_known);
+    }
+  }
   return ok;
 }
 
@@ -162,8 +240,10 @@ bool allreduce_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKin
        ncclSuccess);
   if (dc.prof_enabled) {
     if (ok) ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
-    dc.prof.ms_nccl_other += elapsed_ms(tn0);
+    double ms = elapsed_ms(tn0);
+    dc.prof.ms_nccl_other += ms;
     dc.prof.allreduce_calls += 1;
+    if (gpu::comm_trace_enabled()) gpu::comm_trace_record_other(ms, 1);
   }
   return ok;
 }
@@ -182,7 +262,11 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
     if (MPI_Allgather(&sc, 1, MPI_INT64_T, rc.data(), 1, MPI_INT64_T, dc.comm) != MPI_SUCCESS) {
       return false;
     }
-    if (dc.prof_enabled) dc.prof.ms_mpi_counts += elapsed_ms(tc0);
+    if (dc.prof_enabled) {
+      double ms = elapsed_ms(tc0);
+      dc.prof.ms_mpi_counts += ms;
+      if (gpu::comm_trace_enabled()) gpu::comm_trace_record_a2a(0, 0, 0.0, ms, false);
+    }
   }
   int64_t total = 0;
   std::vector<int64_t> rdisp;
@@ -738,6 +822,149 @@ bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root) {
     dc.prof.bcast_calls += 1;
   }
   return ok;
+}
+
+bool comm_trace_enabled() {
+  static bool on = []() {
+    const char* s = std::getenv("GLADIUS_COMM_TRACE");
+    return s && s[0] != '\0' && s[0] != '0';
+  }();
+  return on;
+}
+
+const char* comm_trace_cur_phase() { return g_trace_phase ? g_trace_phase : "root"; }
+const char* comm_trace_cur_tag() { return g_trace_tag ? g_trace_tag : "untagged"; }
+void comm_trace_set_phase(const char* name) { g_trace_phase = name ? name : "root"; }
+void comm_trace_set_tag(const char* name) { g_trace_tag = name ? name : "untagged"; }
+
+void comm_trace_record_a2a(int64_t sent_b, int64_t recv_b, double ms_a2a, double ms_cnts,
+                           bool known) {
+  auto& st = trace_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  auto& e = st.entries[{comm_trace_cur_phase(), comm_trace_cur_tag()}];
+  e.calls += 1;
+  if (known) e.known += 1;
+  e.sent_b += sent_b;
+  e.recv_b += recv_b;
+  e.ms_a2a += ms_a2a;
+  e.ms_cnts += ms_cnts;
+  note_hist_b(e.a2a_hist, sent_b);
+}
+
+void comm_trace_record_ctrl(double ms_ctrl) {
+  auto& st = trace_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  auto& e = st.entries[{comm_trace_cur_phase(), comm_trace_cur_tag()}];
+  e.ms_ctrl += ms_ctrl;
+  e.ctrl_calls += 1;
+}
+
+void comm_trace_record_other(double ms_other, int /*kind*/) {
+  auto& st = trace_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  auto& e = st.entries[{comm_trace_cur_phase(), comm_trace_cur_tag()}];
+  e.ms_other += ms_other;
+  e.other_calls += 1;
+}
+
+void comm_trace_record_phase_ms(const char* name, double ms) {
+  auto& st = trace_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.phase_ms[name ? name : "root"] += ms;
+}
+
+void comm_trace_record_lvl(const char* kind, int lvl, int n, double ms) {
+  if (!comm_trace_enabled()) return;
+  auto& st = trace_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.lvls.push_back(CommTraceLvl{kind ? kind : "?", lvl, n, ms});
+}
+
+void comm_trace_record_mask_stats(int64_t n_sent, int64_t n_zero, int64_t n_one,
+                                  int64_t n_two_p_t0, int64_t n_t0, int64_t n_tnz) {
+  auto& st = trace_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.mask_sent += n_sent;
+  st.mask_zero += n_zero;
+  st.mask_one += n_one;
+  st.mask_two_p_t0 += n_two_p_t0;
+  st.mask_t0 += n_t0;
+  st.mask_tnz += n_tnz;
+}
+
+void comm_trace_dump_all_ranks(MPI_Comm comm, int rank, int nranks) {
+  if (!comm_trace_enabled()) return;
+  auto& st = trace_state();
+  for (int r = 0; r < nranks; ++r) {
+    if (nranks > 1) MPI_Barrier(comm);
+    if (rank != r) continue;
+    std::lock_guard<std::mutex> lk(st.mu);
+    std::printf("TRACE_PHASE r=%d", rank);
+    for (const auto& kv : st.phase_ms) {
+      std::printf(" %s=%.1f", kv.first.c_str(), kv.second);
+    }
+    std::printf("\n");
+    double tot_sent = 0, tot_a2a = 0, tot_cnts = 0, tot_ctrl = 0;
+    std::vector<std::pair<std::pair<std::string, std::string>, CommTraceEntry>> rows(
+        st.entries.begin(), st.entries.end());
+    for (const auto& kv : rows) {
+      tot_sent += (double)kv.second.sent_b / 1048576.0;
+      tot_a2a += kv.second.ms_a2a;
+      tot_cnts += kv.second.ms_cnts;
+      tot_ctrl += kv.second.ms_ctrl;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      if (a.second.sent_b != b.second.sent_b) return a.second.sent_b > b.second.sent_b;
+      return (a.second.ms_a2a + a.second.ms_cnts + a.second.ms_ctrl) >
+             (b.second.ms_a2a + b.second.ms_cnts + b.second.ms_ctrl);
+    });
+    std::printf("TRACE_SUM r=%d sent_mb=%.1f ms_a2a=%.1f ms_cnts=%.1f ms_ctrl=%.1f\n", rank,
+                tot_sent, tot_a2a, tot_cnts, tot_ctrl);
+    int limit = std::min<int>((int)rows.size(), 30);
+    for (int i = 0; i < limit; ++i) {
+      const auto& key = rows[i].first;
+      const auto& e = rows[i].second;
+      double smb = (double)e.sent_b / 1048576.0;
+      double rmb = (double)e.recv_b / 1048576.0;
+      if (smb < 0.05 && rmb < 0.05 && e.ms_a2a < 1.0 && e.ms_cnts < 1.0 && e.ms_ctrl < 5.0) {
+        continue;
+      }
+      std::printf(
+          "  TRACE_SITE r=%d phase=%s tag=%s calls=%lld(k=%lld) sent_mb=%.1f recv_mb=%.1f "
+          "ms_a2a=%.1f ms_cnts=%.1f ms_ctrl=%.1f ctrl_n=%lld ms_oth=%.1f "
+          "h=[%lld,%lld,%lld,%lld,%lld,%lld,%lld]\n",
+          rank, key.first.c_str(), key.second.c_str(), (long long)e.calls, (long long)e.known, smb,
+          rmb, e.ms_a2a, e.ms_cnts, e.ms_ctrl, (long long)e.ctrl_calls, e.ms_other,
+          (long long)e.a2a_hist[0], (long long)e.a2a_hist[1], (long long)e.a2a_hist[2],
+          (long long)e.a2a_hist[3], (long long)e.a2a_hist[4], (long long)e.a2a_hist[5],
+          (long long)e.a2a_hist[6]);
+    }
+    if (st.mask_sent > 0) {
+      std::printf(
+          "  TRACE_MASK_HT r=%d sent=%lld zero=%lld one_p=%lld two_p_t0=%lld t0=%lld tnz=%lld "
+          "pct_t0=%.1f pct_1p=%.1f pct_2p_t0=%.1f\n",
+          rank, (long long)st.mask_sent, (long long)st.mask_zero, (long long)st.mask_one,
+          (long long)st.mask_two_p_t0, (long long)st.mask_t0, (long long)st.mask_tnz,
+          100.0 * (double)st.mask_t0 / (double)st.mask_sent,
+          100.0 * (double)st.mask_one / (double)st.mask_sent,
+          100.0 * (double)st.mask_two_p_t0 / (double)st.mask_sent);
+    }
+    if (!st.lvls.empty()) {
+      std::printf("  TRACE_LVLS r=%d", rank);
+      for (const auto& lv : st.lvls) {
+        if (lv.ms >= 80.0) {
+          std::printf(" %s%d(n=%d)=%.0f", lv.kind.c_str(), lv.lvl, lv.n, lv.ms);
+        }
+      }
+      std::printf("\n");
+    }
+    std::fflush(stdout);
+    st.entries.clear();
+    st.phase_ms.clear();
+    st.lvls.clear();
+    st.mask_sent = st.mask_zero = st.mask_one = st.mask_two_p_t0 = st.mask_t0 = st.mask_tnz = 0;
+  }
+  if (nranks > 1) MPI_Barrier(comm);
 }
 
 }  // namespace gpu

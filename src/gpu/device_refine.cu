@@ -1434,9 +1434,12 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
           (int)tot_send, cap, g.hub_send_idx.ptr, d_loc_s0.ptr, d_loc_s1.ptr, d_send_u8.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!gpu::device_alltoallv_known(dc, d_send_u8, g.hub_send_cnt, g.hub_recv_cnt, d_recv_u8,
-                                     &g.hub_fwd_2t_plan, 1)) {
-      return false;
+    {
+      gpu::ScopedCommTag _ct("bisect_hub_sigs_fwd");
+      if (!gpu::device_alltoallv_known(dc, d_send_u8, g.hub_send_cnt, g.hub_recv_cnt, d_recv_u8,
+                                       &g.hub_fwd_2t_plan, 1)) {
+        return false;
+      }
     }
     int n_recv = (int)d_recv_u8.len;
     if (n_own_h > 0) {
@@ -1461,9 +1464,12 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
             n_recv, cap, g.hub_recv_slot.ptr, out_own_s01->ptr, d_reply_u8.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!gpu::device_alltoallv_known(dc, d_reply_u8, g.hub_recv_cnt, g.hub_send_cnt, d_back_u8,
-                                       &g.hub_rev_2t_plan, 1)) {
-        return false;
+      {
+        gpu::ScopedCommTag _ct("bisect_hub_sigs_rev");
+        if (!gpu::device_alltoallv_known(dc, d_reply_u8, g.hub_recv_cnt, g.hub_send_cnt, d_back_u8,
+                                         &g.hub_rev_2t_plan, 1)) {
+          return false;
+        }
       }
       if (opt_hub_sig0 && opt_hub_sig1) {
         if (!opt_hub_sig0->ensure((size_t)n_hubs) || !opt_hub_sig1->ensure((size_t)n_hubs)) {
@@ -1495,8 +1501,12 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
         (int)tot_send, g.hub_send_idx.ptr, d_loc_s0.ptr, d_loc_s1.ptr, d_send_s01.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  if (!gpu::device_alltoallv_known(dc, d_send_s01, sc2, rc2, d_recv_s01, &g.hub_fwd_2t_plan, 2)) {
-    return false;
+  {
+    gpu::ScopedCommTag _ct("bisect_hub_sigs_fwd");
+    if (!gpu::device_alltoallv_known(dc, d_send_s01, sc2, rc2, d_recv_s01, &g.hub_fwd_2t_plan,
+                                     2)) {
+      return false;
+    }
   }
 
   int n_recv = (int)(d_recv_s01.len / 2);
@@ -1524,8 +1534,12 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
                                                                     d_reply_s01.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!gpu::device_alltoallv_known(dc, d_reply_s01, rc2, sc2, d_back_s01, &g.hub_rev_2t_plan, 2)) {
-      return false;
+    {
+      gpu::ScopedCommTag _ct("bisect_hub_sigs_rev");
+      if (!gpu::device_alltoallv_known(dc, d_reply_s01, rc2, sc2, d_back_s01, &g.hub_rev_2t_plan,
+                                       2)) {
+        return false;
+      }
     }
     if (opt_hub_sig0 && opt_hub_sig1) {
       if (!opt_hub_sig0->ensure((size_t)n_hubs) || !opt_hub_sig1->ensure((size_t)n_hubs)) {
@@ -1603,9 +1617,12 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   const int* ghost_gid_ptr = nullptr;
   int n_ghost = 0;
   if (dc.nranks > 1) {
-    if (!gpu::device_halo_pull_cgp(dc, g->vtx_halo, v_lo, round_seed, d_loc_active.ptr,
-                                   d_gains.ptr, &d_cgp_ext)) {
-      return false;
+    {
+      gpu::ScopedCommTag _ct("bisect_cgp_pull");
+      if (!gpu::device_halo_pull_cgp(dc, g->vtx_halo, v_lo, round_seed, d_loc_active.ptr,
+                                     d_gains.ptr, &d_cgp_ext)) {
+        return false;
+      }
     }
     cgp_ptr = d_cgp_ext.ptr;
     ghost_gid_ptr = g->vtx_halo.ghost_gid.ptr;
@@ -1638,7 +1655,10 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 
   const uint32_t* loc_sup_ptr = d_sup_ext.ptr;
   if (dc.nranks > 1) {
-    if (!gpu::device_halo_push_bool_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
+    {
+      gpu::ScopedCommTag _ct("bisect_sup_push");
+      if (!gpu::device_halo_push_bool_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
+    }
     loc_sup_ptr = d_loc_sup.ptr;
   }
 
@@ -1777,9 +1797,12 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
             d_send_u8.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!gpu::device_alltoallv_known(dc, d_send_u8, g->net_send_cnt, g->net_recv_cnt, d_recv_u8,
-                                       &g->net_fwd_2t_plan)) {
-        return false;
+      {
+        gpu::ScopedCommTag _ct("bisect_net_sigs_u8");
+        if (!gpu::device_alltoallv_known(dc, d_send_u8, g->net_send_cnt, g->net_recv_cnt, d_recv_u8,
+                                         &g->net_fwd_2t_plan)) {
+          return false;
+        }
       }
       int n_recv = (int)d_recv_u8.len;
       if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
@@ -1796,9 +1819,12 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
             d_send_pk.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!gpu::device_alltoallv_known(dc, d_send_pk, g->net_send_cnt, g->net_recv_cnt, d_recv_pk,
-                                       &g->net_fwd_2t_plan)) {
-        return false;
+      {
+        gpu::ScopedCommTag _ct("bisect_net_sigs_i32");
+        if (!gpu::device_alltoallv_known(dc, d_send_pk, g->net_send_cnt, g->net_recv_cnt, d_recv_pk,
+                                         &g->net_fwd_2t_plan)) {
+          return false;
+        }
       }
       int n_recv = (int)d_recv_pk.len;
       if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
@@ -1923,7 +1949,10 @@ bool pull_part_ext(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int
     }
     halo = tmp_halo;
   }
-  if (!device_halo_pull_u8_i32(dc, *halo, g.part, d_part_ext)) return false;
+  {
+    gpu::ScopedCommTag _ct("bisect_part_pull");
+    if (!device_halo_pull_u8_i32(dc, *halo, g.part, d_part_ext)) return false;
+  }
   *out_part_ptr = d_part_ext->ptr;
   *out_ghost_gid = halo->ghost_gid.ptr;
   *out_n_ghost = halo->n_ghost;

@@ -2036,7 +2036,10 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
       }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!gpu::device_alltoallv(dc, d_sbuf, send_cnt7, d_rbuf, recv_cnt7)) return false;
+    {
+      gpu::ScopedCommTag _ct("coarsen_hub_anc_req");
+      if (!gpu::device_alltoallv(dc, d_sbuf, send_cnt7, d_rbuf, recv_cnt7)) return false;
+    }
     d_sbuf.reset();
 
     int n_in = (int)(d_rbuf.len / 7);
@@ -2060,7 +2063,10 @@ bool propose_hub_anchors(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
     }
     d_rbuf.reset();
 
-    if (!gpu::device_alltoallv_known(dc, d_reply6, reply_sc6, send_cnt6, d_back6)) return false;
+    {
+      gpu::ScopedCommTag _ct("coarsen_hub_anc_rep");
+      if (!gpu::device_alltoallv_known(dc, d_reply6, reply_sc6, send_cnt6, d_back6)) return false;
+    }
     d_reply6.reset();
 
     if (n_hubs > 0 && tot_hubs_send > 0 && d_back6.len == (size_t)tot_hubs_send * 6) {
@@ -2129,7 +2135,10 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
 
   gpu::DevBuf<int> d_recv_buf(dc);
   std::vector<int64_t> recv_cnt;
-  if (!gpu::device_alltoallv(dc, d_send_buf, send_cnt, d_recv_buf, recv_cnt)) return false;
+  {
+    gpu::ScopedCommTag _ct("coarsen_arb_prop");
+    if (!gpu::device_alltoallv(dc, d_send_buf, send_cnt, d_recv_buf, recv_cnt)) return false;
+  }
   d_send_buf.reset();
 
   int n_in = (int)(d_recv_buf.len / 5);
@@ -2231,7 +2240,10 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
 
   gpu::DevBuf<int> d_conf_recv(dc);
   std::vector<int64_t> conf_rcnt;
-  if (!gpu::device_alltoallv(dc, d_conf_send, conf_cnt, d_conf_recv, conf_rcnt)) return false;
+  {
+    gpu::ScopedCommTag _ct("coarsen_arb_conf");
+    if (!gpu::device_alltoallv(dc, d_conf_send, conf_cnt, d_conf_recv, conf_rcnt)) return false;
+  }
   d_conf_send.reset();
 
   int64_t n_conf = (int64_t)(d_conf_recv.len / 2);
@@ -2262,6 +2274,7 @@ bool arbitrate_round_gpu(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph& 
   // On Pass 0 (need_flatten == false), every accepted destination d is either a sink or the
   // lower-ID half of a mutual pair, so parent[d] == d holds identically and flattening is a no-op.
   if (got_all > 0 && need_flatten) {
+    gpu::ScopedCommTag _ct("coarsen_arb_flatten");
     gpu::DevBuf<int> d_p_flat(dc);
     if (!d_p_flat.ensure((size_t)loc) ||
         !gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, *d_loc_parent, d_loc_parent->ptr,
@@ -2795,9 +2808,12 @@ bool finalize_coarse_graph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph
         d_loc_rid.ptr, d_loc_vw_new.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
-  if (!gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_rid, d_loc_parent->ptr, loc,
-                                 -1, res->coarse_of.ptr)) {
-    return false;
+  {
+    gpu::ScopedCommTag _ct("coarsen_finalize_coarse_of");
+    if (!gpu::device_gather_by_gid(dc, g.n, v_lo, v_hi, loc, g.v0, d_loc_rid, d_loc_parent->ptr,
+                                   loc, -1, res->coarse_of.ptr)) {
+      return false;
+    }
   }
 
   // Free matching state before graph contraction allocates the coarse hyperedges.
@@ -2805,15 +2821,19 @@ bool finalize_coarse_graph(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph
   d_loc_weight->reset();
   d_loc_rid.reset();
 
-  if (!gpu::device_remap_graph(dc, g, res->coarse_of, ncoarse, d_v0_new, d_loc_vw_new,
-                               /*fanout=*/true, /*build_inc=*/false, &res->coarse,
-                               params.locked_direct, coarsen_halo)) {
-    return false;
+  {
+    gpu::ScopedCommTag _ct("coarsen_remap");
+    if (!gpu::device_remap_graph(dc, g, res->coarse_of, ncoarse, d_v0_new, d_loc_vw_new,
+                                 /*fanout=*/true, /*build_inc=*/false, &res->coarse,
+                                 params.locked_direct, coarsen_halo)) {
+      return false;
+    }
   }
   d_loc_vw_new.reset();
   d_v0_new.reset();
 
   if (ncoarse > 0) {
+    gpu::ScopedCommTag _ct("coarsen_dedup");
     if (!gpu::device_dedup_compact_nets(dc, &res->coarse, /*majority_owner=*/true,
                                         /*defer_incidence=*/true)) {
       return false;
@@ -2877,9 +2897,12 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   if (!build_local_small_nets(dc, g, v_lo, v_hi, loc, &sn)) return false;
 
   DeviceVertexHalo coarsen_halo;
-  if (!device_halo_build(dc, g.n, v_lo, v_hi, loc, g.v0, sn.e_pins.ptr, (int64_t)sn.e_pins.len,
-                         &coarsen_halo, g.owned_data.ptr, (int64_t)g.owned_data.len)) {
-    return false;
+  {
+    gpu::ScopedCommTag _ct("coarsen_halo_build");
+    if (!device_halo_build(dc, g.n, v_lo, v_hi, loc, g.v0, sn.e_pins.ptr, (int64_t)sn.e_pins.len,
+                           &coarsen_halo, g.owned_data.ptr, (int64_t)g.owned_data.len)) {
+      return false;
+    }
   }
   const int n_ghost = (dc.nranks > 1) ? coarsen_halo.n_ghost : 0;
   const int ext_len = loc + n_ghost;
@@ -2901,10 +2924,13 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     bool sink_first = (pass >= 1 && (int64_t)lvl_merges * 4 < (int64_t)g.n);
 
     ExtParentAttrs ext_attrs(dc);
-    if (!build_ext_parent_attrs(dc, g, coarsen_halo, pass, v_lo, v_hi, loc, ext_len, ghost_gid_ptr,
-                                params.c_max, has_comm, loc_comm_ptr, d_loc_parent, d_loc_weight,
-                                &ext_attrs)) {
-      return false;
+    {
+      gpu::ScopedCommTag _ct("coarsen_ext_attrs");
+      if (!build_ext_parent_attrs(dc, g, coarsen_halo, pass, v_lo, v_hi, loc, ext_len,
+                                  ghost_gid_ptr, params.c_max, has_comm, loc_comm_ptr, d_loc_parent,
+                                  d_loc_weight, &ext_attrs)) {
+        return false;
+      }
     }
 
     ScratchBuf<int64_t> d_root_ptr;

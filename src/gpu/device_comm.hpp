@@ -295,6 +295,59 @@ inline bool all_ranks_ok(const DeviceComm& dc, bool local_ok) {
   return v != 0;
 }
 
+// Optional GLADIUS_COMM_TRACE=1 per-phase / per-call-site / per-rank tracer.
+// Zero-overhead when the env var is unset or "0".
+bool comm_trace_enabled();
+const char* comm_trace_cur_phase();
+const char* comm_trace_cur_tag();
+void comm_trace_set_phase(const char* name);
+void comm_trace_set_tag(const char* name);
+void comm_trace_record_a2a(int64_t sent_b, int64_t recv_b, double ms_a2a, double ms_cnts,
+                           bool known);
+void comm_trace_record_ctrl(double ms_ctrl);
+void comm_trace_record_other(double ms_other, int kind);
+void comm_trace_record_phase_ms(const char* name, double ms);
+void comm_trace_record_lvl(const char* kind, int lvl, int n, double ms);
+void comm_trace_record_mask_stats(int64_t n_sent, int64_t n_zero, int64_t n_one,
+                                  int64_t n_two_p_t0, int64_t n_t0, int64_t n_tnz);
+void comm_trace_dump_all_ranks(MPI_Comm comm, int rank, int nranks);
+
+struct ScopedCommPhase {
+  const char* prev = nullptr;
+  const char* cur = nullptr;
+  std::chrono::steady_clock::time_point t0;
+  bool active = false;
+  explicit ScopedCommPhase(const char* name) : cur(name), active(comm_trace_enabled()) {
+    if (active) {
+      prev = comm_trace_cur_phase();
+      comm_trace_set_phase(name);
+      t0 = std::chrono::steady_clock::now();
+    }
+  }
+  ~ScopedCommPhase() {
+    if (active) {
+      double ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      comm_trace_record_phase_ms(cur, ms);
+      comm_trace_set_phase(prev);
+    }
+  }
+};
+
+struct ScopedCommTag {
+  const char* prev = nullptr;
+  bool active = false;
+  explicit ScopedCommTag(const char* name) : active(comm_trace_enabled()) {
+    if (active) {
+      prev = comm_trace_cur_tag();
+      comm_trace_set_tag(name);
+    }
+  }
+  ~ScopedCommTag() {
+    if (active) comm_trace_set_tag(prev);
+  }
+};
+
 // Zero-overhead RAII timer when dc.prof_enabled is false; measures host MPI control/barrier wait.
 struct ScopedMpiCtrlProf {
   const DeviceComm& dc;
@@ -305,9 +358,11 @@ struct ScopedMpiCtrlProf {
   }
   ~ScopedMpiCtrlProf() {
     if (active) {
-      dc.prof.ms_mpi_ctrl +=
+      double ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      dc.prof.ms_mpi_ctrl += ms;
       dc.prof.mpi_ctrl_calls += 1;
+      if (comm_trace_enabled()) comm_trace_record_ctrl(ms);
     }
   }
 };

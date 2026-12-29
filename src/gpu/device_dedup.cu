@@ -426,9 +426,15 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
   // Step 3: Exchange candidate headers and pins
   DevBuf<int> d_recv_meta(dc), d_recv_pins(dc);
   std::vector<int64_t> recv_meta_cnt, recv_pin_cnt;
-  if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, recv_meta_cnt)) return false;
+  {
+    ScopedCommTag _ct("dedup_ship_meta");
+    if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, recv_meta_cnt)) return false;
+  }
   d_ship_meta.reset();
-  if (!device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, recv_pin_cnt)) return false;
+  {
+    ScopedCommTag _ct("dedup_ship_pins");
+    if (!device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, recv_pin_cnt)) return false;
+  }
   d_ship_pins.reset();
 
   // Step 4: Merge local-kept + received spans and deduplicate via CUB radix sort
@@ -618,7 +624,10 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
         }
       }
 
-      if (!device_alltoallv(dc, d_send_hids, h_sc, d_recv_hids, h_rc)) return false;
+      {
+        ScopedCommTag _ct("dedup_hub_ids");
+        if (!device_alltoallv(dc, d_send_hids, h_sc, d_recv_hids, h_rc)) return false;
+      }
       d_send_hids.reset();
 
       ScratchBuf<int> d_my_hubs;
@@ -651,7 +660,10 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
             d_recv_hids.ptr, d_reply_new.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
-      if (!device_alltoallv_known(dc, d_reply_new, h_rc, h_sc, d_recv_new)) return false;
+      {
+        ScopedCommTag _ct("dedup_hub_ids_rep");
+        if (!device_alltoallv_known(dc, d_reply_new, h_rc, h_sc, d_recv_new)) return false;
+      }
       if (n_hubs > 0 && d_recv_new.len == (size_t)n_hubs &&
           !scatter_i32(st, n_hubs, d_h_order.ptr, d_recv_new.ptr, g->hub_ids.ptr)) {
         return false;

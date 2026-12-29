@@ -1393,8 +1393,11 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
         }
       }
     }
-    if (!route_u64_by_hi32_mod_p(dc, &uniq_own, &own_pairs, &n_own)) return false;
-    if (!unit && !route_u64_by_hi32_mod_p(dc, &uniq_w, &w_pairs, &n_w)) return false;
+    {
+      ScopedCommTag _ct("remap_hub_meta_route");
+      if (!route_u64_by_hi32_mod_p(dc, &uniq_own, &own_pairs, &n_own)) return false;
+      if (!unit && !route_u64_by_hi32_mod_p(dc, &uniq_w, &w_pairs, &n_w)) return false;
+    }
   }
 
   // Step B: Route hub pins to coarse vertex owners and deduplicate local hub fragments.
@@ -1447,7 +1450,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!device_alltoallv(dc, send_pins, pin_sc, recv_pins, pin_rc)) return false;
+    {
+      ScopedCommTag _ct("remap_hub_pin_route");
+      if (!device_alltoallv(dc, send_pins, pin_sc, recv_pins, pin_rc)) return false;
+    }
     send_pins.reset();
     int64_t n_pairs = (int64_t)(recv_pins.len / 2);
     if (n_pairs > 0) {
@@ -1536,7 +1542,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
           n_loc, q_ord.ptr, loc_ids.ptr, loc_ptr.ptr, q_send.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    if (!device_alltoallv(dc, q_send, q_sc, q_recv, q_rc)) return false;
+    {
+      ScopedCommTag _ct("remap_hub_query");
+      if (!device_alltoallv(dc, q_send, q_sc, q_recv, q_rc)) return false;
+    }
     q_send.reset();
 
     DevBuf<int64_t> rep_send(dc), rep_recv(dc);
@@ -1560,11 +1569,14 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     q_recv.reset();
-    if (!device_alltoallv_known(dc, rep_send, q_rc, q_sc, rep_recv)) return false;
-    rep_send.reset();
-    if (!unit) {
-      if (!device_alltoallv_known(dc, w_rep_send, q_rc, q_sc, w_rep_recv)) return false;
-      w_rep_send.reset();
+    {
+      ScopedCommTag _ct("remap_hub_query_rep");
+      if (!device_alltoallv_known(dc, rep_send, q_rc, q_sc, rep_recv)) return false;
+      rep_send.reset();
+      if (!unit) {
+        if (!device_alltoallv_known(dc, w_rep_send, q_rc, q_sc, w_rep_recv)) return false;
+        w_rep_send.reset();
+      }
     }
     if (n_loc > 0) {
       k_unpack_hub_query_reply<<<grid_for(n_loc), kBlockSize, 0, st>>>(
@@ -1661,7 +1673,10 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       if (cudaGetLastError() != cudaSuccess) return false;
     }
   }
-  if (!device_alltoallv(dc, usend, usc, urecv, urc)) return false;
+  {
+    ScopedCommTag _ct("remap_hub_unsh");
+    if (!device_alltoallv(dc, usend, usc, urecv, urc)) return false;
+  }
   usend.reset();
   loc_ids.reset();
   loc_ptr.reset();
@@ -1910,7 +1925,10 @@ bool assemble_and_reshard_hubs(const DeviceComm& dc, const DeviceDistGraph& g, i
           n_hubs, d_order.ptr, g.hub_ids.ptr, g.hub_w.ptr, d_send_ew.ptr);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
+  {
+    ScopedCommTag _ct("remap_hubs_asm_ew");
     if (!device_alltoallv(dc, d_send_ew, w_sc, d_recv_ew, w_rc)) return false;
+  }
     if (d_recv_ew.len > 0) {
       int64_t nu_w = 0;
       if (!cub_sort_unique_u64(st, (int64_t)d_recv_ew.len,
@@ -1994,7 +2012,10 @@ bool assemble_and_reshard_hubs(const DeviceComm& dc, const DeviceDistGraph& g, i
 
   DevBuf<int> d_recv_buf(dc);
   std::vector<int64_t> recv_counts;
-  if (!device_alltoallv(dc, d_send_buf, send_counts, d_recv_buf, recv_counts)) return false;
+  {
+    ScopedCommTag _ct("remap_hubs_asm_pins");
+    if (!device_alltoallv(dc, d_send_buf, send_counts, d_recv_buf, recv_counts)) return false;
+  }
   d_send_buf.reset();
 
   int64_t rem_asm_cnt = (int64_t)(d_recv_buf.len / 2);
@@ -2203,9 +2224,12 @@ bool assemble_and_reshard_hubs(const DeviceComm& dc, const DeviceDistGraph& g, i
     }
   }
 
-  if (!device_alltoallv(dc, d_rsh_send_pins, pin_sc, d_rsh_recv_pins, pin_rc) ||
-      !device_alltoallv(dc, d_rsh_send_meta, meta_sc, d_rsh_recv_meta, meta_rc)) {
-    return false;
+  {
+    ScopedCommTag _ct("remap_hubs_rsh");
+    if (!device_alltoallv(dc, d_rsh_send_pins, pin_sc, d_rsh_recv_pins, pin_rc) ||
+        !device_alltoallv(dc, d_rsh_send_meta, meta_sc, d_rsh_recv_meta, meta_rc)) {
+      return false;
+    }
   }
 
   int64_t n_recv_hp = (int64_t)(d_rsh_recv_pins.len / 2);
@@ -2334,7 +2358,10 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
       }
       halo = &tmp_halo;
     }
-    if (!device_halo_pull(dc, *halo, d_map_loc, &d_map_ext)) return false;
+    {
+      ScopedCommTag _ct("remap_halo_pull");
+      if (!device_halo_pull(dc, *halo, d_map_loc, &d_map_ext)) return false;
+    }
     map_ext_ptr = d_map_ext.ptr;
     ghost_gid_ptr = halo->ghost_gid.ptr;
     n_ghost = halo->n_ghost;

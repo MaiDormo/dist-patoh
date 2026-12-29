@@ -1323,9 +1323,13 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
 
     auto tc0 = std::chrono::steady_clock::now();
     gpu::CoarsenOutput cout;
-    if (!gpu::device_coarsen_once(dc, stack.back().g, cp, &cout)) return false;
+    {
+      gpu::ScopedCommPhase _cp("coarsen");
+      if (!gpu::device_coarsen_once(dc, stack.back().g, cp, &cout)) return false;
+    }
     double c_ms = ms_since(tc0);
     ms_coarsen += c_ms;
+    gpu::comm_trace_record_lvl("C", levels, prev_n, c_ms);
     if (!cout.shrunk || cout.ncoarse <= 0) {
       // Drop community labels when they stall contraction and retry this level
       if (!locked_part && stack.back().g.has_comm_id) {
@@ -1536,15 +1540,18 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
     coarse_g.comm_id.reset();
     coarse_g.has_comm_id = false;
-    if (k == 2) {
-      if (!gpu::device_init_bisect_replicated(dc, &coarse_g, rp, params.init_seeds, do_locked,
-                                              self_dc)) {
-        return false;
-      }
-    } else {
-      if (!device_init_kway_replicated(dc, self_dc, &coarse_g, k, rp, params.init_seeds, tot_w,
-                                       do_locked)) {
-        return false;
+    {
+      gpu::ScopedCommPhase _cp("init");
+      if (k == 2) {
+        if (!gpu::device_init_bisect_replicated(dc, &coarse_g, rp, params.init_seeds, do_locked,
+                                                self_dc)) {
+          return false;
+        }
+      } else {
+        if (!device_init_kway_replicated(dc, self_dc, &coarse_g, k, rp, params.init_seeds, tot_w,
+                                         do_locked)) {
+          return false;
+        }
       }
     }
     if (do_locked) {
@@ -1556,13 +1563,17 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   // --- Phase 3: GPU-Resident Uncoarsening & Jet Refinement ---
   for (int l = (int)stack.size() - 2; l >= 0; --l) {
     auto tr0 = std::chrono::steady_clock::now();
+    gpu::ScopedCommPhase _cp("refine");
     gpu::DeviceDistGraph& fine = stack[(size_t)l].g;
     const gpu::DeviceDistGraph& coarse = stack[(size_t)l + 1].g;
-    if (!fine.part.ensure((size_t)fine.loc) ||
-        !gpu::device_gather_by_gid(dc, coarse.n, coarse.v_lo, coarse.v_hi, coarse.loc, coarse.v0,
-                                   coarse.part, stack[(size_t)l].up.ptr, fine.loc, 0,
-                                   fine.part.ptr)) {
-      return false;
+    {
+      gpu::ScopedCommTag _ct("uncoarsen_proj");
+      if (!fine.part.ensure((size_t)fine.loc) ||
+          !gpu::device_gather_by_gid(dc, coarse.n, coarse.v_lo, coarse.v_hi, coarse.loc, coarse.v0,
+                                     coarse.part, stack[(size_t)l].up.ptr, fine.loc, 0,
+                                     fine.part.ptr)) {
+        return false;
+      }
     }
     fine.has_ghosts = false;
     fine.ghost_bins = 0;
@@ -1571,6 +1582,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     stack[(size_t)l].up.reset();
     stack.pop_back();
     {
+      gpu::ScopedCommTag _ct("materialize_inc");
       int64_t before_b = alloc_bytes(fine);
       if (!gpu::device_materialize_incidence(dc, &fine)) return false;
       alloc_live_bytes += alloc_bytes(fine) - before_b;
@@ -1598,6 +1610,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
     }
     double r_ms = ms_since(tr0);
     ms_refine += r_ms;
+    gpu::comm_trace_record_lvl("R", l, fine.n, r_ms);
     int ls_idx = frame_lstat_idx[(size_t)l];
     if (ls_idx >= 0) {
       lstats[(size_t)ls_idx].ms_refine += r_ms;

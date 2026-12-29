@@ -212,6 +212,7 @@ bool gather_comm_prof(const gpu::DeviceComm& dc, const gpu::CommProf& self_p,
   out_max->mpi_ctrl_calls = (int64_t)i9[6];
   out_max->a2a_bytes_sent = (int64_t)i9[7];
   out_max->a2a_bytes_recv = (int64_t)i9[8];
+  gpu::comm_trace_dump_all_ranks(dc.comm, dc.rank, dc.nranks);
   return true;
 }
 
