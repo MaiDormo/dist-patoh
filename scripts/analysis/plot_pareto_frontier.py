@@ -12,32 +12,20 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "figures")
-SVG_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "typst-doc", "figures")
-os.makedirs(OUT_DIR, exist_ok=True)
+from plot_theme import (
+    C_GLADIUS as C_NAVY,
+    C_ZOLTAN as C_GREEN,
+    C_MTK_D as C_SKY,
+    C_MTK_Q as C_PURPLE,
+    C_INK as C_FRONTIER,
+    C_SPINE,
+    add_footer,
+    apply_theme,
+    save_fig,
+    style_axes,
+)
 
-plt.rcParams.update({
-    "font.family": "DejaVu Sans",
-    "font.size": 10,
-    "axes.titlesize": 11.2,
-    "axes.titleweight": "bold",
-    "axes.labelsize": 10,
-    "axes.edgecolor": "#cbd5e1",
-    "axes.linewidth": 0.9,
-    "xtick.color": "#334155",
-    "ytick.color": "#334155",
-    "text.color": "#0f172a",
-    "grid.color": "#e2e8f0",
-    "grid.linewidth": 0.7,
-    "figure.facecolor": "#ffffff",
-    "axes.facecolor": "#ffffff",
-})
-
-C_NAVY = "#1d4ed8"
-C_GREEN = "#15803d"
-C_SKY = "#0284c7"
-C_PURPLE = "#7c3aed"
-C_FRONTIER = "#0f172a"
+apply_theme()
 
 # (name, gpu_t, gpu_q, z_t, z_q, d_t, d_q, q_t, q_q)
 # Commit 562e4b4 (4x H200 NVL, adaptive, np=4) vs 32-core CPU archive (2026-12-12).
@@ -212,11 +200,8 @@ def draw_panel(ax, solvers, title, xlim, ylim, label_cfg, dom_label, dom_pos, sh
     ax.set_xlabel("Relative Runtime to Best (log₂ scale, lower is faster)")
     ax.set_ylabel("Relative Cut / km1 to Best (lower is better)")
     ax.set_title(title, loc="left", pad=8)
-    ax.grid(which="major", zorder=0)
+    style_axes(ax, grid_axis="both")
     ax.tick_params(which="minor", length=0)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.set_axisbelow(True)
 
 
 def main():
@@ -281,13 +266,7 @@ def main():
     )
     fig.tight_layout(rect=[0, 0.095, 1, 0.945])
 
-    png_path = os.path.join(OUT_DIR, "pareto_frontier.png")
-    fig.savefig(png_path, dpi=220)
-    print("Wrote", png_path)
-    if os.path.isdir(SVG_DIR):
-        svg_path = os.path.join(SVG_DIR, "pareto_frontier.svg")
-        fig.savefig(svg_path)
-        print("Wrote", svg_path)
+    save_fig(fig, "pareto_frontier")
     plt.close(fig)
 
 
