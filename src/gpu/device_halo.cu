@@ -86,6 +86,43 @@ __global__ void k_expand_u8_to_i32(int n, const uint8_t* __restrict__ src,
   dst[i] = (b == 255u) ? -1 : (int)b;
 }
 
+__device__ __forceinline__ int64_t dev_pack_cgp_val(int gid, uint64_t round_seed, int gain) {
+  uint32_t prio = (uint32_t)(dev_mix64(gid, round_seed) >> 32);
+  return (int64_t)(((uint64_t)(uint32_t)gain << 32) | (uint64_t)prio);
+}
+
+__host__ __device__ __forceinline__ int64_t dev_cgp_inactive() {
+  return (int64_t)(((uint64_t)(uint32_t)INT_MIN << 32) | (uint64_t)(uint32_t)UINT_MAX);
+}
+
+__global__ void k_fill_loc_cgp(int loc, int v_lo, uint64_t round_seed,
+                               const int* __restrict__ loc_active, const int* __restrict__ gains,
+                               int64_t* __restrict__ out) {
+  int li = blockIdx.x * blockDim.x + threadIdx.x;
+  if (li >= loc) return;
+  out[li] = loc_active[li] ? dev_pack_cgp_val(v_lo + li, round_seed, gains[li]) : dev_cgp_inactive();
+}
+
+__global__ void k_gather_active_gain_i32(int n, const int* __restrict__ idx,
+                                         const int* __restrict__ loc_active,
+                                         const int* __restrict__ gains, int* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int li = idx[i];
+  dst[i] = (li >= 0 && loc_active[li]) ? gains[li] : INT_MIN;
+}
+
+__global__ void k_expand_gain_to_cgp(int ng, uint64_t round_seed,
+                                     const int* __restrict__ ghost_gid,
+                                     const int* __restrict__ recv_gain,
+                                     int64_t* __restrict__ out_ghost_cgp) {
+  int gi = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gi >= ng) return;
+  int g = recv_gain[gi];
+  out_ghost_cgp[gi] = (g == INT_MIN) ? dev_cgp_inactive()
+                                     : dev_pack_cgp_val(ghost_gid[gi], round_seed, g);
+}
+
 template <typename T>
 __global__ void k_reply_by_gid(int n_req, int v_lo, int v_hi, const int* __restrict__ req_gids,
                                const T* __restrict__ target_loc, T default_val,
@@ -400,6 +437,43 @@ bool device_halo_pull_u8_i32(const DeviceComm& dc, const DeviceVertexHalo& halo,
   }
   if (ng > 0 && d_recv.len == (size_t)ng) {
     k_expand_u8_to_i32<<<grid_for(ng), kBlockSize, 0, st>>>(ng, d_recv.ptr, d_ext_out->ptr + loc);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  return true;
+}
+
+bool device_halo_pull_cgp(const DeviceComm& dc, const DeviceVertexHalo& halo, int v_lo,
+                          uint64_t round_seed, const int* d_loc_active, const int* d_gains,
+                          DevBuf<int64_t>* d_cgp_ext) {
+  if (!d_cgp_ext || !halo.ready) return false;
+  cudaStream_t st = dc.stream;
+  int loc = halo.loc;
+  int ng = halo.n_ghost;
+  if (!d_cgp_ext->ensure((size_t)(loc + ng))) return false;
+  if (loc > 0) {
+    if (!d_loc_active || !d_gains) return false;
+    k_fill_loc_cgp<<<grid_for(loc), kBlockSize, 0, st>>>(loc, v_lo, round_seed, d_loc_active,
+                                                         d_gains, d_cgp_ext->ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (dc.nranks <= 1) return true;
+
+  // Dense 4-byte prio-free gain halo pull (2x smaller than 8-byte cgp, zero extra collectives/syncs).
+  int n_send = (int)halo.send_loc_idx.len;
+  DevBuf<int> d_send_g(dc), d_recv_g(dc);
+  if (n_send > 0) {
+    if (!d_send_g.ensure((size_t)n_send)) return false;
+    k_gather_active_gain_i32<<<grid_for(n_send), kBlockSize, 0, st>>>(
+        n_send, halo.send_loc_idx.ptr, d_loc_active, d_gains, d_send_g.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!device_alltoallv_known(dc, d_send_g, halo.send_cnt, halo.recv_cnt, d_recv_g,
+                              &halo.pull_2t_plan)) {
+    return false;
+  }
+  if (ng > 0 && d_recv_g.len == (size_t)ng) {
+    k_expand_gain_to_cgp<<<grid_for(ng), kBlockSize, 0, st>>>(ng, round_seed, halo.ghost_gid.ptr,
+                                                              d_recv_g.ptr, d_cgp_ext->ptr + loc);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;

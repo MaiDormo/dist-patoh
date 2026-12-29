@@ -22,6 +22,11 @@ bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
 // 1-byte wire-packed halo pull for int32 labels in [-1, 254] (4x less network traffic than i32).
 bool device_halo_pull_u8_i32(const DeviceComm& dc, const DeviceVertexHalo& halo,
                              const DevBuf<int>& d_loc_in, DevBuf<int>* d_ext_out);
+// Prio-free 4-byte dense halo pull for Jet (gain, prio) pairs (2x less traffic than i64).
+// Zero extra collectives or host syncs; reconstructs prio = dev_mix64(gid, round_seed) on receiver.
+bool device_halo_pull_cgp(const DeviceComm& dc, const DeviceVertexHalo& halo, int v_lo,
+                          uint64_t round_seed, const int* d_loc_active, const int* d_gains,
+                          DevBuf<int64_t>* d_cgp_ext);
 
 // Reverse halo bitwise-OR reduction: ORs local `d_ext_flags[0..loc)` and remote ghost flags
 // `d_ext_flags[loc..loc+n_ghost)` back into owners' `d_loc_flags[0..loc)`.

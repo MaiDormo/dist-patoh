@@ -1597,22 +1597,26 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   }
   if (glob_act == 0) return true;
 
-  // One halo pull of (gain, priority) for the active candidates.
-  gpu::DevBuf<int64_t> d_loc_cgp(dc), d_cgp_ext(dc);
-  if (!d_loc_cgp.ensure((size_t)loc) ||
-      !scatter_loc_cand_gp(st, loc, v_lo, round_seed, d_loc_active.ptr, d_gains.ptr,
-                           d_loc_cgp.ptr)) {
-    return false;
-  }
-
-  const int64_t* cgp_ptr = d_loc_cgp.ptr;
+  // Sparse prio-free (or dense 4B gain) halo pull for active candidates.
+  gpu::DevBuf<int64_t> d_cgp_ext(dc);
+  const int64_t* cgp_ptr = nullptr;
   const int* ghost_gid_ptr = nullptr;
   int n_ghost = 0;
   if (dc.nranks > 1) {
-    if (!gpu::device_halo_pull(dc, g->vtx_halo, d_loc_cgp, &d_cgp_ext)) return false;
+    if (!gpu::device_halo_pull_cgp(dc, g->vtx_halo, v_lo, round_seed, d_loc_active.ptr,
+                                   d_gains.ptr, &d_cgp_ext)) {
+      return false;
+    }
     cgp_ptr = d_cgp_ext.ptr;
     ghost_gid_ptr = g->vtx_halo.ghost_gid.ptr;
     n_ghost = g->vtx_halo.n_ghost;
+  } else {
+    if (!d_cgp_ext.ensure((size_t)loc) ||
+        !scatter_loc_cand_gp(st, loc, v_lo, round_seed, d_loc_active.ptr, d_gains.ptr,
+                             d_cgp_ext.ptr)) {
+      return false;
+    }
+    cgp_ptr = d_cgp_ext.ptr;
   }
 
   // Parallel neighbor-conflict suppression over small owned nets + reverse halo OR
