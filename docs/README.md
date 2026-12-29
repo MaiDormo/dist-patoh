@@ -18,5 +18,5 @@ This directory contains the documentation, figures, raw benchmark data, and pure
 
 ## Raw Data & Figures
 
-- **`figures/`**: PNG figures rendered into the root README and reports (`plot_readme_figures.py`, `plot_freshpart_ablation.py`), plus an interactive host-comm view (`host_comm.html`).
+- **`figures/`**: PNG figures rendered into the root README, `BENCHMARKS.md`, and reports (`plot_theme.py`, `plot_readme_figures.py`, `plot_pareto_frontier.py`, `plot_multinode_comm.py`, `plot_freshpart_ablation.py`), plus an interactive host-comm view (`host_comm.html`).
 - **`data/`**: CSV, JSONL, and text measurement archives, including [`data/cpu32_vs_gpu_2026-12-12.md`](data/cpu32_vs_gpu_2026-12-12.md), [`data/freshpart_ab_2026-12-24.jsonl`](data/freshpart_ab_2026-12-24.jsonl), and [`data/fresh_adaptive_ab_2026-12-28.txt`](data/fresh_adaptive_ab_2026-12-28.txt).

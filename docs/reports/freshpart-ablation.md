@@ -106,14 +106,14 @@ Because production GLADIUS runs **adaptive V-cycles** (default `--vcycles 12`, s
 | `nlpkkt120` (`k=2`) | 5 | 1 / 4 / 0 | 74,043.6 | 73,262.6 | `-1.05%` | 51.5 | 76.0 | `1.47×` | 1,837.6 | 1,867.1 |
 | `rgg_n_2_22_s0` (`k=2`) | 5 | 1 / 2 / 2 | 4,720.8 | 4,733.2 | `+0.26%` | 22.9 | 38.3 | `1.67×` | 791.0 | 850.2 |
 | `sk-2005` (`k=2`) | 3 | 0 / 2 / 1 | 20,548.0 | 22,429.3 | `+9.16%` | 411.5 | 493.9 | `1.20×` | 41,451.2 | 39,276.4 |
-| **Overall / Geomean** | **46** | **6 / 29 / 11** | — | — | **`-0.45%` (`+0.70%` excl. YT s=3)** | — | — | **`1.367×`** | — | **`1.019×`** |
+| **Overall / Geomean** | **46** | **6 / 29 / 11** | - | - | **`-0.45%` (`+0.70%` excl. YT s=3)** | - | - | **`1.367×`** | - | **`1.019×`** |
 
 ### All 17 non-tie seed pairs (`ON` vs. `OFF`)
 
 29 of 46 pairs (`63.0%`) converged to the exact same cut/`km1`. Among the 17 differing pairs, `OFF` won 11 and `ON` won 6:
 
 - **Largest `ON` wins:**
-  - `com-Youtube s=3`: `OFF=96,070` vs. `ON=57,206` (`-40.45%`) — *however, see bimodal basin note below*
+  - `com-Youtube s=3`: `OFF=96,070` vs. `ON=57,206` (`-40.45%`; *see bimodal basin note below*)
   - `nlpkkt120 s=2`: `OFF=73,821` vs. `ON=69,916` (`-5.29%`)
   - `rgg_n_2_22_s0 s=3`: `4,728 -> 4,716` (`-0.25%`); `com-Youtube s=2`: `57,145 -> 57,050` (`-0.17%`); `cit-Patents s=2`: `21,582 -> 21,558` (`-0.11%`); `web-Google k=16 s=1`: `22,452 -> 22,441` (`-0.05%`)
 - **Largest `OFF` wins (`ON` regressions):**
@@ -139,12 +139,12 @@ Because `ON` still lands in the exact same `96,268` basin on `s=4`, and `OFF` wi
 
 ---
 
-## Part 3: Root-Cause Analysis — Why `FRESHPart-lite` Underperformed
+## Part 3: Root-Cause Analysis: Why `FRESHPart-lite` Underperformed
 
 Why did a strong spectral-feedback idea produce near-zero (or slightly negative) end-to-end gain in GLADIUS? Five structural factors compound:
 
 1. **Lite GPU approximation vs. full multi-level FRESHPart:** To stay within tens of milliseconds per coarsest call on GPU, `device_coarsest_bipartite.cu` ran `18–36` power iterations of an `8D` normalized bipartite Laplacian with Gram-Schmidt orthogonalization, `8`-ray spherical $k$-means, and `32` fixed projection sweeps. In Part 1, scaling up to `16D` and `32D_64` increased `ms_init` to `1.42×–1.90×` (`+10%` `ms_total`) without improving non-outlier cut (`1.0004×` / `0.9988×`), showing that embedding dimension alone was not the bottleneck.
-2. **Coarsest-vs-fine objective mismatch:** By the time the graph reaches `solve_coarsest_batched_gpu` (`n ≈ 600–800`), millions of vertices have been contracted into heavily weighted super-vertices with dense, high-weight multi-pin nets. A candidate that trims `0.5%–1.5%` off the coarsest bisection cut (where `FRESHPart-lite` won `29.1%` of coarsest solves in Part 1) does not reliably sit in a better fine-level basin after uncoarsening — which is why `sk-2005 s=3` and `web-Google k=2 s=3` regressed end-to-end when `FRESHPart-lite` displaced a `spec`/`gggp` winner at the coarsest level.
+2. **Coarsest-vs-fine objective mismatch:** By the time the graph reaches `solve_coarsest_batched_gpu` (`n ≈ 600–800`), millions of vertices have been contracted into heavily weighted super-vertices with dense, high-weight multi-pin nets. A candidate that trims `0.5%–1.5%` off the coarsest bisection cut (where `FRESHPart-lite` won `29.1%` of coarsest solves in Part 1) does not reliably sit in a better fine-level basin after uncoarsening. That explains why `sk-2005 s=3` and `web-Google k=2 s=3` regressed end-to-end when `FRESHPart-lite` displaced a `spec`/`gggp` winner at the coarsest level.
 3. **Uncoarsening and adaptive V-cycles absorb coarsest differences:** Multi-level Jet refinement, gain-per-weight rebalancing, and colored multi-pocket FM across the entire hierarchy erase small coarsest differences (`29/46 = 63%` exact ties). Under adaptive V-cycles (`--vcycles 12`), subsequent cycles re-coarsen along the current cut and repeatedly escape minor initial local minima, eliminating the residual advantage seen at `--vcycles 2`.
 4. **Already-strong base coarsest portfolio:** Without `FRESHPart-lite`, `solve_coarsest_batched_gpu` still launches up to `B = 128` parallel CTAs (`K_spec` Dipole + Fiedler 1D spectral starts plus `B - K_spec` randomized BFS-farthest GGGP starts with exact sequential 2-way FM), followed by Hamming-diverse top-$K$ selection and deep polish (1-for-1 2-opt swaps + relaxed-cap escape kicks). That portfolio already won `70.9%` of coarsest solves in Part 1 at substantially lower latency.
 5. **Irrelevance on dense / billion-pin graphs:** The hardest irregular graphs in the suite (`soc-LiveJournal1`, `sx-stackoverflow`, `GAP-twitter`, `com-Friendster`, `MOLIERE_2016`) exceed the `16M` coarsest-pin replication cap and bypass `solve_coarsest_batched_gpu` altogether.
@@ -153,5 +153,5 @@ Why did a strong spectral-feedback idea produce near-zero (or slightly negative)
 
 ## Removal & Reproduction Record
 
-- **Removal commit:** `5ca1619` (`refactor(gpu): remove FRESHPart-lite coarsest stage after adaptive V-cycle ablation`) — deleted `src/gpu/device_coarsest_bipartite.cu` (`-1,035` lines total across 5 files), `0` compiler warnings, `test_gpu` and `test_gpu --determinism` PASS, and exact bitwise `part_hash` parity verified against the `DIST_PATOH_NO_FRESH=1` ablation runs (`web-Google k=2 s=3`: `cut=5,325`, `part_hash=335b5b60070e5729`; `nlpkkt120 s=2`: `cut=73,821`, `part_hash=ece5e02787137a94`; `sk-2005 s=3`: `cut=17,177`, `part_hash=3fe053fb509d0062`).
+- **Removal commit:** `5ca1619` (`refactor(gpu): remove FRESHPart-lite coarsest stage after adaptive V-cycle ablation`): deleted `src/gpu/device_coarsest_bipartite.cu` (`-1,035` lines total across 5 files), `0` compiler warnings, `test_gpu` and `test_gpu --determinism` PASS, and exact bitwise `part_hash` parity verified against the `DIST_PATOH_NO_FRESH=1` ablation runs (`web-Google k=2 s=3`: `cut=5,325`, `part_hash=335b5b60070e5729`; `nlpkkt120 s=2`: `cut=73,821`, `part_hash=ece5e02787137a94`; `sk-2005 s=3`: `cut=17,177`, `part_hash=3fe053fb509d0062`).
 - **Pre-removal snapshot:** Commit **`51567f6`** preserves the complete `FRESHPart-lite` implementation alongside all Batch A–K kernel optimizations if future work revisits spectral-feedback coarsest solvers.

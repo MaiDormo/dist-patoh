@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate publication-grade multi-node InfiniBand & roofline figures.
+"""Generate multi-node InfiniBand & roofline figures.
 
 All data come verbatim from our verified 2+2 H200 NVL InfiniBand experiments
 (isarco01 GPU 0,1 + isarco02 GPU 1,2; 200 Gb/s IB + GPUDirect RDMA; HPC-X OpenMPI)
@@ -82,7 +82,7 @@ def plot_ib_roofline_and_hist():
     style_axes(ax1, grid_axis="both")
     ax1.tick_params(axis="x", which="minor", length=0)
 
-    # Panel B: GPU_A2A_HIST (r0) — share of calls per size bucket
+    # Panel B: GPU_A2A_HIST (r0), share of calls per size bucket
     # Exact counts from notes/mn_ib_findings_2026-12-29.md Sections 4 & 8.
     hist_rows = [
         ("web-Google (k=16)",    [102, 1609, 1828, 1159,   871,  363,    3]),

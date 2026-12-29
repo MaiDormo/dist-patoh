@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared publication-grade plotting theme matching GLADIUS pareto_frontier.png."""
+"""Shared plotting theme matching GLADIUS pareto_frontier.png."""
 
 import os
 import matplotlib

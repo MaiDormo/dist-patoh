@@ -70,6 +70,27 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 ![Billion-Pin Runtime Breakdown and Memory Footprint](figures/billion_pin_profile.png)
 
+### Multi-Node InfiniBand Roofline & Communication Analysis (`2+2 H200 NVL`)
+
+To prepare for `np=4, 16, 32, 64` scaling on CINECA Leonardo Booster (`4× A100-64GB`, `4× HDR100 ≈ 12.5 GB/s` per GPU), GLADIUS was benchmarked across two physical H200 NVL nodes (`isarco01` GPU `0,1` + `isarco02` GPU `1,2`; `200 Gb/s` IB + GPUDirect RDMA, NCCL `2.29`, HPC-X OpenMPI).
+
+![Multi-Node InfiniBand Network Roofline and alltoallv Profile](figures/ib_roofline_and_hist.png)
+
+- **Measured Hockney $\alpha\text{–}\beta$ roofline:** P2P latency $\alpha \approx 23.1\ \mu\text{s}$, unidirectional bandwidth ceiling $\beta \approx 12.27\ \text{GB/s}$ (`18.33 GB/s` for `alltoall`), close to Leonardo's `HDR100` per-GPU link rate. The knee sits between `64 KB` and `1 MB` (`256 KB` = `46%` roof, `1 MB` = `77%` roof).
+- **Two distinct traffic regimes:** `web-Google` (`k=2, 16`) sends `53%–60%` of `alltoallv` calls at `<= 64 KB` (latency-bound), whereas `kmer_V2a k=64` (`47.1% > 4 MB`) and `GAP-twitter` (`40.9% > 4 MB`) saturate the IB wire.
+- **RMA count exchange (`P >= 32` auto-switch):** Verified clean and bitwise-identical over real IB/OpenMPI (`--rma-counts 0` vs `1`).
+
+![Multi-Node IB Breakdown and Cumulative Optimization Gains](figures/multinode_ib_impact.png)
+
+| Workload (`2+2 IB flat`, seed 1) | `dc4148e` | `9847dea` | Time $\Delta$ | Cut / `km1` $\Delta$ | VRAM $\Delta$ |
+|---|---:|---:|---:|---:|---:|
+| **`soc-LiveJournal1`** (`k=2 v2`) | `6.84 s` | **`5.38 s`** | **`-21.3%`** | `+0.2%` *(2-seed `-0.6%`)* | **`-39 MB`** |
+| **`GAP-twitter`** (`k=2 v2`) | `51.78 s` | **`45.50 s`** | **`-12.1%`** | **`-63.2%`** *(3-seed `-34.9%`)* | **`-1.08 GB`** |
+| **`sk-2005`** (`k=2 adapt`) | `52.13 s` | **`48.88 s`** | **`-6.2%`** | **`-19.3%`** (`21,471 → 17,333`) | `+23 MB` |
+| **`kmer_V2a`** (`k=64 v2`) | `11.30 s` | **`10.74 s`** | **`-4.9%`** | **`0.0%`** *(exact hash)* | **`+0.0 MB`** |
+
+*Note:* All lossless optimizations (`u8` halo, `4B` prio-free gain pull, dirty-only k-way masks `64e8168`, coarse wire-packing `dc4148e`, and dirty-only 2-way sigs/halos `a976e07`) preserve **100% bitwise-exact `part_hash`** across `4× NVLink`, `2+2 IB flat`, and `2+2 IB two-tier`.
+
 ### `FRESHPart-lite` Coarsest Study (`256` Runs, Removed in `5ca1619`)
 
 See [`reports/freshpart-ablation.md`](reports/freshpart-ablation.md), [`data/freshpart_ab_2026-12-24.jsonl`](data/freshpart_ab_2026-12-24.jsonl) (`164` fixed `--vcycles 2` runs), and [`data/fresh_adaptive_ab_2026-12-28.txt`](data/fresh_adaptive_ab_2026-12-28.txt) (`92` adaptive `--vcycles 12` runs). Under adaptive V-cycles, `FRESHPart-lite` went `6/29/11` (W/T/L) vs. `OFF` (`0.9955x` all, `1.0070x` excl. bimodal `com-Youtube s=3`) while adding `+36.7%` `ms_init` (`+1.9%` `ms_total`), and was removed in commit `5ca1619` (pre-removal snapshot preserved at `51567f6`).
@@ -87,9 +108,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON
 cmake --build build -j 16
 ./scripts/run_gpu.sh -n 4 /path/to/sk-2005.mtx --k 2 --eps 0.05 --seed 1 --prof 1
 
-# 3. Regenerate README plots from archived logs/data
+# 3. Regenerate README & BENCHMARKS figures (shared theme in plot_theme.py)
 python3 scripts/analysis/plot_readme_figures.py
 python3 scripts/analysis/plot_pareto_frontier.py
+python3 scripts/analysis/plot_multinode_comm.py
 python3 scripts/analysis/plot_freshpart_ablation.py
 ```
 

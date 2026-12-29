@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate publication-grade README & BENCHMARKS figures for GLADIUS.
+"""Generate README & BENCHMARKS figures for GLADIUS.
 
 All 4x H200 NVL GPU measurements (quality, strong scaling, runtime, and
 billion-pin bars) come from commit 562e4b4 (2026-12-28, eps=0.05). CPU rows
@@ -281,7 +281,7 @@ def plot_billion_pin_profile():
     add_footer(
         fig,
         "Commit 562e4b4, adaptive V-cycles (cap 12), ε = 0.05, seed 1 (com-Friendster seed 42).  "
-        "All four graphs fit comfortably within both H200 (141 GB) and Leonardo A100 (64 GB) per-GPU memory.",
+        "All four graphs fit within both H200 (141 GB) and Leonardo A100 (64 GB) per-GPU memory.",
         y=0.012,
     )
     fig.tight_layout(rect=[0, 0.048, 1, 0.935])
@@ -370,7 +370,7 @@ def plot_cpu_runtime():
     ax.set_ylim(y[-1] - 1.35, y[0] + 1.35)
     ax.set_yticks(y)
     ax.set_yticklabels([f"{name}   {k}" for name, k, *_ in rows], fontsize=9.0, fontweight="bold")
-    ax.set_xlabel("Partition Time (s, log₁₀ scale, load excluded — lower is faster)")
+    ax.set_xlabel("Partition Time (s, log₁₀ scale, load excluded, lower is faster)")
     style_axes(ax, grid_axis="x")
     ax.tick_params(axis="y", length=0)
     ax.tick_params(axis="x", which="minor", length=0)

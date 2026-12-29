@@ -6,7 +6,7 @@ Summary of the quality, determinism, and scaling changes verified on `isarco1` (
 
 - **Denser uncoarsening stack (`device_vcycle.cu`):** Lowered the vertex stride used to decide which coarse frames to keep (1.75-2.5 based on graph byte footprint) and relaxed the `nnets > 3M` cap on intermediate frames so power-law hierarchies (`GAP-twitter`, `sk-2005`, `com-Friendster`) refine across more intermediate levels instead of jumping 50x-4,000x at once.
 - **Multi-pocket localized FM (`device_refine_fm.{cu,hpp}`):** Extracts active boundary vertices into disjoint bounded pockets (<= 255 vertices), runs parallel localized FM with live gain updates and prefix-best rollback, and scales to k <= 64. Controlled via `DIST_PATOH_LOC_FM` (default 1).
-- **Coarsest solver (`device_init_bisect.cu`, `device_coarsest_gpu.cu`):** Expanded `run_spectral_bisect_gpu` from 5 to 17 balance-feasible cut fractions, and added GPU `FRESHPart-lite` (`DIST_PATOH_FRESHPART`, default 1 — subsequently removed in `5ca1619` after adaptive V-cycle ablation; see [`freshpart-ablation.md`](freshpart-ablation.md)).
+- **Coarsest solver (`device_init_bisect.cu`, `device_coarsest_gpu.cu`):** Expanded `run_spectral_bisect_gpu` from 5 to 17 balance-feasible cut fractions, and added GPU `FRESHPart-lite` (`DIST_PATOH_FRESHPART`, default 1; subsequently removed in `5ca1619` after adaptive V-cycle ablation, see [`freshpart-ablation.md`](freshpart-ablation.md)).
 - **Bitwise-deterministic coarsening (`device_coarsen.cu`, `device_community.cu`):** Fixed six arrival-order races:
   1. Hub-anchor fallback now uses 64-bit `atomicMax` on `(norm_score_u32 << 32) | (~target_id)` instead of racy `atomicCAS`.
   2. Multi-way sink arbitration uses a 2-pass stable radix sort breaking ties by source vertex ID.
