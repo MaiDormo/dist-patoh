@@ -19,11 +19,17 @@ bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
                       const DevBuf<int>& d_loc_in, DevBuf<int>* d_ext_out);
 bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
                       const DevBuf<int64_t>& d_loc_in, DevBuf<int64_t>* d_ext_out);
+// 1-byte wire-packed halo pull for int32 labels in [-1, 254] (4x less network traffic than i32).
+bool device_halo_pull_u8_i32(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                             const DevBuf<int>& d_loc_in, DevBuf<int>* d_ext_out);
 
 // Reverse halo bitwise-OR reduction: ORs local `d_ext_flags[0..loc)` and remote ghost flags
 // `d_ext_flags[loc..loc+n_ghost)` back into owners' `d_loc_flags[0..loc)`.
 bool device_halo_push_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
                          const DevBuf<uint32_t>& d_ext_flags, DevBuf<uint32_t>* d_loc_flags);
+// 1-byte wire-packed reverse halo OR for boolean {0, 1} flags (4x less traffic than uint32_t).
+bool device_halo_push_bool_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                              const DevBuf<uint32_t>& d_ext_flags, DevBuf<uint32_t>* d_loc_flags);
 
 // Sparse dynamic gather by global vertex IDs without any `[n]` allocation.
 // Fetches `target_vals[d_query_gid[i]]` from the rank owning each remote GID (or `default_val`

@@ -304,7 +304,7 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
       }
       halo = &tmp_halo;
     }
-    if (!device_halo_pull(dc, *halo, g.part, &d_part_ext)) return false;
+    if (!device_halo_pull_u8_i32(dc, *halo, g.part, &d_part_ext)) return false;
     part_ext_ptr = d_part_ext.ptr;
     ghost_gid_ptr = halo->ghost_gid.ptr;
     n_ghost = halo->n_ghost;

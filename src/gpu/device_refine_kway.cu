@@ -2048,7 +2048,7 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
 
   const uint32_t* loc_sup_ptr = d_sup_ext.ptr;
   if (dc.nranks > 1) {
-    if (!device_halo_push_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
+    if (!device_halo_push_bool_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
     loc_sup_ptr = d_loc_sup.ptr;
   }
 

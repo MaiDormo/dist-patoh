@@ -1634,7 +1634,7 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 
   const uint32_t* loc_sup_ptr = d_sup_ext.ptr;
   if (dc.nranks > 1) {
-    if (!gpu::device_halo_push_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
+    if (!gpu::device_halo_push_bool_or(dc, g->vtx_halo, d_sup_ext, &d_loc_sup)) return false;
     loc_sup_ptr = d_loc_sup.ptr;
   }
 
@@ -1919,7 +1919,7 @@ bool pull_part_ext(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int
     }
     halo = tmp_halo;
   }
-  if (!device_halo_pull(dc, *halo, g.part, d_part_ext)) return false;
+  if (!device_halo_pull_u8_i32(dc, *halo, g.part, d_part_ext)) return false;
   *out_part_ptr = d_part_ext->ptr;
   *out_ghost_gid = halo->ghost_gid.ptr;
   *out_n_ghost = halo->n_ghost;

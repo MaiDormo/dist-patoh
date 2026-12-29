@@ -52,6 +52,40 @@ __global__ void k_scatter_or_u32_from_i32(int n, const int* __restrict__ idx,
   if (li >= 0 && val != 0u) atomicOr(&dst[li], val);
 }
 
+__global__ void k_scatter_or_u32_from_u8(int n, const int* __restrict__ idx,
+                                         const uint8_t* __restrict__ src,
+                                         uint32_t* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int li = idx[i];
+  uint8_t val = src[i];
+  if (li >= 0 && val != 0u) atomicOr(&dst[li], (uint32_t)val);
+}
+
+__global__ void k_pack_u32_bool_to_u8(int n, const uint32_t* __restrict__ src,
+                                      uint8_t* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  dst[i] = (src[i] != 0u) ? (uint8_t)1u : (uint8_t)0u;
+}
+
+__global__ void k_gather_i32_to_u8(int n, const int* __restrict__ idx,
+                                   const int* __restrict__ src, uint8_t* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int li = idx[i];
+  int v = (li >= 0) ? src[li] : -1;
+  dst[i] = (v < 0) ? (uint8_t)255u : (uint8_t)(v & 0xff);
+}
+
+__global__ void k_expand_u8_to_i32(int n, const uint8_t* __restrict__ src,
+                                   int* __restrict__ dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  uint8_t b = src[i];
+  dst[i] = (b == 255u) ? -1 : (int)b;
+}
+
 template <typename T>
 __global__ void k_reply_by_gid(int n_req, int v_lo, int v_hi, const int* __restrict__ req_gids,
                                const T* __restrict__ target_loc, T default_val,
@@ -336,6 +370,41 @@ bool device_halo_pull(const DeviceComm& dc, const DeviceVertexHalo& halo,
   return halo_pull_typed<int64_t>(dc, halo, d_loc_in, d_ext_out);
 }
 
+bool device_halo_pull_u8_i32(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                             const DevBuf<int>& d_loc_in, DevBuf<int>* d_ext_out) {
+  if (!d_ext_out || !halo.ready) return false;
+  cudaStream_t st = dc.stream;
+  int loc = halo.loc;
+  int ng = halo.n_ghost;
+  if (!d_ext_out->ensure((size_t)(loc + ng))) return false;
+  if (loc > 0) {
+    if (d_loc_in.len < (size_t)loc || !d_loc_in.ptr) return false;
+    if (cudaMemcpyAsync(d_ext_out->ptr, d_loc_in.ptr, (size_t)loc * sizeof(int),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (dc.nranks <= 1) return true;
+
+  int n_send = (int)halo.send_loc_idx.len;
+  DevBuf<uint8_t> d_send(dc), d_recv(dc);
+  if (n_send > 0) {
+    if (!d_send.ensure((size_t)n_send)) return false;
+    k_gather_i32_to_u8<<<grid_for(n_send), kBlockSize, 0, st>>>(n_send, halo.send_loc_idx.ptr,
+                                                                d_loc_in.ptr, d_send.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!device_alltoallv_known(dc, d_send, halo.send_cnt, halo.recv_cnt, d_recv,
+                              &halo.pull_2t_plan)) {
+    return false;
+  }
+  if (ng > 0 && d_recv.len == (size_t)ng) {
+    k_expand_u8_to_i32<<<grid_for(ng), kBlockSize, 0, st>>>(ng, d_recv.ptr, d_ext_out->ptr + loc);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  return true;
+}
+
 bool device_halo_push_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
                          const DevBuf<uint32_t>& d_ext_flags, DevBuf<uint32_t>* d_loc_flags) {
   if (!d_loc_flags || !halo.ready) return false;
@@ -370,6 +439,45 @@ bool device_halo_push_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
   int n_recv = (int)d_recv.len;
   if (n_recv > 0 && halo.send_loc_idx.len == (size_t)n_recv && loc > 0) {
     k_scatter_or_u32_from_i32<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+        n_recv, halo.send_loc_idx.ptr, d_recv.ptr, d_loc_flags->ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  return cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+bool device_halo_push_bool_or(const DeviceComm& dc, const DeviceVertexHalo& halo,
+                              const DevBuf<uint32_t>& d_ext_flags, DevBuf<uint32_t>* d_loc_flags) {
+  if (!d_loc_flags || !halo.ready) return false;
+  cudaStream_t st = dc.stream;
+  int loc = halo.loc;
+  int ng = halo.n_ghost;
+  if (!d_loc_flags->ensure((size_t)loc)) return false;
+  if (loc > 0 && d_ext_flags.len >= (size_t)loc) {
+    if (cudaMemcpyAsync(d_loc_flags->ptr, d_ext_flags.ptr, (size_t)loc * sizeof(uint32_t),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+      return false;
+    }
+  } else if (loc > 0) {
+    if (cudaMemsetAsync(d_loc_flags->ptr, 0, (size_t)loc * sizeof(uint32_t), st) != cudaSuccess) {
+      return false;
+    }
+  }
+  if (dc.nranks <= 1) return true;
+
+  DevBuf<uint8_t> d_send(dc), d_recv(dc);
+  if (ng > 0) {
+    if (d_ext_flags.len < (size_t)(loc + ng) || !d_ext_flags.ptr) return false;
+    if (!d_send.ensure((size_t)ng)) return false;
+    k_pack_u32_bool_to_u8<<<grid_for(ng), kBlockSize, 0, st>>>(ng, d_ext_flags.ptr + loc,
+                                                               d_send.ptr);
+    if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (!device_alltoallv_known(dc, d_send, halo.recv_cnt, halo.send_cnt, d_recv, &halo.push_2t_plan)) {
+    return false;
+  }
+  int n_recv = (int)d_recv.len;
+  if (n_recv > 0 && halo.send_loc_idx.len == (size_t)n_recv && loc > 0) {
+    k_scatter_or_u32_from_u8<<<grid_for(n_recv), kBlockSize, 0, st>>>(
         n_recv, halo.send_loc_idx.ptr, d_recv.ptr, d_loc_flags->ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
