@@ -118,9 +118,28 @@ bool select_bucket_prefix_step(const DeviceComm& dc, DeviceDistGraph* g, int ove
                                int64_t excess_w, bool gggp_mode, bool fallback_all,
                                const JetDegBuckets* buckets, int* moved_out);
 
+// Dirty-only boundary signature delta cache for 2-way refinement (u8 pk16 or i32 pk32).
+struct BisectSigCache {
+  ScratchBuf<uint8_t> d_prev_send_u8;
+  ScratchBuf<int> d_prev_send_i32;
+  ScratchBuf<int64_t> d_orig_sdisp, d_orig_rdisp;
+  ScratchBuf<uint8_t> d_dirty_flag;
+  int cache_state = 0;  // 0=uninit, 1=u8 primed, 2=i32 primed, -1=ineligible
+  int cache_cap = 0;
+  int cache_n_send = 0;
+  int cache_n_loc = 0;
+  int cache_nranks = 0;
+  const void* cache_dst_ptr = nullptr;
+
+  void invalidate() {
+    if (cache_state > 0) cache_state = 0;
+  }
+};
+
 bool sync_2way_loc_sigs(const DeviceComm& dc, DeviceDistGraph* g, int cap,
                         ScratchBuf<uint32_t>* out_loc_sig_pk, int64_t* opt_cut_out,
-                        const int* owned_ext = nullptr, bool fill_ghosts = false);
+                        const int* owned_ext = nullptr, bool fill_ghosts = false,
+                        BisectSigCache* sig_cache = nullptr);
 
 bool sync_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
                   std::vector<int64_t>* h_pw);

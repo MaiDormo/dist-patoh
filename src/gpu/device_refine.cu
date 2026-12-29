@@ -612,6 +612,148 @@ __global__ void k_scatter_boundary_loc_sigs8_u8(int n_recv,
   if (le >= 0) loc_sig_pk8[le] = recv_pk8[k];
 }
 
+__device__ __forceinline__ int dev_bisect_find_seg_i64(const int64_t* __restrict__ disp, int nranks,
+                                                       int64_t idx) {
+  int lo = 0, hi = nranks;
+  while (lo + 1 < hi) {
+    int mid = (lo + hi) >> 1;
+    if (disp[mid] <= idx)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+__global__ void k_bisect_u8_dirty_count(int n_send, int nranks, int cap,
+                                        const int64_t* __restrict__ sdisp,
+                                        const int* __restrict__ send_owned_idx,
+                                        const int* __restrict__ sig0, const int* __restrict__ sig1,
+                                        const uint8_t* __restrict__ prev_send,
+                                        uint8_t* __restrict__ dirty_flag,
+                                        int* __restrict__ dirty_cnt) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send) return;
+  int i = send_owned_idx[k];
+  int s0 = sig0[i];
+  int s1 = sig1[i];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  uint8_t pk8 = (uint8_t)(((uint32_t)s0 << 4) | (uint32_t)s1);
+  uint8_t d = (pk8 != prev_send[k]) ? 1u : 0u;
+  dirty_flag[k] = d;
+  if (d) {
+    int r = dev_bisect_find_seg_i64(sdisp, nranks, (int64_t)k);
+    atomicAdd(&dirty_cnt[r], 1);
+  }
+}
+
+__global__ void k_bisect_u8_dirty_pack(int n_send, int nranks, int cap,
+                                       const int64_t* __restrict__ sdisp,
+                                       const int* __restrict__ send_owned_idx,
+                                       const int* __restrict__ sig0, const int* __restrict__ sig1,
+                                       const uint8_t* __restrict__ dirty_flag,
+                                       int* __restrict__ dirty_cur,
+                                       uint8_t* __restrict__ prev_send,
+                                       int* __restrict__ out_packed) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send || !dirty_flag[k]) return;
+  int i = send_owned_idx[k];
+  int s0 = sig0[i];
+  int s1 = sig1[i];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  uint8_t pk8 = (uint8_t)(((uint32_t)s0 << 4) | (uint32_t)s1);
+  prev_send[k] = pk8;
+  int r = dev_bisect_find_seg_i64(sdisp, nranks, (int64_t)k);
+  int pos = atomicAdd(&dirty_cur[r], 1);
+  uint32_t slot = (uint32_t)(k - (int)sdisp[r]);
+  out_packed[pos] = (int)((slot << 8) | (uint32_t)pk8);
+}
+
+__global__ void k_bisect_u8_dirty_scatter(int n_recv, int nranks,
+                                          const int64_t* __restrict__ dirty_rdisp,
+                                          const int64_t* __restrict__ orig_rdisp,
+                                          const int* __restrict__ recv_loc_idx,
+                                          const int* __restrict__ recv_packed,
+                                          uint8_t* __restrict__ loc_sig_pk8) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n_recv) return;
+  int src = dev_bisect_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
+  uint32_t pk = (uint32_t)recv_packed[j];
+  int64_t idx = orig_rdisp[src] + (int64_t)(pk >> 8);
+  int le = recv_loc_idx[idx];
+  if (le >= 0) loc_sig_pk8[le] = (uint8_t)(pk & 0xffu);
+}
+
+__global__ void k_bisect_i32_dirty_count(int n_send, int nranks, int cap,
+                                         const int64_t* __restrict__ sdisp,
+                                         const int* __restrict__ send_owned_idx,
+                                         const int* __restrict__ sig0, const int* __restrict__ sig1,
+                                         const int* __restrict__ prev_send,
+                                         uint8_t* __restrict__ dirty_flag,
+                                         int* __restrict__ dirty_cnt) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send) return;
+  int i = send_owned_idx[k];
+  int s0 = sig0[i];
+  int s1 = sig1[i];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  int pk32 = (int)(((uint32_t)s0 << 16) | (uint32_t)s1);
+  uint8_t d = (pk32 != prev_send[k]) ? 1u : 0u;
+  dirty_flag[k] = d;
+  if (d) {
+    int r = dev_bisect_find_seg_i64(sdisp, nranks, (int64_t)k);
+    atomicAdd(&dirty_cnt[r], 1);
+  }
+}
+
+__global__ void k_bisect_i32_dirty_pack(int n_send, int nranks, int cap,
+                                        const int64_t* __restrict__ sdisp,
+                                        const int* __restrict__ send_owned_idx,
+                                        const int* __restrict__ sig0, const int* __restrict__ sig1,
+                                        const uint8_t* __restrict__ dirty_flag,
+                                        int* __restrict__ dirty_cur, int* __restrict__ prev_send,
+                                        int64_t* __restrict__ out_packed) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send || !dirty_flag[k]) return;
+  int i = send_owned_idx[k];
+  int s0 = sig0[i];
+  int s1 = sig1[i];
+  if (s0 < 0) s0 = 0;
+  if (s0 > cap) s0 = cap;
+  if (s1 < 0) s1 = 0;
+  if (s1 > cap) s1 = cap;
+  int pk32 = (int)(((uint32_t)s0 << 16) | (uint32_t)s1);
+  prev_send[k] = pk32;
+  int r = dev_bisect_find_seg_i64(sdisp, nranks, (int64_t)k);
+  int pos = atomicAdd(&dirty_cur[r], 1);
+  uint32_t slot = (uint32_t)(k - (int)sdisp[r]);
+  out_packed[pos] = (int64_t)(((uint64_t)slot << 32) | (uint64_t)(uint32_t)pk32);
+}
+
+__global__ void k_bisect_i32_dirty_scatter(int n_recv, int nranks,
+                                           const int64_t* __restrict__ dirty_rdisp,
+                                           const int64_t* __restrict__ orig_rdisp,
+                                           const int* __restrict__ recv_loc_idx,
+                                           const int64_t* __restrict__ recv_packed,
+                                           uint32_t* __restrict__ loc_sig_pk) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n_recv) return;
+  int src = dev_bisect_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
+  uint64_t pk = (uint64_t)recv_packed[j];
+  int64_t idx = orig_rdisp[src] + (int64_t)(pk >> 32);
+  int le = recv_loc_idx[idx];
+  if (le >= 0) loc_sig_pk[le] = (uint32_t)(pk & 0xffffffffu);
+}
+
 __global__ void k_pack_hub_s01_send_u8(int n, int cap, const int* __restrict__ send_idx,
                                        const int* __restrict__ loc_s0,
                                        const int* __restrict__ loc_s1,
@@ -1216,7 +1358,8 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
                          const int* owned_ext = nullptr,
                          ScratchBuf<uint32_t>* opt_loc_sig_pk = nullptr,
                          bool fill_ghosts = true,
-                         ScratchBuf<uint8_t>* opt_loc_sig_pk16 = nullptr);
+                         ScratchBuf<uint8_t>* opt_loc_sig_pk16 = nullptr,
+                         gpu::detail::BisectSigCache* sig_cache = nullptr);
 
 template <bool kPfanout, bool kUsePk16>
 __global__ void k_jet_eval_gains_chunk(
@@ -1562,7 +1705,7 @@ bool reduce_hub_2way_sigs(const gpu::DeviceComm& dc, const gpu::DeviceDistGraph&
 bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_gain,
                   uint64_t round_seed, int p_q10, int bins, const JetDegBuckets* buckets,
                   const int* owned_ext, int* moved_out, ScratchBuf<uint8_t>* opt_pk16 = nullptr,
-                  int* opt_pk16_bins = nullptr) {
+                  int* opt_pk16_bins = nullptr, gpu::detail::BisectSigCache* sig_cache = nullptr) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   if (g->n <= 1) return true;
@@ -1573,7 +1716,7 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
   if (opt_pk16 && opt_pk16_bins) {
     if (*opt_pk16_bins < req_bins) {
       if (!refresh_ghosts_impl(dc, g, req_bins, nullptr, owned_ext, nullptr, /*fill_ghosts=*/false,
-                               opt_pk16)) {
+                               opt_pk16, sig_cache)) {
         return false;
       }
       *opt_pk16_bins = req_bins;
@@ -1694,7 +1837,8 @@ bool run_jet_wave(const gpu::DeviceComm& dc, gpu::DeviceDistGraph* g, int min_ga
 
 bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int64_t* opt_cut_out,
                          const int* owned_ext, ScratchBuf<uint32_t>* opt_loc_sig_pk,
-                         bool fill_ghosts, ScratchBuf<uint8_t>* opt_loc_sig_pk16) {
+                         bool fill_ghosts, ScratchBuf<uint8_t>* opt_loc_sig_pk16,
+                         gpu::detail::BisectSigCache* sig_cache) {
   StageSlot rs = stage_slot(&StageAcc::refresh_ms, &StageAcc::n_refresh);
   StageClock refresh_clk(rs.ms, rs.n);
   if (!g) return false;
@@ -1750,13 +1894,21 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
 
   int n_loc_nets = g->n_loc_nets;
   const bool use_pk16 = (!opt_loc_sig_pk && cap <= 15);
+  const int want_cache_state = use_pk16 ? 1 : 2;
+  const bool persist_dst = use_pk16 ? (opt_loc_sig_pk16 != nullptr) : (opt_loc_sig_pk != nullptr);
+  const bool use_dirty =
+      (dc.nranks > 1 && sig_cache != nullptr && persist_dst &&
+       sig_cache->cache_state == want_cache_state && sig_cache->cache_cap == cap &&
+       sig_cache->cache_nranks == dc.nranks);
+
   ScratchBuf<uint32_t> local_sig_pk_buf;
   ScratchBuf<uint8_t> local_sig_pk16_buf;
   ScratchBuf<uint32_t>& d_loc_sig_pk = opt_loc_sig_pk ? *opt_loc_sig_pk : local_sig_pk_buf;
   ScratchBuf<uint8_t>& d_loc_sig_pk16 = opt_loc_sig_pk16 ? *opt_loc_sig_pk16 : local_sig_pk16_buf;
   if (n_loc_nets > 0) {
     if (use_pk16) {
-      if (!d_loc_sig_pk16.ensure((size_t)n_loc_nets, st) ||
+      if (!d_loc_sig_pk16.ensure((size_t)n_loc_nets, st)) return false;
+      if (!use_dirty &&
           cudaMemsetAsync(d_loc_sig_pk16.ptr, 0, (size_t)n_loc_nets * sizeof(uint8_t), st) !=
               cudaSuccess) {
         return false;
@@ -1768,7 +1920,8 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
         if (cudaGetLastError() != cudaSuccess) return false;
       }
     } else {
-      if (!d_loc_sig_pk.ensure((size_t)n_loc_nets, st) ||
+      if (!d_loc_sig_pk.ensure((size_t)n_loc_nets, st)) return false;
+      if (!use_dirty &&
           cudaMemsetAsync(d_loc_sig_pk.ptr, 0, (size_t)n_loc_nets * sizeof(uint32_t), st) !=
               cudaSuccess) {
         return false;
@@ -1785,52 +1938,232 @@ bool refresh_ghosts_impl(const DeviceComm& dc, DeviceDistGraph* g, int bins, int
     if (opt_loc_sig_pk16) opt_loc_sig_pk16->reset();
   }
 
-  // Push boundary owned nets with the precomputed alltoallv plan.
+  // Push boundary owned nets with the precomputed alltoallv plan (or dirty-only delta when primed).
   if (dc.nranks > 1) {
     int n_send = (int)g->net_send_owned_idx.len;
     if (use_pk16) {
-      gpu::DevBuf<uint8_t> d_send_u8(dc), d_recv_u8(dc);
-      if (n_send > 0) {
-        if (!d_send_u8.ensure((size_t)n_send)) return false;
-        k_pack_boundary_owned_sigs8<<<grid_for(n_send), kBlockSize, 0, st>>>(
-            n_send, cap, g->net_send_owned_idx.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
-            d_send_u8.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-      }
-      {
-        gpu::ScopedCommTag _ct("bisect_net_sigs_u8");
-        if (!gpu::device_alltoallv_known(dc, d_send_u8, g->net_send_cnt, g->net_recv_cnt, d_recv_u8,
-                                         &g->net_fwd_2t_plan)) {
-          return false;
+      if (use_dirty) {
+        std::vector<int64_t> dirty_sc((size_t)dc.nranks, 0), dirty_rc;
+        gpu::DevBuf<int> d_dirty_send(dc), d_dirty_recv(dc);
+        if (n_send > 0) {
+          ScratchBuf<int> d_dcnt, d_dcur;
+          if (!d_dcnt.ensure((size_t)dc.nranks, st) ||
+              cudaMemsetAsync(d_dcnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
+              !sig_cache->d_dirty_flag.ensure((size_t)n_send, st)) {
+            return false;
+          }
+          k_bisect_u8_dirty_count<<<grid_for(n_send), kBlockSize, 0, st>>>(
+              n_send, dc.nranks, cap, sig_cache->d_orig_sdisp.ptr, g->net_send_owned_idx.ptr,
+              g->owned_sig0.ptr, g->owned_sig1.ptr, sig_cache->d_prev_send_u8.ptr,
+              sig_cache->d_dirty_flag.ptr, d_dcnt.ptr);
+          std::vector<int> h_dcnt;
+          if (cudaGetLastError() != cudaSuccess || !d_dcnt.download(h_dcnt)) return false;
+          std::vector<int> h_ddisp((size_t)dc.nranks, 0);
+          int tot_dirty = 0;
+          for (int r = 0; r < dc.nranks; ++r) {
+            h_ddisp[(size_t)r] = tot_dirty;
+            dirty_sc[(size_t)r] = (int64_t)h_dcnt[(size_t)r];
+            tot_dirty += h_dcnt[(size_t)r];
+          }
+          if (tot_dirty > 0) {
+            if (!d_dcur.upload(h_ddisp, st) || !d_dirty_send.ensure((size_t)tot_dirty)) {
+              return false;
+            }
+            k_bisect_u8_dirty_pack<<<grid_for(n_send), kBlockSize, 0, st>>>(
+                n_send, dc.nranks, cap, sig_cache->d_orig_sdisp.ptr, g->net_send_owned_idx.ptr,
+                g->owned_sig0.ptr, g->owned_sig1.ptr, sig_cache->d_dirty_flag.ptr, d_dcur.ptr,
+                sig_cache->d_prev_send_u8.ptr, d_dirty_send.ptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+          }
         }
-      }
-      int n_recv = (int)d_recv_u8.len;
-      if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
-        k_scatter_boundary_loc_sigs8_u8<<<grid_for(n_recv), kBlockSize, 0, st>>>(
-            n_recv, g->net_recv_loc_idx.ptr, d_recv_u8.ptr, d_loc_sig_pk16.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
+        {
+          gpu::ScopedCommTag _ct("bisect_net_sigs_u8_dirty");
+          if (!gpu::device_alltoallv(dc, d_dirty_send, dirty_sc, d_dirty_recv, dirty_rc)) {
+            return false;
+          }
+        }
+        int64_t tot_rdirty = 0;
+        std::vector<int64_t> h_drdisp((size_t)dc.nranks + 1, 0);
+        for (int r = 0; r < dc.nranks; ++r) {
+          h_drdisp[(size_t)r] = tot_rdirty;
+          tot_rdirty += dirty_rc[(size_t)r];
+        }
+        h_drdisp[(size_t)dc.nranks] = tot_rdirty;
+        if (tot_rdirty > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len > 0) {
+          ScratchBuf<int64_t> d_drdisp;
+          if (!d_drdisp.upload(h_drdisp, st)) return false;
+          k_bisect_u8_dirty_scatter<<<grid_for(tot_rdirty), kBlockSize, 0, st>>>(
+              (int)tot_rdirty, dc.nranks, d_drdisp.ptr, sig_cache->d_orig_rdisp.ptr,
+              g->net_recv_loc_idx.ptr, d_dirty_recv.ptr, d_loc_sig_pk16.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      } else {
+        gpu::DevBuf<uint8_t> d_send_u8(dc), d_recv_u8(dc);
+        if (n_send > 0) {
+          if (!d_send_u8.ensure((size_t)n_send)) return false;
+          k_pack_boundary_owned_sigs8<<<grid_for(n_send), kBlockSize, 0, st>>>(
+              n_send, cap, g->net_send_owned_idx.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
+              d_send_u8.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+        {
+          gpu::ScopedCommTag _ct("bisect_net_sigs_u8");
+          if (!gpu::device_alltoallv_known(dc, d_send_u8, g->net_send_cnt, g->net_recv_cnt,
+                                           d_recv_u8, &g->net_fwd_2t_plan)) {
+            return false;
+          }
+        }
+        int n_recv = (int)d_recv_u8.len;
+        if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
+          k_scatter_boundary_loc_sigs8_u8<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+              n_recv, g->net_recv_loc_idx.ptr, d_recv_u8.ptr, d_loc_sig_pk16.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+        if (sig_cache && persist_dst && sig_cache->cache_state != -1) {
+          int loc_ok = 1;
+          for (int r = 0; r < dc.nranks; ++r) {
+            if (g->net_send_cnt[(size_t)r] >= (1LL << 24)) loc_ok = 0;
+          }
+          int loc_v[2] = {loc_ok, -n_send};
+          int glob_v[2] = {loc_ok, -n_send};
+          {
+            gpu::ScopedMpiCtrlProf _mp(dc);
+            MPI_Allreduce(loc_v, glob_v, 2, MPI_INT, MPI_MIN, dc.comm);
+          }
+          if (glob_v[0] && -glob_v[1] >= 4096) {
+            std::vector<int64_t> hs((size_t)dc.nranks + 1, 0), hr((size_t)dc.nranks + 1, 0);
+            for (int r = 0; r < dc.nranks; ++r) {
+              hs[(size_t)r + 1] = hs[(size_t)r] + g->net_send_cnt[(size_t)r];
+              hr[(size_t)r + 1] = hr[(size_t)r] + g->net_recv_cnt[(size_t)r];
+            }
+            if (!sig_cache->d_orig_sdisp.upload(hs, st) ||
+                !sig_cache->d_orig_rdisp.upload(hr, st) ||
+                !sig_cache->d_prev_send_u8.ensure((size_t)n_send, st) ||
+                (n_send > 0 && cudaMemcpyAsync(sig_cache->d_prev_send_u8.ptr, d_send_u8.ptr,
+                                               (size_t)n_send, cudaMemcpyDeviceToDevice, st) !=
+                                   cudaSuccess)) {
+              return false;
+            }
+            sig_cache->cache_state = 1;
+            sig_cache->cache_cap = cap;
+            sig_cache->cache_n_send = n_send;
+            sig_cache->cache_n_loc = n_loc_nets;
+            sig_cache->cache_nranks = dc.nranks;
+            sig_cache->cache_dst_ptr = d_loc_sig_pk16.ptr;
+          } else {
+            sig_cache->cache_state = -1;
+          }
+        }
       }
     } else {
-      gpu::DevBuf<int> d_send_pk(dc), d_recv_pk(dc);
-      if (n_send > 0) {
-        if (!d_send_pk.ensure((size_t)n_send)) return false;
-        k_pack_boundary_owned_sigs<<<grid_for(n_send), kBlockSize, 0, st>>>(
-            n_send, cap, g->net_send_owned_idx.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
-            d_send_pk.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
-      }
-      {
-        gpu::ScopedCommTag _ct("bisect_net_sigs_i32");
-        if (!gpu::device_alltoallv_known(dc, d_send_pk, g->net_send_cnt, g->net_recv_cnt, d_recv_pk,
-                                         &g->net_fwd_2t_plan)) {
-          return false;
+      if (use_dirty) {
+        std::vector<int64_t> dirty_sc((size_t)dc.nranks, 0), dirty_rc;
+        gpu::DevBuf<int64_t> d_dirty_send(dc), d_dirty_recv(dc);
+        if (n_send > 0) {
+          ScratchBuf<int> d_dcnt, d_dcur;
+          if (!d_dcnt.ensure((size_t)dc.nranks, st) ||
+              cudaMemsetAsync(d_dcnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
+              !sig_cache->d_dirty_flag.ensure((size_t)n_send, st)) {
+            return false;
+          }
+          k_bisect_i32_dirty_count<<<grid_for(n_send), kBlockSize, 0, st>>>(
+              n_send, dc.nranks, cap, sig_cache->d_orig_sdisp.ptr, g->net_send_owned_idx.ptr,
+              g->owned_sig0.ptr, g->owned_sig1.ptr, sig_cache->d_prev_send_i32.ptr,
+              sig_cache->d_dirty_flag.ptr, d_dcnt.ptr);
+          std::vector<int> h_dcnt;
+          if (cudaGetLastError() != cudaSuccess || !d_dcnt.download(h_dcnt)) return false;
+          std::vector<int> h_ddisp((size_t)dc.nranks, 0);
+          int tot_dirty = 0;
+          for (int r = 0; r < dc.nranks; ++r) {
+            h_ddisp[(size_t)r] = tot_dirty;
+            dirty_sc[(size_t)r] = (int64_t)h_dcnt[(size_t)r];
+            tot_dirty += h_dcnt[(size_t)r];
+          }
+          if (tot_dirty > 0) {
+            if (!d_dcur.upload(h_ddisp, st) || !d_dirty_send.ensure((size_t)tot_dirty)) {
+              return false;
+            }
+            k_bisect_i32_dirty_pack<<<grid_for(n_send), kBlockSize, 0, st>>>(
+                n_send, dc.nranks, cap, sig_cache->d_orig_sdisp.ptr, g->net_send_owned_idx.ptr,
+                g->owned_sig0.ptr, g->owned_sig1.ptr, sig_cache->d_dirty_flag.ptr, d_dcur.ptr,
+                sig_cache->d_prev_send_i32.ptr, d_dirty_send.ptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+          }
         }
-      }
-      int n_recv = (int)d_recv_pk.len;
-      if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
-        k_scatter_boundary_loc_sigs<<<grid_for(n_recv), kBlockSize, 0, st>>>(
-            n_recv, g->net_recv_loc_idx.ptr, d_recv_pk.ptr, d_loc_sig_pk.ptr);
-        if (cudaGetLastError() != cudaSuccess) return false;
+        {
+          gpu::ScopedCommTag _ct("bisect_net_sigs_i32_dirty");
+          if (!gpu::device_alltoallv(dc, d_dirty_send, dirty_sc, d_dirty_recv, dirty_rc)) {
+            return false;
+          }
+        }
+        int64_t tot_rdirty = 0;
+        std::vector<int64_t> h_drdisp((size_t)dc.nranks + 1, 0);
+        for (int r = 0; r < dc.nranks; ++r) {
+          h_drdisp[(size_t)r] = tot_rdirty;
+          tot_rdirty += dirty_rc[(size_t)r];
+        }
+        h_drdisp[(size_t)dc.nranks] = tot_rdirty;
+        if (tot_rdirty > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len > 0) {
+          ScratchBuf<int64_t> d_drdisp;
+          if (!d_drdisp.upload(h_drdisp, st)) return false;
+          k_bisect_i32_dirty_scatter<<<grid_for(tot_rdirty), kBlockSize, 0, st>>>(
+              (int)tot_rdirty, dc.nranks, d_drdisp.ptr, sig_cache->d_orig_rdisp.ptr,
+              g->net_recv_loc_idx.ptr, d_dirty_recv.ptr, d_loc_sig_pk.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+      } else {
+        gpu::DevBuf<int> d_send_pk(dc), d_recv_pk(dc);
+        if (n_send > 0) {
+          if (!d_send_pk.ensure((size_t)n_send)) return false;
+          k_pack_boundary_owned_sigs<<<grid_for(n_send), kBlockSize, 0, st>>>(
+              n_send, cap, g->net_send_owned_idx.ptr, g->owned_sig0.ptr, g->owned_sig1.ptr,
+              d_send_pk.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+        {
+          gpu::ScopedCommTag _ct("bisect_net_sigs_i32");
+          if (!gpu::device_alltoallv_known(dc, d_send_pk, g->net_send_cnt, g->net_recv_cnt,
+                                           d_recv_pk, &g->net_fwd_2t_plan)) {
+            return false;
+          }
+        }
+        int n_recv = (int)d_recv_pk.len;
+        if (n_recv > 0 && n_loc_nets > 0 && g->net_recv_loc_idx.len == (size_t)n_recv) {
+          k_scatter_boundary_loc_sigs<<<grid_for(n_recv), kBlockSize, 0, st>>>(
+              n_recv, g->net_recv_loc_idx.ptr, d_recv_pk.ptr, d_loc_sig_pk.ptr);
+          if (cudaGetLastError() != cudaSuccess) return false;
+        }
+        if (sig_cache && persist_dst && sig_cache->cache_state != -1) {
+          int max_n_send = n_send;
+          {
+            gpu::ScopedMpiCtrlProf _mp(dc);
+            MPI_Allreduce(&n_send, &max_n_send, 1, MPI_INT, MPI_MAX, dc.comm);
+          }
+          if (max_n_send >= 1024) {
+            std::vector<int64_t> hs((size_t)dc.nranks + 1, 0), hr((size_t)dc.nranks + 1, 0);
+            for (int r = 0; r < dc.nranks; ++r) {
+              hs[(size_t)r + 1] = hs[(size_t)r] + g->net_send_cnt[(size_t)r];
+              hr[(size_t)r + 1] = hr[(size_t)r] + g->net_recv_cnt[(size_t)r];
+            }
+            if (!sig_cache->d_orig_sdisp.upload(hs, st) ||
+                !sig_cache->d_orig_rdisp.upload(hr, st) ||
+                !sig_cache->d_prev_send_i32.ensure((size_t)n_send, st) ||
+                (n_send > 0 &&
+                 cudaMemcpyAsync(sig_cache->d_prev_send_i32.ptr, d_send_pk.ptr,
+                                 (size_t)n_send * sizeof(int), cudaMemcpyDeviceToDevice, st) !=
+                     cudaSuccess)) {
+              return false;
+            }
+            sig_cache->cache_state = 2;
+            sig_cache->cache_cap = cap;
+            sig_cache->cache_n_send = n_send;
+            sig_cache->cache_n_loc = n_loc_nets;
+            sig_cache->cache_nranks = dc.nranks;
+            sig_cache->cache_dst_ptr = d_loc_sig_pk.ptr;
+          } else {
+            sig_cache->cache_state = -1;
+          }
+        }
       }
     }
     if (cudaStreamSynchronize(st) != cudaSuccess) return false;
@@ -1906,8 +2239,9 @@ bool build_jet_deg_buckets(cudaStream_t st, int loc, const int64_t* inc_ptr, Jet
 
 bool sync_2way_loc_sigs(const DeviceComm& dc, DeviceDistGraph* g, int cap,
                         ScratchBuf<uint32_t>* out_loc_sig_pk, int64_t* opt_cut_out,
-                        const int* owned_ext, bool fill_ghosts) {
-  return refresh_ghosts_impl(dc, g, cap, opt_cut_out, owned_ext, out_loc_sig_pk, fill_ghosts);
+                        const int* owned_ext, bool fill_ghosts, BisectSigCache* sig_cache) {
+  return refresh_ghosts_impl(dc, g, cap, opt_cut_out, owned_ext, out_loc_sig_pk, fill_ghosts,
+                             nullptr, sig_cache);
 }
 
 bool build_owned_ext_scratch(const DeviceComm& dc, const DeviceDistGraph& g,
@@ -2369,7 +2703,8 @@ bool device_refresh_ghosts(const DeviceComm& dc, DeviceDistGraph* g, int bins) {
 bool rebalance_with_buckets(const DeviceComm& dc, DeviceDistGraph* g, const RefineParams& params,
                             const JetDegBuckets* buckets, const int* owned_ext, int* moved_out,
                             ScratchBuf<uint8_t>* opt_pk16 = nullptr,
-                            int* opt_pk16_bins = nullptr) {
+                            int* opt_pk16_bins = nullptr,
+                            detail::BisectSigCache* sig_cache = nullptr) {
   if (!g) return false;
   if (moved_out) *moved_out = 0;
   if (g->n <= 1) return true;
@@ -2390,7 +2725,7 @@ bool rebalance_with_buckets(const DeviceComm& dc, DeviceDistGraph* g, const Refi
   if (opt_pk16 && opt_pk16_bins) {
     if (*opt_pk16_bins < kDefaultGhostBins) {
       if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, owned_ext, nullptr,
-                               /*fill_ghosts=*/false, opt_pk16)) {
+                               /*fill_ghosts=*/false, opt_pk16, sig_cache)) {
         return false;
       }
       *opt_pk16_bins = kDefaultGhostBins;
@@ -2426,10 +2761,11 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
   if (!build_owned_ext_scratch(dc, *g, &d_owned_ext)) return false;
 
   ScratchBuf<uint8_t> d_pk16;
+  detail::BisectSigCache sig_cache;
   int pk16_bins = 0;
   int64_t w0 = 0, w1 = 0, best_cut = 0;
   if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, &best_cut, d_owned_ext.ptr, nullptr,
-                           /*fill_ghosts=*/false, &d_pk16) ||
+                           /*fill_ghosts=*/false, &d_pk16, &sig_cache) ||
       !device_part_weights(dc, *g, &w0, &w1)) {
     return false;
   }
@@ -2472,14 +2808,14 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
     int round_moved = 0, mv = 0;
     if (!run_jet_wave(dc, g, explore ? neg_floor : 1, params.seed ^ ((uint64_t)(r + 1) * 0x9e37ull),
                       p_q10, ghost_bins, &deg_buckets, d_owned_ext.ptr, &mv, &d_pk16,
-                      &pk16_bins)) {
+                      &pk16_bins, &sig_cache)) {
       return false;
     }
     round_moved += mv;
     if (mv > 0 || !cur_bal) {
       int rmv = 0;
       if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv, &d_pk16,
-                                  &pk16_bins)) {
+                                  &pk16_bins, &sig_cache)) {
         return false;
       }
       round_moved += rmv;
@@ -2489,14 +2825,14 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
       int am = 0;
       if (!run_jet_wave(dc, g, 1, params.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull), 1024,
                         kDefaultGhostBins, &deg_buckets, d_owned_ext.ptr, &am, &d_pk16,
-                        &pk16_bins)) {
+                        &pk16_bins, &sig_cache)) {
         return false;
       }
       round_moved += am;
       if (am == 0) break;
       int rmv = 0;
       if (!rebalance_with_buckets(dc, g, params, &deg_buckets, d_owned_ext.ptr, &rmv, &d_pk16,
-                                  &pk16_bins)) {
+                                  &pk16_bins, &sig_cache)) {
         return false;
       }
       round_moved += rmv;
@@ -2507,7 +2843,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
     if (round_moved > 0) {
       part_is_best = false;
       if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, &cur_cut, d_owned_ext.ptr, nullptr,
-                               /*fill_ghosts=*/false, &d_pk16) ||
+                               /*fill_ghosts=*/false, &d_pk16, &sig_cache) ||
           !device_part_weights(dc, *g, &w0, &w1)) {
         return false;
       }
@@ -2554,7 +2890,7 @@ bool device_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, const RefinePar
   }
   if (pk16_bins < kDefaultGhostBins) {
     if (!refresh_ghosts_impl(dc, g, kDefaultGhostBins, nullptr, d_owned_ext.ptr, nullptr,
-                             /*fill_ghosts=*/false, &d_pk16)) {
+                             /*fill_ghosts=*/false, &d_pk16, &sig_cache)) {
       return false;
     }
   }

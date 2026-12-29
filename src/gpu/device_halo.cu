@@ -78,6 +78,69 @@ __global__ void k_gather_i32_to_u8(int n, const int* __restrict__ idx,
   dst[i] = (v < 0) ? (uint8_t)255u : (uint8_t)(v & 0xff);
 }
 
+__device__ __forceinline__ int dev_halo_find_seg_i64(const int64_t* __restrict__ disp, int nranks,
+                                                       int64_t idx) {
+  int lo = 0, hi = nranks;
+  while (lo + 1 < hi) {
+    int mid = (lo + hi) >> 1;
+    if (disp[mid] <= idx)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+__global__ void k_halo_u8_dirty_count(int n_send, int nranks, const int64_t* __restrict__ sdisp,
+                                      const int* __restrict__ send_loc_idx,
+                                      const int* __restrict__ loc_in,
+                                      const uint8_t* __restrict__ prev_send,
+                                      uint8_t* __restrict__ dirty_flag,
+                                      int* __restrict__ dirty_cnt) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send) return;
+  int li = send_loc_idx[k];
+  int v = (li >= 0) ? loc_in[li] : -1;
+  uint8_t b = (v < 0) ? (uint8_t)255u : (uint8_t)(v & 0xff);
+  uint8_t d = (b != prev_send[k]) ? 1u : 0u;
+  dirty_flag[k] = d;
+  if (d) {
+    int r = dev_halo_find_seg_i64(sdisp, nranks, (int64_t)k);
+    atomicAdd(&dirty_cnt[r], 1);
+  }
+}
+
+__global__ void k_halo_u8_dirty_pack(int n_send, int nranks, const int64_t* __restrict__ sdisp,
+                                     const int* __restrict__ send_loc_idx,
+                                     const int* __restrict__ loc_in,
+                                     const uint8_t* __restrict__ dirty_flag,
+                                     int* __restrict__ dirty_cur, uint8_t* __restrict__ prev_send,
+                                     int* __restrict__ out_packed) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_send || !dirty_flag[k]) return;
+  int li = send_loc_idx[k];
+  int v = (li >= 0) ? loc_in[li] : -1;
+  uint8_t b = (v < 0) ? (uint8_t)255u : (uint8_t)(v & 0xff);
+  int r = dev_halo_find_seg_i64(sdisp, nranks, (int64_t)k);
+  int pos = atomicAdd(&dirty_cur[r], 1);
+  uint32_t slot = (uint32_t)(k - (int)sdisp[r]);
+  out_packed[pos] = (int)((slot << 8) | (uint32_t)b);
+  prev_send[k] = b;
+}
+
+__global__ void k_halo_u8_dirty_scatter(int n_recv, int nranks,
+                                        const int64_t* __restrict__ dirty_rdisp,
+                                        const int64_t* __restrict__ orig_rdisp,
+                                        const int* __restrict__ recv_packed,
+                                        uint8_t* __restrict__ prev_ghost) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= n_recv) return;
+  int src = dev_halo_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
+  uint32_t pk = (uint32_t)recv_packed[j];
+  int64_t idx = orig_rdisp[src] + (int64_t)(pk >> 8);
+  prev_ghost[idx] = (uint8_t)(pk & 0xffu);
+}
+
 __global__ void k_expand_u8_to_i32(int n, const uint8_t* __restrict__ src,
                                    int* __restrict__ dst) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -424,6 +487,65 @@ bool device_halo_pull_u8_i32(const DeviceComm& dc, const DeviceVertexHalo& halo,
   if (dc.nranks <= 1) return true;
 
   int n_send = (int)halo.send_loc_idx.len;
+  const bool use_dirty =
+      (halo.part_cache_state == 1 && halo.part_cache_nranks == dc.nranks &&
+       halo.part_prev_send.len == (size_t)n_send && halo.part_prev_ghost.len == (size_t)ng);
+
+  if (use_dirty) {
+    std::vector<int64_t> dirty_sc((size_t)dc.nranks, 0), dirty_rc;
+    DevBuf<int> d_dirty_send(dc), d_dirty_recv(dc);
+    if (n_send > 0) {
+      ScratchBuf<int> d_dcnt, d_dcur;
+      ScratchBuf<uint8_t> d_dflag;
+      if (!d_dcnt.ensure((size_t)dc.nranks, st) ||
+          cudaMemsetAsync(d_dcnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess ||
+          !d_dflag.ensure((size_t)n_send, st)) {
+        return false;
+      }
+      k_halo_u8_dirty_count<<<grid_for(n_send), kBlockSize, 0, st>>>(
+          n_send, dc.nranks, halo.part_sdisp.ptr, halo.send_loc_idx.ptr, d_loc_in.ptr,
+          halo.part_prev_send.ptr, d_dflag.ptr, d_dcnt.ptr);
+      std::vector<int> h_dcnt;
+      if (cudaGetLastError() != cudaSuccess || !d_dcnt.download(h_dcnt)) return false;
+      std::vector<int> h_ddisp((size_t)dc.nranks, 0);
+      int tot_dirty = 0;
+      for (int r = 0; r < dc.nranks; ++r) {
+        h_ddisp[(size_t)r] = tot_dirty;
+        dirty_sc[(size_t)r] = (int64_t)h_dcnt[(size_t)r];
+        tot_dirty += h_dcnt[(size_t)r];
+      }
+      if (tot_dirty > 0) {
+        if (!d_dcur.upload(h_ddisp, st) || !d_dirty_send.ensure((size_t)tot_dirty)) return false;
+        k_halo_u8_dirty_pack<<<grid_for(n_send), kBlockSize, 0, st>>>(
+            n_send, dc.nranks, halo.part_sdisp.ptr, halo.send_loc_idx.ptr, d_loc_in.ptr,
+            d_dflag.ptr, d_dcur.ptr, halo.part_prev_send.ptr, d_dirty_send.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    }
+    if (!device_alltoallv(dc, d_dirty_send, dirty_sc, d_dirty_recv, dirty_rc)) return false;
+    int64_t tot_rdirty = 0;
+    std::vector<int64_t> h_drdisp((size_t)dc.nranks + 1, 0);
+    for (int r = 0; r < dc.nranks; ++r) {
+      h_drdisp[(size_t)r] = tot_rdirty;
+      tot_rdirty += dirty_rc[(size_t)r];
+    }
+    h_drdisp[(size_t)dc.nranks] = tot_rdirty;
+    if (tot_rdirty > 0 && ng > 0) {
+      ScratchBuf<int64_t> d_drdisp;
+      if (!d_drdisp.upload(h_drdisp, st)) return false;
+      k_halo_u8_dirty_scatter<<<grid_for(tot_rdirty), kBlockSize, 0, st>>>(
+          (int)tot_rdirty, dc.nranks, d_drdisp.ptr, halo.part_rdisp.ptr, d_dirty_recv.ptr,
+          halo.part_prev_ghost.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (ng > 0) {
+      k_expand_u8_to_i32<<<grid_for(ng), kBlockSize, 0, st>>>(ng, halo.part_prev_ghost.ptr,
+                                                              d_ext_out->ptr + loc);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+  }
+
   DevBuf<uint8_t> d_send(dc), d_recv(dc);
   if (n_send > 0) {
     if (!d_send.ensure((size_t)n_send)) return false;
@@ -438,6 +560,38 @@ bool device_halo_pull_u8_i32(const DeviceComm& dc, const DeviceVertexHalo& halo,
   if (ng > 0 && d_recv.len == (size_t)ng) {
     k_expand_u8_to_i32<<<grid_for(ng), kBlockSize, 0, st>>>(ng, d_recv.ptr, d_ext_out->ptr + loc);
     if (cudaGetLastError() != cudaSuccess) return false;
+  }
+  if (halo.part_cache_state == 0) {
+    int loc_ok = 1;
+    for (int r = 0; r < dc.nranks; ++r) {
+      if (halo.send_cnt[(size_t)r] >= (1LL << 24)) loc_ok = 0;
+    }
+    int loc_v[2] = {loc_ok, -n_send};
+    int glob_v[2] = {loc_ok, -n_send};
+    {
+      ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(loc_v, glob_v, 2, MPI_INT, MPI_MIN, dc.comm);
+    }
+    int all_ok = glob_v[0];
+    int max_n_send = -glob_v[1];
+    if (all_ok && max_n_send >= 4096) {
+      std::vector<int64_t> hs((size_t)dc.nranks + 1, 0), hr((size_t)dc.nranks + 1, 0);
+      for (int r = 0; r < dc.nranks; ++r) {
+        hs[(size_t)r + 1] = hs[(size_t)r] + halo.send_cnt[(size_t)r];
+        hr[(size_t)r + 1] = hr[(size_t)r] + halo.recv_cnt[(size_t)r];
+      }
+      if (halo.part_sdisp.upload(hs) && halo.part_rdisp.upload(hr) &&
+          halo.part_prev_send.ensure((size_t)n_send) && halo.part_prev_ghost.ensure((size_t)ng) &&
+          (n_send == 0 || cudaMemcpyAsync(halo.part_prev_send.ptr, d_send.ptr, (size_t)n_send,
+                                          cudaMemcpyDeviceToDevice, st) == cudaSuccess) &&
+          (ng == 0 || cudaMemcpyAsync(halo.part_prev_ghost.ptr, d_recv.ptr, (size_t)ng,
+                                      cudaMemcpyDeviceToDevice, st) == cudaSuccess)) {
+        halo.part_cache_state = 1;
+        halo.part_cache_nranks = dc.nranks;
+      }
+    } else {
+      halo.part_cache_state = -1;
+    }
   }
   return true;
 }

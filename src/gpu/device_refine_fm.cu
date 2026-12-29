@@ -1297,7 +1297,9 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
   int64_t best_w0 = 0, best_w1 = 0, best_cut = 0;
   ScratchBuf<uint32_t> d_loc_sig_pk, d_best_sig_pk;
-  if (!sync_2way_loc_sigs(dc, g, 65535, &d_loc_sig_pk, &best_cut, d_owned_ext.ptr, false) ||
+  detail::BisectSigCache sig_cache;
+  if (!sync_2way_loc_sigs(dc, g, 65535, &d_loc_sig_pk, &best_cut, d_owned_ext.ptr, false,
+                          &sig_cache) ||
       !device_part_weights(dc, *g, &best_w0, &best_w1)) {
     return false;
   }
@@ -1536,14 +1538,16 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
 
       // Exact global verification + optional rebalance + monotonic guard
       int64_t cur_w0 = 0, cur_w1 = 0, cur_cut = 0;
-      if (!sync_2way_loc_sigs(dc, g, 65535, &d_loc_sig_pk, &cur_cut, d_owned_ext.ptr, false) ||
+      if (!sync_2way_loc_sigs(dc, g, 65535, &d_loc_sig_pk, &cur_cut, d_owned_ext.ptr, false,
+                              &sig_cache) ||
           !device_part_weights(dc, *g, &cur_w0, &cur_w1)) {
         return false;
       }
       bool cur_bal = ((double)cur_w0 <= cap_d + 1e-6 && (double)cur_w1 <= cap_d + 1e-6);
       if (!cur_bal) {
         if (!device_rebalance(dc, g, params) ||
-            !sync_2way_loc_sigs(dc, g, 65535, &d_loc_sig_pk, &cur_cut, d_owned_ext.ptr, false) ||
+            !sync_2way_loc_sigs(dc, g, 65535, &d_loc_sig_pk, &cur_cut, d_owned_ext.ptr, false,
+                                &sig_cache) ||
             !device_part_weights(dc, *g, &cur_w0, &cur_w1)) {
           return false;
         }
@@ -1564,6 +1568,7 @@ bool run_localized_fm_bisect_core(const DeviceComm& dc, DeviceDistGraph* g,
         }
       } else {
         // Monotonic rollback
+        sig_cache.invalidate();
         if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_wave_part.ptr, (size_t)loc * sizeof(int),
                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
           return false;

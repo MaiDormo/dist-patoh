@@ -180,10 +180,18 @@ struct DeviceVertexHalo {
   DevBuf<int> send_loc_idx;       // [sum(send_cnt)] local index li in [0..loc)
   mutable TwoTierA2APlan pull_2t_plan;
   mutable TwoTierA2APlan push_2t_plan;
+  // Dirty-only delta cache for device_halo_pull_u8_i32() (1 byte per ghost/send entry).
+  mutable DevBuf<uint8_t> part_prev_send;
+  mutable DevBuf<uint8_t> part_prev_ghost;
+  mutable DevBuf<int64_t> part_sdisp;
+  mutable DevBuf<int64_t> part_rdisp;
+  mutable int part_cache_state = 0;  // 0=uninit, 1=primed, -1=ineligible
+  mutable int part_cache_nranks = 0;
 
   int64_t device_bytes() const {
     return ghost_gid.bytes() + send_loc_idx.bytes() + pull_2t_plan.device_bytes() +
-           push_2t_plan.device_bytes();
+           push_2t_plan.device_bytes() + part_prev_send.bytes() + part_prev_ghost.bytes() +
+           part_sdisp.bytes() + part_rdisp.bytes();
   }
   void reset() {
     ready = false;
@@ -195,6 +203,12 @@ struct DeviceVertexHalo {
     send_loc_idx.reset();
     pull_2t_plan.reset();
     push_2t_plan.reset();
+    part_prev_send.reset();
+    part_prev_ghost.reset();
+    part_sdisp.reset();
+    part_rdisp.reset();
+    part_cache_state = 0;
+    part_cache_nranks = 0;
   }
 };
 
