@@ -70,6 +70,16 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 ![Billion-Pin Runtime Breakdown and Memory Footprint](figures/billion_pin_profile.png)
 
+### Dolan-Moré Performance Profiles (Time & Cut Quality)
+
+![Dolan-More Performance Profiles](figures/performance_profiles.png)
+
+Across all 9 graphs (`562e4b4` `4× H200 NVL` vs. 32-core CPU archive), GLADIUS is fastest on `8/9` graphs (`89%` at `1.0×`) and finishes `9/9` within `1.5×` of the fastest solver. On cut/`km1` quality, GLADIUS reaches `100%` of graphs within `1.28×` of best (ahead of `Mt-KaHyPar-D`, which reaches `89%` at `1.45×` and finishes `100%` at `2.11×`, and `Mt-KaHyPar-Q`, which finishes `100%` at `1.50×`).
+
+### Throughput & H200 NCU Kernel Memory Roofline
+
+![Throughput and H200 NCU Kernel DRAM Utilization](figures/throughput_and_kernels.png)
+
 ### Multi-Node InfiniBand Roofline & Communication Analysis (`2+2 H200 NVL`)
 
 To prepare for `np=4, 16, 32, 64` scaling on CINECA Leonardo Booster (`4× A100-64GB`, `4× HDR100 ≈ 12.5 GB/s` per GPU), GLADIUS was benchmarked across two physical H200 NVL nodes (`isarco01` GPU `0,1` + `isarco02` GPU `1,2`; `200 Gb/s` IB + GPUDirect RDMA, NCCL `2.29`, HPC-X OpenMPI).
@@ -111,6 +121,7 @@ cmake --build build -j 16
 # 3. Regenerate README & BENCHMARKS figures (shared theme in plot_theme.py)
 python3 scripts/analysis/plot_readme_figures.py
 python3 scripts/analysis/plot_pareto_frontier.py
+python3 scripts/analysis/plot_hpc_profiles.py
 python3 scripts/analysis/plot_multinode_comm.py
 python3 scripts/analysis/plot_freshpart_ablation.py
 ```
