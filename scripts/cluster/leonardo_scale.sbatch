@@ -10,6 +10,7 @@
 #
 # Optional overrides (pass via --export=ALL,VAR=VAL):
 #   MAT_ROOT=/path/to/matrices    Root containing <name>/<name>.mtx
+#   CACHE_DIR=/path/to/cache      Shared CSR cache dir (empty disables; avoids re-parsing .mtx)
 #   VCYCLES=2                     Controlled scaling (use 12 for adaptive best-cut runs)
 #   TWO_TIERS="0 1"               Compare flat NCCL vs two-tier node-leader staging
 #   NODE_COARSEST_MODES="0 1"     Compare world-wide vs capped-16 Node-0 coarsest/FM replication
@@ -32,6 +33,7 @@ set -euo pipefail
 ROOT="${SLURM_SUBMIT_DIR:-$(pwd)}"
 NP="${SLURM_NTASKS:-$((SLURM_NNODES * 4))}"
 MAT_ROOT="${MAT_ROOT:-${WORK:-$ROOT}/matrices}"
+CACHE_DIR="${CACHE_DIR-${WORK:-$ROOT}/gladius_csr_cache}"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-leo-sm80}"
 OUT_DIR="${OUT_DIR:-$ROOT/logs/leo_np${NP}_${SLURM_JOB_ID:-local}}"
 VCYCLES="${VCYCLES:-2}"
@@ -42,6 +44,10 @@ EPS="${EPS:-0.05}"
 SEED="${SEED:-1}"
 SKIP_LARGE_ON_1NODE="${SKIP_LARGE_ON_1NODE:-1}"
 mkdir -p "$ROOT/logs" "$OUT_DIR"
+if [[ -n "$CACHE_DIR" ]]; then
+  mkdir -p "$CACHE_DIR"
+  export DIST_PATOH_CSR_CACHE="$CACHE_DIR"
+fi
 
 # Load Leonardo modules (adjust versions if `module avail` differs on your allocation).
 if command -v module >/dev/null 2>&1; then
@@ -79,7 +85,7 @@ fi
 echo "=== Leonardo job: nodes=${SLURM_NNODES:-1} np=$NP k=$K eps=$EPS seed=$SEED vcycles=$VCYCLES ==="
 echo "=== Hostlist: ${SLURM_JOB_NODELIST:-local} ==="
 srun --mpi=pmix --ntasks="$NP" --ntasks-per-node=4 --cpus-per-task=8 \
-  "$BUILD_DIR/test_gpu" --test > "$OUT_DIR/test_gpu.log" 2>&1 \
+  "$BUILD_DIR/test_gpu" --self-check > "$OUT_DIR/test_gpu.log" 2>&1 \
   && echo "[PASS] test_gpu (np=$NP)" \
   || { echo "[WARN] test_gpu returned nonzero (see $OUT_DIR/test_gpu.log)"; }
 
