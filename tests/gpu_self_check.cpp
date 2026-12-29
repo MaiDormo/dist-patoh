@@ -1992,12 +1992,19 @@ bool run_gpu_determinism_checks(const gpu::DeviceComm& dc, int rank, int nranks)
 bool test_mtx_and_mpi_fixes(int rank, int nranks) {
   int local_ok = 1;
   // 1) Unsymmetric MatrixMarket comment must not trigger symmetric mirroring.
+  //    Write once per shared-memory node so multi-node runs with local /tmp succeed.
+  MPI_Comm shm = MPI_COMM_NULL;
+  int shm_rank = rank;
+  if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &shm) ==
+          MPI_SUCCESS &&
+      shm != MPI_COMM_NULL) {
+    MPI_Comm_rank(shm, &shm_rank);
+  }
   char tmppath[128];
-  std::snprintf(tmppath, sizeof(tmppath), "/tmp/dist_patoh_unsym_test_%d.mtx", (int)getpid());
   int root_pid = (int)getpid();
   MPI_Bcast(&root_pid, 1, MPI_INT, 0, MPI_COMM_WORLD);
   std::snprintf(tmppath, sizeof(tmppath), "/tmp/dist_patoh_unsym_test_%d.mtx", root_pid);
-  if (rank == 0) {
+  if (shm_rank == 0) {
     FILE* fp = std::fopen(tmppath, "w");
     if (!fp) {
       local_ok = 0;
@@ -2024,7 +2031,8 @@ bool test_mtx_and_mpi_fixes(int rank, int nranks) {
     }
   }
   MPI_Barrier(MPI_COMM_WORLD);
-  if (rank == 0) std::remove(tmppath);
+  if (shm_rank == 0) std::remove(tmppath);
+  if (shm != MPI_COMM_NULL) MPI_Comm_free(&shm);
 
   // 2) int64_t distributed_connectivity must not truncate > INT_MAX weights.
   {

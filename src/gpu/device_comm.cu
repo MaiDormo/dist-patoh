@@ -105,6 +105,7 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
     }
     dc.prof.a2a_bytes_sent += total_send * (int64_t)esz;
     dc.prof.a2a_bytes_recv += total_recv * (int64_t)esz;
+    dc.prof.note_a2a_bytes(total_send * (int64_t)esz);
   }
   if (total_send == 0 && total_recv == 0) return true;
 

@@ -458,6 +458,8 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
     if (count_known) dc.prof.a2a_known_calls += 1;
     dc.prof.a2a_bytes_sent += total_send * (int64_t)esz;
     dc.prof.a2a_bytes_recv += total_recv * (int64_t)esz;
+    dc.prof.note_a2a_bytes(total_send * (int64_t)esz);
+    dc.prof.tt_calls += 1;
   }
   if (total_send == 0 && total_mid == 0 && total_recv == 0) {
     return true;
@@ -485,6 +487,7 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto t_all0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
+  auto t_seg = t_all0;
 
   if (total_send > 0) {
     if (!ensure_tt_slab(dc, &dc.tt_s1_send, &dc.tt_s1_send_cap, (size_t)total_send * esz,
@@ -500,6 +503,11 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
       return false;
     }
   }
+  if (dc.prof_enabled) {
+    cudaStreamSynchronize(dc.stream);
+    dc.prof.ms_tt_pack += elapsed_ms(t_seg);
+    t_seg = std::chrono::steady_clock::now();
+  }
 
   if (total_send > 0 || total_mid > 0) {
     const bool hop_ok =
@@ -510,6 +518,11 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
                                 *s1_sdisp, s1_recv_ptr, *s1_rc, *s1_rdisp);
     if (!hop_ok) return false;
   }
+  if (dc.prof_enabled) {
+    cudaStreamSynchronize(dc.stream);
+    dc.prof.ms_tt_hop1 += elapsed_ms(t_seg);
+    t_seg = std::chrono::steady_clock::now();
+  }
 
   if (total_mid > 0) {
     if (!ensure_tt_slab(dc, &dc.tt_s2_send, &dc.tt_s2_send_cap, (size_t)total_mid * esz,
@@ -518,6 +531,11 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
                               s1_recv_ptr, s2_send_ptr)) {
       return false;
     }
+  }
+  if (dc.prof_enabled) {
+    cudaStreamSynchronize(dc.stream);
+    dc.prof.ms_tt_pack += elapsed_ms(t_seg);
+    t_seg = std::chrono::steady_clock::now();
   }
 
   if (total_mid == 0 && total_recv == 0) {
@@ -534,7 +552,10 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
                               d_recv, *b_rc, *b_rdisp);
   if (!bridge_ok) return false;
   bool ok = (cudaStreamSynchronize(dc.stream) == cudaSuccess);
-  if (dc.prof_enabled) dc.prof.ms_nccl_a2a += elapsed_ms(t_all0);
+  if (dc.prof_enabled) {
+    dc.prof.ms_tt_hop2 += elapsed_ms(t_seg);
+    dc.prof.ms_nccl_a2a += elapsed_ms(t_all0);
+  }
   return ok;
 }
 

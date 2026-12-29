@@ -27,14 +27,39 @@ struct CommProf {
   double ms_mpi_counts = 0.0;
   double ms_mpi_ctrl = 0.0;
   double ms_a2a_pack = 0.0;
+  double ms_tt_pack = 0.0;
+  double ms_tt_hop1 = 0.0;
+  double ms_tt_hop2 = 0.0;
   int64_t a2a_calls = 0;
   int64_t a2a_known_calls = 0;
+  int64_t tt_calls = 0;
   int64_t allreduce_calls = 0;
   int64_t allgatherv_calls = 0;
   int64_t bcast_calls = 0;
   int64_t mpi_ctrl_calls = 0;
   int64_t a2a_bytes_sent = 0;
   int64_t a2a_bytes_recv = 0;
+  // Per-call total_send byte buckets: [0, 1..4K, 4..64K, 64..256K, 256K..1M, 1..4M, >4M]
+  int64_t a2a_hist[7] = {0, 0, 0, 0, 0, 0, 0};
+
+  void note_a2a_bytes(int64_t bytes) {
+    int b = 0;
+    if (bytes <= 0)
+      b = 0;
+    else if (bytes <= 4096LL)
+      b = 1;
+    else if (bytes <= 65536LL)
+      b = 2;
+    else if (bytes <= 262144LL)
+      b = 3;
+    else if (bytes <= 1048576LL)
+      b = 4;
+    else if (bytes <= 4194304LL)
+      b = 5;
+    else
+      b = 6;
+    a2a_hist[b] += 1;
+  }
 
   void add(const CommProf& o) {
     ms_nccl_a2a += o.ms_nccl_a2a;
@@ -42,14 +67,19 @@ struct CommProf {
     ms_mpi_counts += o.ms_mpi_counts;
     ms_mpi_ctrl += o.ms_mpi_ctrl;
     ms_a2a_pack += o.ms_a2a_pack;
+    ms_tt_pack += o.ms_tt_pack;
+    ms_tt_hop1 += o.ms_tt_hop1;
+    ms_tt_hop2 += o.ms_tt_hop2;
     a2a_calls += o.a2a_calls;
     a2a_known_calls += o.a2a_known_calls;
+    tt_calls += o.tt_calls;
     allreduce_calls += o.allreduce_calls;
     allgatherv_calls += o.allgatherv_calls;
     bcast_calls += o.bcast_calls;
     mpi_ctrl_calls += o.mpi_ctrl_calls;
     a2a_bytes_sent += o.a2a_bytes_sent;
     a2a_bytes_recv += o.a2a_bytes_recv;
+    for (int i = 0; i < 7; ++i) a2a_hist[i] += o.a2a_hist[i];
   }
 };
 

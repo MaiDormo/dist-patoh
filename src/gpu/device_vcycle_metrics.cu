@@ -183,29 +183,35 @@ bool gather_comm_prof(const gpu::DeviceComm& dc, const gpu::CommProf& self_p,
   if (!out_max) return true;
   *out_max = self_p;
   if (dc.nranks <= 1) return true;
-  double d5[5] = {self_p.ms_nccl_a2a, self_p.ms_nccl_other, self_p.ms_mpi_counts,
-                  self_p.ms_mpi_ctrl, self_p.ms_a2a_pack};
-  long long i8[8] = {(long long)self_p.a2a_calls,       (long long)self_p.a2a_known_calls,
-                     (long long)self_p.allreduce_calls, (long long)self_p.allgatherv_calls,
-                     (long long)self_p.bcast_calls,     (long long)self_p.mpi_ctrl_calls,
-                     (long long)self_p.a2a_bytes_sent,  (long long)self_p.a2a_bytes_recv};
-  if (MPI_Allreduce(MPI_IN_PLACE, d5, 5, MPI_DOUBLE, MPI_MAX, dc.comm) != MPI_SUCCESS ||
-      MPI_Allreduce(MPI_IN_PLACE, i8, 8, MPI_LONG_LONG, MPI_MAX, dc.comm) != MPI_SUCCESS) {
+  double d8[8] = {self_p.ms_nccl_a2a, self_p.ms_nccl_other, self_p.ms_mpi_counts,
+                  self_p.ms_mpi_ctrl, self_p.ms_a2a_pack,   self_p.ms_tt_pack,
+                  self_p.ms_tt_hop1,  self_p.ms_tt_hop2};
+  long long i9[9] = {(long long)self_p.a2a_calls,       (long long)self_p.a2a_known_calls,
+                     (long long)self_p.tt_calls,        (long long)self_p.allreduce_calls,
+                     (long long)self_p.allgatherv_calls,(long long)self_p.bcast_calls,
+                     (long long)self_p.mpi_ctrl_calls,  (long long)self_p.a2a_bytes_sent,
+                     (long long)self_p.a2a_bytes_recv};
+  if (MPI_Allreduce(MPI_IN_PLACE, d8, 8, MPI_DOUBLE, MPI_MAX, dc.comm) != MPI_SUCCESS ||
+      MPI_Allreduce(MPI_IN_PLACE, i9, 9, MPI_LONG_LONG, MPI_MAX, dc.comm) != MPI_SUCCESS) {
     return false;
   }
-  out_max->ms_nccl_a2a = d5[0];
-  out_max->ms_nccl_other = d5[1];
-  out_max->ms_mpi_counts = d5[2];
-  out_max->ms_mpi_ctrl = d5[3];
-  out_max->ms_a2a_pack = d5[4];
-  out_max->a2a_calls = (int64_t)i8[0];
-  out_max->a2a_known_calls = (int64_t)i8[1];
-  out_max->allreduce_calls = (int64_t)i8[2];
-  out_max->allgatherv_calls = (int64_t)i8[3];
-  out_max->bcast_calls = (int64_t)i8[4];
-  out_max->mpi_ctrl_calls = (int64_t)i8[5];
-  out_max->a2a_bytes_sent = (int64_t)i8[6];
-  out_max->a2a_bytes_recv = (int64_t)i8[7];
+  out_max->ms_nccl_a2a = d8[0];
+  out_max->ms_nccl_other = d8[1];
+  out_max->ms_mpi_counts = d8[2];
+  out_max->ms_mpi_ctrl = d8[3];
+  out_max->ms_a2a_pack = d8[4];
+  out_max->ms_tt_pack = d8[5];
+  out_max->ms_tt_hop1 = d8[6];
+  out_max->ms_tt_hop2 = d8[7];
+  out_max->a2a_calls = (int64_t)i9[0];
+  out_max->a2a_known_calls = (int64_t)i9[1];
+  out_max->tt_calls = (int64_t)i9[2];
+  out_max->allreduce_calls = (int64_t)i9[3];
+  out_max->allgatherv_calls = (int64_t)i9[4];
+  out_max->bcast_calls = (int64_t)i9[5];
+  out_max->mpi_ctrl_calls = (int64_t)i9[6];
+  out_max->a2a_bytes_sent = (int64_t)i9[7];
+  out_max->a2a_bytes_recv = (int64_t)i9[8];
   return true;
 }
 

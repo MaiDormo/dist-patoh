@@ -58,6 +58,18 @@ void print_prof_telemetry(const gpu::KWayStats& ks, int nranks) {
   };
   print_cp("r0", cp0);
   if (nranks > 1) print_cp("max", cpm);
+  if (cp0.a2a_calls > 0) {
+    std::printf(
+        "  GPU_A2A_HIST (r0) 0B=%lld 1B-4K=%lld 4K-64K=%lld 64K-256K=%lld 256K-1M=%lld "
+        "1M-4M=%lld >4M=%lld\n",
+        (long long)cp0.a2a_hist[0], (long long)cp0.a2a_hist[1], (long long)cp0.a2a_hist[2],
+        (long long)cp0.a2a_hist[3], (long long)cp0.a2a_hist[4], (long long)cp0.a2a_hist[5],
+        (long long)cp0.a2a_hist[6]);
+  }
+  if (cpm.tt_calls > 0) {
+    std::printf("  GPU_TT (max) calls=%lld pack=%.1f hop1_nv=%.1f hop2_net=%.1f\n",
+                (long long)cpm.tt_calls, cpm.ms_tt_pack, cpm.ms_tt_hop1, cpm.ms_tt_hop2);
+  }
 
   for (const auto& ds : ks.deep_splits) {
     std::printf(
