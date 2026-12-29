@@ -2892,9 +2892,40 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
+  // Detect ultra-dense coarsened social hairballs (e.g. GAP-twitter / LiveJournal1 deep cores:
+  // >= 15M total pins with avg_deg >= 512, well above kMaxNetsPerMember=256).
+  // Two complementary levers:
+  //   1) Cap max_small to 16 (or 8 when avg_owned_deg >= 2048) so low-e_add size-9..64 nets
+  //      that would be truncated past each vertex's top-256 list aren't shipped across IB/sorted.
+  //   2) Allow up to 6 matching passes per contraction level so pin-stalled cores shrink faster
+  //      and avoid redundant billion-pin remap+dedup rounds while improving coarse cluster quality.
+  int64_t tot_owned_pins = (int64_t)g.owned_data.len;
+  int64_t tot_hub_pins = (int64_t)g.hub_data.len;
+  if (dc.nranks > 1) {
+    long long lp2[2] = {(long long)tot_owned_pins, (long long)tot_hub_pins};
+    long long gp2[2] = {lp2[0], lp2[1]};
+    {
+      gpu::ScopedMpiCtrlProf _mp(dc);
+      MPI_Allreduce(lp2, gp2, 2, MPI_LONG_LONG, MPI_SUM, dc.comm);
+    }
+    tot_owned_pins = (int64_t)gp2[0];
+    tot_hub_pins = (int64_t)gp2[1];
+  }
+  const int64_t tot_all_pins = tot_owned_pins + tot_hub_pins;
+  const double avg_owned_deg = (g.n > 0) ? ((double)tot_owned_pins / (double)g.n) : 0.0;
+  const double avg_tot_deg = (g.n > 0) ? ((double)tot_all_pins / (double)g.n) : 0.0;
+  const bool dense_hairball = (tot_all_pins >= 15000000LL);
+  int max_small_override = 0;
+  if (dense_hairball && avg_owned_deg >= 512.0) {
+    max_small_override = (avg_owned_deg >= 2048.0) ? 8 : 16;
+  }
+
   // Build local small-net view + vertex halo over remote pins, then remap sn.e_pins to [0, ext_len).
   LocalSmallNets sn;
-  if (!build_local_small_nets(dc, g, v_lo, v_hi, loc, &sn)) return false;
+  if (!build_local_small_nets(dc, g, v_lo, v_hi, loc, &sn, /*min_sort_deg=*/128,
+                              max_small_override)) {
+    return false;
+  }
 
   DeviceVertexHalo coarsen_halo;
   {
@@ -2917,9 +2948,11 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
   const SmallNetsView sn_view{sn.v_ptr.ptr, sn.v_nets.ptr, sn.e_ptr.ptr, sn.e_pins.ptr,
                               sn.e_add.ptr, ext_len,       sn.v_nets_by_eadd};
 
-  // Run up to 3 matching passes: rate small nets -> anchor large/hub nets -> arbitrate -> retry.
+  // Run up to 3 matching passes (or up to 6 on ultra-dense hairballs):
+  // rate small nets -> anchor large/hub nets -> arbitrate -> retry.
+  const int max_passes = (dense_hairball && avg_tot_deg >= 512.0 && g.n <= 524288) ? 6 : 3;
   int lvl_merges = 0;
-  for (int pass = 0; pass < 3; ++pass) {
+  for (int pass = 0; pass < max_passes; ++pass) {
     int round_id = params.pass_seed * 17 + pass;
     bool sink_first = (pass >= 1 && (int64_t)lvl_merges * 4 < (int64_t)g.n);
 
@@ -2987,8 +3020,14 @@ bool device_coarsen_once(const DeviceComm& dc, const DeviceDistGraph& g,
       lvl_merges += got2;
       got += got2;
     }
-    if (pass == 1 && (int64_t)lvl_merges * 10 >= (int64_t)g.n * 4) break;
-    if (got == 0 && (pass >= 2 || (int64_t)lvl_merges * 4 >= (int64_t)g.n)) break;
+    if (max_passes == 3) {
+      if (pass == 1 && (int64_t)lvl_merges * 10 >= (int64_t)g.n * 4) break;
+      if (got == 0 && (pass >= 2 || (int64_t)lvl_merges * 4 >= (int64_t)g.n)) break;
+    } else {
+      if ((int64_t)lvl_merges * 10 >= (int64_t)g.n * 7) break;
+      if (pass >= 2 && got * 64 < g.n) break;
+      if (got == 0 && (pass >= 2 || (int64_t)lvl_merges * 4 >= (int64_t)g.n)) break;
+    }
   }
   sn = LocalSmallNets{};
   coarsen_halo.reset();
