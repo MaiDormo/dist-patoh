@@ -121,10 +121,10 @@ Each uncoarsening step projects coarse labels to fine vertices and runs three co
 
 `DeviceComm` encapsulates the MPI communicator, CUDA stream, NCCL communicators, optional RMA count windows, and collective routing policy:
 
-- **Default intra-node / RDMA path:** Direct NCCL `alltoallv` on GPU buffers with a grow-only slab pool.
+- **Default intra-node / RDMA path:** Direct NCCL `alltoallv` on GPU buffers over NVLink or InfiniBand / GPUDirect RDMA.
 - **Large-$P$ count exchange (`--rma-counts`):** Switches to one-sided MPI-3 RMA count exchange automatically at `P >= 32`.
-- **Two-tier hierarchical collectives (`--two-tier`, `device_comm_twotier.cu`):** Splits homogeneous multi-node jobs into `node_comm` (intra-node NVLink) and `bridge_comm` (inter-node) with persistent staging slabs to reduce cross-node `alltoallv` fan-out.
-- **Ethernet / non-RDMA mode (`--bridge-mpi 1`):** Keeps NVLink `node_nccl` inside each node while routing inter-node bridge traffic through non-blocking pinned-host MPI.
+- **Two-tier hierarchical collectives (`--two-tier`, `device_comm_twotier.cu`):** Splits homogeneous multi-node jobs into `node_comm` (intra-node NVLink) and `bridge_comm` (inter-node NCCL) with persistent device staging slabs to reduce cross-node `alltoallv` fan-out.
+- **Host-comm simulation (`--host-comm 1`):** Moves payloads through host memory + MPI so >4 logical ranks can share one node's GPUs for traffic/topology testing.
 - **Above 256 ranks:** Automatically selects constant-SMEM fallbacks for $O(P)$ histogram/pack kernels.
 - **Large payload safety:** Handles `> INT_MAX` element counts without `alltoallv` integer overflow deadlock.
 
@@ -136,7 +136,7 @@ Each uncoarsening step projects coarse labels to fine vertices and runs three co
 |---|---|
 | `src/mpi/mpi_dist.{hpp,cpp}`, `mpi_io.cpp`, `mpi_generators.cpp` | Parallel MatrixMarket / RMAT host loader and compact `DistGraph` slicing |
 | `src/gpu/device_dist_graph.{hpp,cu}` | `DevBuf` RAII wrapper, `DeviceDistGraph`, host upload, GPU incidence builder |
-| `src/gpu/device_comm.{hpp,cu}`, `device_comm_pool.cu`, `device_comm_twotier.cu` | NCCL/MPI communicator management, mempool, RMA counts, two-tier & `--bridge-mpi` routing |
+| `src/gpu/device_comm.{hpp,cu}`, `device_comm_pool.cu`, `device_comm_twotier.cu` | NCCL/MPI communicator management, mempool, RMA counts, two-tier & `--host-comm` routing |
 | `src/gpu/device_halo.cu`, `device_net_plan.cu` | Sparse vertex halo exchange and net communication plans |
 | `src/gpu/device_community.cu`, `device_coarsen.cu`, `device_contract.cu`, `device_dedup.cu` | Community pre-grouping, 3-tier heavy-edge rating, hub anchors, contraction, deduplication |
 | `src/gpu/device_init_bisect.cu`, `device_coarsest_{gpu,polish}.cu` | Distributed initial bisection and batched GPU coarsest solver (`spec`, `gggp`, top-$K$ deep FM/2-opt) |
@@ -150,6 +150,6 @@ Each uncoarsening step projects coarse labels to fine vertices and runs three co
 
 ## 9. Known Limitations & Open Work
 
-- **Multi-node hardware validation:** Two-tier collectives and `--bridge-mpi` are verified in single-node emulated lanes (`test_gpu`). Physical multi-node InfiniBand + GPUDirect RDMA runs (e.g., Leonardo Booster, `scripts/cluster/leonardo_scale.sbatch`) are prepared but not yet executed.
+- **Multi-node hardware validation:** Verified on 2 physical H200 NVL nodes (`isarco01` GPU 0,1 + `isarco02` GPU 1,2) over 200 Gb/s InfiniBand + GPUDirect RDMA (DMABUF) with 6/6 exact `part_hash` parity vs. single-node 4× NVLink. Larger node counts (`np=16,32,64`) on Leonardo Booster (`scripts/cluster/leonardo_scale.sbatch`) are prepared but not yet executed. *(An earlier non-RDMA `--bridge-mpi 1` path was pruned after failing multi-node testing; IB/GDR uses native NCCL.)*
 - **Coarsest replication cap on dense coarse graphs:** `device_can_replicate_coarsest` (`src/gpu/device_dedup.cu:700`) caps coarsest replication at `tot_pins <= 16M` (and `nnets <= 2.5M`), so graphs with dense coarse representations (`soc-LiveJournal1` at `21.2M` coarse pins, `sx-stackoverflow` at `25.6M`, `GAP-twitter`, `com-Friendster`, `MOLIERE_2016`) use distributed `device_init_bisect.cu` rather than `solve_coarsest_batched_gpu`. Raising the cap to `64M` slowed `soc-LiveJournal1` and `sx-stackoverflow` by `2.0x-2.3x` for `-0.28% / +0.62%` cut.
 - **Single-GPU / small-graph high-$k$ overhead:** Early single-GPU folding now brings `web-Google k=2` (`4.8M` pins) to `1.57 s` (`cut 4,856`), matching 32-core `Mt-KaHyPar Default` (`1.58 s`, `cut 5,642`), while `web-Google k=16` (`2.56 s` vs. `1.71 s`) still spends noticeable time in small-graph kernel/collective launches.

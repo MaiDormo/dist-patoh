@@ -443,59 +443,7 @@ bool test_device_comm_scalable(const gpu::DeviceComm& flat_dc, const DistGraph& 
       }
     }
 
-    // D. Production bridge_mpi transport (NVLink node_nccl + non-blocking pinned MPI bridge,
-    //    with NO cross-node nccl_comm or bridge_nccl initialized).
-    if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
-      gpu::DeviceComm dc_bm;
-      bool bm_init = gpu::init_device_comm(MPI_COMM_WORLD, &dc_bm, /*forced_node_size=*/2,
-                                           /*rma_counts_mode=*/1, /*two_tier_mode=*/1,
-                                           /*host_comm=*/false, /*bridge_mpi=*/true) &&
-                     dc_bm.homogeneous_nodes && dc_bm.bridge_mpi && dc_bm.node_nccl != nullptr &&
-                     dc_bm.nccl_comm == nullptr && dc_bm.bridge_nccl == nullptr;
-      if (!gpu::all_ranks_ok(flat_dc, bm_init)) {
-        local_ok = 0;
-      } else {
-        for (int pat = 0; pat < 5; ++pat) {
-          if (!verify_pattern(dc_bm, pat)) local_ok = 0;
-          if (!gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
-            local_ok = 0;
-            break;
-          }
-        }
-        if (local_ok && !verify_collectives(dc_bm)) local_ok = 0;
-        if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
-          gpu::DeviceDistGraph dg_in, dg_bm;
-          gpu::DevBuf<int> d_cid, d_v0n, d_vwn;
-          DistGraph h_bm_remap;
-          if (!gpu::upload_from_host(rmat, &dg_in) || !d_cid.upload(cid_loc) ||
-              !d_v0n.upload(v0_new) || !d_vwn.upload(vw_new_loc) ||
-              !gpu::device_remap_graph(dc_bm, dg_in, d_cid, n_new, d_v0n, d_vwn, true, true,
-                                       &dg_bm) ||
-              !gpu::device_dedup_compact_nets(dc_bm, &dg_bm, true) ||
-              !gpu::download_to_host(dg_bm, &h_bm_remap, &dc_bm) ||
-              !graphs_equal(h_ref_remap, h_bm_remap, "comm_bridge_mpi_remap_dedup", rank, true)) {
-            local_ok = 0;
-          }
-        }
-        if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
-          gpu::DeviceDistGraph dg_bm;
-          DistGraph g_out;
-          gpu::VCycleParams vp;
-          vp.fold_at = 256;
-          vp.eps = 0.05;
-          vp.seed = 42;
-          gpu::KWayStats ks_bm{};
-          if (!gpu::upload_from_host(rmat, &dg_bm) ||
-              !gpu::device_partition_kway(dc_bm, &dg_bm, 4, vp, &ks_bm) ||
-              !gpu::download_to_host(dg_bm, &g_out, &dc_bm) || !ks_bm.balanced ||
-              (int)g_out.part.size() != rmat.n || distributed_connectivity(g_out, 4) != ks_bm.km1) {
-            local_ok = 0;
-          }
-        }
-      }
-    }
-
-    // E. Constant-SMEM (nosmem) fallback parity for large-P scalability (> max_smem_ranks):
+    // D. Constant-SMEM (nosmem) fallback parity for large-P scalability (> max_smem_ranks):
     //    covers both assembled-hub remap (locked_direct=false) and direct-hub remap (locked_direct=true),
     //    plus device_build_incidence and order_by_owner_i32.
     if (gpu::all_ranks_ok(flat_dc, local_ok != 0)) {
@@ -2636,10 +2584,6 @@ int main(int argc, char** argv) {
   int rma_counts = -1;
   int two_tier = -1;
   bool host_comm = false;
-  bool bridge_mpi = false;
-  if (const char* bm = std::getenv("DIST_PATOH_BRIDGE_MPI"); bm && std::atoi(bm) != 0) {
-    bridge_mpi = true;
-  }
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -2655,7 +2599,7 @@ int main(int argc, char** argv) {
       if (rank == 0) {
         std::printf(
             "Usage: test_gpu [--self-check | --determinism] [--node-size <n>] [--rma-counts <m>]\n"
-            "                [--two-tier <m>] [--host-comm 0|1] [--bridge-mpi 0|1]\n");
+            "                [--two-tier <m>] [--host-comm 0|1]\n");
       }
       MPI_Finalize();
       return 0;
@@ -2671,8 +2615,6 @@ int main(int argc, char** argv) {
       two_tier = std::atoi(next_s("--two-tier").c_str());
     } else if (a == "--host-comm") {
       host_comm = (std::atoi(next_s("--host-comm").c_str()) != 0);
-    } else if (a == "--bridge-mpi") {
-      bridge_mpi = (std::atoi(next_s("--bridge-mpi").c_str()) != 0);
     } else {
       if (rank == 0) std::fprintf(stderr, "error: unknown argument '%s'\n", a.c_str());
       MPI_Finalize();
@@ -2689,8 +2631,7 @@ int main(int argc, char** argv) {
   int rc = 0;
   {
     gpu::DeviceComm dc;
-    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, node_size, rma_counts, two_tier, host_comm,
-                               bridge_mpi)) {
+    if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, node_size, rma_counts, two_tier, host_comm)) {
       if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
       MPI_Finalize();
       return 1;

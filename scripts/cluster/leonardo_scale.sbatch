@@ -53,7 +53,7 @@ if command -v module >/dev/null 2>&1; then
   module load cmake || true
 fi
 
-# Native InfiniBand + GPUDirect RDMA (do NOT use --bridge-mpi 1 on Leonardo Booster).
+# Native InfiniBand + GPUDirect RDMA via NCCL.
 export OMP_NUM_THREADS=1
 export NCCL_IB_DISABLE=0
 export NCCL_NET_GDR_DISABLE=0

@@ -118,16 +118,7 @@ bool alltoallv_raw_i64(const gpu::DeviceComm& dc, const void* d_send,
     return host_alltoallv_device(dc, d_send, send_counts, sdisp, total_send, d_recv, recv_counts,
                                  rdisp, total_recv, esz);
   }
-  if (!dc.nccl_comm) {
-    if (!dc.bridge_mpi) return false;
-    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
-    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-    bool ok = pinned_mpi_p2p_exchange(dc, dc.comm, dc.rank, dc.nranks, d_send, send_counts, sdisp,
-                                      d_recv, recv_counts, rdisp, esz);
-    if (dc.prof_enabled) dc.prof.ms_nccl_a2a += elapsed_ms(tn0);
-    return ok;
-  }
+  if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
@@ -161,18 +152,7 @@ bool allreduce_raw(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKin
     if (dc.prof_enabled) dc.prof.allreduce_calls += 1;
     return host_allreduce_sum(dc, d_buf, count, kind);
   }
-  if (!dc.nccl_comm) {
-    if (!dc.bridge_mpi || op != ncclSum) return false;
-    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
-    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-    bool ok = pinned_mpi_allreduce_on(dc, dc.comm, d_buf, count, kind);
-    if (dc.prof_enabled) {
-      dc.prof.ms_nccl_other += elapsed_ms(tn0);
-      dc.prof.allreduce_calls += 1;
-    }
-    return ok;
-  }
+  if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
@@ -231,17 +211,7 @@ bool allgatherv_raw(const gpu::DeviceComm& dc, const void* d_send, size_t send_c
     return host_dev_allgather_on_comm(dc, dc.comm, dc.rank, dc.nranks, d_send, sc, d_recv, rc,
                                       rdisp, total, esz, 0, 1);
   }
-  if (!dc.nccl_comm) {
-    if (!dc.bridge_mpi) return false;
-    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
-    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-    std::vector<int64_t> dummy_sc, dummy_sd;
-    bool ok = pinned_mpi_p2p_exchange(dc, dc.comm, dc.rank, dc.nranks, d_send, dummy_sc, dummy_sd,
-                                      d_recv, rc, rdisp, esz, /*broadcast_send=*/true, sc);
-    if (dc.prof_enabled) dc.prof.ms_nccl_other += elapsed_ms(tn0);
-    return ok;
-  }
+  if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
@@ -337,16 +307,6 @@ void device_comm_destroy(DeviceComm* dc) {
     cudaStreamSynchronize(dc->stream);
   }
   for (void* p : to_free) cudaFree(p);
-  if (dc->pinned_send) {
-    cudaFreeHost(dc->pinned_send);
-    dc->pinned_send = nullptr;
-    dc->pinned_send_cap = 0;
-  }
-  if (dc->pinned_recv) {
-    cudaFreeHost(dc->pinned_recv);
-    dc->pinned_recv = nullptr;
-    dc->pinned_recv_cap = 0;
-  }
 
   if (dc->bridge_nccl) {
     ncclCommDestroy(dc->bridge_nccl);
@@ -393,7 +353,6 @@ void device_comm_destroy(DeviceComm* dc) {
   dc->rma_counts_mode = -1;
   dc->two_tier_mode = -1;
   dc->host_comm = false;
-  dc->bridge_mpi = false;
   dc->host_intra_bytes = 0;
   dc->host_inter_bytes = 0;
   dc->host_peer_bytes.clear();
@@ -401,13 +360,12 @@ void device_comm_destroy(DeviceComm* dc) {
 }
 
 bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_size,
-                      int rma_counts_mode, int two_tier_mode, bool host_comm, bool bridge_mpi) {
+                      int rma_counts_mode, int two_tier_mode, bool host_comm) {
   if (!out || parent_comm == MPI_COMM_NULL) return false;
   DeviceComm tmp;
   tmp.rma_counts_mode = rma_counts_mode;
   tmp.two_tier_mode = two_tier_mode;
   tmp.host_comm = host_comm;
-  tmp.bridge_mpi = (!host_comm && bridge_mpi);
   if (MPI_Comm_dup(parent_comm, &tmp.comm) != MPI_SUCCESS) return false;
   MPI_Comm_rank(tmp.comm, &tmp.rank);
   MPI_Comm_size(tmp.comm, &tmp.nranks);
@@ -417,8 +375,7 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
   }
 
   if (tmp.nranks > 1) {
-    // Detect homogeneous multi-node topology (or apply forced_node_size for testing) BEFORE
-    // creating NCCL communicators so bridge_mpi can skip cross-node NCCL initialization.
+    // Detect homogeneous multi-node topology (or apply forced_node_size for testing).
     if (forced_node_size > 0) {
       if (forced_node_size >= 2 && (tmp.nranks % forced_node_size == 0) &&
           (tmp.nranks / forced_node_size >= 2)) {
@@ -470,7 +427,7 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
       }
     }
 
-    const bool need_global_nccl = !tmp.host_comm && !(tmp.bridge_mpi && tmp.num_nodes > 1);
+    const bool need_global_nccl = !tmp.host_comm;
     if (need_global_nccl &&
         !init_nccl_for_comm(tmp.comm, tmp.rank, tmp.nranks, tmp.stream, tmp, &tmp.nccl_comm)) {
       return false;
@@ -479,8 +436,7 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
     const bool want_node_coarsest =
         (std::getenv("DIST_PATOH_NODE_COARSEST") != nullptr &&
          std::atoi(std::getenv("DIST_PATOH_NODE_COARSEST")) != 0);
-    if (tmp.homogeneous_nodes &&
-        (tmp.two_tier_mode != 0 || tmp.bridge_mpi || want_node_coarsest)) {
+    if (tmp.homogeneous_nodes && (tmp.two_tier_mode != 0 || want_node_coarsest)) {
       bool split_ok =
           (MPI_Comm_split(tmp.comm, tmp.node_id, tmp.local_rank, &tmp.node_comm) == MPI_SUCCESS) &&
           (MPI_Comm_split(tmp.comm, tmp.local_rank, tmp.node_id, &tmp.bridge_comm) == MPI_SUCCESS);
@@ -491,8 +447,7 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
                                 &tmp.node_nccl)) {
           return false;
         }
-        if (!tmp.bridge_mpi &&
-            !init_nccl_for_comm(tmp.bridge_comm, tmp.node_id, tmp.num_nodes, tmp.stream, tmp,
+        if (!init_nccl_for_comm(tmp.bridge_comm, tmp.node_id, tmp.num_nodes, tmp.stream, tmp,
                                 &tmp.bridge_nccl)) {
           return false;
         }
@@ -770,18 +725,7 @@ bool device_broadcast(const DeviceComm& dc, DevBuf<int>& buf, int root) {
     if (dc.prof_enabled) dc.prof.bcast_calls += 1;
     return cudaMemcpy(buf.ptr, h.data(), h.size() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
   }
-  if (!dc.nccl_comm) {
-    if (!dc.bridge_mpi) return false;
-    if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
-    auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
-                               : std::chrono::steady_clock::time_point{};
-    bool ok = pinned_mpi_broadcast_on(dc, dc.comm, dc.rank, root, buf.ptr, buf.len);
-    if (dc.prof_enabled) {
-      dc.prof.ms_nccl_other += elapsed_ms(tn0);
-      dc.prof.bcast_calls += 1;
-    }
-    return ok;
-  }
+  if (!dc.nccl_comm) return false;
   if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
   auto tn0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};

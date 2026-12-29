@@ -20,7 +20,7 @@ On 4× H200 NVL, GLADIUS cuts hypergraphs up to `3.60B` pins (`com-Friendster`, 
 
 - **Zero-`[n]` / zero-`[nnets]` layout:** 1D vertex blocks, majority-owner small nets ($\le 64$ pins), sharded hub nets ($> 64$ pins), sparse vertex halos, lazy per-level incidence materialization during uncoarsening, and a grow-only device memory pool.
 - **GPU multilevel pipeline:** 3-tier heavy-edge coarsening (`256`-slot persistent 4-warp hash, `2048`/`4096`-slot CTA fallback, exact `k_ovf2` overflow), parallel replicated `k`-way / batched 1D spectral + GGGP + deep-FM coarsest solver, early single-GPU folding for small `k=2` sub-V-cycles, 1-byte `loc_sig_pk8` Jet refinement, gain-per-weight rebalancing, and colored multi-pocket FM up to `k=64`.
-- **Multi-node transport:** NCCL `alltoallv`, MPI-3 RMA count exchange (`P >= 32`), two-tier hierarchical collectives, and `--bridge-mpi 1` for non-RDMA clusters. *(Physical multi-node IB runs not yet executed; emulated lanes tested in `test_gpu`.)*
+- **Multi-node transport:** NCCL `alltoallv` over InfiniBand / GPUDirect RDMA, MPI-3 RMA count exchange (`P >= 32`), and two-tier hierarchical collectives. *(Verified across 2×`isarco01` + 2×`isarco02` H200 NVL over 200 Gb/s IB with bitwise-identical `part_hash` to single-node 4× NVLink.)*
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for diagrams and the source module map.
 
@@ -41,7 +41,7 @@ cmake --preset local-serial && cmake --build --preset local-serial -j 8
 ./scripts/run_gpu.sh --ctest
 ```
 
-Key flags: `--mtx` / `--rmat`, `--k`, `--eps`, `--seed`, `--vcycles` (default `12`, stops at `< 1%` gain), `--prof 0|1`, `--two-tier -1|0|1`, `--bridge-mpi 0|1`, `--rma-counts -1|0|1`.
+Key flags: `--mtx` / `--rmat`, `--k`, `--eps`, `--seed`, `--vcycles` (default `12`, stops at `< 1%` gain), `--prof 0|1`, `--two-tier -1|0|1`, `--rma-counts -1|0|1`.
 
 ## Docs & Layout
 

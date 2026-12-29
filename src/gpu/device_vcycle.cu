@@ -1005,7 +1005,7 @@ bool partition_kway_rec(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_d
         gpu::DeviceComm sub_dc;
         if (sub_mpi == MPI_COMM_NULL ||
             !gpu::init_device_comm(sub_mpi, &sub_dc, /*forced_node_size=*/0, dc.rma_counts_mode,
-                                   dc.two_tier_mode, dc.host_comm, dc.bridge_mpi)) {
+                                   dc.two_tier_mode, dc.host_comm)) {
           sub_ok = 0;
         } else {
           sub_dc.prof_enabled = params.prof;

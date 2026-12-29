@@ -80,9 +80,6 @@ struct DeviceComm {
   // Move payloads through host memory and MPI instead of NCCL, so several ranks
   // may share one GPU. Peer bytes are classified with node_size.
   bool host_comm = false;
-  // Production multi-node Ethernet / non-RDMA transport: keep NVLink node_nccl
-  // intra-node, run inter-node bridge traffic via non-blocking pinned-host MPI.
-  bool bridge_mpi = false;
   mutable int64_t host_intra_bytes = 0;
   mutable int64_t host_inter_bytes = 0;
   mutable std::vector<int64_t> host_peer_bytes;
@@ -104,12 +101,6 @@ struct DeviceComm {
   mutable void* tt_idx_buf = nullptr;
   mutable size_t tt_idx_buf_cap = 0;
   mutable bool tt_slabs_in_use = false;
-
-  // Persistent pinned host staging buffers for bridge_mpi (capped, freed on destroy)
-  mutable void* pinned_send = nullptr;
-  mutable size_t pinned_send_cap = 0;
-  mutable void* pinned_recv = nullptr;
-  mutable size_t pinned_recv_cap = 0;
 
   mutable std::vector<std::pair<void*, size_t>> free_pool;
 
@@ -142,7 +133,6 @@ struct DeviceComm {
         rma_counts_mode(std::exchange(other.rma_counts_mode, -1)),
         two_tier_mode(std::exchange(other.two_tier_mode, -1)),
         host_comm(std::exchange(other.host_comm, false)),
-        bridge_mpi(std::exchange(other.bridge_mpi, false)),
         host_intra_bytes(std::exchange(other.host_intra_bytes, 0)),
         host_inter_bytes(std::exchange(other.host_inter_bytes, 0)),
         host_peer_bytes(std::move(other.host_peer_bytes)),
@@ -160,10 +150,6 @@ struct DeviceComm {
         tt_idx_buf(std::exchange(other.tt_idx_buf, nullptr)),
         tt_idx_buf_cap(std::exchange(other.tt_idx_buf_cap, 0)),
         tt_slabs_in_use(std::exchange(other.tt_slabs_in_use, false)),
-        pinned_send(std::exchange(other.pinned_send, nullptr)),
-        pinned_send_cap(std::exchange(other.pinned_send_cap, 0)),
-        pinned_recv(std::exchange(other.pinned_recv, nullptr)),
-        pinned_recv_cap(std::exchange(other.pinned_recv_cap, 0)),
         free_pool(std::move(other.free_pool)),
         prof_enabled(std::exchange(other.prof_enabled, false)),
         prof(std::exchange(other.prof, CommProf{})) {
@@ -190,7 +176,6 @@ struct DeviceComm {
       rma_counts_mode = std::exchange(other.rma_counts_mode, -1);
       two_tier_mode = std::exchange(other.two_tier_mode, -1);
       host_comm = std::exchange(other.host_comm, false);
-      bridge_mpi = std::exchange(other.bridge_mpi, false);
       host_intra_bytes = std::exchange(other.host_intra_bytes, 0);
       host_inter_bytes = std::exchange(other.host_inter_bytes, 0);
       host_peer_bytes = std::move(other.host_peer_bytes);
@@ -208,10 +193,6 @@ struct DeviceComm {
       tt_idx_buf = std::exchange(other.tt_idx_buf, nullptr);
       tt_idx_buf_cap = std::exchange(other.tt_idx_buf_cap, 0);
       tt_slabs_in_use = std::exchange(other.tt_slabs_in_use, false);
-      pinned_send = std::exchange(other.pinned_send, nullptr);
-      pinned_send_cap = std::exchange(other.pinned_send_cap, 0);
-      pinned_recv = std::exchange(other.pinned_recv, nullptr);
-      pinned_recv_cap = std::exchange(other.pinned_recv_cap, 0);
       free_pool = std::move(other.free_pool);
       prof_enabled = std::exchange(other.prof_enabled, false);
       prof = std::exchange(other.prof, CommProf{});
@@ -226,8 +207,7 @@ struct DeviceComm {
 // Initialize GPU communicator from an MPI_Comm (must reset() / go out of scope
 // before MPI_Finalize). forced_node_size == 0 auto-detects via MPI_COMM_TYPE_SHARED.
 bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_size = 0,
-                      int rma_counts_mode = -1, int two_tier_mode = -1, bool host_comm = false,
-                      bool bridge_mpi = false);
+                      int rma_counts_mode = -1, int two_tier_mode = -1, bool host_comm = false);
 
 // NCCL collective operations purely on GPU DevBufs (with np == 1 local copy
 // shortcut). Supports int64_t displacements, sparse RMA count windows, and

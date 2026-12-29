@@ -82,11 +82,9 @@ constexpr int64_t kTwoTierMinBytes = 256LL << 10;
 inline bool should_try_two_tier_topo(const DeviceComm& dc) {
   const bool rails =
       dc.host_comm ? (dc.node_comm != MPI_COMM_NULL && dc.bridge_comm != MPI_COMM_NULL)
-      : dc.bridge_mpi ? (dc.node_nccl != nullptr && dc.bridge_comm != MPI_COMM_NULL)
-                      : (dc.node_nccl != nullptr && dc.bridge_nccl != nullptr);
+                   : (dc.node_nccl != nullptr && dc.bridge_nccl != nullptr);
   if (!dc.homogeneous_nodes || !rails) return false;
   if (dc.two_tier_mode == 0) return false;
-  if (dc.bridge_mpi) return true;
   if (dc.two_tier_mode > 0) return true;
   return dc.nranks >= 16 && dc.num_nodes >= 2 && dc.node_size >= 2;
 }
@@ -94,8 +92,7 @@ inline bool should_try_two_tier_topo(const DeviceComm& dc) {
 inline bool should_use_two_tier_coll(const DeviceComm& dc) {
   const bool rails =
       dc.host_comm ? (dc.node_comm != MPI_COMM_NULL && dc.bridge_comm != MPI_COMM_NULL)
-      : dc.bridge_mpi ? (dc.node_nccl != nullptr && dc.bridge_comm != MPI_COMM_NULL)
-                      : (dc.node_nccl != nullptr && dc.bridge_nccl != nullptr);
+                   : (dc.node_nccl != nullptr && dc.bridge_nccl != nullptr);
   if (!dc.homogeneous_nodes || !rails) return false;
   if (dc.two_tier_mode == 0) return false;
   return true;
@@ -142,19 +139,6 @@ bool host_dev_allgather_on_comm(const DeviceComm& dc, MPI_Comm comm, int lrank, 
                                 const std::vector<int64_t>& rc_elems,
                                 const std::vector<int64_t>& rd_elems, int64_t total_elems,
                                 size_t esz, int world_base, int world_scale);
-
-bool pinned_mpi_p2p_exchange(const DeviceComm& dc, MPI_Comm comm, int lrank, int lsize,
-                             const void* d_send, const std::vector<int64_t>& sc_elems,
-                             const std::vector<int64_t>& sd_elems, void* d_recv,
-                             const std::vector<int64_t>& rc_elems,
-                             const std::vector<int64_t>& rd_elems, size_t esz,
-                             bool broadcast_send = false, int64_t broadcast_sc_elems = 0);
-
-bool pinned_mpi_allreduce_on(const DeviceComm& dc, MPI_Comm comm, void* d_buf, size_t count,
-                             ElemKind kind);
-
-bool pinned_mpi_broadcast_on(const DeviceComm& dc, MPI_Comm comm, int lrank, int root,
-                             void* d_buf, size_t count);
 
 bool allreduce_two_tier(const DeviceComm& dc, void* d_buf, size_t count, ElemKind kind,
                         ncclRedOp_t op);

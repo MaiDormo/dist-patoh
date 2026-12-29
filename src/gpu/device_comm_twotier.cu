@@ -14,7 +14,6 @@ namespace gpu {
 namespace comm_internal {
 
 constexpr size_t kMaxTwoTierSlabBytes = 256ULL << 20;
-constexpr size_t kMaxPinnedSlabBytes = 64ULL << 20;
 
 struct ScopedSlabUse {
   const gpu::DeviceComm& dc;
@@ -64,68 +63,6 @@ bool ensure_tt_slab(const gpu::DeviceComm& dc, void** slot, size_t* cap, size_t 
   *slot = p;
   *cap = alloc;
   *out_ptr = p;
-  return true;
-}
-
-struct PinnedTmp {
-  void* ptr = nullptr;
-  bool is_pinned = false;
-  ~PinnedTmp() {
-    if (!ptr) return;
-    if (is_pinned)
-      cudaFreeHost(ptr);
-    else
-      std::free(ptr);
-  }
-};
-
-bool ensure_pinned_slab(void** slot, size_t* cap, size_t need_bytes, PinnedTmp* tmp,
-                        char** out_ptr) {
-  if (need_bytes == 0) {
-    *out_ptr = nullptr;
-    return true;
-  }
-  if (need_bytes <= *cap && *slot) {
-    *out_ptr = static_cast<char*>(*slot);
-    return true;
-  }
-  if (need_bytes > kMaxPinnedSlabBytes) {
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, need_bytes, cudaHostAllocDefault) == cudaSuccess && p) {
-      tmp->ptr = p;
-      tmp->is_pinned = true;
-      *out_ptr = static_cast<char*>(p);
-      return true;
-    }
-    cudaGetLastError();
-    p = std::malloc(need_bytes);
-    if (!p) return false;
-    tmp->ptr = p;
-    tmp->is_pinned = false;
-    *out_ptr = static_cast<char*>(p);
-    return true;
-  }
-  if (*slot) {
-    cudaFreeHost(*slot);
-    *slot = nullptr;
-    *cap = 0;
-  }
-  size_t grow = std::max<size_t>(need_bytes, (*cap) * 2ULL);
-  size_t alloc = std::min<size_t>(kMaxPinnedSlabBytes, std::max<size_t>(4096ULL, grow));
-  if (alloc < need_bytes) alloc = need_bytes;
-  void* p = nullptr;
-  if (cudaHostAlloc(&p, alloc, cudaHostAllocDefault) == cudaSuccess && p) {
-    *slot = p;
-    *cap = alloc;
-    *out_ptr = static_cast<char*>(p);
-    return true;
-  }
-  cudaGetLastError();
-  p = std::malloc(need_bytes);
-  if (!p) return false;
-  tmp->ptr = p;
-  tmp->is_pinned = false;
-  *out_ptr = static_cast<char*>(p);
   return true;
 }
 
@@ -497,13 +434,6 @@ bool host_dev_p2p(const gpu::DeviceComm& dc, MPI_Comm comm, int lrank, int lsize
                   const std::vector<int64_t>& rd_elems, size_t esz, int world_base,
                   int world_scale);
 
-bool pinned_mpi_p2p_exchange(const gpu::DeviceComm& dc, MPI_Comm comm, int lrank, int lsize,
-                             const void* d_send, const std::vector<int64_t>& sc_elems,
-                             const std::vector<int64_t>& sd_elems, void* d_recv,
-                             const std::vector<int64_t>& rc_elems,
-                             const std::vector<int64_t>& rd_elems, size_t esz, bool broadcast_send,
-                             int64_t broadcast_sc_elems);
-
 bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APlan& plan, int mult,
                              const void* d_send, ElemKind kind,
                              bool (*ensure_recv)(void* ctx, size_t n, void** out_ptr),
@@ -600,9 +530,6 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
       dc.host_comm
           ? host_dev_p2p(dc, dc.bridge_comm, nr, M, s2_send_ptr, *b_sc, *b_sdisp, d_recv, *b_rc,
                          *b_rdisp, esz, lr, S)
-      : dc.bridge_mpi
-          ? pinned_mpi_p2p_exchange(dc, dc.bridge_comm, nr, M, s2_send_ptr, *b_sc, *b_sdisp, d_recv,
-                                    *b_rc, *b_rdisp, esz)
           : nccl_p2p_exchange(dc.bridge_nccl, dc.stream, nr, M, kind, s2_send_ptr, *b_sc, *b_sdisp,
                               d_recv, *b_rc, *b_rdisp);
   if (!bridge_ok) return false;
@@ -864,170 +791,6 @@ bool host_dev_allgather_on_comm(const gpu::DeviceComm& dc, MPI_Comm comm, int lr
   return true;
 }
 
-bool pinned_mpi_p2p_exchange(const gpu::DeviceComm& dc, MPI_Comm comm, int lrank, int lsize,
-                             const void* d_send, const std::vector<int64_t>& sc_elems,
-                             const std::vector<int64_t>& sd_elems, void* d_recv,
-                             const std::vector<int64_t>& rc_elems,
-                             const std::vector<int64_t>& rd_elems, size_t esz, bool broadcast_send,
-                             int64_t broadcast_sc_elems) {
-  std::vector<int64_t> scb, sdb, rcb, rdb;
-  if (!scale_disp_bytes(rc_elems, rd_elems, esz, &rcb, &rdb)) return false;
-  int64_t send_b = 0;
-  int64_t rem_send_b = 0;
-  if (broadcast_send) {
-    if (esz != 0 && broadcast_sc_elems > (int64_t)(std::numeric_limits<size_t>::max() / esz)) {
-      return false;
-    }
-    send_b = broadcast_sc_elems * (int64_t)esz;
-    scb.assign((size_t)lsize, send_b);
-    sdb.assign((size_t)lsize, 0);
-    rem_send_b = (lsize > 1) ? send_b * (int64_t)(lsize - 1) : 0;
-  } else {
-    if (!scale_disp_bytes(sc_elems, sd_elems, esz, &scb, &sdb)) return false;
-    for (int p = 0; p < lsize; ++p) {
-      send_b += scb[(size_t)p];
-      if (p != lrank) rem_send_b += scb[(size_t)p];
-    }
-  }
-  int64_t recv_b = 0;
-  int64_t rem_recv_b = 0;
-  for (int p = 0; p < lsize; ++p) {
-    recv_b += rcb[(size_t)p];
-    if (p != lrank) rem_recv_b += rcb[(size_t)p];
-  }
-
-  // Fast path: purely local traffic -> stay on GPU with D2D copy, zero PCIe/MPI.
-  if (rem_send_b == 0 && rem_recv_b == 0) {
-    const int64_t self_b = broadcast_send ? send_b : scb[(size_t)lrank];
-    if (self_b > 0 && d_send && d_recv) {
-      const char* sp = static_cast<const char*>(d_send) + (broadcast_send ? 0 : sdb[(size_t)lrank]);
-      char* rp = static_cast<char*>(d_recv) + rdb[(size_t)lrank];
-      if (cudaMemcpyAsync(rp, sp, (size_t)self_b, cudaMemcpyDeviceToDevice, dc.stream) !=
-          cudaSuccess) {
-        return false;
-      }
-    }
-    return cudaStreamSynchronize(dc.stream) == cudaSuccess;
-  }
-
-  PinnedTmp tmp_s, tmp_r;
-  char* hsend = nullptr;
-  char* hrecv = nullptr;
-  if (!ensure_pinned_slab(&dc.pinned_send, &dc.pinned_send_cap, (size_t)std::max<int64_t>(0, send_b),
-                          &tmp_s, &hsend) ||
-      !ensure_pinned_slab(&dc.pinned_recv, &dc.pinned_recv_cap, (size_t)std::max<int64_t>(0, recv_b),
-                          &tmp_r, &hrecv)) {
-    return false;
-  }
-
-  if (send_b > 0 && d_send) {
-    if (cudaMemcpyAsync(hsend, d_send, (size_t)send_b, cudaMemcpyDeviceToHost, dc.stream) !=
-        cudaSuccess) {
-      return false;
-    }
-  }
-  if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
-
-  const int64_t self_b = broadcast_send ? send_b : scb[(size_t)lrank];
-  if (self_b > 0 && hsend && hrecv) {
-    std::memcpy(hrecv + rdb[(size_t)lrank], hsend + (broadcast_send ? 0 : sdb[(size_t)lrank]),
-                (size_t)self_b);
-  }
-
-  // Simultaneous non-blocking exchange across all peer nodes (post Irecv before Isend).
-  std::vector<MPI_Request> reqs;
-  reqs.reserve((size_t)std::max(0, 2 * (lsize - 1)));
-  for (int p = 0; p < lsize; ++p) {
-    if (p == lrank) continue;
-    for (int64_t off = 0; off < rcb[(size_t)p]; off += kHostMpiChunk) {
-      const int n = (int)std::min(kHostMpiChunk, rcb[(size_t)p] - off);
-      const int tag = (int)(off / kHostMpiChunk);
-      MPI_Request rq = MPI_REQUEST_NULL;
-      if (MPI_Irecv(hrecv + rdb[(size_t)p] + off, n, MPI_BYTE, p, tag, comm, &rq) != MPI_SUCCESS) {
-        return false;
-      }
-      reqs.push_back(rq);
-    }
-  }
-  for (int p = 0; p < lsize; ++p) {
-    if (p == lrank) continue;
-    const int64_t base_s = broadcast_send ? 0 : sdb[(size_t)p];
-    for (int64_t off = 0; off < scb[(size_t)p]; off += kHostMpiChunk) {
-      const int n = (int)std::min(kHostMpiChunk, scb[(size_t)p] - off);
-      const int tag = (int)(off / kHostMpiChunk);
-      MPI_Request rq = MPI_REQUEST_NULL;
-      if (MPI_Isend(hsend + base_s + off, n, MPI_BYTE, p, tag, comm, &rq) != MPI_SUCCESS) {
-        return false;
-      }
-      reqs.push_back(rq);
-    }
-  }
-  if (!reqs.empty() &&
-      MPI_Waitall((int)reqs.size(), reqs.data(), MPI_STATUSES_IGNORE) != MPI_SUCCESS) {
-    return false;
-  }
-
-  if (recv_b > 0 && d_recv) {
-    if (cudaMemcpyAsync(d_recv, hrecv, (size_t)recv_b, cudaMemcpyHostToDevice, dc.stream) !=
-        cudaSuccess) {
-      return false;
-    }
-    if (cudaStreamSynchronize(dc.stream) != cudaSuccess) return false;
-  }
-  return true;
-}
-
-bool pinned_mpi_allreduce_on(const gpu::DeviceComm& dc, MPI_Comm comm, void* d_buf, size_t count,
-                             ElemKind kind) {
-  if (count == 0) return true;
-  const size_t esz = elem_bytes(kind);
-  const size_t bytes = count * esz;
-  PinnedTmp tmp;
-  char* hbuf = nullptr;
-  if (!ensure_pinned_slab(&dc.pinned_send, &dc.pinned_send_cap, bytes, &tmp, &hbuf)) return false;
-  if (cudaMemcpyAsync(hbuf, d_buf, bytes, cudaMemcpyDeviceToHost, dc.stream) != cudaSuccess ||
-      cudaStreamSynchronize(dc.stream) != cudaSuccess) {
-    return false;
-  }
-  MPI_Datatype dt = to_mpi_type(kind);
-  const size_t chunk = 1u << 20;
-  for (size_t off = 0; off < count; off += chunk) {
-    const int n = (int)std::min(chunk, count - off);
-    if (MPI_Allreduce(MPI_IN_PLACE, hbuf + off * esz, n, dt, MPI_SUM, comm) != MPI_SUCCESS) {
-      return false;
-    }
-  }
-  return cudaMemcpyAsync(d_buf, hbuf, bytes, cudaMemcpyHostToDevice, dc.stream) == cudaSuccess &&
-         cudaStreamSynchronize(dc.stream) == cudaSuccess;
-}
-
-bool pinned_mpi_broadcast_on(const gpu::DeviceComm& dc, MPI_Comm comm, int lrank, int root,
-                             void* d_buf, size_t count) {
-  if (count == 0) return true;
-  const size_t bytes = count * sizeof(int);
-  PinnedTmp tmp;
-  char* hbuf = nullptr;
-  if (!ensure_pinned_slab(&dc.pinned_send, &dc.pinned_send_cap, bytes, &tmp, &hbuf)) return false;
-  if (lrank == root) {
-    if (cudaMemcpyAsync(hbuf, d_buf, bytes, cudaMemcpyDeviceToHost, dc.stream) != cudaSuccess ||
-        cudaStreamSynchronize(dc.stream) != cudaSuccess) {
-      return false;
-    }
-  }
-  const size_t chunk = 1u << 20;
-  for (size_t off = 0; off < count; off += chunk) {
-    const int n = (int)std::min(chunk, count - off);
-    if (MPI_Bcast(hbuf + off * sizeof(int), n, MPI_INT, root, comm) != MPI_SUCCESS) return false;
-  }
-  if (lrank != root) {
-    if (cudaMemcpyAsync(d_buf, hbuf, bytes, cudaMemcpyHostToDevice, dc.stream) != cudaSuccess ||
-        cudaStreamSynchronize(dc.stream) != cudaSuccess) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool allreduce_two_tier(const gpu::DeviceComm& dc, void* d_buf, size_t count, ElemKind kind,
                         ncclRedOp_t op) {
   const int S = dc.node_size;
@@ -1066,14 +829,9 @@ bool allreduce_two_tier(const gpu::DeviceComm& dc, void* d_buf, size_t count, El
       return false;
     }
     if (lr == 0) {
-      if (dc.bridge_mpi) {
-        if (op != ncclSum) return false;
-        if (!pinned_mpi_allreduce_on(dc, dc.bridge_comm, d_buf, count, kind)) return false;
-      } else {
-        if (ncclAllReduce(d_buf, d_buf, count, dt_nccl, op, dc.bridge_nccl, dc.stream) !=
-            ncclSuccess) {
-          return false;
-        }
+      if (ncclAllReduce(d_buf, d_buf, count, dt_nccl, op, dc.bridge_nccl, dc.stream) !=
+          ncclSuccess) {
+        return false;
       }
     }
     if (ncclBroadcast(d_buf, d_buf, count, dt_nccl, 0, dc.node_nccl, dc.stream) != ncclSuccess) {
@@ -1105,16 +863,9 @@ bool allreduce_two_tier(const gpu::DeviceComm& dc, void* d_buf, size_t count, El
     size_t off = 0, len = 0;
     slice_of(lr, &off, &len);
     if (len > 0) {
-      if (dc.bridge_mpi) {
-        if (op != ncclSum) return false;
-        if (!pinned_mpi_allreduce_on(dc, dc.bridge_comm, bytes + off * esz, len, kind)) {
-          return false;
-        }
-      } else {
-        if (ncclAllReduce(bytes + off * esz, bytes + off * esz, len, dt_nccl, op, dc.bridge_nccl,
-                          dc.stream) != ncclSuccess) {
-          return false;
-        }
+      if (ncclAllReduce(bytes + off * esz, bytes + off * esz, len, dt_nccl, op, dc.bridge_nccl,
+                        dc.stream) != ncclSuccess) {
+        return false;
       }
     }
   }
@@ -1216,10 +967,6 @@ bool allgatherv_two_tier(const gpu::DeviceComm& dc, const void* d_send, int64_t 
     if (dc.host_comm) {
       ok = host_dev_allgather_on_comm(dc, dc.bridge_comm, nr, M, d_send, sc, d_b_recv, b_rc,
                                       b_rdisp, lane_total_my, esz, lr, S);
-    } else if (dc.bridge_mpi) {
-      std::vector<int64_t> dummy_sc, dummy_sd;
-      ok = pinned_mpi_p2p_exchange(dc, dc.bridge_comm, nr, M, d_send, dummy_sc, dummy_sd, d_b_recv,
-                                   b_rc, b_rdisp, esz, /*broadcast_send=*/true, sc);
     } else {
       std::vector<int64_t> b_sc((size_t)M, sc);
       std::vector<int64_t> b_sdisp((size_t)M, 0);
@@ -1296,13 +1043,9 @@ bool broadcast_two_tier(const gpu::DeviceComm& dc, void* d_buf, size_t count, in
 
   // Step 1: inter-node bridge broadcast on root_lane only (S-fold less inter-node traffic).
   if (lr == root_lane) {
-    if (dc.bridge_mpi) {
-      if (!pinned_mpi_broadcast_on(dc, dc.bridge_comm, nr, root_node, d_buf, count)) return false;
-    } else {
-      if (ncclBroadcast(d_buf, d_buf, count, ncclInt32, root_node, dc.bridge_nccl, dc.stream) !=
-          ncclSuccess) {
-        return false;
-      }
+    if (ncclBroadcast(d_buf, d_buf, count, ncclInt32, root_node, dc.bridge_nccl, dc.stream) !=
+        ncclSuccess) {
+      return false;
     }
   }
   // Step 2: intra-node NVLink broadcast from root_lane.

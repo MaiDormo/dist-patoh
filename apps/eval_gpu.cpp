@@ -101,7 +101,6 @@ struct BenchCfg {
   int rma_counts = -1;
   int two_tier = -1;
   bool host_comm = false;
-  bool bridge_mpi = false;
 };
 
 std::string stem(const std::string& p) {
@@ -568,9 +567,6 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
   BenchCfg cfg;
-  if (const char* bm = std::getenv("DIST_PATOH_BRIDGE_MPI"); bm && std::atoi(bm) != 0) {
-    cfg.bridge_mpi = true;
-  }
   if (const char* cd = std::getenv("DIST_PATOH_CSR_CACHE"); cd && cd[0]) {
     cfg.cache_dir = cd;
   }
@@ -641,8 +637,6 @@ int main(int argc, char** argv) {
       cfg.two_tier = std::atoi(next_s("--two-tier").c_str());
     else if (a == "--host-comm")
       cfg.host_comm = (std::atoi(next_s("--host-comm").c_str()) != 0);
-    else if (a == "--bridge-mpi")
-      cfg.bridge_mpi = (std::atoi(next_s("--bridge-mpi").c_str()) != 0);
     else {
       if (rank == 0) std::fprintf(stderr, "error: unknown argument '%s'\n", a.c_str());
       MPI_Finalize();
@@ -667,7 +661,7 @@ int main(int argc, char** argv) {
   {
     gpu::DeviceComm dc;
     if (!gpu::init_device_comm(MPI_COMM_WORLD, &dc, cfg.node_size, cfg.rma_counts, cfg.two_tier,
-                               cfg.host_comm, cfg.bridge_mpi)) {
+                               cfg.host_comm)) {
       if (rank == 0) std::fprintf(stderr, "[FAIL] init_device_comm\n");
       MPI_Finalize();
       return 1;
