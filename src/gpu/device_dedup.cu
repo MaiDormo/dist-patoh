@@ -759,15 +759,21 @@ bool device_can_replicate_coarsest(const DeviceComm& dc, const DeviceDistGraph& 
 
   int64_t est_bytes = (int64_t)g.n * 64LL + (int64_t)g.nnets * 32LL + tot_pins * 40LL;
   size_t free_b = 0, total_b = 0;
-  int64_t loc_free = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) ? (int64_t)free_b : 0;
-  int64_t min_free = loc_free;
+  int64_t loc_free = 0, loc_total = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    loc_free = (int64_t)free_b;
+    loc_total = (int64_t)total_b;
+  }
+  int64_t min_ft[2] = {loc_free, loc_total};
   if (dc.nranks > 1) {
     gpu::ScopedMpiCtrlProf _mp(dc);
-    if (MPI_Allreduce(&loc_free, &min_free, 1, MPI_LONG_LONG, MPI_MIN, dc.comm) != MPI_SUCCESS) {
+    if (MPI_Allreduce(MPI_IN_PLACE, min_ft, 2, MPI_LONG_LONG, MPI_MIN, dc.comm) != MPI_SUCCESS) {
       return false;
     }
   }
-  return (min_free > 0) && (est_bytes <= min_free / 6);
+  int64_t budget = min_ft[0] / 6;
+  if (min_ft[1] > 0) budget = std::min(budget, min_ft[1] / 12);
+  return (min_ft[0] > 0) && (est_bytes <= budget);
 }
 
 bool device_replicate_graph(const DeviceComm& dc, const DeviceDistGraph& g,

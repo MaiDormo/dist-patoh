@@ -1221,19 +1221,26 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   int64_t prev_pins = locked_part ? compute_global_inc_pins(dc, stack.back().g) : 0;
   bool early_folded = false;
   int early_coarse_n = 0;
-  constexpr int kEarlyFoldMaxN = 65536;
-  constexpr int kEarlyFoldMaxNets = 500000;
-  constexpr int64_t kEarlyFoldMaxPins = 4000000LL;
+  constexpr int kEarlyFoldMaxN = 262144;
+  constexpr int kEarlyFoldMaxNets = 1000000;
+  constexpr int64_t kEarlyFoldMaxPins = 8000000LL;
   while (stack.back().g.n > fold_target && levels < params.max_levels) {
     if (dc.nranks > 1 && self_dc && k == 2 && levels >= 1 &&
         stack.back().g.n <= kEarlyFoldMaxN && stack.back().g.nnets <= kEarlyFoldMaxNets &&
         gpu::device_can_replicate_coarsest(dc, stack.back().g, kEarlyFoldMaxN,
                                            kEarlyFoldMaxPins)) {
+      auto tef0 = std::chrono::steady_clock::now();
       gpu::DeviceDistGraph rep_g;
-      if (!gpu::device_replicate_graph(dc, stack.back().g, *self_dc, &rep_g)) return false;
+      {
+        gpu::ScopedCommPhase _cp("coarsen");
+        gpu::ScopedCommTag _ct("early_fold_rep");
+        if (!gpu::device_replicate_graph(dc, stack.back().g, *self_dc, &rep_g)) return false;
+      }
+      double rep_ms = ms_since(tef0);
       gpu::VCycleParams sub_p = params;
       sub_p.community_coarsen = false;
       sub_p.max_levels = std::max(1, params.max_levels - levels);
+      sub_p.init_seeds = std::max(1, (params.init_seeds + dc.nranks - 1) / dc.nranks);
       uint64_t sub_seed = vc_seed ^ ((uint64_t)dc.rank * 0x9e3779b97f4a7c15ULL);
       gpu::VCycleStats sub_st{};
       bool sub_ok = run_single_vcycle(*self_dc, self_dc, &rep_g, k, sub_p, tot_w, glob_cap,
@@ -1284,20 +1291,23 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
           return false;
         }
       }
-      if (!gpu::device_broadcast(dc, d_bcast_part, best_rank) ||
-          !cur_g.part.ensure((size_t)loc) ||
-          (loc > 0 && cudaMemcpyAsync(cur_g.part.ptr, d_bcast_part.ptr + v_lo,
-                                      (size_t)loc * sizeof(int), cudaMemcpyDeviceToDevice,
-                                      st) != cudaSuccess) ||
-          cudaStreamSynchronize(st) != cudaSuccess) {
-        return false;
+      {
+        gpu::ScopedCommTag _ct("early_fold_bcast");
+        if (!gpu::device_broadcast(dc, d_bcast_part, best_rank) ||
+            !cur_g.part.ensure((size_t)loc) ||
+            (loc > 0 && cudaMemcpyAsync(cur_g.part.ptr, d_bcast_part.ptr + v_lo,
+                                        (size_t)loc * sizeof(int), cudaMemcpyDeviceToDevice,
+                                        st) != cudaSuccess) ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+          return false;
+        }
       }
       cur_g.has_ghosts = false;
       cur_g.ghost_bins = 0;
       cur_g.comm_id.reset();
       cur_g.has_comm_id = false;
 
-      ms_coarsen += sub_st.ms_coarsen;
+      ms_coarsen += rep_ms + sub_st.ms_coarsen;
       ms_init += sub_st.ms_init;
       ms_refine += sub_st.ms_refine;
       peak_bytes = std::max(peak_bytes, alloc_live_bytes + sub_st.peak_device_bytes);
