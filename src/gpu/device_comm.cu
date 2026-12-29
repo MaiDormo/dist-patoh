@@ -545,6 +545,13 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
   return true;
 }
 
+bool device_alltoallv(const DeviceComm& dc, const DevBuf<uint8_t>& send,
+                      const std::vector<int64_t>& send_counts, DevBuf<uint8_t>& recv,
+                      std::vector<int64_t>& recv_counts) {
+  return alltoallv_raw_i64(dc, send.ptr, send_counts, recv_counts, ElemKind::U8,
+                           ensure_devbuf_cb<uint8_t>, &recv);
+}
+
 bool device_alltoallv(const DeviceComm& dc, const DevBuf<int>& send,
                       const std::vector<int>& send_counts, DevBuf<int>& recv,
                       std::vector<int>& recv_counts) {

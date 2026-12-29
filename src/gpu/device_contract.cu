@@ -390,6 +390,33 @@ __global__ void k_unpack_epin_keys(int64_t n_pairs, const int* __restrict__ recv
   out_keys[i] = pack_u64_pair((uint32_t)recv_buf[i * 2], (uint32_t)recv_buf[i * 2 + 1]);
 }
 
+__global__ void k_pack_epin_6b(int64_t n_pairs, const int* __restrict__ in_i32_2,
+                               uint8_t* __restrict__ out_6b) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_pairs) return;
+  uint32_t e = (uint32_t)in_i32_2[i * 2 + 0];
+  uint16_t v = (uint16_t)in_i32_2[i * 2 + 1];
+  uint8_t* p = out_6b + i * 6;
+  p[0] = (uint8_t)(e & 0xffu);
+  p[1] = (uint8_t)((e >> 8) & 0xffu);
+  p[2] = (uint8_t)((e >> 16) & 0xffu);
+  p[3] = (uint8_t)((e >> 24) & 0xffu);
+  p[4] = (uint8_t)(v & 0xffu);
+  p[5] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+__global__ void k_unpack_epin_6b(int64_t n_pairs, const uint8_t* __restrict__ in_6b,
+                                 int* __restrict__ out_i32_2) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_pairs) return;
+  const uint8_t* p = in_6b + i * 6;
+  uint32_t e = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+               ((uint32_t)p[3] << 24);
+  uint16_t v = (uint16_t)p[4] | ((uint16_t)p[5] << 8);
+  out_i32_2[i * 2 + 0] = (int)e;
+  out_i32_2[i * 2 + 1] = (int)v;
+}
+
 __global__ void k_unpack_epin_keys_shifted(int64_t n_pairs, int v_base, int v_bits,
                                            const int* __restrict__ recv_buf,
                                            uint64_t* __restrict__ out_keys) {
@@ -1450,11 +1477,33 @@ bool remap_hubs_direct(const DeviceComm& dc, const DeviceDistGraph& g,
       }
       if (cudaGetLastError() != cudaSuccess) return false;
     }
-    {
+    if (n_new <= 65536) {
+      std::vector<int64_t> sc6((size_t)nranks, 0), rc6;
+      for (int r = 0; r < nranks; ++r) sc6[(size_t)r] = (pin_sc[(size_t)r] / 2) * 6;
+      DevBuf<uint8_t> sp6(dc), rp6(dc);
+      int64_t n_spairs = (int64_t)(send_pins.len / 2);
+      if (n_spairs > 0) {
+        if (!sp6.ensure((size_t)n_spairs * 6)) return false;
+        k_pack_epin_6b<<<grid_for(n_spairs), kBlockSize, 0, st>>>(n_spairs, send_pins.ptr, sp6.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      send_pins.reset();
+      {
+        ScopedCommTag _ct("remap_hub_pin_route");
+        if (!device_alltoallv(dc, sp6, sc6, rp6, rc6)) return false;
+      }
+      int64_t n_rpairs = (int64_t)(rp6.len / 6);
+      if (n_rpairs > 0) {
+        if (!recv_pins.ensure((size_t)n_rpairs * 2)) return false;
+        k_unpack_epin_6b<<<grid_for(n_rpairs), kBlockSize, 0, st>>>(n_rpairs, rp6.ptr,
+                                                                    recv_pins.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    } else {
       ScopedCommTag _ct("remap_hub_pin_route");
       if (!device_alltoallv(dc, send_pins, pin_sc, recv_pins, pin_rc)) return false;
+      send_pins.reset();
     }
-    send_pins.reset();
     int64_t n_pairs = (int64_t)(recv_pins.len / 2);
     if (n_pairs > 0) {
       ScratchBuf<uint64_t> keys, uniq;

@@ -64,6 +64,20 @@ __device__ __forceinline__ int dev_majority_owner_sorted(const int* __restrict__
   return (best_r >= 0 && best_r < nranks) ? best_r : 0;
 }
 
+__global__ void k_dedup_pack_i32_to_u16(int64_t n, const int* __restrict__ in,
+                                        uint8_t* __restrict__ out_bytes) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  reinterpret_cast<uint16_t*>(out_bytes)[i] = (uint16_t)in[i];
+}
+
+__global__ void k_dedup_unpack_u16_to_i32(int64_t n, const uint8_t* __restrict__ in_bytes,
+                                          int* __restrict__ out) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out[i] = (int)reinterpret_cast<const uint16_t*>(in_bytes)[i];
+}
+
 __global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool majority_owner,
                                        const int* __restrict__ v0,
                                        const int* __restrict__ owned_ids,
@@ -431,11 +445,34 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
     if (!device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, recv_meta_cnt)) return false;
   }
   d_ship_meta.reset();
-  {
+  if (g->n <= 65536) {
+    std::vector<int64_t> sp_b((size_t)dc.nranks, 0), rp_b;
+    for (int r = 0; r < dc.nranks; ++r) sp_b[(size_t)r] = send_pin_cnt[(size_t)r] * 2;
+    DevBuf<uint8_t> d_sp_u8(dc), d_rp_u8(dc);
+    int64_t n_sp = (int64_t)d_ship_pins.len;
+    if (n_sp > 0) {
+      if (!d_sp_u8.ensure((size_t)n_sp * 2)) return false;
+      k_dedup_pack_i32_to_u16<<<grid_for(n_sp), kBlockSize, 0, st>>>(n_sp, d_ship_pins.ptr,
+                                                                     d_sp_u8.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    d_ship_pins.reset();
+    {
+      ScopedCommTag _ct("dedup_ship_pins");
+      if (!device_alltoallv(dc, d_sp_u8, sp_b, d_rp_u8, rp_b)) return false;
+    }
+    int64_t n_rp = (int64_t)(d_rp_u8.len / 2);
+    if (n_rp > 0) {
+      if (!d_recv_pins.ensure((size_t)n_rp)) return false;
+      k_dedup_unpack_u16_to_i32<<<grid_for(n_rp), kBlockSize, 0, st>>>(n_rp, d_rp_u8.ptr,
+                                                                       d_recv_pins.ptr);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+  } else {
     ScopedCommTag _ct("dedup_ship_pins");
     if (!device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, recv_pin_cnt)) return false;
+    d_ship_pins.reset();
   }
-  d_ship_pins.reset();
 
   // Step 4: Merge local-kept + received spans and deduplicate via CUB radix sort
   int n_recv = (int)(d_recv_meta.len / 4);

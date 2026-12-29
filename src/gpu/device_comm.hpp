@@ -242,6 +242,10 @@ bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_siz
 // NCCL collective operations purely on GPU DevBufs (with np == 1 local copy
 // shortcut). Supports int64_t displacements, sparse RMA count windows, and
 // homogeneous two-tier (NVLink node_comm -> multi-NIC bridge_comm) routing.
+bool device_alltoallv(const DeviceComm& dc, const DevBuf<uint8_t>& send,
+                      const std::vector<int64_t>& send_counts, DevBuf<uint8_t>& recv,
+                      std::vector<int64_t>& recv_counts);
+
 bool device_alltoallv(const DeviceComm& dc, const DevBuf<int>& send,
                       const std::vector<int>& send_counts, DevBuf<int>& recv,
                       std::vector<int>& recv_counts);

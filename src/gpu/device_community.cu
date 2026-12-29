@@ -228,6 +228,35 @@ __global__ void k_fill_ship_small_meta(int n_ship, bool unit_net_w, const int* _
   ship_src[slot] = i;
 }
 
+__global__ void k_pack_i32_to_u16_comm(int64_t n, const int* __restrict__ in,
+                                       uint8_t* __restrict__ out_bytes) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  reinterpret_cast<uint16_t*>(out_bytes)[i] = (uint16_t)in[i];
+}
+
+__global__ void k_unpack_u16_to_i32_comm(int64_t n, const uint8_t* __restrict__ in_bytes,
+                                         int* __restrict__ out) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out[i] = (int)reinterpret_cast<const uint16_t*>(in_bytes)[i];
+}
+
+__global__ void k_pack_meta_len_u8(int n, const int* __restrict__ meta2,
+                                   uint8_t* __restrict__ out_len_u8) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out_len_u8[i] = (uint8_t)meta2[i * 2 + 1];
+}
+
+__global__ void k_unpack_meta_len_u8(int n, const uint8_t* __restrict__ in_len_u8,
+                                     int* __restrict__ out_meta2) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out_meta2[i * 2 + 0] = 1;
+  out_meta2[i * 2 + 1] = (int)in_len_u8[i];
+}
+
 __global__ void k_unpack_small_meta(int n_nets, const int* __restrict__ meta2,
                                     int* __restrict__ out_len, int64_t* __restrict__ out_add) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -963,10 +992,15 @@ bool exchange_small_nets_to_touched_ranks(const gpu::DeviceComm& dc, const gpu::
       }
     }
 
-    std::vector<int> send_meta_cnt((size_t)dc.nranks, 0);
+    std::vector<int64_t> send_meta_cnt64((size_t)dc.nranks, 0);
     std::vector<int64_t> send_pin_cnt;
+    const bool pack_meta_u8 = (g.unit_net_w && max_small <= 255);
+    const bool pack_pins_u16 = (g.n <= 65536);
     for (int r = 0; r < dc.nranks; ++r) {
-      if (r != dc.rank) send_meta_cnt[(size_t)r] = rank_cnt[(size_t)r] * 2;
+      if (r != dc.rank) {
+        send_meta_cnt64[(size_t)r] =
+            pack_meta_u8 ? (int64_t)rank_cnt[(size_t)r] : (int64_t)rank_cnt[(size_t)r] * 2;
+      }
     }
     if (!compute_rank_pin_counts(st, dc.nranks, dc.rank, rank_cnt, ship_disp, d_ship_off.ptr,
                                  &send_pin_cnt)) {
@@ -979,11 +1013,66 @@ bool exchange_small_nets_to_touched_ranks(const gpu::DeviceComm& dc, const gpu::
     d_ship_src.reset();
     d_ship_off.reset();
 
-    std::vector<int> rmeta_cnt;
-    std::vector<int64_t> rpin_cnt;
-    if (!gpu::device_alltoallv(dc, d_ship_meta, send_meta_cnt, d_recv_meta, rmeta_cnt) ||
-        !gpu::device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, rpin_cnt)) {
-      return false;
+    std::vector<int64_t> rmeta_cnt64, rpin_cnt;
+    if (pack_meta_u8) {
+      gpu::DevBuf<uint8_t> d_smeta_u8(dc), d_rmeta_u8(dc);
+      if (n_ship > 0) {
+        if (!d_smeta_u8.ensure((size_t)n_ship)) return false;
+        k_pack_meta_len_u8<<<grid_for(n_ship), kBlockSize, 0, st>>>(n_ship, d_ship_meta.ptr,
+                                                                    d_smeta_u8.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      d_ship_meta.reset();
+      {
+        gpu::ScopedCommTag _ct("small_nets_meta");
+        if (!gpu::device_alltoallv(dc, d_smeta_u8, send_meta_cnt64, d_rmeta_u8, rmeta_cnt64)) {
+          return false;
+        }
+      }
+      int rcnt = (int)d_rmeta_u8.len;
+      if (rcnt > 0) {
+        if (!d_recv_meta.ensure((size_t)rcnt * 2)) return false;
+        k_unpack_meta_len_u8<<<grid_for(rcnt), kBlockSize, 0, st>>>(rcnt, d_rmeta_u8.ptr,
+                                                                    d_recv_meta.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    } else {
+      gpu::ScopedCommTag _ct("small_nets_meta");
+      if (!gpu::device_alltoallv(dc, d_ship_meta, send_meta_cnt64, d_recv_meta, rmeta_cnt64)) {
+        return false;
+      }
+      d_ship_meta.reset();
+    }
+
+    if (pack_pins_u16) {
+      std::vector<int64_t> sp_b((size_t)dc.nranks, 0), rp_b;
+      for (int r = 0; r < dc.nranks; ++r) sp_b[(size_t)r] = send_pin_cnt[(size_t)r] * 2;
+      gpu::DevBuf<uint8_t> d_sp_u8(dc), d_rp_u8(dc);
+      int64_t n_sp = (int64_t)d_ship_pins.len;
+      if (n_sp > 0) {
+        if (!d_sp_u8.ensure((size_t)n_sp * 2)) return false;
+        k_pack_i32_to_u16_comm<<<grid_for(n_sp), kBlockSize, 0, st>>>(n_sp, d_ship_pins.ptr,
+                                                                      d_sp_u8.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+      d_ship_pins.reset();
+      {
+        gpu::ScopedCommTag _ct("small_nets_pins");
+        if (!gpu::device_alltoallv(dc, d_sp_u8, sp_b, d_rp_u8, rp_b)) return false;
+      }
+      int64_t n_rp = (int64_t)(d_rp_u8.len / 2);
+      if (n_rp > 0) {
+        if (!d_recv_pins.ensure((size_t)n_rp)) return false;
+        k_unpack_u16_to_i32_comm<<<grid_for(n_rp), kBlockSize, 0, st>>>(n_rp, d_rp_u8.ptr,
+                                                                        d_recv_pins.ptr);
+        if (cudaGetLastError() != cudaSuccess) return false;
+      }
+    } else {
+      gpu::ScopedCommTag _ct("small_nets_pins");
+      if (!gpu::device_alltoallv(dc, d_ship_pins, send_pin_cnt, d_recv_pins, rpin_cnt)) {
+        return false;
+      }
+      d_ship_pins.reset();
     }
   }
 
