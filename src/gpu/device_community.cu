@@ -1244,10 +1244,8 @@ bool sort_hi_deg_nets_by_eadd(cudaStream_t st, int loc, int min_sort_deg,
 namespace detail {
 
 bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
-                            int loc, LocalSmallNets* out, int min_sort_deg,
-                            int max_small_override) {
-  const int max_small = (max_small_override > 0) ? max_small_override
-                                                 : std::min(g.tau_net, std::max(64, g.n / 4));
+                            int loc, LocalSmallNets* out, int min_sort_deg) {
+  const int max_small = std::min(g.tau_net, std::max(64, g.n / 4));
   if (!exchange_small_nets_to_touched_ranks(dc, g, max_small, out)) return false;
   if (out->n_nets == 0) {
     return out->v_ptr.upload(std::vector<int64_t>((size_t)loc + 1, 0), dc.stream);

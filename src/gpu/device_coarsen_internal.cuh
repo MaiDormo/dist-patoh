@@ -26,8 +26,7 @@ struct LocalSmallNets {
 };
 
 bool build_local_small_nets(const DeviceComm& dc, const DeviceDistGraph& g, int v_lo, int v_hi,
-                            int loc, LocalSmallNets* out, int min_sort_deg = 128,
-                            int max_small_override = -1);
+                            int loc, LocalSmallNets* out, int min_sort_deg = 128);
 
 bool remap_pins_to_ext(cudaStream_t st, int64_t tot_pins, int n, int v_lo, int v_hi, int loc,
                        const int* ghost_gid, int n_ghost, int* e_pins);
