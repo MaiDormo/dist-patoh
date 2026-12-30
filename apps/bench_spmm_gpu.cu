@@ -337,7 +337,10 @@ static void print_usage() {
       "Usage: bench_spmm_gpu --mtx <path> [--cache-dir <dir>] [--name <tag>]\n"
       "                      --mode block|random|file [--part-file <path>]\n"
       "                      [--f <width>] [--warmup <n>] [--iters <n>]\n"
-      "                      [--part-ms <ms>] [--base-iter-ms <ms>]\n");
+      "                      [--part-ms <ms>] [--base-iter-ms <ms>]\n"
+      "Note: for SpMM/SpMV, generate --part-file with\n"
+      "      eval_gpu --mode spmm\n"
+      "      (enables degree weights, diagonal self-pins, and balanced block-order gate).\n");
 }
 
 }  // namespace
@@ -734,15 +737,21 @@ int main(int argc, char** argv) {
     if (part_ms > 0.0 && base_iter_ms > iter_ms + 1e-9) {
       be_iters = part_ms / (base_iter_ms - iter_ms);
     }
+    const double km1_per_nnz = (glob_nnz > 0) ? ((double)tot_km1 / (double)glob_nnz) : 0.0;
+    const double km1_per_n = (n > 0) ? ((double)tot_km1 / (double)n) : 0.0;
+    const bool block_cheap = (mode == "block" && km1_per_nnz < 0.005 && nnz_skew < 1.05);
     std::printf(
         "SPMM_BENCH name=%s mode=%s ranks=%d F=%d n=%d nnz=%lld km1=%lld "
+        "km1_per_nnz=%.5f km1_per_n=%.4f "
         "theo_bytes=%lld actual_bytes=%lld max_rank_bytes=%lld byte_skew=%.3f "
         "min_nnz=%lld max_nnz=%lld nnz_skew=%.3f "
         "comm_ms=%.4f comp_ms=%.4f iter_ms=%.4f chk=%d",
         name.c_str(), mode.c_str(), nranks, F, n, (long long)glob_nnz, (long long)tot_km1,
+        km1_per_nnz, km1_per_n,
         (long long)theo_bytes, (long long)actual_bytes_sum, (long long)max_rank_bytes, byte_skew,
         (long long)min_rank_nnz, (long long)max_rank_nnz, nnz_skew, max_comm, max_comp, iter_ms,
         chk_ok ? 1 : 0);
+    if (block_cheap) std::printf(" block_cheap=1");
     if (be_iters >= 0.0) std::printf(" break_even_iters=%.1f", be_iters);
     std::printf("\n");
     std::fflush(stdout);

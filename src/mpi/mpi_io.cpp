@@ -273,9 +273,10 @@ void adopt_root_csc_local(DistGraph& g, const std::vector<int64_t>& e_ptr,
 }  // namespace
 
 DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
-                             int hub_cap, MPI_Comm comm, bool compact_gpu_meta) {
+                             int hub_cap, MPI_Comm comm, bool compact_gpu_meta, bool add_diag) {
   if (nranks > 1) {
-    return load_and_slice_mtx_parallel(path, rank, nranks, fanout, hub_cap, comm, compact_gpu_meta);
+    return load_and_slice_mtx_parallel(path, rank, nranks, fanout, hub_cap, comm, compact_gpu_meta,
+                                       add_diag);
   }
   MPI_Comm c = comm == MPI_COMM_NULL ? MPI_COMM_WORLD : comm;
   std::vector<int64_t> e_ptr;
@@ -385,9 +386,11 @@ DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool
 }
 
 DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nranks, bool fanout,
-                                      int hub_cap, MPI_Comm comm, bool compact_gpu_meta) {
+                                      int hub_cap, MPI_Comm comm, bool compact_gpu_meta,
+                                      bool add_diag) {
   if (nranks <= 1) {
-    return load_and_slice_mtx(path, rank, nranks, fanout, hub_cap, comm, compact_gpu_meta);
+    return load_and_slice_mtx(path, rank, nranks, fanout, hub_cap, comm, compact_gpu_meta,
+                              add_diag);
   }
   MPI_Comm c = comm == MPI_COMM_NULL ? MPI_COMM_WORLD : comm;
 
@@ -580,6 +583,44 @@ DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nra
   }
   g.ints_sent = 0;
   g.alltoall_rounds = 0;
+
+  // Optional symmetric-owner SpMM mode: ensure self-pin (col, col) exists in column net `col`
+  // so hypergraph km1 equals exact remote X[col] sends when X[v] lives on part[row v].
+  if (add_diag && loc_c > 0) {
+    std::vector<int64_t> diag_ptr((size_t)loc_c + 1, 0);
+    std::vector<uint8_t> need_diag((size_t)loc_c, 0);
+    int64_t extra = 0;
+    for (int le = 0; le < loc_c; ++le) {
+      int col = c_beg + le;
+      int64_t b = loc_e_ptr[(size_t)le], e = loc_e_ptr[(size_t)le + 1];
+      bool has_d = (col >= nrows);
+      if (!has_d) {
+        for (int64_t p = b; p < e; ++p) {
+          if (loc_e_pins[(size_t)p] == col) {
+            has_d = true;
+            break;
+          }
+        }
+      }
+      if (!has_d) {
+        need_diag[(size_t)le] = 1;
+        ++extra;
+      }
+      diag_ptr[(size_t)le + 1] = diag_ptr[(size_t)le] + (e - b) + (has_d ? 0 : 1);
+    }
+    if (extra > 0) {
+      std::vector<int> diag_pins((size_t)diag_ptr[(size_t)loc_c]);
+      for (int le = 0; le < loc_c; ++le) {
+        int col = c_beg + le;
+        int64_t b = loc_e_ptr[(size_t)le], e = loc_e_ptr[(size_t)le + 1];
+        int64_t dst = diag_ptr[(size_t)le];
+        if (e > b) std::copy(loc_e_pins.begin() + b, loc_e_pins.begin() + e, diag_pins.begin() + dst);
+        if (need_diag[(size_t)le]) diag_pins[(size_t)(dst + (e - b))] = col;
+      }
+      loc_e_ptr.swap(diag_ptr);
+      loc_e_pins.swap(diag_pins);
+    }
+  }
 
   mpi_internal::assemble_distributed_columns_to_dist_graph(g, c0, loc_e_ptr, loc_e_pins, compact_gpu_meta);
   return g;

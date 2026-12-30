@@ -125,6 +125,26 @@ bool device_bisect_vcycle(const DeviceComm& dc, DeviceDistGraph* g, const VCycle
 bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, int64_t* cut_out,
                          int64_t* km1_out, double* imb_out, bool* bal_out, double eps);
 
+// Assign global incidence degree vw[v] = max(1, deg(v)) on GPU (for SpMM/SpMV nnz balancing).
+bool device_apply_degree_weights(const DeviceComm& dc, DeviceDistGraph* g);
+
+struct BlockOrderStats {
+  int64_t glob_pins = 0;
+  int64_t min_pins = 0;
+  int64_t max_pins = 0;
+  int64_t cut = 0;
+  int64_t km1 = 0;
+  double nnz_skew = 1.0;
+  double km1_per_nnz = 0.0;
+  double km1_per_n = 0.0;
+  double ms = 0.0;
+};
+
+// Fast pre-partition sanity check: exact cut/km1 and pin skew of the initial contiguous block
+// partition part[v] = owner(v) without running coarsening or building a vertex halo.
+bool device_block_order_stats(const DeviceComm& dc, const DeviceDistGraph& g,
+                              BlockOrderStats* out);
+
 // Partition graph into k parts on GPU (direct k-way V-cycle for 2 < k <= 64; recursive bisection otherwise).
 bool device_partition_kway(const DeviceComm& dc, DeviceDistGraph* g, int k,
                            const VCycleParams& params, KWayStats* stats = nullptr);

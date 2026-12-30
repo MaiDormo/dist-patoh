@@ -48,12 +48,12 @@ void print_prof_telemetry(const gpu::KWayStats& ks, int nranks) {
   auto print_cp = [](const char* who, const gpu::CommProf& c) {
     std::printf(
         "  GPU_COMM (%s) nccl_a2a=%.1f nccl_other=%.1f mpi_cnts=%.1f mpi_ctrl=%.1f "
-        "a2a_pack=%.1f a2a=%lld(known=%lld) ar=%lld agv=%lld bc=%lld mpi_calls=%lld "
+        "drain=%.1f a2a_pack=%.1f a2a=%lld(known=%lld) ar=%lld agv=%lld bc=%lld mpi_calls=%lld "
         "sent_mb=%.2f recv_mb=%.2f\n",
-        who, c.ms_nccl_a2a, c.ms_nccl_other, c.ms_mpi_counts, c.ms_mpi_ctrl, c.ms_a2a_pack,
-        (long long)c.a2a_calls, (long long)c.a2a_known_calls, (long long)c.allreduce_calls,
-        (long long)c.allgatherv_calls, (long long)c.bcast_calls, (long long)c.mpi_ctrl_calls,
-        (double)c.a2a_bytes_sent / (1024.0 * 1024.0),
+        who, c.ms_nccl_a2a, c.ms_nccl_other, c.ms_mpi_counts, c.ms_mpi_ctrl, c.ms_stream_drain,
+        c.ms_a2a_pack, (long long)c.a2a_calls, (long long)c.a2a_known_calls,
+        (long long)c.allreduce_calls, (long long)c.allgatherv_calls, (long long)c.bcast_calls,
+        (long long)c.mpi_ctrl_calls, (double)c.a2a_bytes_sent / (1024.0 * 1024.0),
         (double)c.a2a_bytes_recv / (1024.0 * 1024.0));
   };
   print_cp("r0", cp0);
@@ -109,6 +109,14 @@ struct BenchCfg {
   bool deep_mgp = true;
   int vcycles = 12;  // hard cap; a gain under 1% stops the loop earlier
   bool prof = false;
+  std::string mode = "hypergraph";  // hypergraph | spmm
+  std::string weights = "unit";     // unit | degree | random
+  bool weights_explicit = false;
+  bool spmm_diag = false;  // ensure self-pin (v, v) in column net v for symmetric-owner SpMM
+  bool spmm_diag_explicit = false;
+  bool check_block_order = false;
+  double skip_if_block_km1_ratio = -1.0;
+  bool skip_ratio_explicit = false;
   int node_size = 0;
   int rma_counts = -1;
   int two_tier = -1;
@@ -193,7 +201,7 @@ bool cache_read_vec(std::FILE* f, std::vector<T>* v) {
 }
 
 bool mtx_cache_key(const std::string& mtx, const std::string& cache_dir, int rank, int nranks,
-                   int hub_cap, std::string* path_out, CsrCacheHeader* key_out) {
+                   int hub_cap, bool spmm_diag, std::string* path_out, CsrCacheHeader* key_out) {
   std::error_code ec;
   auto canon = std::filesystem::weakly_canonical(mtx, ec);
   std::string pstr = ec ? mtx : canon.string();
@@ -206,8 +214,8 @@ bool mtx_cache_key(const std::string& mtx, const std::string& cache_dir, int ran
                    .count();
   uint64_t ph = fnv1a_str(pstr);
   char fname[256];
-  std::snprintf(fname, sizeof(fname), "%s_%016llx_np%d_r%d_h%d.glcsr", stem(pstr).c_str(),
-                (unsigned long long)ph, nranks, rank, hub_cap);
+  std::snprintf(fname, sizeof(fname), "%s_%016llx_np%d_r%d_h%d%s.glcsr", stem(pstr).c_str(),
+                (unsigned long long)ph, nranks, rank, hub_cap, spmm_diag ? "_diag" : "");
   *path_out = (std::filesystem::path(cache_dir) / fname).string();
   *key_out = CsrCacheHeader{};
   key_out->magic = kCsrCacheMagic;
@@ -218,6 +226,7 @@ bool mtx_cache_key(const std::string& mtx, const std::string& cache_dir, int ran
   key_out->src_size = (int64_t)fsz;
   key_out->src_mtime_ns = mt;
   key_out->path_hash = ph;
+  key_out->flags = spmm_diag ? 4 : 0;
   return true;
 }
 
@@ -229,7 +238,8 @@ bool try_load_csr_cache(const std::string& cpath, const CsrCacheHeader& key, MPI
   bool ok = cache_read_all(f, &hdr, sizeof(hdr)) && hdr.magic == key.magic &&
             hdr.version == key.version && hdr.hub_cap == key.hub_cap && hdr.rank == key.rank &&
             hdr.nranks == key.nranks && hdr.src_size == key.src_size &&
-            hdr.src_mtime_ns == key.src_mtime_ns && hdr.path_hash == key.path_hash;
+            hdr.src_mtime_ns == key.src_mtime_ns && hdr.path_hash == key.path_hash &&
+            ((hdr.flags & 4) == (key.flags & 4));
   DistGraph g;
   if (ok) {
     g.n = hdr.n;
@@ -291,7 +301,7 @@ bool save_csr_cache(const std::string& cache_dir, const std::string& cpath,
   hdr.n_orig = g.n_orig;
   hdr.nnets = g.nnets;
   hdr.tau_net = g.tau_net;
-  hdr.flags = (g.fanout ? 1 : 0) | (g.unit_net_w ? 2 : 0);
+  hdr.flags = (g.fanout ? 1 : 0) | (g.unit_net_w ? 2 : 0) | (key.flags & 4);
   hdr.total_pins_cached = g.total_pins_cached;
   std::vector<int64_t> hub_ptr;
   std::vector<int> hub_data;
@@ -338,7 +348,8 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     std::string cpath;
     CsrCacheHeader ckey{};
     bool use_cache = !cfg.cache_dir.empty() &&
-                     mtx_cache_key(cfg.mtx, cfg.cache_dir, rank, nranks, 64, &cpath, &ckey);
+                     mtx_cache_key(cfg.mtx, cfg.cache_dir, rank, nranks, 64, cfg.spmm_diag, &cpath,
+                                   &ckey);
     if (use_cache) {
       int loc_hit = try_load_csr_cache(cpath, ckey, MPI_COMM_WORLD, &g) ? 1 : 0;
       int all_hit = loc_hit;
@@ -348,14 +359,15 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     }
     if (!cache_hit) {
       g = load_and_slice_mtx_parallel(cfg.mtx, rank, nranks, true, 64, MPI_COMM_WORLD,
-                                      /*compact_gpu_meta=*/true);
+                                      /*compact_gpu_meta=*/true, /*add_diag=*/cfg.spmm_diag);
       if (use_cache) save_csr_cache(cfg.cache_dir, cpath, ckey, g);
     }
-    apply_weights(g, cfg.seed, false);
+    apply_weights(g, cfg.seed, cfg.weights == "random");
     if (tag.empty()) tag = stem(cfg.mtx);
   } else {
     g = make_rmat(cfg.synth_scale, cfg.synth_avg, cfg.seed, rank, nranks, true, 64, &fit,
                   MPI_COMM_WORLD, /*compact_gpu_meta=*/true);
+    if (cfg.weights == "random") apply_weights(g, cfg.seed, true);
     if (tag.empty()) tag = "rmat" + std::to_string(cfg.synth_scale);
   }
   double load_ms =
@@ -376,8 +388,42 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     if (rank == 0) std::fprintf(stderr, "[FAIL] device_build_incidence failed on %s\n", tag.c_str());
     return 1;
   }
+  if (cfg.weights == "degree" && !gpu::device_apply_degree_weights(dc, &dg)) {
+    if (rank == 0) {
+      std::fprintf(stderr, "[FAIL] device_apply_degree_weights failed on %s\n", tag.c_str());
+    }
+    return 1;
+  }
   double up_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_up0).count();
+
+  // Optional fast sanity check: evaluate contiguous block order before spending time coarsening.
+  bool skipped_block_cheap = false;
+  gpu::BlockOrderStats bstats{};
+  if (cfg.check_block_order || cfg.skip_if_block_km1_ratio >= 0.0) {
+    if (!gpu::device_block_order_stats(dc, dg, &bstats)) {
+      if (rank == 0) {
+        std::fprintf(stderr, "[FAIL] device_block_order_stats failed on %s\n", tag.c_str());
+      }
+      return 1;
+    }
+    if (rank == 0) {
+      std::printf(
+          "BLOCK_ORDER name=%s ranks=%d pins=%lld cut=%lld km1=%lld "
+          "km1_per_nnz=%.5f km1_per_n=%.4f min_nnz=%lld max_nnz=%lld nnz_skew=%.3f ms=%.1f\n",
+          tag.c_str(), nranks, (long long)bstats.glob_pins, (long long)bstats.cut,
+          (long long)bstats.km1, bstats.km1_per_nnz, bstats.km1_per_n,
+          (long long)bstats.min_pins, (long long)bstats.max_pins, bstats.nnz_skew, bstats.ms);
+      std::fflush(stdout);
+    }
+    if (cfg.skip_if_block_km1_ratio >= 0.0 && cfg.k == nranks &&
+        bstats.km1_per_nnz < cfg.skip_if_block_km1_ratio &&
+        bstats.nnz_skew <= 1.0 + cfg.eps + 1e-6) {
+      std::vector<int> h_blk((size_t)std::max(0, dg.loc), rank);
+      if (!dg.part.upload(h_blk)) return 1;
+      skipped_block_cheap = true;
+    }
+  }
 
   gpu::VCycleParams vp;
   vp.fold_at = cfg.fold_at;
@@ -421,7 +467,17 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   };
 
   gpu::KWayStats ks{};
-  bool vcycle_ok = fill_ks(&ks);
+  bool vcycle_ok = true;
+  if (skipped_block_cheap) {
+    ks.k = cfg.k;
+    ks.cut = bstats.cut;
+    ks.km1 = bstats.km1;
+    ks.imb = bstats.nnz_skew - 1.0;
+    ks.balanced = (bstats.nnz_skew <= 1.0 + cfg.eps + 1e-6);
+    ks.ms_total = bstats.ms;
+  } else {
+    vcycle_ok = fill_ks(&ks);
+  }
   int loc_ok = vcycle_ok ? 1 : 0;
   int all_ok = loc_ok;
   if (nranks > 1) {
@@ -501,11 +557,11 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
         "GPU_BENCH name=%s ranks=%d k=%d n=%d nnets=%d pins=%lld load_ms=%.1f upload_ms=%.1f "
         "ms_total=%.1f ms_coarsen=%.1f ms_init=%.1f ms_refine=%.1f "
         "coarse_n=%d cut=%lld km1=%lld imb=%.5f balanced=%d peak_dev_mb=%.2f ok=%d "
-        "part_hash=%016llx\n",
+        "part_hash=%016llx%s\n",
         tag.c_str(), nranks, cfg.k, g_n, g_nnets, (long long)pins, load_ms, up_ms, ks.ms_total,
         ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
         ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1048576.0), ok ? 1 : 0,
-        (unsigned long long)part_hash);
+        (unsigned long long)part_hash, skipped_block_cheap ? " skipped_block_cheap=1" : "");
     if (cfg.prof) print_prof_telemetry(ks, nranks);
     std::fflush(stdout);
   }
@@ -600,6 +656,9 @@ int main(int argc, char** argv) {
             "                [--fold-at <n>] [--stack-stride <f>] [--pfanout 0|1] [--comm 0|1]\n"
             "                [--loc-fm 0|1]\n"
             "                [--vcycles <n>] [--rec 0|1] [--deep-mgp 0|1] [--prof 0|1]\n"
+            "                [--mode hypergraph|spmm]\n"
+            "                [--weights unit|degree|random] [--spmm-diag 0|1]\n"
+            "                [--check-block-order 0|1] [--skip-if-block-km1-ratio <r>]\n"
             "                [--part-out <path>] [--name <tag>] [--cache-dir <dir>]\n"
             "Note: GPU self-checks and determinism suites live in the separate `test_gpu` binary.\n");
       }
@@ -641,7 +700,32 @@ int main(int argc, char** argv) {
       cfg.deep_mgp = (std::atoi(next_s("--deep-mgp").c_str()) != 0);
     else if (a == "--prof")
       cfg.prof = (std::atoi(next_s("--prof").c_str()) != 0);
-    else if (a == "--node-size")
+    else if (a == "--mode") {
+      cfg.mode = next_s("--mode");
+      if (cfg.mode != "hypergraph" && cfg.mode != "spmm") {
+        if (rank == 0) std::fprintf(stderr, "error: --mode must be hypergraph or spmm\n");
+        MPI_Finalize();
+        return 2;
+      }
+    } else if (a == "--weights") {
+      cfg.weights = next_s("--weights");
+      cfg.weights_explicit = true;
+      if (cfg.weights != "unit" && cfg.weights != "degree" && cfg.weights != "random") {
+        if (rank == 0) {
+          std::fprintf(stderr, "error: --weights must be unit, degree, or random\n");
+        }
+        MPI_Finalize();
+        return 2;
+      }
+    } else if (a == "--spmm-diag") {
+      cfg.spmm_diag = (std::atoi(next_s("--spmm-diag").c_str()) != 0);
+      cfg.spmm_diag_explicit = true;
+    } else if (a == "--check-block-order")
+      cfg.check_block_order = (std::atoi(next_s("--check-block-order").c_str()) != 0);
+    else if (a == "--skip-if-block-km1-ratio") {
+      cfg.skip_if_block_km1_ratio = std::atof(next_s("--skip-if-block-km1-ratio").c_str());
+      cfg.skip_ratio_explicit = true;
+    } else if (a == "--node-size")
       cfg.node_size = std::atoi(next_s("--node-size").c_str());
     else if (a == "--rma-counts")
       cfg.rma_counts = std::atoi(next_s("--rma-counts").c_str());
@@ -655,6 +739,12 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (cfg.mode == "spmm") {
+    if (!cfg.weights_explicit) cfg.weights = "degree";
+    if (!cfg.spmm_diag_explicit) cfg.spmm_diag = true;
+    if (!cfg.skip_ratio_explicit) cfg.skip_if_block_km1_ratio = 0.005;
+  }
+
   if (cfg.mtx.empty() && cfg.synth_scale <= 0) {
     if (rank == 0) {
       std::fprintf(stderr, "error: specify --mtx <path> or --rmat <scale> (run test_gpu for self-checks)\n");

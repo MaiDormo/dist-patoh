@@ -190,10 +190,10 @@ void rebuild_incidence_from_nets(DistGraph& g);
 
 DistGraph load_and_slice_mtx(const std::string& path, int rank, int nranks, bool fanout,
                              int hub_cap, MPI_Comm comm = MPI_COMM_WORLD,
-                             bool compact_gpu_meta = false);
+                             bool compact_gpu_meta = false, bool add_diag = false);
 DistGraph load_and_slice_mtx_parallel(const std::string& path, int rank, int nranks, bool fanout,
                                       int hub_cap, MPI_Comm comm = MPI_COMM_WORLD,
-                                      bool compact_gpu_meta = false);
+                                      bool compact_gpu_meta = false, bool add_diag = false);
 DistGraph make_rmat(int scale, int avg, uint64_t seed, int rank, int nranks,
                     bool fanout, int hub_cap, int* fit, MPI_Comm comm = MPI_COMM_WORLD,
                     bool compact_gpu_meta = false);
