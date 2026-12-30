@@ -143,8 +143,7 @@ __global__ void k_kway_dirty_pack(int n_send, int nranks, const int64_t* __restr
                                   const uint8_t* __restrict__ dirty_flag,
                                   int* __restrict__ dirty_cur,
                                   int64_t* __restrict__ prev_send_ht,
-                                  int* __restrict__ dirty_slot,
-                                  int64_t* __restrict__ dirty_ht) {
+                                  int* __restrict__ dirty_pk) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= n_send || !dirty_flag[k]) return;
   int r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
@@ -152,9 +151,14 @@ __global__ void k_kway_dirty_pack(int n_send, int nranks, const int64_t* __restr
   int i = send_owned_idx[k];
   int64_t h = owned_has[i];
   int64_t t = owned_two[i];
-  dirty_slot[pos] = k - (int)sdisp[r];
-  dirty_ht[(int64_t)pos * 2 + 0] = h;
-  dirty_ht[(int64_t)pos * 2 + 1] = t;
+  uint64_t hu = (uint64_t)h;
+  uint64_t tu = (uint64_t)t;
+  int64_t pos5 = (int64_t)pos * 5;
+  dirty_pk[pos5 + 0] = k - (int)sdisp[r];
+  dirty_pk[pos5 + 1] = (int)(uint32_t)(hu & 0xffffffffULL);
+  dirty_pk[pos5 + 2] = (int)(uint32_t)(hu >> 32);
+  dirty_pk[pos5 + 3] = (int)(uint32_t)(tu & 0xffffffffULL);
+  dirty_pk[pos5 + 4] = (int)(uint32_t)(tu >> 32);
   prev_send_ht[(int64_t)k * 2 + 0] = h;
   prev_send_ht[(int64_t)k * 2 + 1] = t;
 }
@@ -162,19 +166,21 @@ __global__ void k_kway_dirty_pack(int n_send, int nranks, const int64_t* __restr
 __global__ void k_scatter_dirty_kway_masks(int n_recv, int nranks,
                                            const int64_t* __restrict__ dirty_rdisp,
                                            const int64_t* __restrict__ orig_rdisp,
-                                           const int* __restrict__ recv_slot,
-                                           const int64_t* __restrict__ recv_ht,
+                                           const int* __restrict__ recv_pk,
                                            const int* __restrict__ recv_loc_idx,
                                            int64_t* __restrict__ loc_net_has,
                                            int64_t* __restrict__ loc_net_two) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= n_recv) return;
   int src = dev_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
-  int64_t k = orig_rdisp[src] + (int64_t)recv_slot[j];
+  int64_t j5 = (int64_t)j * 5;
+  int64_t k = orig_rdisp[src] + (int64_t)recv_pk[j5 + 0];
   int le = recv_loc_idx[k];
   if (le >= 0) {
-    loc_net_has[le] = recv_ht[(int64_t)j * 2 + 0];
-    loc_net_two[le] = recv_ht[(int64_t)j * 2 + 1];
+    uint64_t hu = (uint64_t)(uint32_t)recv_pk[j5 + 1] | ((uint64_t)(uint32_t)recv_pk[j5 + 2] << 32);
+    uint64_t tu = (uint64_t)(uint32_t)recv_pk[j5 + 3] | ((uint64_t)(uint32_t)recv_pk[j5 + 4] << 32);
+    loc_net_has[le] = (int64_t)hu;
+    loc_net_two[le] = (int64_t)tu;
   }
 }
 
@@ -1425,6 +1431,60 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, g, dc.rank, &v_lo, &v_hi, &loc)) return false;
 
+  // Dual-stream overlap: sharded-hub local (has, two) accumulation + send packing depend ONLY
+  // on g.hub_* and g.part, so launch them on dc.aux_stream concurrently with pull_part_ext,
+  // k_kway_owned_has_two, and boundary owned-net mask pushes on dc.stream.
+  static const bool no_dual_stream = []() {
+    const char* s = std::getenv("GLADIUS_NO_DUAL_STREAM");
+    return s && s[0] != '\0' && s[0] != '0';
+  }();
+  int pre_n_hubs = (int)g.hub_ids.len;
+  int64_t pre_tot_hp = (int64_t)g.hub_data.len;
+  int64_t pre_tot_send = 0;
+  if (g.any_sharded_hubs && g.has_hub_plan && dc.nranks > 1 &&
+      (int)g.hub_send_cnt.size() == dc.nranks) {
+    for (int r = 0; r < dc.nranks; ++r) pre_tot_send += g.hub_send_cnt[(size_t)r];
+  }
+  ScratchBuf<unsigned long long> pre_loc_h, pre_loc_t;
+  DevBuf<int64_t> pre_send_ht(dc);
+  bool hub_prelaunched = false;
+  struct AuxGuard {
+    cudaStream_t aux = nullptr;
+    bool active = false;
+    ~AuxGuard() {
+      if (active && aux) cudaStreamSynchronize(aux);
+    }
+  } aux_guard;
+  if (!no_dual_stream && !dc.host_comm && g.any_sharded_hubs && g.has_hub_plan && dc.nranks > 1 &&
+      (int)g.hub_send_cnt.size() == dc.nranks && pre_n_hubs > 0 && pre_tot_hp > 0 && g.n > 0 &&
+      ensure_aux_stream(dc)) {
+    cudaStream_t ast = dc.aux_stream;
+    if (cudaEventRecord(dc.aux_ev_start, st) == cudaSuccess &&
+        cudaStreamWaitEvent(ast, dc.aux_ev_start, 0) == cudaSuccess &&
+        pre_loc_h.ensure((size_t)pre_n_hubs, ast) && pre_loc_t.ensure((size_t)pre_n_hubs, ast) &&
+        cudaMemsetAsync(pre_loc_h.ptr, 0, (size_t)pre_n_hubs * sizeof(unsigned long long), ast) ==
+            cudaSuccess &&
+        cudaMemsetAsync(pre_loc_t.ptr, 0, (size_t)pre_n_hubs * sizeof(unsigned long long), ast) ==
+            cudaSuccess &&
+        (pre_tot_send == 0 || pre_send_ht.ensure((size_t)pre_tot_send * 2))) {
+      k_kway_hub_local_has_two<<<grid_for(pre_tot_hp), kBlockSize, 0, ast>>>(
+          pre_tot_hp, pre_n_hubs, v_lo, v_hi, k, g.hub_ptr.ptr, g.hub_data.ptr, g.part.ptr,
+          pre_loc_h.ptr, pre_loc_t.ptr);
+      if (pre_tot_send > 0) {
+        k_pack_hub_ht_send<<<grid_for(pre_tot_send), kBlockSize, 0, ast>>>(
+            (int)pre_tot_send, g.hub_send_idx.ptr, pre_loc_h.ptr, pre_loc_t.ptr, pre_send_ht.ptr);
+      }
+      if (cudaGetLastError() == cudaSuccess &&
+          cudaEventRecord(dc.aux_ev_done, ast) == cudaSuccess) {
+        hub_prelaunched = true;
+        aux_guard.aux = ast;
+        aux_guard.active = true;
+      } else {
+        cudaStreamSynchronize(ast);
+      }
+    }
+  }
+
   DevBuf<int> d_part_ext(dc);
   DeviceVertexHalo tmp_halo;
   const int* part_ext_ptr = nullptr;
@@ -1480,9 +1540,8 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
   // Push boundary owned-net (has, two) masks (dirty-only delta after first dense push).
   if (dc.nranks > 1) {
     if (use_dirty) {
-      std::vector<int64_t> dirty_sc((size_t)dc.nranks, 0), dirty_rc;
-      DevBuf<int> d_dirty_slot(dc), d_recv_slot(dc);
-      DevBuf<int64_t> d_dirty_ht(dc), d_recv_ht(dc);
+      std::vector<int64_t> dirty_sc5((size_t)dc.nranks, 0), dirty_rc5;
+      DevBuf<int> d_dirty_pk(dc), d_recv_pk(dc);
       if (n_send > 0) {
         ScratchBuf<int> d_dcnt, d_dcur;
         if (!d_dcnt.ensure((size_t)dc.nranks, st) ||
@@ -1499,47 +1558,39 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
         int tot_dirty = 0;
         for (int r = 0; r < dc.nranks; ++r) {
           h_ddisp[(size_t)r] = tot_dirty;
-          dirty_sc[(size_t)r] = (int64_t)h_dcnt[(size_t)r];
+          dirty_sc5[(size_t)r] = (int64_t)h_dcnt[(size_t)r] * 5;
           tot_dirty += h_dcnt[(size_t)r];
         }
         if (tot_dirty > 0) {
-          if (!d_dcur.upload(h_ddisp, st) || !d_dirty_slot.ensure((size_t)tot_dirty) ||
-              !d_dirty_ht.ensure((size_t)tot_dirty * 2)) {
+          if (!d_dcur.upload(h_ddisp, st) || !d_dirty_pk.ensure((size_t)tot_dirty * 5)) {
             return false;
           }
           k_kway_dirty_pack<<<grid_for(n_send), kBlockSize, 0, st>>>(
               n_send, dc.nranks, work->d_orig_sdisp.ptr, g.net_send_owned_idx.ptr, d_owned_has.ptr,
               d_owned_two.ptr, work->d_dirty_flag.ptr, d_dcur.ptr, work->d_prev_send_ht.ptr,
-              d_dirty_slot.ptr, d_dirty_ht.ptr);
+              d_dirty_pk.ptr);
           if (cudaGetLastError() != cudaSuccess) return false;
         }
       }
+      // Single packed (slot, has_lo, has_hi, two_lo, two_hi) exchange (20 B/entry) halves
+      // collective launch/latency overhead vs separate slot + (has, two) alltoallv calls.
       {
-        ScopedCommTag _ct("kway_net_masks_delta_slot");
-        if (!device_alltoallv(dc, d_dirty_slot, dirty_sc, d_recv_slot, dirty_rc)) return false;
+        ScopedCommTag _ct("kway_net_masks_delta");
+        if (!device_alltoallv(dc, d_dirty_pk, dirty_sc5, d_recv_pk, dirty_rc5)) return false;
       }
-      std::vector<int64_t> dirty_sc2((size_t)dc.nranks, 0), dirty_rc2((size_t)dc.nranks, 0);
       std::vector<int64_t> h_drdisp((size_t)dc.nranks + 1, 0);
       int64_t tot_rdirty = 0;
       for (int r = 0; r < dc.nranks; ++r) {
         h_drdisp[(size_t)r] = tot_rdirty;
-        dirty_sc2[(size_t)r] = dirty_sc[(size_t)r] * 2;
-        dirty_rc2[(size_t)r] = dirty_rc[(size_t)r] * 2;
-        tot_rdirty += dirty_rc[(size_t)r];
+        tot_rdirty += dirty_rc5[(size_t)r] / 5;
       }
       h_drdisp[(size_t)dc.nranks] = tot_rdirty;
-      {
-        ScopedCommTag _ct("kway_net_masks_delta_ht");
-        if (!device_alltoallv_known(dc, d_dirty_ht, dirty_sc2, dirty_rc2, d_recv_ht)) {
-          return false;
-        }
-      }
       if (tot_rdirty > 0) {
         ScratchBuf<int64_t> d_drdisp;
         if (!d_drdisp.upload(h_drdisp, st)) return false;
         k_scatter_dirty_kway_masks<<<grid_for(tot_rdirty), kBlockSize, 0, st>>>(
-            (int)tot_rdirty, dc.nranks, d_drdisp.ptr, work->d_orig_rdisp.ptr, d_recv_slot.ptr,
-            d_recv_ht.ptr, g.net_recv_loc_idx.ptr, d_net_has->ptr, d_net_two->ptr);
+            (int)tot_rdirty, dc.nranks, d_drdisp.ptr, work->d_orig_rdisp.ptr, d_recv_pk.ptr,
+            g.net_recv_loc_idx.ptr, d_net_has->ptr, d_net_two->ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
       if (cudaStreamSynchronize(st) != cudaSuccess) return false;
@@ -1613,7 +1664,7 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
     int n_hubs = (int)g.hub_ids.len;
     int64_t tot_hp = (int64_t)g.hub_data.len;
     ScratchBuf<unsigned long long> d_loc_h, d_loc_t;
-    if (n_hubs > 0) {
+    if (!hub_prelaunched && n_hubs > 0) {
       if (!d_loc_h.ensure((size_t)n_hubs, st) || !d_loc_t.ensure((size_t)n_hubs, st) ||
           cudaMemsetAsync(d_loc_h.ptr, 0, (size_t)n_hubs * sizeof(unsigned long long), st) !=
               cudaSuccess ||
@@ -1659,7 +1710,11 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
         tot_send += g.hub_send_cnt[(size_t)r];
       }
       DevBuf<int64_t> d_send_ht(dc), d_recv_ht(dc), d_reply_ht(dc), d_back_ht(dc);
-      if (tot_send > 0) {
+      if (hub_prelaunched) {
+        if (cudaStreamWaitEvent(st, dc.aux_ev_done, 0) != cudaSuccess) return false;
+        aux_guard.active = false;
+        d_send_ht = std::move(pre_send_ht);
+      } else if (tot_send > 0) {
         if (!d_send_ht.ensure((size_t)tot_send * 2)) return false;
         k_pack_hub_ht_send<<<grid_for(tot_send), kBlockSize, 0, st>>>(
             (int)tot_send, g.hub_send_idx.ptr, d_loc_h.ptr, d_loc_t.ptr, d_send_ht.ptr);

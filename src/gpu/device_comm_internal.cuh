@@ -28,6 +28,15 @@ inline double elapsed_ms(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// When profiling is enabled, drain queued GPU work before starting an MPI/NCCL timer so
+// ms_mpi_counts / ms_nccl_* do not absorb asynchronous local kernel execution time.
+inline void sync_stream_for_prof(const DeviceComm& dc) {
+  if (!dc.prof_enabled || !dc.stream) return;
+  auto t0 = std::chrono::steady_clock::now();
+  cudaStreamSynchronize(dc.stream);
+  dc.prof.ms_stream_drain += elapsed_ms(t0);
+}
+
 enum class ElemKind { U8, I32, I64, F64 };
 
 inline size_t elem_bytes(ElemKind k) {

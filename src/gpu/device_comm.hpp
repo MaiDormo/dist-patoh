@@ -26,6 +26,7 @@ struct CommProf {
   double ms_nccl_other = 0.0;
   double ms_mpi_counts = 0.0;
   double ms_mpi_ctrl = 0.0;
+  double ms_stream_drain = 0.0;  // Local GPU queue drain synced before MPI/NCCL timers.
   double ms_a2a_pack = 0.0;
   double ms_tt_pack = 0.0;
   double ms_tt_hop1 = 0.0;
@@ -66,6 +67,7 @@ struct CommProf {
     ms_nccl_other += o.ms_nccl_other;
     ms_mpi_counts += o.ms_mpi_counts;
     ms_mpi_ctrl += o.ms_mpi_ctrl;
+    ms_stream_drain += o.ms_stream_drain;
     ms_a2a_pack += o.ms_a2a_pack;
     ms_tt_pack += o.ms_tt_pack;
     ms_tt_hop1 += o.ms_tt_hop1;
@@ -91,6 +93,10 @@ struct DeviceComm {
   int rank = 0;
   int nranks = 1;
   cudaStream_t stream = nullptr;
+  // Lazy auxiliary compute stream + events for deterministic dual-stream overlap with NCCL.
+  mutable cudaStream_t aux_stream = nullptr;
+  mutable cudaEvent_t aux_ev_start = nullptr;
+  mutable cudaEvent_t aux_ev_done = nullptr;
   ncclComm_t nccl_comm = nullptr;
 
   // Homogeneous multi-node topology (node_size >= 2, num_nodes >= 2, contiguous ranks)
@@ -150,6 +156,9 @@ struct DeviceComm {
         rank(std::exchange(other.rank, 0)),
         nranks(std::exchange(other.nranks, 1)),
         stream(std::exchange(other.stream, nullptr)),
+        aux_stream(std::exchange(other.aux_stream, nullptr)),
+        aux_ev_start(std::exchange(other.aux_ev_start, nullptr)),
+        aux_ev_done(std::exchange(other.aux_ev_done, nullptr)),
         nccl_comm(std::exchange(other.nccl_comm, nullptr)),
         node_comm(std::exchange(other.node_comm, MPI_COMM_NULL)),
         bridge_comm(std::exchange(other.bridge_comm, MPI_COMM_NULL)),
@@ -193,6 +202,9 @@ struct DeviceComm {
       rank = std::exchange(other.rank, 0);
       nranks = std::exchange(other.nranks, 1);
       stream = std::exchange(other.stream, nullptr);
+      aux_stream = std::exchange(other.aux_stream, nullptr);
+      aux_ev_start = std::exchange(other.aux_ev_start, nullptr);
+      aux_ev_done = std::exchange(other.aux_ev_done, nullptr);
       nccl_comm = std::exchange(other.nccl_comm, nullptr);
       node_comm = std::exchange(other.node_comm, MPI_COMM_NULL);
       bridge_comm = std::exchange(other.bridge_comm, MPI_COMM_NULL);
@@ -238,6 +250,10 @@ struct DeviceComm {
 // before MPI_Finalize). forced_node_size == 0 auto-detects via MPI_COMM_TYPE_SHARED.
 bool init_device_comm(MPI_Comm parent_comm, DeviceComm* out, int forced_node_size = 0,
                       int rma_counts_mode = -1, int two_tier_mode = -1, bool host_comm = false);
+
+// Lazily create dc.aux_stream + sync events for overlapping independent local GPU compute
+// with NCCL transfers on dc.stream.
+bool ensure_aux_stream(const DeviceComm& dc);
 
 // NCCL collective operations purely on GPU DevBufs (with np == 1 local copy
 // shortcut). Supports int64_t displacements, sparse RMA count windows, and

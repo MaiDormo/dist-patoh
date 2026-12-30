@@ -270,6 +270,7 @@ bool compute_two_tier_plan(const gpu::DeviceComm& dc, const std::vector<int64_t>
   // Trade local S x M count blocks across node_comm (small intra-node host Alltoall)
   std::vector<int64_t> mid_cnt((size_t)S * (size_t)M, 0);
   {
+    sync_stream_for_prof(dc);
     auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
     if (MPI_Alltoall(s1_sub_cnt.data(), M, MPI_INT64_T, mid_cnt.data(), M, MPI_INT64_T,
@@ -328,6 +329,7 @@ bool compute_two_tier_plan(const gpu::DeviceComm& dc, const std::vector<int64_t>
   // Trade M x S count blocks across bridge_comm (RMA window or Alltoall)
   std::vector<int64_t> recv_counts((size_t)dc.nranks, 0);
   {
+    sync_stream_for_prof(dc);
     auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
     if (!exchange_count_blocks_i64(dc.bridge_comm, nr, M, S, dc.rma_counts_mode,
@@ -340,6 +342,7 @@ bool compute_two_tier_plan(const gpu::DeviceComm& dc, const std::vector<int64_t>
 
   int64_t glob_sum = total_send;
   if (compute_glob_sum && dc.nranks > 1) {
+    sync_stream_for_prof(dc);
     auto tc0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
     if (MPI_Allreduce(&total_send, &glob_sum, 1, MPI_INT64_T, MPI_SUM, dc.comm) != MPI_SUCCESS) {
@@ -484,7 +487,7 @@ bool exec_two_tier_plan_ptrs(const gpu::DeviceComm& dc, const gpu::TwoTierA2APla
   void* s1_recv_ptr = nullptr;
   void* s2_send_ptr = nullptr;
 
-  if (dc.prof_enabled) cudaStreamSynchronize(dc.stream);
+  sync_stream_for_prof(dc);
   auto t_all0 = dc.prof_enabled ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
   auto t_seg = t_all0;
