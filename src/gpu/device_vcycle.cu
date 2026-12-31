@@ -632,8 +632,9 @@ bool device_init_kway_replicated_branch(const gpu::DeviceComm& dc,
   int64_t cut = 0, km1 = 0;
   double imb = 0.0;
   bool bal = false;
-  if (solve_ok &&
-      !gpu::device_kway_metrics(*sdc, *target_g, k, &cut, &km1, &imb, &bal, rp.eps)) {
+  int eff_tb = (shift == 0 && k > 2 && k <= 64) ? rp.topo_beta : 0;
+  if (solve_ok && !gpu::device_kway_metrics(*sdc, *target_g, k, &cut, &km1, &imb, &bal, rp.eps,
+                                            eff_tb, rp.topo_node_size)) {
     solve_ok = false;
   }
   if (!gpu::all_ranks_ok(dc, solve_ok)) return false;
@@ -1533,6 +1534,9 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
   rp.patience = params.refine_patience;
   rp.seed = vc_seed;
   rp.pfanout = params.pfanout;
+  rp.topo_beta = (k > 2 && k <= 64) ? params.topo_beta : 0;
+  rp.topo_node_size =
+      (params.topo_node_size > 0) ? params.topo_node_size : (dc.homogeneous_nodes ? dc.node_size : 0);
 
   if (!early_folded) {
     auto ti0 = std::chrono::steady_clock::now();
@@ -1614,7 +1618,7 @@ bool run_single_vcycle(const gpu::DeviceComm& dc, const gpu::DeviceComm* self_dc
       if (do_loc_fm && !gpu::device_localized_fm_bisect(dc, &fine, lrp, self_dc)) return false;
     } else {
       if (!gpu::device_kway_jet_refine(dc, &fine, k, lrp)) return false;
-      if (do_loc_fm) {
+      if (do_loc_fm && lrp.topo_beta == 0) {
         if (!gpu::device_localized_fm_kway(dc, &fine, k, lrp, self_dc)) return false;
       }
     }
@@ -1677,7 +1681,10 @@ bool kway_direct_vcycle_impl(const gpu::DeviceComm& dc, const gpu::DeviceComm* s
                        bool* out_bal) {
     int64_t cut = 0;
     double imb = 0.0;
-    return gpu::device_kway_metrics(dc, *g, k, &cut, out_km1, &imb, out_bal, params.eps);
+    int eff_ns = (params.topo_node_size > 0) ? params.topo_node_size
+                                             : (dc.homogeneous_nodes ? dc.node_size : 0);
+    return gpu::device_kway_metrics(dc, *g, k, &cut, out_km1, &imb, out_bal, params.eps,
+                                    params.topo_beta, eff_ns);
   };
   auto restore_kway = [&]() {
     g->has_ghosts = false;

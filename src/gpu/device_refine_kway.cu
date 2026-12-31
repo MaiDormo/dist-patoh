@@ -331,17 +331,43 @@ __global__ void k_unpack_hub_ht_to_loc(int n, const int* __restrict__ send_idx,
   }
 }
 
+__device__ __host__ __forceinline__ uint64_t dev_node_mask(int node_size, int nd,
+                                                           uint64_t full_mask) {
+  int shift = nd * node_size;
+  if (shift >= 64) return 0ULL;
+  uint64_t m = (node_size >= 64) ? ~0ULL : ((1ULL << node_size) - 1ULL);
+  return (m << shift) & full_mask;
+}
+
+__device__ __host__ __forceinline__ int dev_count_nodes_mask(uint64_t h, int k, int node_size,
+                                                             uint64_t full_mask) {
+  int cnt = 0;
+  int n_nodes = (k + node_size - 1) / node_size;
+  for (int nd = 0; nd < n_nodes; ++nd) {
+    if (h & dev_node_mask(node_size, nd, full_mask)) ++cnt;
+  }
+  return cnt;
+}
+
 __global__ void k_kway_sum_km1_arr(int n, bool unit_net_w, const int* __restrict__ w_arr,
                                    const int64_t* __restrict__ has_arr,
-                                   unsigned long long* __restrict__ out_km1) {
+                                   unsigned long long* __restrict__ out_km1, int k = 0,
+                                   int topo_beta = 0, int topo_node_size = 0) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   unsigned long long v = 0ULL;
   if (i < n) {
-    int parts = __popcll((unsigned long long)has_arr[i]);
+    uint64_t h = (uint64_t)has_arr[i];
+    int parts = __popcll((unsigned long long)h);
     if (parts > 1) {
       int w = (unit_net_w || !w_arr) ? 1 : w_arr[i];
       if (w < 1) w = 1;
-      v = (unsigned long long)w * (unsigned long long)(parts - 1);
+      int64_t coeff = (int64_t)(parts - 1);
+      if (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k) {
+        uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+        int nodes = dev_count_nodes_mask(h, k, topo_node_size, full_mask);
+        if (nodes > 1) coeff += (int64_t)topo_beta * (int64_t)(nodes - 1);
+      }
+      v = (unsigned long long)w * (unsigned long long)coeff;
     }
   }
   for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
@@ -361,30 +387,59 @@ __device__ __forceinline__ void dev_accum_net_conn_reg16(int k, uint64_t from_bi
                                                          uint64_t full_mask, uint64_t h,
                                                          uint64_t one, int64_t w, int64_t conn[16],
                                                          int64_t* l_tot, int64_t* l_save,
-                                                         uint64_t* l_adj) {
+                                                         uint64_t* l_adj, int topo_beta,
+                                                         int topo_node_size) {
   if (one & from_bit) *l_save += w;
   uint64_t other_mask = full_mask & ~from_bit;
   uint64_t cand = h & other_mask;
   *l_adj |= cand;
   if (cand == 0ULL) {
     *l_tot += w;
-    return;
-  }
-  if (cand == other_mask) return;
-  int c_cnt = __popcll((unsigned long long)cand);
-  if (c_cnt <= ((k - 1) >> 1)) {
-    *l_tot += w;
-    while (cand) {
-      int tp = __ffsll((long long)cand) - 1;
-      cand &= (cand - 1ULL);
-      conn[tp] += w;
+  } else if (cand != other_mask) {
+    int c_cnt = __popcll((unsigned long long)cand);
+    if (c_cnt <= ((k - 1) >> 1)) {
+      *l_tot += w;
+      while (cand) {
+        int tp = __ffsll((long long)cand) - 1;
+        cand &= (cand - 1ULL);
+        conn[tp] += w;
+      }
+    } else {
+      uint64_t miss = other_mask & ~cand;
+      while (miss) {
+        int tp = __ffsll((long long)miss) - 1;
+        miss &= (miss - 1ULL);
+        conn[tp] -= w;
+      }
     }
-  } else {
-    uint64_t miss = other_mask & ~cand;
-    while (miss) {
-      int tp = __ffsll((long long)miss) - 1;
-      miss &= (miss - 1ULL);
-      conn[tp] -= w;
+  }
+  if (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k) {
+    int64_t bw = (int64_t)topo_beta * w;
+    int from = __ffsll((long long)from_bit) - 1;
+    int from_node = from / topo_node_size;
+    uint64_t sn_mask = dev_node_mask(topo_node_size, from_node, full_mask);
+    bool node_lost = ((h & sn_mask) == from_bit) && ((one & from_bit) != 0ULL);
+    int n_nodes = (k + topo_node_size - 1) / topo_node_size;
+    for (int nd = 0; nd < n_nodes; ++nd) {
+      if (nd == from_node) continue;
+      uint64_t nm = dev_node_mask(topo_node_size, nd, full_mask);
+      if (node_lost) {
+        if (h & nm) {
+          uint64_t m = nm;
+          while (m) {
+            int tp = __ffsll((long long)m) - 1;
+            m &= (m - 1ULL);
+            conn[tp] += bw;
+          }
+        }
+      } else if ((h & nm) == 0ULL) {
+        uint64_t m = nm;
+        while (m) {
+          int tp = __ffsll((long long)m) - 1;
+          m &= (m - 1ULL);
+          conn[tp] -= bw;
+        }
+      }
     }
   }
 }
@@ -392,36 +447,64 @@ __device__ __forceinline__ void dev_accum_net_conn_reg16(int k, uint64_t from_bi
 __device__ __forceinline__ void dev_accum_net_conn(int k, uint64_t from_bit, uint64_t full_mask,
                                                    uint64_t h, uint64_t one, int64_t w,
                                                    int64_t* sm_conn_wid, int64_t* l_tot,
-                                                   int64_t* l_save, uint64_t* l_adj) {
+                                                   int64_t* l_save, uint64_t* l_adj,
+                                                   int topo_beta, int topo_node_size) {
   if (one & from_bit) *l_save += w;
   uint64_t other_mask = full_mask & ~from_bit;
   uint64_t cand = h & other_mask;
   *l_adj |= cand;
   if (cand == 0ULL) {
     *l_tot += w;
-    return;
-  }
-  if (cand == other_mask) {
-    // Every other part is already present. The connectivity change is zero.
-    return;
-  }
-  int c_cnt = __popcll((unsigned long long)cand);
-  if (c_cnt <= ((k - 1) >> 1)) {
-    *l_tot += w;
-    while (cand) {
-      int tp = __ffsll((long long)cand) - 1;
-      cand &= (cand - 1ULL);
-      atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]),
-                static_cast<unsigned long long>(w));
+  } else if (cand != other_mask) {
+    int c_cnt = __popcll((unsigned long long)cand);
+    if (c_cnt <= ((k - 1) >> 1)) {
+      *l_tot += w;
+      while (cand) {
+        int tp = __ffsll((long long)cand) - 1;
+        cand &= (cand - 1ULL);
+        atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]),
+                  static_cast<unsigned long long>(w));
+      }
+    } else {
+      // More parts are present than missing. Add -w on each missing part.
+      uint64_t miss = other_mask & ~cand;
+      unsigned long long neg_w = static_cast<unsigned long long>(-w);
+      while (miss) {
+        int tp = __ffsll((long long)miss) - 1;
+        miss &= (miss - 1ULL);
+        atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), neg_w);
+      }
     }
-  } else {
-    // More parts are present than missing. Add -w on each missing part.
-    uint64_t miss = other_mask & ~cand;
-    unsigned long long neg_w = static_cast<unsigned long long>(-w);
-    while (miss) {
-      int tp = __ffsll((long long)miss) - 1;
-      miss &= (miss - 1ULL);
-      atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), neg_w);
+  }
+  if (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k) {
+    int64_t bw = (int64_t)topo_beta * w;
+    int from = __ffsll((long long)from_bit) - 1;
+    int from_node = from / topo_node_size;
+    uint64_t sn_mask = dev_node_mask(topo_node_size, from_node, full_mask);
+    bool node_lost = ((h & sn_mask) == from_bit) && ((one & from_bit) != 0ULL);
+    int n_nodes = (k + topo_node_size - 1) / topo_node_size;
+    for (int nd = 0; nd < n_nodes; ++nd) {
+      if (nd == from_node) continue;
+      uint64_t nm = dev_node_mask(topo_node_size, nd, full_mask);
+      if (node_lost) {
+        if (h & nm) {
+          uint64_t m = nm;
+          unsigned long long du = static_cast<unsigned long long>(bw);
+          while (m) {
+            int tp = __ffsll((long long)m) - 1;
+            m &= (m - 1ULL);
+            atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), du);
+          }
+        }
+      } else if ((h & nm) == 0ULL) {
+        uint64_t m = nm;
+        unsigned long long du = static_cast<unsigned long long>(-bw);
+        while (m) {
+          int tp = __ffsll((long long)m) - 1;
+          m &= (m - 1ULL);
+          atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), du);
+        }
+      }
     }
   }
 }
@@ -433,13 +516,13 @@ __global__ void k_kway_eval_gains_small16(
     const int* __restrict__ vw, const int* __restrict__ part,
     const int64_t* __restrict__ loc_net_has, const int64_t* __restrict__ loc_net_two,
     const int64_t* __restrict__ pw, int* __restrict__ out_gains, int* __restrict__ out_targets,
-    uint8_t* __restrict__ out_bnd) {
+    uint8_t* __restrict__ out_bnd, int topo_beta, int topo_node_size) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n_v) return;
   int li = v_list ? v_list[idx] : idx;
 
   int64_t conn[16];
-#pragma unroll
+  #pragma unroll
   for (int p = 0; p < 16; ++p) conn[p] = 0;
 
   int v = v_lo + li;
@@ -458,7 +541,8 @@ __global__ void k_kway_eval_gains_small16(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    dev_accum_net_conn_reg16(k, from_bit, full_mask, h, one, w, conn, &l_tot, &l_save, &l_adj);
+    dev_accum_net_conn_reg16(k, from_bit, full_mask, h, one, w, conn, &l_tot, &l_save, &l_adj,
+                             topo_beta, topo_node_size);
   }
 
   if (l_adj == 0ULL) {
@@ -516,7 +600,7 @@ __global__ void k_kway_eval_gains_warp(
     const int* __restrict__ vw, const int* __restrict__ part,
     const int64_t* __restrict__ loc_net_has, const int64_t* __restrict__ loc_net_two,
     const int64_t* __restrict__ pw, int* __restrict__ out_gains, int* __restrict__ out_targets,
-    uint8_t* __restrict__ out_bnd) {
+    uint8_t* __restrict__ out_bnd, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -544,7 +628,8 @@ __global__ void k_kway_eval_gains_warp(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj);
+    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
+                       topo_beta, topo_node_size);
   }
   __syncwarp();
 
@@ -638,7 +723,7 @@ __global__ void k_kway_eval_gains_block(
     const int* __restrict__ vw, const int* __restrict__ part,
     const int64_t* __restrict__ loc_net_has, const int64_t* __restrict__ loc_net_two,
     const int64_t* __restrict__ pw, int* __restrict__ out_gains, int* __restrict__ out_targets,
-    uint8_t* __restrict__ out_bnd) {
+    uint8_t* __restrict__ out_bnd, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
   __shared__ int64_t sm_tot[kEvalWarpsPerBlock];
   __shared__ int64_t sm_save[kEvalWarpsPerBlock];
@@ -670,7 +755,8 @@ __global__ void k_kway_eval_gains_block(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj);
+    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
+                       topo_beta, topo_node_size);
   }
   for (int off = 16; off > 0; off >>= 1) {
     l_tot += __shfl_down_sync(0xffffffffu, l_tot, off);
@@ -847,7 +933,7 @@ __global__ void k_kway_rebal_eval_small16(
     const int* __restrict__ part_loc, const int64_t* __restrict__ loc_net_has,
     const int64_t* __restrict__ loc_net_two, const int64_t* __restrict__ pw,
     int* __restrict__ out_gains, int* __restrict__ out_targets, int* __restrict__ out_bucket,
-    unsigned long long* __restrict__ loc_bw) {
+    unsigned long long* __restrict__ loc_bw, int topo_beta, int topo_node_size) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n_v) return;
   int li = v_list ? v_list[idx] : idx;
@@ -876,7 +962,8 @@ __global__ void k_kway_rebal_eval_small16(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    dev_accum_net_conn_reg16(k, from_bit, full_mask, h, one, w, conn, &l_tot, &l_save, &l_adj);
+    dev_accum_net_conn_reg16(k, from_bit, full_mask, h, one, w, conn, &l_tot, &l_save, &l_adj,
+                             topo_beta, topo_node_size);
   }
   (void)l_adj;
 
@@ -937,7 +1024,7 @@ __global__ void k_kway_rebal_eval_warp(
     const int* __restrict__ part_loc, const int64_t* __restrict__ loc_net_has,
     const int64_t* __restrict__ loc_net_two, const int64_t* __restrict__ pw,
     int* __restrict__ out_gains, int* __restrict__ out_targets, int* __restrict__ out_bucket,
-    unsigned long long* __restrict__ loc_bw) {
+    unsigned long long* __restrict__ loc_bw, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -971,7 +1058,8 @@ __global__ void k_kway_rebal_eval_warp(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj);
+    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
+                       topo_beta, topo_node_size);
   }
   (void)l_adj;
   __syncwarp();
@@ -1061,7 +1149,7 @@ __global__ void k_kway_rebal_eval_block(
     const int* __restrict__ part_loc, const int64_t* __restrict__ loc_net_has,
     const int64_t* __restrict__ loc_net_two, const int64_t* __restrict__ pw,
     int* __restrict__ out_gains, int* __restrict__ out_targets, int* __restrict__ out_bucket,
-    unsigned long long* __restrict__ loc_bw) {
+    unsigned long long* __restrict__ loc_bw, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
   __shared__ int64_t sm_tot[kEvalWarpsPerBlock];
   __shared__ int64_t sm_save[kEvalWarpsPerBlock];
@@ -1098,7 +1186,8 @@ __global__ void k_kway_rebal_eval_block(
     if (w < 1) w = 1;
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
-    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj);
+    dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
+                       topo_beta, topo_node_size);
   }
   (void)l_adj;
   for (int off = 16; off > 0; off >>= 1) {
@@ -1421,7 +1510,7 @@ bool compute_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevB
 bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
                             DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
                             int64_t* opt_km1_out, const int* owned_ext = nullptr,
-                            KWayWork* work = nullptr) {
+                            KWayWork* work = nullptr, int topo_beta = 0, int topo_node_size = 0) {
   cudaStream_t st = dc.stream;
   int n_loc_nets = g.n_loc_nets;
   if (g.nnets <= 0) {
@@ -1773,13 +1862,13 @@ bool compute_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int 
     if (n_owned > 0 && d_owned_has.len == (size_t)n_owned) {
       k_kway_sum_km1_arr<<<grid_for(n_owned), kBlockSize, 0, st>>>(
           n_owned, g.unit_net_w, g.owned_w.ptr, d_owned_has.ptr,
-          reinterpret_cast<unsigned long long*>(d_km1.ptr));
+          reinterpret_cast<unsigned long long*>(d_km1.ptr), k, topo_beta, topo_node_size);
     }
     if (g.n_owned_hubs > 0 && d_own_hub_has.len == (size_t)g.n_owned_hubs) {
       k_kway_sum_km1_arr<<<grid_for(g.n_owned_hubs), kBlockSize, 0, st>>>(
           g.n_owned_hubs, g.unit_net_w, g.owned_hub_w.ptr,
           reinterpret_cast<const int64_t*>(d_own_hub_has.ptr),
-          reinterpret_cast<unsigned long long*>(d_km1.ptr));
+          reinterpret_cast<unsigned long long*>(d_km1.ptr), k, topo_beta, topo_node_size);
     }
     if (cudaGetLastError() != cudaSuccess || !device_allreduce_sum(dc, d_km1) ||
         cudaMemcpyAsync(opt_km1_out, d_km1.ptr, sizeof(int64_t), cudaMemcpyDeviceToHost, st) !=
@@ -1795,20 +1884,21 @@ bool launch_kway_eval_gains(const DeviceDistGraph& g, cudaStream_t st, int loc, 
                             bool strict_cap, double wave_cap, uint64_t round_seed,
                             const JetDegBuckets* buckets, const int64_t* d_net_has,
                             const int64_t* d_net_two, const int64_t* d_pw, int* d_gains,
-                            int* d_targets, uint8_t* d_bnd) {
+                            int* d_targets, uint8_t* d_bnd, int topo_beta = 0,
+                            int topo_node_size = 0) {
   if (loc <= 0) return true;
   if (!buckets || !buckets->ready) {
     if (k <= 16) {
       k_kway_eval_gains_small16<<<grid_for(loc), kBlockSize, 0, st>>>(
           loc, nullptr, v_lo, g.n_loc_nets, k, g.unit_net_w, strict_cap, wave_cap, round_seed,
           g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr, g.part.ptr, d_net_has,
-          d_net_two, d_pw, d_gains, d_targets, d_bnd);
+          d_net_two, d_pw, d_gains, d_targets, d_bnd, topo_beta, topo_node_size);
     } else {
       int wblocks = (loc + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
       k_kway_eval_gains_warp<<<wblocks, kEvalWarpThreads, 0, st>>>(
           loc, nullptr, v_lo, g.n_loc_nets, k, g.unit_net_w, strict_cap, wave_cap, round_seed,
           g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr, g.part.ptr, d_net_has,
-          d_net_two, d_pw, d_gains, d_targets, d_bnd);
+          d_net_two, d_pw, d_gains, d_targets, d_bnd, topo_beta, topo_node_size);
     }
     return cudaGetLastError() == cudaSuccess;
   }
@@ -1817,13 +1907,15 @@ bool launch_kway_eval_gains(const DeviceDistGraph& g, cudaStream_t st, int loc, 
       k_kway_eval_gains_small16<<<grid_for(buckets->n_small), kBlockSize, 0, st>>>(
           buckets->n_small, buckets->small_ptr(), v_lo, g.n_loc_nets, k, g.unit_net_w, strict_cap,
           wave_cap, round_seed, g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr,
-          g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd);
+          g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd, topo_beta,
+          topo_node_size);
     } else {
       int wb = (buckets->n_small + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
       k_kway_eval_gains_warp<<<wb, kEvalWarpThreads, 0, st>>>(
           buckets->n_small, buckets->small_ptr(), v_lo, g.n_loc_nets, k, g.unit_net_w, strict_cap,
           wave_cap, round_seed, g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr,
-          g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd);
+          g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd, topo_beta,
+          topo_node_size);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
   }
@@ -1832,14 +1924,16 @@ bool launch_kway_eval_gains(const DeviceDistGraph& g, cudaStream_t st, int loc, 
     k_kway_eval_gains_warp<<<wb, kEvalWarpThreads, 0, st>>>(
         buckets->n_med, buckets->med_ptr(), v_lo, g.n_loc_nets, k, g.unit_net_w, strict_cap,
         wave_cap, round_seed, g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr,
-        g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd);
+        g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd, topo_beta,
+        topo_node_size);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (buckets->n_huge > 0) {
     k_kway_eval_gains_block<<<buckets->n_huge, kEvalWarpThreads, 0, st>>>(
         buckets->n_huge, buckets->huge_ptr(), v_lo, g.n_loc_nets, k, g.unit_net_w, strict_cap,
         wave_cap, round_seed, g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr,
-        g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd);
+        g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bnd, topo_beta,
+        topo_node_size);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;
@@ -1850,14 +1944,16 @@ bool launch_kway_rebal_eval(const DeviceDistGraph& g, cudaStream_t st, int loc, 
                             uint64_t under_mask, double cap, const JetDegBuckets* buckets,
                             const int64_t* d_net_has, const int64_t* d_net_two, const int64_t* d_pw,
                             int* d_gains, int* d_targets, int* d_bucket,
-                            unsigned long long* d_loc_bw) {
+                            unsigned long long* d_loc_bw, int topo_beta = 0,
+                            int topo_node_size = 0) {
   if (loc <= 0) return true;
   if (!buckets || !buckets->ready) {
     int wb = (loc + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
     k_kway_rebal_eval_warp<<<wb, kEvalWarpThreads, 0, st>>>(
         loc, nullptr, g.n_loc_nets, k, eval_over_mask, batch_hist, single_target, min_p, under_mask,
         cap, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr, g.loc_net_w.ptr, g.vw.ptr,
-        g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bucket, d_loc_bw);
+        g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets, d_bucket, d_loc_bw, topo_beta,
+        topo_node_size);
     return cudaGetLastError() == cudaSuccess;
   }
   if (buckets->n_small > 0) {
@@ -1866,14 +1962,14 @@ bool launch_kway_rebal_eval(const DeviceDistGraph& g, cudaStream_t st, int loc, 
           buckets->n_small, buckets->small_ptr(), g.n_loc_nets, k, eval_over_mask, batch_hist,
           single_target, min_p, under_mask, cap, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
           g.loc_net_w.ptr, g.vw.ptr, g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets,
-          d_bucket, d_loc_bw);
+          d_bucket, d_loc_bw, topo_beta, topo_node_size);
     } else {
       int wb = (buckets->n_small + kEvalWarpsPerBlock - 1) / kEvalWarpsPerBlock;
       k_kway_rebal_eval_warp<<<wb, kEvalWarpThreads, 0, st>>>(
           buckets->n_small, buckets->small_ptr(), g.n_loc_nets, k, eval_over_mask, batch_hist,
           single_target, min_p, under_mask, cap, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
           g.loc_net_w.ptr, g.vw.ptr, g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets,
-          d_bucket, d_loc_bw);
+          d_bucket, d_loc_bw, topo_beta, topo_node_size);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
   }
@@ -1883,7 +1979,7 @@ bool launch_kway_rebal_eval(const DeviceDistGraph& g, cudaStream_t st, int loc, 
         buckets->n_med, buckets->med_ptr(), g.n_loc_nets, k, eval_over_mask, batch_hist,
         single_target, min_p, under_mask, cap, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
         g.loc_net_w.ptr, g.vw.ptr, g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets,
-        d_bucket, d_loc_bw);
+        d_bucket, d_loc_bw, topo_beta, topo_node_size);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   if (buckets->n_huge > 0) {
@@ -1891,7 +1987,7 @@ bool launch_kway_rebal_eval(const DeviceDistGraph& g, cudaStream_t st, int loc, 
         buckets->n_huge, buckets->huge_ptr(), g.n_loc_nets, k, eval_over_mask, batch_hist,
         single_target, min_p, under_mask, cap, g.unit_net_w, g.inc_ptr.ptr, g.inc_loc_net.ptr,
         g.loc_net_w.ptr, g.vw.ptr, g.part.ptr, d_net_has, d_net_two, d_pw, d_gains, d_targets,
-        d_bucket, d_loc_bw);
+        d_bucket, d_loc_bw, topo_beta, topo_node_size);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
   return true;
@@ -1901,7 +1997,8 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two, bool* masks_valid,
                          KWayWork* work, int* moved_out, const int* owned_ext = nullptr,
                          const JetDegBuckets* buckets = nullptr, DevBuf<int64_t>* io_d_pw = nullptr,
-                         std::vector<int64_t>* io_h_pw = nullptr, bool pw_valid = false) {
+                         std::vector<int64_t>* io_h_pw = nullptr, bool pw_valid = false,
+                         int topo_beta = 0, int topo_node_size = 0) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   int v_lo = 0, loc = 0;
@@ -1980,7 +2077,8 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
     }
 
     if (!(*masks_valid)) {
-      if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext, work)) {
+      if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext, work,
+                                  topo_beta, topo_node_size)) {
         return false;
       }
       *masks_valid = true;
@@ -2003,7 +2101,8 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
         if (!launch_kway_rebal_eval(*g, st, loc, k, (1ULL << over_p), /*batch_hist=*/false,
                                     single_target, min_p, under_mask, cap, buckets, d_net_has->ptr,
                                     d_net_two->ptr, d_pw.ptr, work->d_gains.ptr,
-                                    work->d_targets.ptr, work->d_bucket.ptr, work->d_loc_bw.ptr)) {
+                                    work->d_targets.ptr, work->d_bucket.ptr, work->d_loc_bw.ptr,
+                                    topo_beta, topo_node_size)) {
           return false;
         }
       }
@@ -2044,7 +2143,8 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
       if (!launch_kway_rebal_eval(*g, st, loc, k, over_mask, /*batch_hist=*/true, -1, min_p,
                                   under_mask, cap, buckets, d_net_has->ptr, d_net_two->ptr,
                                   d_pw.ptr, work->d_gains.ptr, work->d_targets.ptr,
-                                  work->d_bucket.ptr, work->d_loc_bw.ptr)) {
+                                  work->d_bucket.ptr, work->d_loc_bw.ptr, topo_beta,
+                                  topo_node_size)) {
         return false;
       }
     }
@@ -2269,13 +2369,15 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
                        bool strict_cap, double wave_cap, uint64_t round_seed,
                        const DevBuf<int64_t>& d_pw, DevBuf<int64_t>* d_net_has,
                        DevBuf<int64_t>* d_net_two, bool* masks_valid, const int* owned_ext,
-                       const JetDegBuckets* buckets, KWayWork* work, int* moved_out) {
+                       const JetDegBuckets* buckets, KWayWork* work, int* moved_out,
+                       int topo_beta = 0, int topo_node_size = 0) {
   cudaStream_t st = dc.stream;
   if (moved_out) *moved_out = 0;
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, *g, dc.rank, &v_lo, &v_hi, &loc)) return false;
   if (!(*masks_valid)) {
-    if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext, work)) {
+    if (!compute_kway_net_masks(dc, *g, k, d_net_has, d_net_two, nullptr, owned_ext, work,
+                                topo_beta, topo_node_size)) {
       return false;
     }
     *masks_valid = true;
@@ -2290,7 +2392,7 @@ bool run_kway_jet_wave(const DeviceComm& dc, DeviceDistGraph* g, int k, int min_
   if (loc > 0) {
     if (!launch_kway_eval_gains(*g, st, loc, v_lo, k, strict_cap, wave_cap, round_seed, buckets,
                                 d_net_has->ptr, d_net_two->ptr, d_pw.ptr, work->d_gains.ptr,
-                                work->d_targets.ptr, work->d_bnd.ptr) ||
+                                work->d_targets.ptr, work->d_bnd.ptr, topo_beta, topo_node_size) ||
         !mark_local_cands(st, loc, min_gain, work->d_gains.ptr, work->d_bnd.ptr,
                           work->d_loc_active.ptr, work->d_act_cnt.ptr)) {
       return false;
@@ -2439,7 +2541,8 @@ bool device_kway_rebalance(const DeviceComm& dc, DeviceDistGraph* g, int k,
   bool masks_valid = false;
   KWayWork work;
   return kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
-                             moved_out, d_owned_ext.ptr, &deg_buckets);
+                             moved_out, d_owned_ext.ptr, &deg_buckets, nullptr, nullptr, false,
+                             params.topo_beta, params.topo_node_size);
 }
 
 bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
@@ -2450,6 +2553,9 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
   if (!device_ensure_net_plans(dc, g)) return false;
   cudaStream_t st = dc.stream;
 
+  const int tbeta = params.topo_beta;
+  const int tns = params.topo_node_size;
+
   KWayWork work;
   ScratchBuf<int> d_owned_ext;
   if (!build_owned_ext_scratch(dc, *g, &d_owned_ext)) return false;
@@ -2458,7 +2564,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
   std::vector<int64_t> h_pw;
   int64_t best_km1 = 0;
   if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &best_km1, d_owned_ext.ptr,
-                              &work) ||
+                              &work, tbeta, tns) ||
       !compute_kway_pw(dc, *g, k, &d_pw, &h_pw)) {
     return false;
   }
@@ -2484,9 +2590,13 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
     return false;
   }
 
+  double nf_denom = (double)std::max(1, k - 1);
+  if (tbeta > 0 && tns >= 2 && tns < k) {
+    // Normalize inflated topo-weighted best_km1 so explore waves don't thrash vertices across nodes.
+    nf_denom *= (1.0 + 0.5 * (double)tbeta);
+  }
   int neg_floor = -std::max(
-      1, (int)std::ceil(std::sqrt((double)std::max<int64_t>(1, best_km1 / std::max(1, k - 1))) *
-                        0.25));
+      1, (int)std::ceil(std::sqrt(std::max(1.0, (double)best_km1 / nf_denom)) * 0.25));
   int rounds = std::max(2, params.rounds);
   int stale = 0;
   int64_t cur_km1 = best_km1;
@@ -2499,7 +2609,8 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
                            /*strict_cap=*/zero_gain,
                            explore ? (cap * 1.08) : (zero_gain ? cap : (cap * 1.02)),
                            params.seed ^ ((uint64_t)(r + 1) * 0x9e37ull), d_pw, &d_net_has,
-                           &d_net_two, &masks_valid, d_owned_ext.ptr, &deg_buckets, &work, &mv)) {
+                           &d_net_two, &masks_valid, d_owned_ext.ptr, &deg_buckets, &work, &mv,
+                           tbeta, tns)) {
       return false;
     }
     round_moved += mv;
@@ -2507,7 +2618,8 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
     if (mv > 0 || !cur_bal) {
       int rmv = 0;
       if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
-                               &rmv, d_owned_ext.ptr, &deg_buckets, &d_pw, &h_pw, pw_valid)) {
+                               &rmv, d_owned_ext.ptr, &deg_buckets, &d_pw, &h_pw, pw_valid, tbeta,
+                               tns)) {
         return false;
       }
       round_moved += rmv;
@@ -2520,14 +2632,15 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
       if (!run_kway_jet_wave(dc, g, k, 1, /*strict_cap=*/false, cap * 1.02,
                              params.seed ^ ((uint64_t)(r * 13 + ab + 17) * 0xbf58ull), d_pw,
                              &d_net_has, &d_net_two, &masks_valid, d_owned_ext.ptr, &deg_buckets,
-                             &work, &am)) {
+                             &work, &am, tbeta, tns)) {
         return false;
       }
       round_moved += am;
       if (am == 0) break;
       int rmv = 0;
       if (!kway_rebalance_impl(dc, g, k, params.eps, &d_net_has, &d_net_two, &masks_valid, &work,
-                               &rmv, d_owned_ext.ptr, &deg_buckets, &d_pw, &h_pw)) {
+                               &rmv, d_owned_ext.ptr, &deg_buckets, &d_pw, &h_pw, false, tbeta,
+                               tns)) {
         return false;
       }
       round_moved += rmv;
@@ -2537,7 +2650,7 @@ bool device_kway_jet_refine(const DeviceComm& dc, DeviceDistGraph* g, int k,
     if (!masks_valid || round_moved > 0) {
       cur_km1 = 0;
       if (!compute_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr,
-                                  &work)) {
+                                  &work, tbeta, tns)) {
         return false;
       }
       masks_valid = true;

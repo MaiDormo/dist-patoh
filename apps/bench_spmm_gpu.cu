@@ -337,7 +337,7 @@ static void print_usage() {
       "Usage: bench_spmm_gpu --mtx <path> [--cache-dir <dir>] [--name <tag>]\n"
       "                      --mode block|random|file [--part-file <path>]\n"
       "                      [--f <width>] [--warmup <n>] [--iters <n>]\n"
-      "                      [--part-ms <ms>] [--base-iter-ms <ms>]\n"
+      "                      [--node-size <S>] [--part-ms <ms>] [--base-iter-ms <ms>]\n"
       "Note: for SpMM/SpMV, generate --part-file with\n"
       "      eval_gpu --mode spmm\n"
       "      (enables degree weights, diagonal self-pins, and balanced block-order gate).\n");
@@ -352,7 +352,7 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &nranks);
 
   std::string mtx, cache_dir, name, mode = "block", part_file;
-  int F = 64, warmup = 15, iters = 100;
+  int F = 64, warmup = 15, iters = 100, node_size = 0;
   double part_ms = 0.0, base_iter_ms = 0.0;
   if (const char* cd = std::getenv("DIST_PATOH_CSR_CACHE"); cd && cd[0]) cache_dir = cd;
 
@@ -378,6 +378,7 @@ int main(int argc, char** argv) {
     else if (a == "--f") F = std::max(1, std::atoi(next_s("--f").c_str()));
     else if (a == "--warmup") warmup = std::max(0, std::atoi(next_s("--warmup").c_str()));
     else if (a == "--iters") iters = std::max(1, std::atoi(next_s("--iters").c_str()));
+    else if (a == "--node-size") node_size = std::max(0, std::atoi(next_s("--node-size").c_str()));
     else if (a == "--part-ms") part_ms = std::atof(next_s("--part-ms").c_str());
     else if (a == "--base-iter-ms") base_iter_ms = std::atof(next_s("--base-iter-ms").c_str());
     else {
@@ -576,15 +577,48 @@ int main(int argc, char** argv) {
   std::vector<int>().swap(part);
 
   // 5. Global diagnostics (exact km1 == total remote ghost entries == sum of sends).
+  int eff_node_size = node_size;
+  if (eff_node_size <= 0) {
+    MPI_Comm shm_comm = MPI_COMM_NULL;
+    if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL,
+                            &shm_comm) == MPI_SUCCESS &&
+        shm_comm != MPI_COMM_NULL) {
+      int shm_sz = 1, mn_sz = 1, mx_sz = 1;
+      MPI_Comm_size(shm_comm, &shm_sz);
+      MPI_Comm_free(&shm_comm);
+      MPI_Allreduce(&shm_sz, &mn_sz, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+      MPI_Allreduce(&shm_sz, &mx_sz, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      if (mn_sz == mx_sz && mn_sz >= 1) eff_node_size = mn_sz;
+    }
+  }
+  if (eff_node_size <= 0) eff_node_size = nranks;
   int64_t loc_bytes_sent = (int64_t)n_send * (int64_t)F * (int64_t)sizeof(float);
   int64_t loc_sends = (int64_t)n_send;
+  int64_t loc_intra_sends = 0, loc_inter_sends = 0;
+  int my_node = rank / eff_node_size;
+  for (int p = 0; p < nranks; ++p) {
+    if (p == rank || send_cnt[(size_t)p] <= 0) continue;
+    if ((p / eff_node_size) == my_node) {
+      loc_intra_sends += send_cnt[(size_t)p];
+    } else {
+      loc_inter_sends += send_cnt[(size_t)p];
+    }
+  }
   long long s_in[2] = {(long long)loc_nnz, (long long)loc_bytes_sent};
   long long g_sum[2] = {}, g_max[2] = {}, g_min[2] = {};
   MPI_Allreduce(s_in, g_sum, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(s_in, g_max, 2, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
   MPI_Allreduce(s_in, g_min, 2, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-  int64_t tot_km1 = 0;
-  MPI_Allreduce(&loc_sends, &tot_km1, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  long long t_in[3] = {(long long)loc_sends, (long long)loc_intra_sends,
+                       (long long)loc_inter_sends};
+  long long t_sum[3] = {};
+  MPI_Allreduce(t_in, t_sum, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  int64_t tot_km1 = (int64_t)t_sum[0];
+  int64_t intra_km1 = (int64_t)t_sum[1];
+  int64_t inter_km1 = (int64_t)t_sum[2];
+  int64_t intra_bytes = intra_km1 * (int64_t)F * (int64_t)sizeof(float);
+  int64_t inter_bytes = inter_km1 * (int64_t)F * (int64_t)sizeof(float);
+  double inter_pct = (tot_km1 > 0) ? (100.0 * (double)inter_km1 / (double)tot_km1) : 0.0;
   const int64_t glob_nnz = (int64_t)g_sum[0];
   const int64_t actual_bytes_sum = (int64_t)g_sum[1];
   const int64_t max_rank_bytes = (int64_t)g_max[1];
@@ -743,11 +777,13 @@ int main(int argc, char** argv) {
     std::printf(
         "SPMM_BENCH name=%s mode=%s ranks=%d F=%d n=%d nnz=%lld km1=%lld "
         "km1_per_nnz=%.5f km1_per_n=%.4f "
+        "node_size=%d intra_km1=%lld inter_km1=%lld intra_bytes=%lld inter_bytes=%lld inter_pct=%.1f "
         "theo_bytes=%lld actual_bytes=%lld max_rank_bytes=%lld byte_skew=%.3f "
         "min_nnz=%lld max_nnz=%lld nnz_skew=%.3f "
         "comm_ms=%.4f comp_ms=%.4f iter_ms=%.4f chk=%d",
         name.c_str(), mode.c_str(), nranks, F, n, (long long)glob_nnz, (long long)tot_km1,
-        km1_per_nnz, km1_per_n,
+        km1_per_nnz, km1_per_n, eff_node_size, (long long)intra_km1, (long long)inter_km1,
+        (long long)intra_bytes, (long long)inter_bytes, inter_pct,
         (long long)theo_bytes, (long long)actual_bytes_sum, (long long)max_rank_bytes, byte_skew,
         (long long)min_rank_nnz, (long long)max_rank_nnz, nnz_skew, max_comm, max_comp, iter_ms,
         chk_ok ? 1 : 0);

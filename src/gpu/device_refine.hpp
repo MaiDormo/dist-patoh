@@ -13,6 +13,8 @@ struct RefineParams {
   int patience = 3;
   uint64_t seed = 1;
   bool pfanout = false;
+  int topo_beta = 0;       // >0 penalizes inter-node span: cost = w * ((λ_parts-1) + β*(λ_nodes-1))
+  int topo_node_size = 0;  // GPUs per node S for topo_beta (active when 2 <= S < k <= 64)
 };
 
 // Compute global vertex weights in partition 0 and partition 1.

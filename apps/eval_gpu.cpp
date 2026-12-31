@@ -118,6 +118,9 @@ struct BenchCfg {
   double skip_if_block_km1_ratio = -1.0;
   bool skip_ratio_explicit = false;
   int node_size = 0;
+  int topo_beta = 0;
+  bool topo_beta_explicit = false;
+  int topo_node_size = 0;
   int rma_counts = -1;
   int two_tier = -1;
   bool host_comm = false;
@@ -425,6 +428,17 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
     }
   }
 
+  const int eff_topo_ns = (cfg.topo_node_size > 0) ? cfg.topo_node_size
+                                                   : (dc.homogeneous_nodes ? dc.node_size : 0);
+  const int eff_num_nodes = (eff_topo_ns > 0) ? ((cfg.k + eff_topo_ns - 1) / eff_topo_ns) : 1;
+  int eff_topo_beta = cfg.topo_beta;
+  bool auto_topo = false;
+  if (cfg.mode == "spmm" && !cfg.topo_beta_explicit && eff_topo_ns >= 2 && eff_num_nodes >= 4 &&
+      cfg.k <= 64 && (cfg.topo_node_size > 0 || dc.homogeneous_nodes)) {
+    eff_topo_beta = std::min(eff_topo_ns, 4);
+    auto_topo = true;
+  }
+
   gpu::VCycleParams vp;
   vp.fold_at = cfg.fold_at;
   vp.eps = cfg.eps;
@@ -437,6 +451,8 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
   vp.deep_mgp = cfg.deep_mgp;
   vp.prof = cfg.prof;
   vp.vcycles = cfg.vcycles;
+  vp.topo_beta = eff_topo_beta;
+  vp.topo_node_size = eff_topo_ns;
 
   auto fill_ks = [&](gpu::KWayStats* ks) -> bool {
     gpu::VCycleStats vs{};
@@ -562,6 +578,10 @@ int run_bench_mode(const gpu::DeviceComm& dc, const BenchCfg& cfg, int rank, int
         ks.ms_coarsen, ks.ms_init, ks.ms_refine, ks.coarse_n, (long long)ks.cut, (long long)ks.km1,
         ks.imb, (int)ks.balanced, (double)ks.peak_device_bytes / (1048576.0), ok ? 1 : 0,
         (unsigned long long)part_hash, skipped_block_cheap ? " skipped_block_cheap=1" : "");
+    if (eff_topo_beta > 0) {
+      std::printf("  TOPO_CFG beta=%d node_size=%d num_nodes=%d%s\n", eff_topo_beta, eff_topo_ns,
+                  eff_num_nodes, auto_topo ? " auto=1" : "");
+    }
     if (cfg.prof) print_prof_telemetry(ks, nranks);
     std::fflush(stdout);
   }
@@ -659,6 +679,9 @@ int main(int argc, char** argv) {
             "                [--mode hypergraph|spmm]\n"
             "                [--weights unit|degree|random] [--spmm-diag 0|1]\n"
             "                [--check-block-order 0|1] [--skip-if-block-km1-ratio <r>]\n"
+            "                [--topo-beta <int>] [--topo-node-size <int>]\n"
+            "                  (spmm auto-enables topo_beta=min(node_size,4) on >=4 nodes;\n"
+            "                   pass --topo-beta 0 to force flat km1)\n"
             "                [--part-out <path>] [--name <tag>] [--cache-dir <dir>]\n"
             "Note: GPU self-checks and determinism suites live in the separate `test_gpu` binary.\n");
       }
@@ -727,6 +750,11 @@ int main(int argc, char** argv) {
       cfg.skip_ratio_explicit = true;
     } else if (a == "--node-size")
       cfg.node_size = std::atoi(next_s("--node-size").c_str());
+    else if (a == "--topo-beta") {
+      cfg.topo_beta = std::max(0, std::atoi(next_s("--topo-beta").c_str()));
+      cfg.topo_beta_explicit = true;
+    } else if (a == "--topo-node-size")
+      cfg.topo_node_size = std::max(0, std::atoi(next_s("--topo-node-size").c_str()));
     else if (a == "--rma-counts")
       cfg.rma_counts = std::atoi(next_s("--rma-counts").c_str());
     else if (a == "--two-tier")

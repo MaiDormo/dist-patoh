@@ -96,10 +96,21 @@ __global__ void k_kway_hub_masks(int64_t tot_pins, int n_hubs, int v_lo, int v_h
   atomicOr(&masks[(size_t)i * (size_t)W + (size_t)(pr >> 6)], 1ULL << (pr & 63));
 }
 
+__device__ __host__ __forceinline__ int count_nodes_mask64(uint64_t m, int k, int node_size) {
+  int cnt = 0;
+  for (int start = 0; start < k; start += node_size) {
+    int width = (start + node_size <= k) ? node_size : (k - start);
+    uint64_t nm = (width >= 64) ? ~0ULL : (((1ULL << width) - 1ULL) << start);
+    if (m & nm) ++cnt;
+  }
+  return cnt;
+}
+
 __global__ void k_kway_sum_masks(int n_nets, int W, bool unit_net_w, const int* __restrict__ w_arr,
                                  const unsigned long long* __restrict__ masks,
                                  unsigned long long* __restrict__ out_cut,
-                                 unsigned long long* __restrict__ out_km1) {
+                                 unsigned long long* __restrict__ out_km1,
+                                 int k_topo = 0, int topo_beta = 0, int topo_node_size = 0) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n_nets) return;
   int parts = 0;
@@ -107,8 +118,13 @@ __global__ void k_kway_sum_masks(int n_nets, int W, bool unit_net_w, const int* 
   if (parts <= 1) return;
   int wt = (unit_net_w || !w_arr) ? 1 : w_arr[i];
   if (wt < 1) wt = 1;
+  int64_t coeff = (int64_t)(parts - 1);
+  if (W == 1 && topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k_topo) {
+    int nodes = count_nodes_mask64((uint64_t)masks[(size_t)i], k_topo, topo_node_size);
+    if (nodes > 1) coeff += (int64_t)topo_beta * (int64_t)(nodes - 1);
+  }
   atomicAdd(out_cut, (unsigned long long)(uint32_t)wt);
-  atomicAdd(out_km1, (unsigned long long)wt * (unsigned long long)(parts - 1));
+  atomicAdd(out_km1, (unsigned long long)wt * (unsigned long long)coeff);
 }
 
 __global__ void k_pack_hub_wmasks_send(int n, int W, const int* __restrict__ send_idx,
@@ -338,7 +354,8 @@ void launch_sum_kway_weights(cudaStream_t st, int loc, int k, const int* vw_loc,
 
 static bool reduce_and_sum_hub_wmasks(const DeviceComm& dc, const DeviceDistGraph& g, int n_hubs,
                                       int W, const ScratchBuf<uint64_t>& d_loc_hmasks,
-                                      DevBuf<int64_t>* d_cut_km1) {
+                                      DevBuf<int64_t>* d_cut_km1, int k_topo = 0,
+                                      int topo_beta = 0, int topo_node_size = 0) {
   cudaStream_t st = dc.stream;
   if (dc.nranks <= 1) {
     if (n_hubs > 0) {
@@ -346,7 +363,8 @@ static bool reduce_and_sum_hub_wmasks(const DeviceComm& dc, const DeviceDistGrap
           n_hubs, W, g.unit_net_w, g.hub_w.ptr,
           reinterpret_cast<const unsigned long long*>(d_loc_hmasks.ptr),
           reinterpret_cast<unsigned long long*>(d_cut_km1->ptr),
-          reinterpret_cast<unsigned long long*>(d_cut_km1->ptr + 1));
+          reinterpret_cast<unsigned long long*>(d_cut_km1->ptr + 1),
+          k_topo, topo_beta, topo_node_size);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
@@ -388,7 +406,8 @@ static bool reduce_and_sum_hub_wmasks(const DeviceComm& dc, const DeviceDistGrap
           n_own_h, W, g.unit_net_w, g.owned_hub_w.ptr,
           reinterpret_cast<unsigned long long*>(d_own_m.ptr),
           reinterpret_cast<unsigned long long*>(d_cut_km1->ptr),
-          reinterpret_cast<unsigned long long*>(d_cut_km1->ptr + 1));
+          reinterpret_cast<unsigned long long*>(d_cut_km1->ptr + 1),
+          k_topo, topo_beta, topo_node_size);
       if (cudaGetLastError() != cudaSuccess) return false;
     }
     return cudaStreamSynchronize(st) == cudaSuccess;
@@ -457,8 +476,13 @@ static bool reduce_and_sum_hub_wmasks(const DeviceComm& dc, const DeviceDistGrap
     int parts = 0;
     for (int w = 0; w < W; ++w) parts += __builtin_popcountll(acc[(size_t)w]);
     if (parts > 1) {
+      int64_t coeff = (int64_t)(parts - 1);
+      if (W == 1 && topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k_topo) {
+        int nodes = count_nodes_mask64(acc[0], k_topo, topo_node_size);
+        if (nodes > 1) coeff += (int64_t)topo_beta * (int64_t)(nodes - 1);
+      }
       hcut += wt;
-      hkm1 += wt * (int64_t)(parts - 1);
+      hkm1 += wt * coeff;
     }
   }
   if (hcut > 0 || hkm1 > 0) {
@@ -479,7 +503,8 @@ static bool reduce_and_sum_hub_wmasks(const DeviceComm& dc, const DeviceDistGrap
 }
 
 bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, int64_t* cut_out,
-                         int64_t* km1_out, double* imb_out, bool* bal_out, double eps) {
+                         int64_t* km1_out, double* imb_out, bool* bal_out, double eps,
+                         int topo_beta, int topo_node_size) {
   cudaStream_t st = dc.stream;
   int v_lo = 0, v_hi = 0, loc = 0;
   if (!graph_v_range(st, g, dc.rank, &v_lo, &v_hi, &loc)) return false;
@@ -532,7 +557,8 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
     k_kway_sum_masks<<<grid_for(n_owned), kBlockSize, 0, st>>>(
         n_owned, W, g.unit_net_w, g.owned_w.ptr, reinterpret_cast<unsigned long long*>(d_masks.ptr),
         reinterpret_cast<unsigned long long*>(d_cut_km1.ptr),
-        reinterpret_cast<unsigned long long*>(d_cut_km1.ptr + 1));
+        reinterpret_cast<unsigned long long*>(d_cut_km1.ptr + 1),
+        k, topo_beta, topo_node_size);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
@@ -568,7 +594,10 @@ bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, 
       }
     }
 
-    if (!reduce_and_sum_hub_wmasks(dc, g, n_hubs, W, d_loc_hmasks, &d_cut_km1)) return false;
+    if (!reduce_and_sum_hub_wmasks(dc, g, n_hubs, W, d_loc_hmasks, &d_cut_km1, k, topo_beta,
+                                   topo_node_size)) {
+      return false;
+    }
   }
 
   if (!device_allreduce_sum(dc, d_kw) || !device_allreduce_sum(dc, d_cut_km1)) return false;
@@ -688,7 +717,9 @@ bool device_block_order_stats(const DeviceComm& dc, const DeviceDistGraph& g,
         if (cudaGetLastError() != cudaSuccess) return false;
       }
     }
-    if (!reduce_and_sum_hub_wmasks(dc, g, n_hubs, W, d_loc_hmasks, &d_cut_km1)) return false;
+    if (!reduce_and_sum_hub_wmasks(dc, g, n_hubs, W, d_loc_hmasks, &d_cut_km1)) {
+      return false;
+    }
   }
 
   if (!device_allreduce_sum(dc, d_cut_km1)) return false;

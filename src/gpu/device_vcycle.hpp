@@ -27,6 +27,8 @@ struct VCycleParams {
   int vcycles = 12;  // hard cap; a gain under 1% stops the loop earlier
   double min_shrink_pct = 0.04;
   uint64_t seed = 1;
+  int topo_beta = 0;       // >0 enables topology-aware inter-node penalty β
+  int topo_node_size = 0;  // <=0 auto-uses dc.node_size when homogeneous
 };
 
 struct RankSkewStat {
@@ -122,8 +124,11 @@ bool device_bisect_vcycle(const DeviceComm& dc, DeviceDistGraph* g, const VCycle
                           VCycleStats* stats = nullptr);
 
 // Compute global k-way hypergraph cut, (k-1) connectivity (km1), and weight imbalance on GPU.
+// When topo_beta > 0 and 2 <= topo_node_size < k <= 64, km1_out returns the topo-weighted objective
+// Σ w_e * ((λ_parts - 1) + topo_beta * (λ_nodes - 1)); default 0 returns standard km1.
 bool device_kway_metrics(const DeviceComm& dc, const DeviceDistGraph& g, int k, int64_t* cut_out,
-                         int64_t* km1_out, double* imb_out, bool* bal_out, double eps);
+                         int64_t* km1_out, double* imb_out, bool* bal_out, double eps,
+                         int topo_beta = 0, int topo_node_size = 0);
 
 // Assign global incidence degree vw[v] = max(1, deg(v)) on GPU (for SpMM/SpMV nnz balancing).
 bool device_apply_degree_weights(const DeviceComm& dc, DeviceDistGraph* g);
