@@ -187,6 +187,7 @@ struct DeviceVertexHalo {
   mutable DevBuf<int64_t> part_rdisp;
   mutable int part_cache_state = 0;  // 0=uninit, 1=primed, -1=ineligible
   mutable int part_cache_nranks = 0;
+  mutable int part_max_send = 0;
 
   int64_t device_bytes() const {
     return ghost_gid.bytes() + send_loc_idx.bytes() + pull_2t_plan.device_bytes() +
@@ -209,6 +210,7 @@ struct DeviceVertexHalo {
     part_rdisp.reset();
     part_cache_state = 0;
     part_cache_nranks = 0;
+    part_max_send = 0;
   }
 };
 
