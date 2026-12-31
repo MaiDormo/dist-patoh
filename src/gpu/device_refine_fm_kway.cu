@@ -974,9 +974,11 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
 
   DevBuf<int64_t> d_net_has(dc), d_net_two(dc), d_pw(dc);
   DevBuf<int64_t> d_net_has_excl(dc), d_net_two_excl(dc);
+  detail::KWayMaskCache mask_cache, excl_cache;
   std::vector<int64_t> best_pw;
   int64_t best_km1 = 0;
-  if (!sync_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &best_km1, d_owned_ext.ptr) ||
+  if (!sync_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &best_km1, d_owned_ext.ptr,
+                           &mask_cache) ||
       !sync_kway_pw(dc, *g, k, &d_pw, &best_pw)) {
     return false;
   }
@@ -1143,7 +1145,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
           if (cudaGetLastError() != cudaSuccess) return false;
         }
         if (!sync_kway_net_masks(dc, *g, k, &d_net_has_excl, &d_net_two_excl, nullptr,
-                                 d_owned_ext.ptr)) {
+                                 d_owned_ext.ptr, &excl_cache)) {
           return false;
         }
         if (loc > 0 && cudaMemcpyAsync(g->part.ptr, d_wave_part.ptr, (size_t)loc * sizeof(int),
@@ -1272,7 +1274,8 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
       // Exact global km1 verification + optional rebalance + monotonic guard
       int64_t cur_km1 = 0;
       std::vector<int64_t> cur_pw;
-      if (!sync_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr) ||
+      if (!sync_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr,
+                               &mask_cache) ||
           !sync_kway_pw(dc, *g, k, &d_pw, &cur_pw)) {
         return false;
       }
@@ -1284,11 +1287,12 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
         int rmv = 0;
         if (!kway_rebalance_with_state(dc, g, k, params.eps, &d_net_has, &d_net_two,
                                        &rebal_masks_valid, d_owned_ext.ptr, &deg_buckets, &d_pw,
-                                       &cur_pw, &rmv, /*pw_valid=*/true)) {
+                                       &cur_pw, &rmv, /*pw_valid=*/true, &mask_cache)) {
           return false;
         }
         if (!rebal_masks_valid || rmv > 0) {
-          if (!sync_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr)) {
+          if (!sync_kway_net_masks(dc, *g, k, &d_net_has, &d_net_two, &cur_km1, d_owned_ext.ptr,
+                                   &mask_cache)) {
             return false;
           }
         }
@@ -1324,6 +1328,7 @@ bool run_localized_fm_kway_core(const DeviceComm& dc, DeviceDistGraph* g, int k,
                              cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
           return false;
         }
+        mask_cache.invalidate();
         if (g->n > 2000000 && cw >= 1) break;
       }
     }

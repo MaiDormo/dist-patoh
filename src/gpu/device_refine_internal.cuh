@@ -141,19 +141,34 @@ bool sync_2way_loc_sigs(const DeviceComm& dc, DeviceDistGraph* g, int cap,
                         const int* owned_ext = nullptr, bool fill_ghosts = false,
                         BisectSigCache* sig_cache = nullptr);
 
+// Dirty-only boundary (has, two) mask delta cache for k-way refinement.
+struct KWayMaskCache {
+  ScratchBuf<int64_t> d_prev_send_ht, d_orig_sdisp, d_orig_rdisp;
+  ScratchBuf<uint8_t> d_dirty_flag;
+  bool valid = false;
+  int n_send = 0;
+  int n_loc = 0;
+  int n_owned = 0;
+  const int64_t* has_ptr = nullptr;
+  const int64_t* two_ptr = nullptr;
+
+  void invalidate() { valid = false; }
+};
+
 bool sync_kway_pw(const DeviceComm& dc, const DeviceDistGraph& g, int k, DevBuf<int64_t>* d_pw,
                   std::vector<int64_t>* h_pw);
 
 bool sync_kway_net_masks(const DeviceComm& dc, const DeviceDistGraph& g, int k,
                          DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
-                         int64_t* opt_km1_out, const int* owned_ext = nullptr);
+                         int64_t* opt_km1_out, const int* owned_ext = nullptr,
+                         KWayMaskCache* mask_cache = nullptr);
 
 bool kway_rebalance_with_state(const DeviceComm& dc, DeviceDistGraph* g, int k, double eps,
                                DevBuf<int64_t>* d_net_has, DevBuf<int64_t>* d_net_two,
                                bool* masks_valid, const int* owned_ext,
                                const JetDegBuckets* buckets, DevBuf<int64_t>* io_d_pw,
                                std::vector<int64_t>* io_h_pw, int* moved_out = nullptr,
-                               bool pw_valid = false);
+                               bool pw_valid = false, KWayMaskCache* mask_cache = nullptr);
 
 struct StageAcc {
   double refresh_ms = 0;
