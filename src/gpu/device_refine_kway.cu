@@ -383,12 +383,11 @@ __global__ void k_kway_sum_km1_arr(int n, bool unit_net_w, const int* __restrict
   }
 }
 
-__device__ __forceinline__ void dev_accum_net_conn_reg16(int k, uint64_t from_bit,
-                                                         uint64_t full_mask, uint64_t h,
-                                                         uint64_t one, int64_t w, int64_t conn[16],
-                                                         int64_t* l_tot, int64_t* l_save,
-                                                         uint64_t* l_adj, int topo_beta,
-                                                         int topo_node_size) {
+__device__ __forceinline__ void dev_accum_net_conn_reg16(
+    int k, uint64_t from_bit, uint64_t full_mask, uint64_t h, uint64_t one, int64_t w,
+    int64_t conn[16], int64_t* l_tot, int64_t* l_save, uint64_t* l_adj, bool use_topo,
+    int topo_beta, int topo_node_size, int from_node, uint64_t sn_mask, int n_nodes,
+    int64_t node_conn[8]) {
   if (one & from_bit) *l_save += w;
   uint64_t other_mask = full_mask & ~from_bit;
   uint64_t cand = h & other_mask;
@@ -413,32 +412,16 @@ __device__ __forceinline__ void dev_accum_net_conn_reg16(int k, uint64_t from_bi
       }
     }
   }
-  if (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k) {
+  if (use_topo) {
     int64_t bw = (int64_t)topo_beta * w;
-    int from = __ffsll((long long)from_bit) - 1;
-    int from_node = from / topo_node_size;
-    uint64_t sn_mask = dev_node_mask(topo_node_size, from_node, full_mask);
     bool node_lost = ((h & sn_mask) == from_bit) && ((one & from_bit) != 0ULL);
-    int n_nodes = (k + topo_node_size - 1) / topo_node_size;
     for (int nd = 0; nd < n_nodes; ++nd) {
       if (nd == from_node) continue;
       uint64_t nm = dev_node_mask(topo_node_size, nd, full_mask);
       if (node_lost) {
-        if (h & nm) {
-          uint64_t m = nm;
-          while (m) {
-            int tp = __ffsll((long long)m) - 1;
-            m &= (m - 1ULL);
-            conn[tp] += bw;
-          }
-        }
+        if (h & nm) node_conn[nd] += bw;
       } else if ((h & nm) == 0ULL) {
-        uint64_t m = nm;
-        while (m) {
-          int tp = __ffsll((long long)m) - 1;
-          m &= (m - 1ULL);
-          conn[tp] -= bw;
-        }
+        node_conn[nd] -= bw;
       }
     }
   }
@@ -447,8 +430,10 @@ __device__ __forceinline__ void dev_accum_net_conn_reg16(int k, uint64_t from_bi
 __device__ __forceinline__ void dev_accum_net_conn(int k, uint64_t from_bit, uint64_t full_mask,
                                                    uint64_t h, uint64_t one, int64_t w,
                                                    int64_t* sm_conn_wid, int64_t* l_tot,
-                                                   int64_t* l_save, uint64_t* l_adj,
-                                                   int topo_beta, int topo_node_size) {
+                                                   int64_t* l_save, uint64_t* l_adj, bool use_topo,
+                                                   int topo_beta, int topo_node_size, int from_node,
+                                                   uint64_t sn_mask, int n_nodes,
+                                                   int64_t* sm_node_conn_wid) {
   if (one & from_bit) *l_save += w;
   uint64_t other_mask = full_mask & ~from_bit;
   uint64_t cand = h & other_mask;
@@ -476,34 +461,20 @@ __device__ __forceinline__ void dev_accum_net_conn(int k, uint64_t from_bit, uin
       }
     }
   }
-  if (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k) {
+  if (use_topo) {
     int64_t bw = (int64_t)topo_beta * w;
-    int from = __ffsll((long long)from_bit) - 1;
-    int from_node = from / topo_node_size;
-    uint64_t sn_mask = dev_node_mask(topo_node_size, from_node, full_mask);
     bool node_lost = ((h & sn_mask) == from_bit) && ((one & from_bit) != 0ULL);
-    int n_nodes = (k + topo_node_size - 1) / topo_node_size;
     for (int nd = 0; nd < n_nodes; ++nd) {
       if (nd == from_node) continue;
       uint64_t nm = dev_node_mask(topo_node_size, nd, full_mask);
       if (node_lost) {
         if (h & nm) {
-          uint64_t m = nm;
-          unsigned long long du = static_cast<unsigned long long>(bw);
-          while (m) {
-            int tp = __ffsll((long long)m) - 1;
-            m &= (m - 1ULL);
-            atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), du);
-          }
+          atomicAdd(reinterpret_cast<unsigned long long*>(&sm_node_conn_wid[nd]),
+                    static_cast<unsigned long long>(bw));
         }
       } else if ((h & nm) == 0ULL) {
-        uint64_t m = nm;
-        unsigned long long du = static_cast<unsigned long long>(-bw);
-        while (m) {
-          int tp = __ffsll((long long)m) - 1;
-          m &= (m - 1ULL);
-          atomicAdd(reinterpret_cast<unsigned long long*>(&sm_conn_wid[tp]), du);
-        }
+        atomicAdd(reinterpret_cast<unsigned long long*>(&sm_node_conn_wid[nd]),
+                  static_cast<unsigned long long>(-bw));
       }
     }
   }
@@ -524,12 +495,21 @@ __global__ void k_kway_eval_gains_small16(
   int64_t conn[16];
   #pragma unroll
   for (int p = 0; p < 16; ++p) conn[p] = 0;
+  int64_t node_conn[8];
+  const bool use_topo = (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k);
+  if (use_topo) {
+    #pragma unroll
+    for (int nd = 0; nd < 8; ++nd) node_conn[nd] = 0;
+  }
 
   int v = v_lo + li;
   int from = part[li];
   if (from < 0 || from >= k) from = 0;
   uint64_t from_bit = 1ULL << from;
   uint64_t full_mask = (1ULL << k) - 1ULL;
+  int from_node = use_topo ? (from / topo_node_size) : 0;
+  uint64_t sn_mask = use_topo ? dev_node_mask(topo_node_size, from_node, full_mask) : 0ULL;
+  int n_nodes = use_topo ? ((k + topo_node_size - 1) / topo_node_size) : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
 
   int64_t l_tot = 0, l_save = 0;
@@ -542,7 +522,8 @@ __global__ void k_kway_eval_gains_small16(
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
     dev_accum_net_conn_reg16(k, from_bit, full_mask, h, one, w, conn, &l_tot, &l_save, &l_adj,
-                             topo_beta, topo_node_size);
+                             use_topo, topo_beta, topo_node_size, from_node, sn_mask, n_nodes,
+                             node_conn);
   }
 
   if (l_adj == 0ULL) {
@@ -566,7 +547,7 @@ __global__ void k_kway_eval_gains_small16(
     int64_t pwp = pw[p];
     int ok = ((double)(pwp + wv) <= wave_cap + 1e-6) ? 1 : 0;
     if (!strict_cap || ok) {
-      int64_t g = base_g + conn[p];
+      int64_t g = base_g + conn[p] + (use_topo ? node_conn[p / topo_node_size] : 0LL);
       uint32_t tie =
           (uint32_t)(dev_mix64_u64((uint64_t)(uint32_t)v * 64ULL + (uint64_t)p, wave_seed) >> 32);
       bool take = (best_p < 0) || (ok > best_ok) ||
@@ -602,14 +583,17 @@ __global__ void k_kway_eval_gains_warp(
     const int64_t* __restrict__ pw, int* __restrict__ out_gains, int* __restrict__ out_targets,
     uint8_t* __restrict__ out_bnd, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
+  __shared__ int64_t sm_node_conn[kEvalWarpsPerBlock][32];
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int idx = blockIdx.x * kEvalWarpsPerBlock + wid;
   if (idx >= n_v) return;
   int li = v_list ? v_list[idx] : idx;
 
+  const bool use_topo = (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k);
   sm_conn[wid][lane] = 0;
   if (k > 32) sm_conn[wid][lane + 32] = 0;
+  if (use_topo) sm_node_conn[wid][lane] = 0;
   __syncwarp();
 
   int v = v_lo + li;
@@ -617,6 +601,9 @@ __global__ void k_kway_eval_gains_warp(
   if (from < 0 || from >= k) from = 0;
   uint64_t from_bit = 1ULL << from;
   uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+  int from_node = use_topo ? (from / topo_node_size) : 0;
+  uint64_t sn_mask = use_topo ? dev_node_mask(topo_node_size, from_node, full_mask) : 0ULL;
+  int n_nodes = use_topo ? ((k + topo_node_size - 1) / topo_node_size) : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
 
   int64_t l_tot = 0, l_save = 0;
@@ -629,7 +616,8 @@ __global__ void k_kway_eval_gains_warp(
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
     dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
-                       topo_beta, topo_node_size);
+                       use_topo, topo_beta, topo_node_size, from_node, sn_mask, n_nodes,
+                       sm_node_conn[wid]);
   }
   __syncwarp();
 
@@ -664,7 +652,8 @@ __global__ void k_kway_eval_gains_warp(
       int64_t pwp = pw[p];
       int ok = ((double)(pwp + wv) <= wave_cap + 1e-6) ? 1 : 0;
       if (!strict_cap || ok) {
-        int64_t g = base_g + sm_conn[wid][p];
+        int64_t g = base_g + sm_conn[wid][p] +
+                    (use_topo ? sm_node_conn[wid][p / topo_node_size] : 0LL);
         uint32_t tie =
             (uint32_t)(dev_mix64_u64((uint64_t)(uint32_t)v * 64ULL + (uint64_t)p, wave_seed) >> 32);
         bool take = (best_p < 0) || (ok > best_ok) ||
@@ -725,6 +714,7 @@ __global__ void k_kway_eval_gains_block(
     const int64_t* __restrict__ pw, int* __restrict__ out_gains, int* __restrict__ out_targets,
     uint8_t* __restrict__ out_bnd, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
+  __shared__ int64_t sm_node_conn[kEvalWarpsPerBlock][32];
   __shared__ int64_t sm_tot[kEvalWarpsPerBlock];
   __shared__ int64_t sm_save[kEvalWarpsPerBlock];
   __shared__ uint64_t sm_adj[kEvalWarpsPerBlock];
@@ -735,8 +725,10 @@ __global__ void k_kway_eval_gains_block(
   int wid = tid >> 5;
   int lane = tid & 31;
 
+  const bool use_topo = (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k);
   sm_conn[wid][lane] = 0;
   if (k > 32) sm_conn[wid][lane + 32] = 0;
+  if (use_topo) sm_node_conn[wid][lane] = 0;
   __syncthreads();
 
   int v = v_lo + li;
@@ -744,6 +736,9 @@ __global__ void k_kway_eval_gains_block(
   if (from < 0 || from >= k) from = 0;
   uint64_t from_bit = 1ULL << from;
   uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+  int from_node = use_topo ? (from / topo_node_size) : 0;
+  uint64_t sn_mask = use_topo ? dev_node_mask(topo_node_size, from_node, full_mask) : 0ULL;
+  int n_nodes = use_topo ? ((k + topo_node_size - 1) / topo_node_size) : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
 
   int64_t l_tot = 0, l_save = 0;
@@ -756,7 +751,8 @@ __global__ void k_kway_eval_gains_block(
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
     dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
-                       topo_beta, topo_node_size);
+                       use_topo, topo_beta, topo_node_size, from_node, sn_mask, n_nodes,
+                       sm_node_conn[wid]);
   }
   for (int off = 16; off > 0; off >>= 1) {
     l_tot += __shfl_down_sync(0xffffffffu, l_tot, off);
@@ -775,6 +771,12 @@ __global__ void k_kway_eval_gains_block(
 #pragma unroll
     for (int w = 0; w < kEvalWarpsPerBlock; ++w) s += sm_conn[w][tid];
     sm_conn[0][tid] = s;
+  }
+  if (use_topo && tid < n_nodes) {
+    int64_t s = 0;
+#pragma unroll
+    for (int w = 0; w < kEvalWarpsPerBlock; ++w) s += sm_node_conn[w][tid];
+    sm_node_conn[0][tid] = s;
   }
   __syncthreads();
 
@@ -815,7 +817,8 @@ __global__ void k_kway_eval_gains_block(
       int64_t pwp = pw[p];
       int ok = ((double)(pwp + wv) <= wave_cap + 1e-6) ? 1 : 0;
       if (!strict_cap || ok) {
-        int64_t g = base_g + sm_conn[0][p];
+        int64_t g = base_g + sm_conn[0][p] +
+                    (use_topo ? sm_node_conn[0][p / topo_node_size] : 0LL);
         uint32_t tie =
             (uint32_t)(dev_mix64_u64((uint64_t)(uint32_t)v * 64ULL + (uint64_t)p, wave_seed) >> 32);
         bool take = (best_p < 0) || (ok > best_ok) ||
@@ -949,9 +952,18 @@ __global__ void k_kway_rebal_eval_small16(
   int64_t conn[16];
 #pragma unroll
   for (int p = 0; p < 16; ++p) conn[p] = 0;
+  int64_t node_conn[8];
+  const bool use_topo = (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k);
+  if (use_topo) {
+#pragma unroll
+    for (int nd = 0; nd < 8; ++nd) node_conn[nd] = 0;
+  }
 
   uint64_t from_bit = 1ULL << from;
   uint64_t full_mask = (1ULL << k) - 1ULL;
+  int from_node = use_topo ? (from / topo_node_size) : 0;
+  uint64_t sn_mask = use_topo ? dev_node_mask(topo_node_size, from_node, full_mask) : 0ULL;
+  int n_nodes = use_topo ? ((k + topo_node_size - 1) / topo_node_size) : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
   int64_t l_tot = 0, l_save = 0;
   uint64_t l_adj = 0ULL;
@@ -963,7 +975,8 @@ __global__ void k_kway_rebal_eval_small16(
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
     dev_accum_net_conn_reg16(k, from_bit, full_mask, h, one, w, conn, &l_tot, &l_save, &l_adj,
-                             topo_beta, topo_node_size);
+                             use_topo, topo_beta, topo_node_size, from_node, sn_mask, n_nodes,
+                             node_conn);
   }
   (void)l_adj;
 
@@ -971,7 +984,8 @@ __global__ void k_kway_rebal_eval_small16(
   int64_t wv = (int64_t)(vw_loc[li] > 1 ? vw_loc[li] : 1);
 
   if (single_target >= 0) {
-    int gi = clamp_gain_i32(base_g + conn[single_target]);
+    int gi = clamp_gain_i32(base_g + conn[single_target] +
+                            (use_topo ? node_conn[single_target / topo_node_size] : 0LL));
     int b = dev_rebal_bucket(gi, (int)wv);
     out_gains[li] = gi;
     out_targets[li] = single_target;
@@ -992,7 +1006,7 @@ __global__ void k_kway_rebal_eval_small16(
     if (p >= k) break;
     int64_t pwp = pw[p];
     int fit = ((double)(pwp + wv) <= cap + 1e-6) ? 1 : 0;
-    int64_t g = base_g + conn[p];
+    int64_t g = base_g + conn[p] + (use_topo ? node_conn[p / topo_node_size] : 0LL);
     bool take = (best_p < 0) || (fit > best_fit) ||
                 (fit == best_fit &&
                  (g > best_g || (g == best_g && (pwp < best_pw || (pwp == best_pw && p < best_p)))));
@@ -1005,7 +1019,7 @@ __global__ void k_kway_rebal_eval_small16(
   }
   if (best_p < 0) {
     best_p = min_p;
-    best_g = base_g + conn[min_p];
+    best_g = base_g + conn[min_p] + (use_topo ? node_conn[min_p / topo_node_size] : 0LL);
   }
   int gi = clamp_gain_i32(best_g);
   int b = dev_rebal_bucket(gi, (int)wv);
@@ -1026,6 +1040,7 @@ __global__ void k_kway_rebal_eval_warp(
     int* __restrict__ out_gains, int* __restrict__ out_targets, int* __restrict__ out_bucket,
     unsigned long long* __restrict__ loc_bw, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
+  __shared__ int64_t sm_node_conn[kEvalWarpsPerBlock][32];
   int wid = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int idx = blockIdx.x * kEvalWarpsPerBlock + wid;
@@ -1042,12 +1057,17 @@ __global__ void k_kway_rebal_eval_warp(
     return;
   }
 
+  const bool use_topo = (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k);
   sm_conn[wid][lane] = 0;
   if (k > 32) sm_conn[wid][lane + 32] = 0;
+  if (use_topo) sm_node_conn[wid][lane] = 0;
   __syncwarp();
 
   uint64_t from_bit = 1ULL << from;
   uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+  int from_node = use_topo ? (from / topo_node_size) : 0;
+  uint64_t sn_mask = use_topo ? dev_node_mask(topo_node_size, from_node, full_mask) : 0ULL;
+  int n_nodes = use_topo ? ((k + topo_node_size - 1) / topo_node_size) : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
   int64_t l_tot = 0, l_save = 0;
   uint64_t l_adj = 0ULL;
@@ -1059,7 +1079,8 @@ __global__ void k_kway_rebal_eval_warp(
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
     dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
-                       topo_beta, topo_node_size);
+                       use_topo, topo_beta, topo_node_size, from_node, sn_mask, n_nodes,
+                       sm_node_conn[wid]);
   }
   (void)l_adj;
   __syncwarp();
@@ -1073,7 +1094,8 @@ __global__ void k_kway_rebal_eval_warp(
 
   if (single_target >= 0) {
     if (lane == 0) {
-      int gi = clamp_gain_i32(base_g + sm_conn[wid][single_target]);
+      int gi = clamp_gain_i32(base_g + sm_conn[wid][single_target] +
+                              (use_topo ? sm_node_conn[wid][single_target / topo_node_size] : 0LL));
       int b = dev_rebal_bucket(gi, (int)wv);
       out_gains[li] = gi;
       out_targets[li] = single_target;
@@ -1094,7 +1116,8 @@ __global__ void k_kway_rebal_eval_warp(
     if (p < k && p != from && (under_mask & (1ULL << p))) {
       int64_t pwp = pw[p];
       int fit = ((double)(pwp + wv) <= cap + 1e-6) ? 1 : 0;
-      int64_t g = base_g + sm_conn[wid][p];
+      int64_t g = base_g + sm_conn[wid][p] +
+                  (use_topo ? sm_node_conn[wid][p / topo_node_size] : 0LL);
       bool take = (best_p < 0) || (fit > best_fit) ||
                   (fit == best_fit &&
                    (g > best_g || (g == best_g && (pwp < best_pw || (pwp == best_pw && p < best_p)))));
@@ -1129,7 +1152,8 @@ __global__ void k_kway_rebal_eval_warp(
   if (lane == 0) {
     if (best_p < 0) {
       best_p = min_p;
-      best_g = base_g + sm_conn[wid][min_p];
+      best_g = base_g + sm_conn[wid][min_p] +
+               (use_topo ? sm_node_conn[wid][min_p / topo_node_size] : 0LL);
     }
     int gi = clamp_gain_i32(best_g);
     int b = dev_rebal_bucket(gi, (int)wv);
@@ -1151,6 +1175,7 @@ __global__ void k_kway_rebal_eval_block(
     int* __restrict__ out_gains, int* __restrict__ out_targets, int* __restrict__ out_bucket,
     unsigned long long* __restrict__ loc_bw, int topo_beta, int topo_node_size) {
   __shared__ int64_t sm_conn[kEvalWarpsPerBlock][64];
+  __shared__ int64_t sm_node_conn[kEvalWarpsPerBlock][32];
   __shared__ int64_t sm_tot[kEvalWarpsPerBlock];
   __shared__ int64_t sm_save[kEvalWarpsPerBlock];
   int idx = blockIdx.x;
@@ -1170,12 +1195,17 @@ __global__ void k_kway_rebal_eval_block(
     return;
   }
 
+  const bool use_topo = (topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k);
   sm_conn[wid][lane] = 0;
   if (k > 32) sm_conn[wid][lane + 32] = 0;
+  if (use_topo) sm_node_conn[wid][lane] = 0;
   __syncthreads();
 
   uint64_t from_bit = 1ULL << from;
   uint64_t full_mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+  int from_node = use_topo ? (from / topo_node_size) : 0;
+  uint64_t sn_mask = use_topo ? dev_node_mask(topo_node_size, from_node, full_mask) : 0ULL;
+  int n_nodes = use_topo ? ((k + topo_node_size - 1) / topo_node_size) : 0;
   int64_t nb = inc_ptr[li], ne = inc_ptr[li + 1];
   int64_t l_tot = 0, l_save = 0;
   uint64_t l_adj = 0ULL;
@@ -1187,7 +1217,8 @@ __global__ void k_kway_rebal_eval_block(
     uint64_t h = (uint64_t)loc_net_has[le];
     uint64_t one = h & ~(uint64_t)loc_net_two[le];
     dev_accum_net_conn(k, from_bit, full_mask, h, one, w, sm_conn[wid], &l_tot, &l_save, &l_adj,
-                       topo_beta, topo_node_size);
+                       use_topo, topo_beta, topo_node_size, from_node, sn_mask, n_nodes,
+                       sm_node_conn[wid]);
   }
   (void)l_adj;
   for (int off = 16; off > 0; off >>= 1) {
@@ -1206,6 +1237,12 @@ __global__ void k_kway_rebal_eval_block(
     for (int w = 0; w < kEvalWarpsPerBlock; ++w) s += sm_conn[w][tid];
     sm_conn[0][tid] = s;
   }
+  if (use_topo && tid < n_nodes) {
+    int64_t s = 0;
+#pragma unroll
+    for (int w = 0; w < kEvalWarpsPerBlock; ++w) s += sm_node_conn[w][tid];
+    sm_node_conn[0][tid] = s;
+  }
   __syncthreads();
 
   if (wid != 0) return;
@@ -1223,7 +1260,8 @@ __global__ void k_kway_rebal_eval_block(
 
   if (single_target >= 0) {
     if (lane == 0) {
-      int gi = clamp_gain_i32(base_g + sm_conn[0][single_target]);
+      int gi = clamp_gain_i32(base_g + sm_conn[0][single_target] +
+                              (use_topo ? sm_node_conn[0][single_target / topo_node_size] : 0LL));
       int b = dev_rebal_bucket(gi, (int)wv);
       out_gains[li] = gi;
       out_targets[li] = single_target;
@@ -1244,7 +1282,8 @@ __global__ void k_kway_rebal_eval_block(
     if (p < k && p != from && (under_mask & (1ULL << p))) {
       int64_t pwp = pw[p];
       int fit = ((double)(pwp + wv) <= cap + 1e-6) ? 1 : 0;
-      int64_t g = base_g + sm_conn[0][p];
+      int64_t g = base_g + sm_conn[0][p] +
+                  (use_topo ? sm_node_conn[0][p / topo_node_size] : 0LL);
       bool take = (best_p < 0) || (fit > best_fit) ||
                   (fit == best_fit &&
                    (g > best_g || (g == best_g && (pwp < best_pw || (pwp == best_pw && p < best_p)))));
@@ -1277,7 +1316,8 @@ __global__ void k_kway_rebal_eval_block(
   if (lane == 0) {
     if (best_p < 0) {
       best_p = min_p;
-      best_g = base_g + sm_conn[0][min_p];
+      best_g = base_g + sm_conn[0][min_p] +
+               (use_topo ? sm_node_conn[0][min_p / topo_node_size] : 0LL);
     }
     int gi = clamp_gain_i32(best_g);
     int b = dev_rebal_bucket(gi, (int)wv);
@@ -2056,7 +2096,7 @@ bool kway_rebalance_impl(const DeviceComm& dc, DeviceDistGraph* g, int k, double
     if (n_over == 0) break;
 
     if (mode == kBatch) {
-      if (iter >= 2 || n_over < 4 || (iter > 0 && tot_excess >= prev_tot_excess)) {
+      if (iter > 0 && tot_excess >= prev_tot_excess) {
         mode = kSinglePart;
         prev_tot_excess = std::numeric_limits<int64_t>::max();
       }
