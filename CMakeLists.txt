@@ -182,7 +182,7 @@ if(USE_CUDA AND CUDAToolkit_FOUND AND DIST_PATOH_NCCL_FOUND)
   dist_patoh_attach_nccl(eval_gpu DIST_MPI_NCCL)
 
   add_executable(bench_spmm_gpu apps/bench_spmm_gpu.cu)
-  target_link_libraries(bench_spmm_gpu PRIVATE dist_patoh_gpu_core)
+  target_link_libraries(bench_spmm_gpu PRIVATE dist_patoh_gpu_core CUDA::cusparse)
   set_property(TARGET bench_spmm_gpu PROPERTY CUDA_ARCHITECTURES ${DIST_PATOH_CUDA_ARCHES})
   target_compile_options(bench_spmm_gpu PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3 -Xcompiler=-O3>

@@ -9,6 +9,7 @@
 // owned rows, so cluster-wide bytes sent per iteration equals km1 * F * 4 B.
 
 #include <cuda_runtime.h>
+#include <cusparse.h>
 #include <mpi.h>
 #include <nccl.h>
 
@@ -42,6 +43,13 @@ inline void check_cuda(cudaError_t err, const char* what) {
 inline void check_nccl(ncclResult_t res, const char* what) {
   if (res != ncclSuccess) {
     std::fprintf(stderr, "[bench_spmm_gpu] NCCL error (%s): %s\n", what, ncclGetErrorString(res));
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+}
+
+inline void check_cusparse(cusparseStatus_t st, const char* what) {
+  if (st != CUSPARSE_STATUS_SUCCESS) {
+    std::fprintf(stderr, "[bench_spmm_gpu] cuSPARSE error (%s): %d\n", what, (int)st);
     MPI_Abort(MPI_COMM_WORLD, 1);
   }
 }
@@ -242,45 +250,6 @@ __global__ void k_pack_halo_f32(int n_send, int F, const int* __restrict__ send_
   int row_k = (int)(idx / F);
   int f = (int)(idx - (int64_t)row_k * F);
   send_buf[idx] = x_local[(int64_t)send_idx[row_k] * F + f];
-}
-
-// Specialized fast path for F == 1 (SpMV)
-__global__ void k_spmv_warp(int loc_rows, int loc_x_cols, const int64_t* __restrict__ row_ptr,
-                            const int* __restrict__ col_idx, const float* __restrict__ x_loc,
-                            const float* __restrict__ x_ghost, float* __restrict__ y_out) {
-  int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  int lane = threadIdx.x & 31;
-  if (wid >= loc_rows) return;
-  int64_t b = row_ptr[wid];
-  int64_t e = row_ptr[wid + 1];
-  float acc = 0.0f;
-  for (int64_t p = b + lane; p < e; p += 32) {
-    int c = col_idx[p];
-    acc += (c < loc_x_cols) ? x_loc[c] : x_ghost[c - loc_x_cols];
-  }
-  for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
-  if (lane == 0) y_out[wid] = acc;
-}
-
-// General SpMM (GNN neighbor aggregation Y = A * X, coalesced along F).
-__global__ void k_spmm_warp(int loc_rows, int loc_x_cols, int F,
-                            const int64_t* __restrict__ row_ptr, const int* __restrict__ col_idx,
-                            const float* __restrict__ x_loc, const float* __restrict__ x_ghost,
-                            float* __restrict__ y_out) {
-  int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  int lane = threadIdx.x & 31;
-  if (wid >= loc_rows) return;
-  int64_t b = row_ptr[wid];
-  int64_t e = row_ptr[wid + 1];
-  for (int f = lane; f < F; f += 32) {
-    float acc = 0.0f;
-    for (int64_t p = b; p < e; ++p) {
-      int c = col_idx[p];
-      acc += (c < loc_x_cols) ? x_loc[(int64_t)c * F + f]
-                              : x_ghost[(int64_t)(c - loc_x_cols) * F + f];
-    }
-    y_out[(int64_t)wid * F + f] = acc;
-  }
 }
 
 __global__ void k_fill_val(int64_t n, float val, float* __restrict__ out) {
@@ -631,24 +600,50 @@ int main(int argc, char** argv) {
   const int64_t theo_bytes = tot_km1 * (int64_t)F * (int64_t)sizeof(float);
 
   // 6. Upload CSR, halo plan, and feature matrices to GPU.
+  // Keep d_x_loc and d_x_ghost contiguous in d_x_all so cuSPARSE operates zero-copy.
   int64_t* d_row_ptr = nullptr;
+  int32_t* d_row_ptr32 = nullptr;
   int* d_col_idx = nullptr;
+  int64_t* d_col_idx64 = nullptr;
   int* d_send_idx = nullptr;
+  float* d_vals = nullptr;
+  float* d_x_all = nullptr;
   float* d_x_loc = nullptr;
   float* d_x_ghost = nullptr;
   float* d_send_buf = nullptr;
   float* d_y = nullptr;
   double* d_chk = nullptr;
+  void* d_sp_buf = nullptr;
 
-  check_cuda(cudaMalloc(&d_row_ptr, (size_t)(loc_rows + 1) * sizeof(int64_t)), "d_row_ptr");
-  check_cuda(cudaMemcpy(d_row_ptr, row_ptr.data(), (size_t)(loc_rows + 1) * sizeof(int64_t),
-                        cudaMemcpyHostToDevice),
-             "cpy row_ptr");
+  const int64_t total_cols = (int64_t)loc_rows + (int64_t)n_ghost;
+  const bool use_i32 = (loc_nnz <= INT32_MAX && total_cols <= INT32_MAX);
+
   if (loc_nnz > 0) {
-    check_cuda(cudaMalloc(&d_col_idx, (size_t)loc_nnz * sizeof(int)), "d_col_idx");
-    check_cuda(cudaMemcpy(d_col_idx, col_gid.data(), (size_t)loc_nnz * sizeof(int),
-                          cudaMemcpyHostToDevice),
-               "cpy col_idx");
+    if (use_i32) {
+      std::vector<int32_t> rp32((size_t)loc_rows + 1);
+      for (int i = 0; i <= loc_rows; ++i) rp32[(size_t)i] = (int32_t)row_ptr[(size_t)i];
+      check_cuda(cudaMalloc(&d_row_ptr32, (size_t)(loc_rows + 1) * sizeof(int32_t)), "d_row_ptr32");
+      check_cuda(cudaMemcpy(d_row_ptr32, rp32.data(), (size_t)(loc_rows + 1) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice),
+                 "cpy row_ptr32");
+      check_cuda(cudaMalloc(&d_col_idx, (size_t)loc_nnz * sizeof(int)), "d_col_idx");
+      check_cuda(cudaMemcpy(d_col_idx, col_gid.data(), (size_t)loc_nnz * sizeof(int),
+                            cudaMemcpyHostToDevice),
+                 "cpy col_idx");
+    } else {
+      check_cuda(cudaMalloc(&d_row_ptr, (size_t)(loc_rows + 1) * sizeof(int64_t)), "d_row_ptr");
+      check_cuda(cudaMemcpy(d_row_ptr, row_ptr.data(), (size_t)(loc_rows + 1) * sizeof(int64_t),
+                            cudaMemcpyHostToDevice),
+                 "cpy row_ptr");
+      std::vector<int64_t> ci64((size_t)loc_nnz);
+      for (int64_t i = 0; i < loc_nnz; ++i) ci64[(size_t)i] = (int64_t)col_gid[(size_t)i];
+      check_cuda(cudaMalloc(&d_col_idx64, (size_t)loc_nnz * sizeof(int64_t)), "d_col_idx64");
+      check_cuda(cudaMemcpy(d_col_idx64, ci64.data(), (size_t)loc_nnz * sizeof(int64_t),
+                            cudaMemcpyHostToDevice),
+                 "cpy col_idx64");
+    }
+    check_cuda(cudaMalloc(&d_vals, (size_t)loc_nnz * sizeof(float)), "d_vals");
+    k_fill_val<<<(int)((loc_nnz + 255) / 256), 256, 0, stream>>>(loc_nnz, 1.0f, d_vals);
   }
   if (n_send > 0) {
     check_cuda(cudaMalloc(&d_send_idx, (size_t)n_send * sizeof(int)), "d_send_idx");
@@ -657,17 +652,66 @@ int main(int argc, char** argv) {
                "cpy send_idx");
     check_cuda(cudaMalloc(&d_send_buf, (size_t)n_send * (size_t)F * sizeof(float)), "d_send_buf");
   }
-  if (n_ghost > 0) {
-    check_cuda(cudaMalloc(&d_x_ghost, (size_t)n_ghost * (size_t)F * sizeof(float)), "d_x_ghost");
-  }
-  check_cuda(cudaMalloc(&d_x_loc, (size_t)std::max(1, loc_rows) * (size_t)F * sizeof(float)),
-             "d_x_loc");
+  check_cuda(cudaMalloc(&d_x_all, (size_t)std::max<int64_t>(1, total_cols) * (size_t)F * sizeof(float)),
+             "d_x_all");
+  d_x_loc = d_x_all;
+  d_x_ghost = (n_ghost > 0) ? (d_x_all + (int64_t)loc_rows * (int64_t)F) : nullptr;
   check_cuda(cudaMalloc(&d_y, (size_t)std::max(1, loc_rows) * (size_t)F * sizeof(float)), "d_y");
   check_cuda(cudaMalloc(&d_chk, sizeof(double)), "d_chk");
 
   int64_t x_elems = (int64_t)loc_rows * F;
   if (x_elems > 0) {
     k_fill_val<<<(int)((x_elems + 255) / 256), 256, 0, stream>>>(x_elems, 1.0f, d_x_loc);
+  }
+
+  cusparseHandle_t sp_handle = nullptr;
+  cusparseSpMatDescr_t matA = nullptr;
+  cusparseDnMatDescr_t matX = nullptr, matY = nullptr;
+  cusparseDnVecDescr_t vecX = nullptr, vecY = nullptr;
+  float sp_alpha = 1.0f, sp_beta = 0.0f;
+  size_t sp_buf_sz = 0;
+
+  if (loc_rows > 0 && loc_nnz > 0) {
+    check_cusparse(cusparseCreate(&sp_handle), "cusparseCreate");
+    check_cusparse(cusparseSetStream(sp_handle, stream), "cusparseSetStream");
+    if (use_i32) {
+      check_cusparse(cusparseCreateCsr(&matA, (int64_t)loc_rows, total_cols, loc_nnz, d_row_ptr32,
+                                       d_col_idx, d_vals, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                                       CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F),
+                     "cusparseCreateCsr32");
+    } else {
+      check_cusparse(cusparseCreateCsr(&matA, (int64_t)loc_rows, total_cols, loc_nnz, d_row_ptr,
+                                       d_col_idx64, d_vals, CUSPARSE_INDEX_64I, CUSPARSE_INDEX_64I,
+                                       CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F),
+                     "cusparseCreateCsr64");
+    }
+    if (F == 1) {
+      check_cusparse(cusparseCreateDnVec(&vecX, total_cols, d_x_all, CUDA_R_32F), "vecX");
+      check_cusparse(cusparseCreateDnVec(&vecY, (int64_t)loc_rows, d_y, CUDA_R_32F), "vecY");
+      check_cusparse(cusparseSpMV_bufferSize(sp_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                             &sp_alpha, matA, vecX, &sp_beta, vecY, CUDA_R_32F,
+                                             CUSPARSE_SPMV_ALG_DEFAULT, &sp_buf_sz),
+                     "spmv bufSz");
+      if (sp_buf_sz > 0) check_cuda(cudaMalloc(&d_sp_buf, sp_buf_sz), "d_sp_buf");
+    } else {
+      check_cusparse(cusparseCreateDnMat(&matX, total_cols, (int64_t)F, (int64_t)F, d_x_all,
+                                         CUDA_R_32F, CUSPARSE_ORDER_ROW),
+                     "matX");
+      check_cusparse(cusparseCreateDnMat(&matY, (int64_t)loc_rows, (int64_t)F, (int64_t)F, d_y,
+                                         CUDA_R_32F, CUSPARSE_ORDER_ROW),
+                     "matY");
+      check_cusparse(cusparseSpMM_bufferSize(sp_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                             CUSPARSE_OPERATION_NON_TRANSPOSE, &sp_alpha, matA,
+                                             matX, &sp_beta, matY, CUDA_R_32F,
+                                             CUSPARSE_SPMM_ALG_DEFAULT, &sp_buf_sz),
+                     "spmm bufSz");
+      if (sp_buf_sz > 0) check_cuda(cudaMalloc(&d_sp_buf, sp_buf_sz), "d_sp_buf");
+      check_cusparse(cusparseSpMM_preprocess(sp_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                             CUSPARSE_OPERATION_NON_TRANSPOSE, &sp_alpha, matA,
+                                             matX, &sp_beta, matY, CUDA_R_32F,
+                                             CUSPARSE_SPMM_ALG_DEFAULT, d_sp_buf),
+                     "spmm preprocess");
+    }
   }
   check_cuda(cudaStreamSynchronize(stream), "init sync");
 
@@ -700,14 +744,20 @@ int main(int argc, char** argv) {
 
   auto do_spmm_comp = [&]() {
     if (loc_rows <= 0) return;
-    int warps_per_blk = 8;
-    int grid = (loc_rows + warps_per_blk - 1) / warps_per_blk;
-    if (F == 1) {
-      k_spmv_warp<<<grid, warps_per_blk * 32, 0, stream>>>(loc_rows, loc_rows, d_row_ptr, d_col_idx,
-                                                           d_x_loc, d_x_ghost, d_y);
+    if (loc_nnz <= 0) {
+      check_cuda(cudaMemsetAsync(d_y, 0, (size_t)loc_rows * (size_t)F * sizeof(float), stream),
+                 "zero y");
+    } else if (F == 1) {
+      check_cusparse(cusparseSpMV(sp_handle, CUSPARSE_OPERATION_NON_TRANSPOSE, &sp_alpha, matA,
+                                  vecX, &sp_beta, vecY, CUDA_R_32F, CUSPARSE_SPMV_ALG_DEFAULT,
+                                  d_sp_buf),
+                     "cusparseSpMV");
     } else {
-      k_spmm_warp<<<grid, warps_per_blk * 32, 0, stream>>>(loc_rows, loc_rows, F, d_row_ptr,
-                                                           d_col_idx, d_x_loc, d_x_ghost, d_y);
+      check_cusparse(cusparseSpMM(sp_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                  CUSPARSE_OPERATION_NON_TRANSPOSE, &sp_alpha, matA, matX,
+                                  &sp_beta, matY, CUDA_R_32F, CUSPARSE_SPMM_ALG_DEFAULT,
+                                  d_sp_buf),
+                     "cusparseSpMM");
     }
   };
 
@@ -775,15 +825,15 @@ int main(int argc, char** argv) {
     const double km1_per_n = (n > 0) ? ((double)tot_km1 / (double)n) : 0.0;
     const bool block_cheap = (mode == "block" && km1_per_nnz < 0.005 && nnz_skew < 1.05);
     std::printf(
-        "SPMM_BENCH name=%s mode=%s ranks=%d F=%d n=%d nnz=%lld km1=%lld "
+        "SPMM_BENCH name=%s mode=%s backend=cusparse ranks=%d F=%d n=%d nnz=%lld km1=%lld "
         "km1_per_nnz=%.5f km1_per_n=%.4f "
         "node_size=%d intra_km1=%lld inter_km1=%lld intra_bytes=%lld inter_bytes=%lld inter_pct=%.1f "
         "theo_bytes=%lld actual_bytes=%lld max_rank_bytes=%lld byte_skew=%.3f "
         "min_nnz=%lld max_nnz=%lld nnz_skew=%.3f "
         "comm_ms=%.4f comp_ms=%.4f iter_ms=%.4f chk=%d",
-        name.c_str(), mode.c_str(), nranks, F, n, (long long)glob_nnz, (long long)tot_km1,
-        km1_per_nnz, km1_per_n, eff_node_size, (long long)intra_km1, (long long)inter_km1,
-        (long long)intra_bytes, (long long)inter_bytes, inter_pct,
+        name.c_str(), mode.c_str(), nranks, F, n, (long long)glob_nnz,
+        (long long)tot_km1, km1_per_nnz, km1_per_n, eff_node_size, (long long)intra_km1,
+        (long long)inter_km1, (long long)intra_bytes, (long long)inter_bytes, inter_pct,
         (long long)theo_bytes, (long long)actual_bytes_sum, (long long)max_rank_bytes, byte_skew,
         (long long)min_rank_nnz, (long long)max_rank_nnz, nnz_skew, max_comm, max_comp, iter_ms,
         chk_ok ? 1 : 0);
@@ -793,15 +843,24 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
   }
 
+  if (matA) cusparseDestroySpMat(matA);
+  if (matX) cusparseDestroyDnMat(matX);
+  if (matY) cusparseDestroyDnMat(matY);
+  if (vecX) cusparseDestroyDnVec(vecX);
+  if (vecY) cusparseDestroyDnVec(vecY);
+  if (sp_handle) cusparseDestroy(sp_handle);
+  if (d_sp_buf) cudaFree(d_sp_buf);
   cudaEventDestroy(ev0);
   cudaEventDestroy(ev1);
   cudaEventDestroy(ev2);
   if (d_row_ptr) cudaFree(d_row_ptr);
+  if (d_row_ptr32) cudaFree(d_row_ptr32);
   if (d_col_idx) cudaFree(d_col_idx);
+  if (d_col_idx64) cudaFree(d_col_idx64);
+  if (d_vals) cudaFree(d_vals);
   if (d_send_idx) cudaFree(d_send_idx);
   if (d_send_buf) cudaFree(d_send_buf);
-  if (d_x_ghost) cudaFree(d_x_ghost);
-  if (d_x_loc) cudaFree(d_x_loc);
+  if (d_x_all) cudaFree(d_x_all);
   if (d_y) cudaFree(d_y);
   if (d_chk) cudaFree(d_chk);
   cudaStreamDestroy(stream);
