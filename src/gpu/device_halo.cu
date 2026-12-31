@@ -59,14 +59,7 @@ __global__ void k_pack_u32_bool_seg_bits(int tot_bytes, int nranks,
                                         uint8_t* __restrict__ dst_bytes) {
   int ob = blockIdx.x * blockDim.x + threadIdx.x;
   if (ob >= tot_bytes) return;
-  int lo = 0, hi = nranks;
-  while (lo + 1 < hi) {
-    int mid = (lo + hi) >> 1;
-    if (byte_disp[mid] <= (int64_t)ob)
-      lo = mid;
-    else
-      hi = mid;
-  }
+  int lo = dev_find_seg_i64(byte_disp, nranks, (int64_t)ob);
   int64_t local_b = (int64_t)ob - byte_disp[lo];
   int64_t seg_beg = item_disp[lo];
   int64_t seg_end = item_disp[lo + 1];
@@ -90,14 +83,7 @@ __global__ void k_scatter_or_u32_seg_bits(int tot_bytes, int nranks,
   if (ob >= tot_bytes) return;
   uint8_t mask = recv_bytes[ob];
   if (mask == 0u) return;
-  int lo = 0, hi = nranks;
-  while (lo + 1 < hi) {
-    int mid = (lo + hi) >> 1;
-    if (byte_disp[mid] <= (int64_t)ob)
-      lo = mid;
-    else
-      hi = mid;
-  }
+  int lo = dev_find_seg_i64(byte_disp, nranks, (int64_t)ob);
   int64_t local_b = (int64_t)ob - byte_disp[lo];
   int64_t seg_beg = item_disp[lo];
   int64_t seg_end = item_disp[lo + 1];
@@ -122,19 +108,6 @@ __global__ void k_gather_i32_to_u8(int n, const int* __restrict__ idx,
   dst[i] = (v < 0) ? (uint8_t)255u : (uint8_t)(v & 0xff);
 }
 
-__device__ __forceinline__ int dev_halo_find_seg_i64(const int64_t* __restrict__ disp, int nranks,
-                                                       int64_t idx) {
-  int lo = 0, hi = nranks;
-  while (lo + 1 < hi) {
-    int mid = (lo + hi) >> 1;
-    if (disp[mid] <= idx)
-      lo = mid;
-    else
-      hi = mid;
-  }
-  return lo;
-}
-
 __global__ void k_halo_u8_dirty_count(int n_send, int nranks, const int64_t* __restrict__ sdisp,
                                       const int* __restrict__ send_loc_idx,
                                       const int* __restrict__ loc_in,
@@ -149,7 +122,7 @@ __global__ void k_halo_u8_dirty_count(int n_send, int nranks, const int64_t* __r
   uint8_t d = (b != prev_send[k]) ? 1u : 0u;
   dirty_flag[k] = d;
   if (d) {
-    int r = dev_halo_find_seg_i64(sdisp, nranks, (int64_t)k);
+    int r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
     atomicAdd(&dirty_cnt[r], 1);
   }
 }
@@ -165,7 +138,7 @@ __global__ void k_halo_u8_dirty_pack(int n_send, int nranks, const int64_t* __re
   int li = send_loc_idx[k];
   int v = (li >= 0) ? loc_in[li] : -1;
   uint8_t b = (v < 0) ? (uint8_t)255u : (uint8_t)(v & 0xff);
-  int r = dev_halo_find_seg_i64(sdisp, nranks, (int64_t)k);
+  int r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
   int pos = atomicAdd(&dirty_cur[r], 1);
   uint32_t slot = (uint32_t)(k - (int)sdisp[r]);
   out_packed[pos] = (int)((slot << 8) | (uint32_t)b);
@@ -179,7 +152,7 @@ __global__ void k_halo_u8_dirty_scatter(int n_recv, int nranks,
                                         uint8_t* __restrict__ prev_ghost) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= n_recv) return;
-  int src = dev_halo_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
+  int src = dev_find_seg_i64(dirty_rdisp, nranks, (int64_t)j);
   uint32_t pk = (uint32_t)recv_packed[j];
   int64_t idx = orig_rdisp[src] + (int64_t)(pk >> 8);
   prev_ghost[idx] = (uint8_t)(pk & 0xffu);
@@ -245,7 +218,7 @@ __global__ void k_halo_cgp_active_count(int n_send, int nranks,
   int r = -1;
   if (k < n_send) {
     int li = send_loc_idx[k];
-    if (li >= 0 && loc_active[li]) r = dev_halo_find_seg_i64(sdisp, nranks, (int64_t)k);
+    if (li >= 0 && loc_active[li]) r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
   }
   uint32_t peers = __match_any_sync(0xffffffffu, r);
   if (r >= 0 && (threadIdx.x & 31) == (__ffs((int)peers) - 1)) {
@@ -265,7 +238,7 @@ __global__ void k_halo_cgp_sparse_pack(int n_send, int nranks,
   int li = -1;
   if (k < n_send) {
     li = send_loc_idx[k];
-    if (li >= 0 && loc_active[li]) r = dev_halo_find_seg_i64(sdisp, nranks, (int64_t)k);
+    if (li >= 0 && loc_active[li]) r = dev_find_seg_i64(sdisp, nranks, (int64_t)k);
   }
   uint32_t peers = __match_any_sync(0xffffffffu, r);
   int lane = threadIdx.x & 31;
@@ -289,7 +262,7 @@ __global__ void k_halo_cgp_sparse_scatter(int n_recv, int nranks, uint64_t round
                                           int64_t* __restrict__ out_ghost_cgp) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= n_recv) return;
-  int src = dev_halo_find_seg_i64(r_act_disp, nranks, (int64_t)j);
+  int src = dev_find_seg_i64(r_act_disp, nranks, (int64_t)j);
   int64_t gi = orig_rdisp[src] + (int64_t)recv_pk[(int64_t)j * 2 + 0];
   int g = recv_pk[(int64_t)j * 2 + 1];
   out_ghost_cgp[gi] = dev_pack_cgp_val(ghost_gid[gi], round_seed, g);

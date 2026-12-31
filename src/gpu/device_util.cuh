@@ -433,6 +433,38 @@ __device__ __forceinline__ int dev_lookup_u64_hi32(const uint64_t* __restrict__ 
   return fallback;
 }
 
+__device__ __forceinline__ int dev_find_seg_i64(const int64_t* __restrict__ disp, int nranks,
+                                                  int64_t idx) {
+  int lo = 0, hi = nranks;
+  while (lo + 1 < hi) {
+    int mid = (lo + hi) >> 1;
+    if (disp[mid] <= idx)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+__device__ __host__ __forceinline__ uint64_t dev_node_mask(int node_size, int nd,
+                                                           uint64_t full_mask) {
+  int shift = nd * node_size;
+  if (shift >= 64) return 0ULL;
+  uint64_t m = (node_size >= 64) ? ~0ULL : ((1ULL << node_size) - 1ULL);
+  return (m << shift) & full_mask;
+}
+
+__device__ __host__ __forceinline__ int dev_count_nodes_mask(uint64_t h, int k, int node_size) {
+  if (node_size <= 0 || k <= 0) return 0;
+  uint64_t full_mask = (k >= 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+  int cnt = 0;
+  int n_nodes = (k + node_size - 1) / node_size;
+  for (int nd = 0; nd < n_nodes; ++nd) {
+    if (h & dev_node_mask(node_size, nd, full_mask)) ++cnt;
+  }
+  return cnt;
+}
+
 __device__ __forceinline__ void dev_cta_flush_counts(int nranks, const int* sm_cnt,
                                                      int64_t* __restrict__ send_cnt,
                                                      int64_t* __restrict__ loc_cnt) {

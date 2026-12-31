@@ -96,16 +96,6 @@ __global__ void k_kway_hub_masks(int64_t tot_pins, int n_hubs, int v_lo, int v_h
   atomicOr(&masks[(size_t)i * (size_t)W + (size_t)(pr >> 6)], 1ULL << (pr & 63));
 }
 
-__device__ __host__ __forceinline__ int count_nodes_mask64(uint64_t m, int k, int node_size) {
-  int cnt = 0;
-  for (int start = 0; start < k; start += node_size) {
-    int width = (start + node_size <= k) ? node_size : (k - start);
-    uint64_t nm = (width >= 64) ? ~0ULL : (((1ULL << width) - 1ULL) << start);
-    if (m & nm) ++cnt;
-  }
-  return cnt;
-}
-
 __global__ void k_kway_sum_masks(int n_nets, int W, bool unit_net_w, const int* __restrict__ w_arr,
                                  const unsigned long long* __restrict__ masks,
                                  unsigned long long* __restrict__ out_cut,
@@ -120,7 +110,7 @@ __global__ void k_kway_sum_masks(int n_nets, int W, bool unit_net_w, const int* 
   if (wt < 1) wt = 1;
   int64_t coeff = (int64_t)(parts - 1);
   if (W == 1 && topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k_topo) {
-    int nodes = count_nodes_mask64((uint64_t)masks[(size_t)i], k_topo, topo_node_size);
+    int nodes = dev_count_nodes_mask((uint64_t)masks[(size_t)i], k_topo, topo_node_size);
     if (nodes > 1) coeff += (int64_t)topo_beta * (int64_t)(nodes - 1);
   }
   atomicAdd(out_cut, (unsigned long long)(uint32_t)wt);
@@ -478,7 +468,7 @@ static bool reduce_and_sum_hub_wmasks(const DeviceComm& dc, const DeviceDistGrap
     if (parts > 1) {
       int64_t coeff = (int64_t)(parts - 1);
       if (W == 1 && topo_beta > 0 && topo_node_size >= 2 && topo_node_size < k_topo) {
-        int nodes = count_nodes_mask64(acc[0], k_topo, topo_node_size);
+        int nodes = dev_count_nodes_mask(acc[0], k_topo, topo_node_size);
         if (nodes > 1) coeff += (int64_t)topo_beta * (int64_t)(nodes - 1);
       }
       hcut += wt;
