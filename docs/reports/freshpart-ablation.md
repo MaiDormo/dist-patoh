@@ -23,8 +23,6 @@ This report documents the full two-part empirical evaluation (`164` fixed-cycle 
 
 **Decision:** Remove `FRESHPart-lite` completely (`-1,035` lines in `5ca1619`), keeping the batched GPU coarsest solver focused on multi-start 1D Spectral (`spec`, Dipole + Fiedler) + Greedy Graph Growing (`gggp`) + Hamming-diverse top-$K$ deep FM/2-opt polish.
 
-![FRESHPart-lite under adaptive V-cycles](../figures/freshpart_adaptive_ab.png)
-
 ---
 
 ## Part 1: Fixed `--vcycles 2` Dimension Sweep & Winner Attribution (`164` Runs)
@@ -34,10 +32,6 @@ Measured on 2026-12-24 starting from commit `60762a0`. Isolated builds in `/tmp/
 - Command: `mpirun --oversubscribe -np 4 eval_<cfg> --mtx <path> --k <k> --eps 0.05 --vcycles 2 --seed <s>`
 - Configs: `OFF` (`use_freshpart = false`), `4D` (`kFreshDim=4`, `32` projections), `8D` (`kFreshDim=8`, `32` projections), `16D` (`kFreshDim=16`, `32` projections), and `32D_64` (`kFreshDim=32`, `64` projections).
 - Graphs: `com-DBLP`, `com-Youtube`, `web-Google` (`k=2` seeds 1-3, `k=16` seeds 1-2), `as-Skitter`, `cit-Patents`, `sx-stackoverflow`, `soc-LiveJournal1`, `delaunay_n23`, `nlpkkt120`, `rgg_n_2_22_s0` (all `k=2`, seeds 1-3), plus `sk-2005` (`k=2`, seed 1 on `OFF`, `4D`, `8D`, `16D`).
-
-![FRESHPart-lite ablation overview](../figures/freshpart_ablation.png)
-
-![FRESHPart-lite per-graph winner breakdown and ms_init overhead heatmap](../figures/freshpart_per_graph.png)
 
 ### Who won the coarsest solve (`8D`, 55 active solves)
 

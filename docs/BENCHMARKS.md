@@ -25,14 +25,10 @@ All headline numbers in the root README come from reproducible runs recorded on 
 
 ### Cut Quality vs. SOTA (`5`-Seed Mean, `np=4`)
 
-![Cut Quality vs. SOTA Baselines](figures/sota_quality.png)
-
 - **vs. `Zoltan PHG` (`np=4`):** `0.811x` geomean (`-18.9%`), winning `6/6` graphs (including `nlpkkt120` at `73,341` vs. `73,939`).
 - **vs. `Mt-KaHyPar Default` (`8t` CPU):** `0.966x` geomean (`-3.4%`) overall, winning `5/6` graphs; `0.924x` (`-7.6%`) excluding `nlpkkt120` (seed CV `0.6%-4.1%`).
 
 ### Strong Scaling & Peak HBM (`np = 1 -> 4`, `--vcycles 2`, Large Real Graphs)
-
-![Multi-GPU Strong Scaling and HBM Capacity](figures/scaling_4gpu.png)
 
 - On four large real graphs (`kmer_V2a k=64`, `GAP-twitter 1.46B`, `sk-2005 1.94B`, `mycielskian20 2.71B`): `1.90x-2.77x` end-to-end speedup (`2.34x-3.38x` coarsening, `1.32x-2.71x` refinement; `1.37x-2.21x` pure distributed scaling from `np=2 -> 4`).
 - Peak live device HBM per GPU drops `1.89x-4.02x` (`46.2 GB -> 11.5 GB` on `mycielskian20`, `30.1 GB -> 8.8 GB` on `sk-2005`, `5.53 GB -> 1.64 GB` on `kmer_V2a`).
@@ -41,8 +37,6 @@ All headline numbers in the root README come from reproducible runs recorded on 
 ### Runtime vs. 32-Core CPU (`seed 1`)
 
 Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_vs_gpu_2026-12-12.csv) and notes in [`data/cpu32_vs_gpu_2026-12-12.md`](data/cpu32_vs_gpu_2026-12-12.md).
-
-![Runtime vs. 32-core CPU baselines](figures/runtime_vs_cpu.png)
 
 | Matrix | $k$ | `GLADIUS` (`4x H200`) | `Zoltan` (`np=32`) | `MtK-D` (`32c`) | `MtK-Q` (`32c`) |
 |---|---:|---:|---:|---:|---:|
@@ -61,36 +55,32 @@ Full machine-readable archive: [`data/cpu32_vs_gpu_2026-12-12.csv`](data/cpu32_v
 
 ### Speed vs. Cut Quality Pareto Frontier
 
-![Speed vs. Cut Quality Pareto Frontier](figures/pareto_frontier.png)
-
 - **5 common $k=2$ graphs (all 4 solvers):** `GLADIUS` (`1.00x` rel. time, `1.09x` rel. cut) and `Mt-KaHyPar-Q` (`11.4x`, `1.04x`) form the Pareto frontier; both `Mt-KaHyPar-D` (`2.57x`, `1.11x`) and `Zoltan` (`3.70x`, `1.32x`) are strictly dominated.
 - **All 9 completed graphs (incl. billion-pin & high-$k$):** `GLADIUS` (`1.05x` rel. time, `1.06x` rel. cut) is the sole Pareto-optimal solver, dominating both `Mt-KaHyPar-D` (`4.87x`, `1.22x`) and `Mt-KaHyPar-Q` (`15.7x`, `1.10x`), and sits on the per-graph Pareto frontier on `9/9` graphs (`3x` sole winner: `web-Google k=2`, `sk-2005`, `GAP-twitter`).
 
-### Billion-Pin Runtime Breakdown & Memory Footprint
+### SpMM (`k=4`, `2+2 IB`) & Multi-Node Topology (`k=16, S=4`) vs. Mt-KaHyPar & Zoltan
 
-![Billion-Pin Runtime Breakdown and Memory Footprint](figures/billion_pin_profile.png)
+Generated from [`data/spmm_and_multinode_2026-12-31.csv`](data/spmm_and_multinode_2026-12-31.csv) by [`scripts/analysis/plot_spmm_and_topo.py`](../scripts/analysis/plot_spmm_and_topo.py) (commit `a502302`).
+
+![Distributed GPU SpMM / SpMV Latency](figures/spmm_k4_ib_latency.png)
+
+![Multi-Node Inter-Node Traffic (k=16, S=4)](figures/multinode_k16_topo.png)
+
+![Partitioning Time vs. SpMM Iteration Time](figures/spmm_part_time_vs_speed.png)
+
+![GLADIUS vs. Mt-KaHyPar and Zoltan Summary](figures/solver_summary_k4_k16.png)
 
 ### Dolan-Moré Performance Profiles (Time & Cut Quality)
 
-![Dolan-More Performance Profiles](figures/performance_profiles.png)
-
 Across all 9 graphs (`562e4b4` `4× H200 NVL` vs. 32-core CPU archive), GLADIUS is fastest on `8/9` graphs (`89%` at `1.0×`) and finishes `9/9` within `1.5×` of the fastest solver. On cut/`km1` quality, GLADIUS reaches `100%` of graphs within `1.28×` of best (ahead of `Mt-KaHyPar-D`, which reaches `89%` at `1.45×` and finishes `100%` at `2.11×`, and `Mt-KaHyPar-Q`, which finishes `100%` at `1.50×`).
-
-### Throughput & H200 NCU Kernel Memory Roofline
-
-![Throughput and H200 NCU Kernel DRAM Utilization](figures/throughput_and_kernels.png)
 
 ### Multi-Node InfiniBand Roofline & Communication Analysis (`2+2 H200 NVL`)
 
 To prepare for `np=4, 16, 32, 64` scaling on CINECA Leonardo Booster (`4× A100-64GB`, `4× HDR100 ≈ 12.5 GB/s` per GPU), GLADIUS was benchmarked across two physical H200 NVL nodes (`isarco01` GPU `0,1` + `isarco02` GPU `1,2`; `200 Gb/s` IB + GPUDirect RDMA, NCCL `2.29`, HPC-X OpenMPI).
 
-![Multi-Node InfiniBand Network Roofline and alltoallv Profile](figures/ib_roofline_and_hist.png)
-
 - **Measured Hockney $\alpha\text{–}\beta$ roofline:** P2P latency $\alpha \approx 23.1\ \mu\text{s}$, unidirectional bandwidth ceiling $\beta \approx 12.27\ \text{GB/s}$ (`18.33 GB/s` for `alltoall`), close to Leonardo's `HDR100` per-GPU link rate. The knee sits between `64 KB` and `1 MB` (`256 KB` = `46%` roof, `1 MB` = `77%` roof).
 - **Two distinct traffic regimes:** `web-Google` (`k=2, 16`) sends `53%–60%` of `alltoallv` calls at `<= 64 KB` (latency-bound), whereas `kmer_V2a k=64` (`47.1% > 4 MB`) and `GAP-twitter` (`40.9% > 4 MB`) saturate the IB wire.
 - **RMA count exchange (`P >= 32` auto-switch):** Verified clean and bitwise-identical over real IB/OpenMPI (`--rma-counts 0` vs `1`).
-
-![Multi-Node IB Breakdown and Cumulative Optimization Gains](figures/multinode_ib_impact.png)
 
 | Workload (`2+2 IB flat`, seed 1) | `dc4148e` | `9847dea` | Time $\Delta$ | Cut / `km1` $\Delta$ | VRAM $\Delta$ |
 |---|---:|---:|---:|---:|---:|

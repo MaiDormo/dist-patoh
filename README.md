@@ -14,11 +14,13 @@ On **`4× NVIDIA H200 NVL`** ($\varepsilon = 0.05$), GLADIUS partitions hypergra
 
 Over **physical multi-node InfiniBand** (`2+2` H200 NVL, 200 Gb/s IB + GPUDirect RDMA), lossless dirty-only delta exchanges, coarse wire-packing, expanded `k=2` early folding, and dense-hairball coarsening cut `kmer_V2a k=64` wire traffic by **`-70.7%`** (`94.6 → 27.7 GB/rank`, exact `part_hash`), `soc-LiveJournal1` runtime by **`-21.3%`**, and `GAP-twitter` runtime by **`-12.1%`** with **`-34.9%` better 3-seed cut**. Full tables, scaling plots, and InfiniBand roofline analysis live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-![Cut Quality vs. SOTA Baselines](docs/figures/sota_quality.png)
+![Distributed GPU SpMM / SpMV Latency](docs/figures/spmm_k4_ib_latency.png)
 
-![Speed vs. Cut Quality Pareto Frontier](docs/figures/pareto_frontier.png)
+![Multi-Node Inter-Node Traffic (k=16, S=4)](docs/figures/multinode_k16_topo.png)
 
-![Multi-Node InfiniBand Network Roofline and alltoallv Profile](docs/figures/ib_roofline_and_hist.png)
+![Partitioning Time vs. SpMM Iteration Time](docs/figures/spmm_part_time_vs_speed.png)
+
+![GLADIUS vs. Mt-KaHyPar and Zoltan Summary](docs/figures/solver_summary_k4_k16.png)
 
 ## How It Works
 
