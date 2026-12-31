@@ -78,8 +78,8 @@ __global__ void k_dedup_unpack_u16_to_i32(int64_t n, const uint8_t* __restrict__
   out[i] = (int)reinterpret_cast<const uint16_t*>(in_bytes)[i];
 }
 
-__global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool majority_owner,
-                                       const int* __restrict__ v0,
+__global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, int act_r0, int act_nr,
+                                       bool majority_owner, const int* __restrict__ v0,
                                        const int* __restrict__ owned_ids,
                                        const int64_t* __restrict__ owned_ptr,
                                        const int* __restrict__ owned_data,
@@ -99,7 +99,7 @@ __global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool 
       const int* pins = owned_data + b;
       uint64_t h = dev_hash_pins_arr(pins, len);
       dest = majority_owner ? dev_majority_owner_sorted(pins, len, nranks, v0, h)
-                            : (int)(h % (uint64_t)nranks);
+                            : (act_r0 + (int)(h % (uint64_t)act_nr));
       out_hash[i] = h;
       out_dest[i] = dest;
       out_len[i] = len;
@@ -112,7 +112,8 @@ __global__ void k_dedup_classify_owned(int n_owned, int nnets, int nranks, bool 
   }
 }
 
-__global__ void k_dedup_reclassify_hash(int n_owned, int nranks, const uint64_t* __restrict__ hash,
+__global__ void k_dedup_reclassify_hash(int n_owned, int act_r0, int act_nr,
+                                        const uint64_t* __restrict__ hash,
                                         const int* __restrict__ len, int* __restrict__ out_dest,
                                         int* __restrict__ rank_net_cnt) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -121,7 +122,7 @@ __global__ void k_dedup_reclassify_hash(int n_owned, int nranks, const uint64_t*
     out_dest[i] = -1;
     return;
   }
-  int dest = (int)(hash[i] % (uint64_t)nranks);
+  int dest = act_r0 + (int)(hash[i] % (uint64_t)act_nr);
   out_dest[i] = dest;
   atomicAdd(&rank_net_cnt[dest], 1);
 }
@@ -295,9 +296,11 @@ __global__ void k_rep_lookup_hub_w(int n_hub_nets, int n_w_pairs,
 namespace gpu {
 
 bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool majority_owner,
-                               bool defer_incidence) {
+                               bool defer_incidence, int owner_r_start, int owner_nranks) {
   if (!g) return false;
   cudaStream_t st = dc.stream;
+  const int act_r0 = (owner_nranks > 0) ? owner_r_start : 0;
+  const int act_nr = (owner_nranks > 0) ? owner_nranks : dc.nranks;
 
   if (g->nnets <= 0 || g->n <= 0) {
     std::vector<int64_t> zeros((size_t)g->loc + 1, 0);
@@ -326,15 +329,15 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
       return false;
     }
     k_dedup_classify_owned<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-        n_owned, g->nnets, dc.nranks, majority_owner, g->v0.ptr, g->owned_ids.ptr, g->owned_ptr.ptr,
-        g->owned_data.ptr, d_hash.ptr, d_dest.ptr, d_len.ptr, d_rank_cnt.ptr);
+        n_owned, g->nnets, dc.nranks, act_r0, act_nr, majority_owner, g->v0.ptr, g->owned_ids.ptr,
+        g->owned_ptr.ptr, g->owned_data.ptr, d_hash.ptr, d_dest.ptr, d_len.ptr, d_rank_cnt.ptr);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
 
   std::vector<int> rank_net_cnt;
   if (!d_rank_cnt.download(rank_net_cnt)) return false;
 
-  if (majority_owner && dc.nranks > 1) {
+  if (majority_owner && act_nr > 1) {
     std::vector<int64_t> loc64((size_t)dc.nranks), glob64((size_t)dc.nranks, 0);
     for (int r = 0; r < dc.nranks; ++r) loc64[(size_t)r] = rank_net_cnt[(size_t)r];
     {
@@ -345,17 +348,17 @@ bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g, bool ma
       }
     }
     int64_t tot_c = 0, max_c = 0;
-    for (int r = 0; r < dc.nranks; ++r) {
+    for (int r = act_r0; r < act_r0 + act_nr; ++r) {
       tot_c += glob64[(size_t)r];
       max_c = std::max(max_c, glob64[(size_t)r]);
     }
-    if (tot_c > 1024 && (double)max_c > ((double)tot_c / (double)dc.nranks) * 1.4) {
+    if (tot_c > 1024 && (double)max_c > ((double)tot_c / (double)act_nr) * 1.4) {
       if (cudaMemsetAsync(d_rank_cnt.ptr, 0, (size_t)dc.nranks * sizeof(int), st) != cudaSuccess) {
         return false;
       }
       if (n_owned > 0) {
         k_dedup_reclassify_hash<<<grid_for(n_owned), kBlockSize, 0, st>>>(
-            n_owned, dc.nranks, d_hash.ptr, d_len.ptr, d_dest.ptr, d_rank_cnt.ptr);
+            n_owned, act_r0, act_nr, d_hash.ptr, d_len.ptr, d_dest.ptr, d_rank_cnt.ptr);
         if (cudaGetLastError() != cudaSuccess) return false;
       }
       if (!d_rank_cnt.download(rank_net_cnt)) return false;

@@ -773,7 +773,8 @@ bool extract_side_subgraph_for_subcomm(const gpu::DeviceComm& dc, const gpu::Dev
   gpu::DeviceDistGraph tmp;
   if (!gpu::device_remap_graph(dc, g, *d_loc_map, n_sub, d_v0_full, d_sub_vw, /*fanout=*/true,
                                /*build_inc=*/false, &tmp) ||
-      !gpu::device_dedup_compact_nets(dc, &tmp, /*majority_owner=*/true)) {
+      !gpu::device_dedup_compact_nets(dc, &tmp, /*majority_owner=*/true,
+                                      /*defer_incidence=*/false, r_start, sub_nr)) {
     return false;
   }
 

@@ -84,8 +84,11 @@ bool device_remap_graph(const DeviceComm& dc, const DeviceDistGraph& g,
 // Deduplicate parallel owned nets on GPU (summing weights capped at 1e9),
 // compact global net IDs across owned + surviving sharded hubs, update
 // metadata, and rebuild incidence.
+// When owner_nranks > 0, hash fallback and skew checks stay within
+// [owner_r_start, owner_r_start + owner_nranks) (for subcomm extraction).
 bool device_dedup_compact_nets(const DeviceComm& dc, DeviceDistGraph* g,
-                               bool majority_owner = true, bool defer_incidence = false);
+                               bool majority_owner = true, bool defer_incidence = false,
+                               int owner_r_start = 0, int owner_nranks = -1);
 
 // Global consensus check on whether `g` is small enough (and HBM has enough headroom)
 // to replicate onto every rank as a single-rank graph for coarsest-level solving.
